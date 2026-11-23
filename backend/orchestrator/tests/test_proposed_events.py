@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 from datetime import date, datetime, timedelta, timezone
+from unittest.mock import MagicMock
+
+import pytest
 
 import places
 import proposed_events
@@ -268,6 +271,76 @@ def test_timeline_segment_does_not_mark_short_stay_as_overlap(monkeypatch):
     assert result["skip_reason"] == "short_stay"
     assert result["overlaps_event"] is False
     assert result["overlapping_events"] == []
+
+
+def test_overlap_update_suggests_extended_time_and_place():
+    segment = _segment(minutes=45)
+    event = {
+        "id": "event:lunch",
+        "title": "Lunch",
+        "start_at": (segment.start_at - timedelta(minutes=10)).isoformat(),
+        "end_at": (segment.start_at + timedelta(minutes=15)).isoformat(),
+        "place_id": None,
+        "overlap_decision": {"blocks_proposal": True, "confidence": "low"},
+    }
+    candidate = proposed_events._candidate_for_event_update({"evidence": {}}, segment, event)
+    assert candidate["start_at"] == segment.start_at - timedelta(minutes=10)
+    assert candidate["end_at"] == segment.end_at
+    assert candidate["suggested_title"] == "Lunch"
+    assert candidate["evidence"]["event_update"]["id"] == "event:lunch"
+    assert candidate["evidence"]["event_update"]["match"]["confidence"] == "low"
+
+
+def test_accept_update_rejects_event_changed_since_scan(monkeypatch):
+    segment = _segment(minutes=45)
+    proposal = {"status": "pending", "evidence": {"event_update": {
+        "id": "event:lunch", "start_at": segment.start_at.isoformat(),
+        "end_at": segment.end_at.isoformat(), "place_id": None,
+    }}}
+    monkeypatch.setattr(proposed_events, "_get_owned_proposal", lambda *_: proposal)
+    monkeypatch.setattr(proposed_events.events_service, "get_event_by_id", lambda _: {
+        "start_date": segment.start_at, "end_date": segment.end_at + timedelta(minutes=5), "place_id": None,
+    })
+    with pytest.raises(ValueError, match="has changed"):
+        proposed_events.accept_proposal("user@example.test", "proposal:1")
+
+
+def test_timeline_offers_review_for_single_uncertain_overlap(monkeypatch):
+    segment = _segment(minutes=45)
+    monkeypatch.setattr(proposed_events, "_find_blocking_overlapping_events", lambda **_: [{
+        "id": "event:lunch", "title": "Lunch", "start_at": segment.start_at.isoformat(),
+        "end_at": (segment.start_at + timedelta(minutes=15)).isoformat(),
+        "overlap_decision": {"blocks_proposal": True, "confidence": "low"},
+    }])
+    result = proposed_events._serialize_timeline_segment(segment, ignores=set(), user_email="user@example.test")
+    assert result["would_propose"] is True
+    assert result["skip_reason"] == "event_update_candidate"
+
+
+def test_accept_update_changes_existing_event_without_replacing_other_fields(monkeypatch):
+    segment = _segment(minutes=45)
+    snapshot = {"id": "event:lunch", "start_at": segment.start_at.isoformat(),
+                "end_at": (segment.start_at + timedelta(minutes=15)).isoformat(), "place_id": None}
+    proposal = {"status": "pending", "evidence": {"event_update": snapshot},
+                "start_at": segment.start_at, "end_at": segment.end_at, "timezone": "UTC"}
+    monkeypatch.setattr(proposed_events, "_get_owned_proposal", lambda *_: proposal)
+    monkeypatch.setattr(proposed_events.events_service, "get_event_by_id", lambda _: {
+        "start_date": segment.start_at, "end_date": segment.start_at + timedelta(minutes=15), "place_id": None,
+    })
+    monkeypatch.setattr(proposed_events, "_materialize_selected_place", lambda *_: "place:home")
+    update = MagicMock()
+    monkeypatch.setattr(proposed_events.events_service, "update_event", update)
+    connection = MagicMock()
+    cursor = connection.__enter__.return_value.cursor.return_value.__enter__.return_value
+    cursor.fetchone.return_value = {"proposal_id": "proposal:1", "evidence": proposal["evidence"]}
+    monkeypatch.setattr(proposed_events, "get_conn", lambda: connection)
+    monkeypatch.setattr(proposed_events.event_media_suggestions, "list_proposal_media", lambda _: [])
+    result = proposed_events.accept_proposal("user@example.test", "proposal:1")
+    assert result["event_id"] == "event:lunch"
+    patch = update.call_args.args[1]
+    assert patch["end_date"] == segment.end_at
+    assert patch["place_id"] == "place:home"
+    assert "people" not in patch and "title" not in patch and "summary" not in patch
 
 
 def test_timeline_segment_includes_overlap_evidence_for_candidate(monkeypatch):

@@ -112,6 +112,9 @@ function formatPlaceName(
 }
 
 function statusLabel(segment: TimelineSegment): string {
+  if (segment.skip_reason === "event_update_candidate") {
+    return "Possible event update";
+  }
   if (segment.would_propose) {
     return "Eligible";
   }

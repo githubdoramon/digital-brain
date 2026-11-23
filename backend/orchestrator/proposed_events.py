@@ -142,7 +142,8 @@ def _analyze_segments(
             continue
         candidate_segments = _proposal_candidate_segments(segment, timezone_name=timezone_name)
         for candidate_segment in candidate_segments:
-            if _find_blocking_overlapping_events(segment=candidate_segment, user_email=user_email):
+            overlaps = _find_blocking_overlapping_events(segment=candidate_segment, user_email=user_email)
+            if len(overlaps) > 1:
                 skipped += 1
                 skip_reasons["overlapping_event"] = skip_reasons.get("overlapping_event", 0) + 1
                 continue
@@ -152,12 +153,19 @@ def _analyze_segments(
                 local_date=local_date or candidate_segment.start_at.astimezone(tz).date(),
                 timezone_name=timezone_name,
                 ignores=ignores,
+                **({"enrich": False} if overlaps else {}),
             )
             if not candidate:
                 skipped += 1
                 reason = _segment_skip_reason(candidate_segment, ignores)
                 skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
                 continue
+            if overlaps:
+                candidate = _candidate_for_event_update(candidate, candidate_segment, overlaps[0])
+                if candidate is None:
+                    skipped += 1
+                    skip_reasons["overlapping_event"] = skip_reasons.get("overlapping_event", 0) + 1
+                    continue
             proposal = _insert_proposal(candidate)
             if proposal:
                 created += 1
@@ -175,6 +183,46 @@ def _analyze_segments(
         "location_count": len(rows),
         "segment_count": len(segments),
     }
+
+
+def _candidate_for_event_update(candidate: dict[str, Any], segment: StaySegment, event: dict[str, Any]) -> dict[str, Any] | None:
+    """Offer a single overlapping event for review; a stay is not proof of its activity."""
+    start = _parse_datetime(event.get("start_at"))
+    end = _parse_datetime(event.get("end_at"))
+    if not event.get("id") or not start:
+        return None
+    suggested_start = min(start, segment.start_at)
+    suggested_end = max(end or start, segment.end_at)
+    place_changed = bool(segment.place_id and segment.place_id != event.get("place_id")) or bool(
+        not event.get("place_id") and segment.place_name
+    )
+    if suggested_start == start and suggested_end == end and not place_changed:
+        return None
+    candidate.update(
+        start_at=suggested_start,
+        end_at=suggested_end,
+        duration_minutes=int((suggested_end - suggested_start).total_seconds() // 60),
+        suggested_title=event.get("title") or "Untitled event",
+        suggested_summary=event.get("summary") or "",
+        suggested_contact_ids=[],
+        confidence="medium" if (event.get("overlap_decision") or {}).get("confidence") == "low" else candidate.get("confidence", "medium"),
+        reason="A stay overlaps this event. Check whether it is the same activity and review the suggested time and place.",
+        media_suggestions=[],
+    )
+    if not segment.place_id and not segment.place_name:
+        candidate["place_id"] = event.get("place_id")
+        candidate["place_name"] = event.get("place_name")
+    candidate["evidence"].pop("llm_enrichment", None)
+    candidate["evidence"].pop("place_intelligence", None)
+    candidate["evidence"]["event_update"] = {
+        "id": event["id"],
+        "start_at": event.get("start_at"),
+        "end_at": event.get("end_at"),
+        "place_id": event.get("place_id"),
+        "place_name": event.get("place_name"),
+        "match": event.get("overlap_decision"),
+    }
+    return candidate
 
 
 def analyze_user_window(
@@ -384,6 +432,43 @@ def accept_proposal(
     proposal = _get_owned_proposal(user_email, proposal_id)
     if proposal.get("status") != "pending":
         raise ValueError("Only pending proposals can be accepted")
+
+    evidence = proposal.get("evidence") or {}
+    if isinstance(evidence, str):
+        evidence = json.loads(evidence)
+    update = evidence.get("event_update") if isinstance(evidence, dict) else None
+    if isinstance(update, dict):
+        existing = events_service.get_event_by_id(update.get("id"))
+        if not existing or any(
+            _parse_datetime(existing.get(field)) != _parse_datetime(update.get(snapshot))
+            for field, snapshot in (("start_date", "start_at"), ("end_date", "end_at"))
+        ) or (existing.get("place_id") or None) != (update.get("place_id") or None):
+            raise ValueError("This event has changed since the suggestion was made. Review the event directly instead.")
+        tz = str(proposal.get("timezone") or "UTC")
+        resolved_start = _coerce_proposal_datetime(start_at or proposal["start_at"], timezone_name=tz)
+        resolved_end = _coerce_proposal_datetime(end_at if end_at is not None else proposal.get("end_at"), timezone_name=tz)
+        if resolved_end is not None and resolved_end < resolved_start:
+            raise ValueError("Event end must be after its start")
+        selected_place = _materialize_selected_place(proposal, place_candidate_id, place_id, place_name)
+        event_id = str(update["id"])
+        events_service.update_event(event_id, {
+            "start_date": resolved_start, "end_date": resolved_end, "place_id": selected_place,
+            "raw": {"source": "proposed_events", "proposal_id": proposal_id},
+        })
+        with get_conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                """UPDATE proposed_events SET status = 'accepted', accepted_event_id = %s,
+                   place_id = %s, updated_at = NOW() WHERE user_email = %s AND proposal_id = %s
+                   AND status = 'pending' RETURNING *""",
+                (event_id, selected_place, user_email, proposal_id),
+            )
+            row = cur.fetchone()
+            conn.commit()
+        if not row:
+            raise LookupError("Pending proposal not found")
+        result = _serialize_proposal(dict(row))
+        result["event_id"] = event_id
+        return result
 
     selected_place_id = _materialize_selected_place(
         proposal,
@@ -785,6 +870,7 @@ def _build_candidate(
     local_date: date,
     timezone_name: str,
     ignores: set[tuple[str, str]],
+    enrich: bool = True,
 ) -> dict[str, Any] | None:
     duration_minutes = int((segment.end_at - segment.start_at).total_seconds() // 60)
     if duration_minutes < MIN_STAY_MINUTES:
@@ -842,6 +928,8 @@ def _build_candidate(
         },
         "expires_at": datetime.now(timezone.utc) + timedelta(days=PROPOSAL_TTL_DAYS),
     }
+    if not enrich:
+        return candidate
     candidate["media_suggestions"] = event_media_suggestions.suggest_event_media(
         start_at=segment.start_at,
         end_at=segment.end_at,
@@ -2311,8 +2399,11 @@ def _serialize_timeline_segment(
             user_email=user_email,
         )
         overlaps_event = bool(overlapping_events)
-        skip_reason = "overlapping_event" if overlaps_event else "eligible_candidate"
-        would_propose = not overlaps_event
+        update_possible = len(overlapping_events) == 1 and _candidate_for_event_update(
+            {"evidence": {}}, segment, overlapping_events[0]
+        ) is not None
+        skip_reason = "event_update_candidate" if update_possible else "overlapping_event" if overlaps_event else "eligible_candidate"
+        would_propose = not overlaps_event or update_possible
     duration_minutes = int((segment.end_at - segment.start_at).total_seconds() // 60)
     return {
         "start_at": segment.start_at.isoformat(),
@@ -2399,6 +2490,8 @@ def _serialize_proposal(row: dict[str, Any]) -> dict[str, Any]:
         except json.JSONDecodeError:
             evidence = {}
     if isinstance(evidence, dict):
+        if isinstance(evidence.get("event_update"), dict):
+            output["event_update"] = evidence["event_update"]
         place_intelligence = evidence.get("place_intelligence")
         llm_enrichment = evidence.get("llm_enrichment")
         selected_id = (

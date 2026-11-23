@@ -71,6 +71,12 @@ type ProposedEvent = {
   accepted_event_id?: string | null;
   event_id?: string | null;
   media_suggestions?: EventPhoto[];
+  event_update?: {
+    id: string;
+    start_at?: string | null;
+    end_at?: string | null;
+    place_name?: string | null;
+  } | null;
 };
 
 type PlaceCandidate = {
@@ -446,7 +452,7 @@ export default function ProposedEventsScreen() {
         );
         if (action === 'accept') {
           const eventId = response.proposal?.accepted_event_id || response.proposal?.event_id;
-          showSuccess('Event created.');
+          showSuccess(proposal.event_update ? 'Event updated.' : 'Event created.');
           if (eventId) {
             router.push(`/events/${encodeURIComponent(eventId)}`);
           }
@@ -628,6 +634,9 @@ export default function ProposedEventsScreen() {
                     <Text style={styles.proposalMeta}>
                       {formatTimeRange(proposal.start_at, proposal.end_at)}
                     </Text>
+                    {proposal.event_update ? (
+                      <Text style={styles.proposalMeta}>Suggested event update</Text>
+                    ) : null}
                     <Text style={styles.proposalMeta}>
                       {proposal.duration_label || `${proposal.duration_minutes} min`} ·{' '}
                       {proposal.confidence} confidence
@@ -642,6 +651,18 @@ export default function ProposedEventsScreen() {
 
                 {isActive ? (
                   <View style={styles.editor}>
+                    {proposal.event_update?.start_at ? (
+                      <Text style={styles.helperText}>
+                        Current event:{' '}
+                        {formatTimeRange(
+                          proposal.event_update.start_at,
+                          proposal.event_update.end_at || proposal.event_update.start_at,
+                        )}
+                        {proposal.event_update.place_name
+                          ? ` · ${proposal.event_update.place_name}`
+                          : ' · No place'}
+                      </Text>
+                    ) : null}
                     <Text style={styles.fieldLabel}>When</Text>
                     <Text style={styles.helperText}>Start</Text>
                     <Pressable
@@ -802,90 +823,100 @@ export default function ProposedEventsScreen() {
                       </View>
                     ) : null}
 
-                    <Text style={styles.fieldLabel}>People</Text>
-                    {(draftContactIdsById[proposal.proposal_id] || []).length ? (
-                      <View style={styles.chipRow}>
-                        {(draftContactIdsById[proposal.proposal_id] || []).map((contactId) => {
-                          const contact = availableContacts.find(
-                            (item) => item.contact_id === contactId,
-                          );
-                          return (
-                            <Pressable
-                              key={contactId}
-                              onPress={() =>
-                                setDraftContactIdsById((current) => ({
-                                  ...current,
-                                  [proposal.proposal_id]: (
-                                    current[proposal.proposal_id] || []
-                                  ).filter((id) => id !== contactId),
-                                }))
-                              }
-                              style={styles.chip}
-                            >
-                              <Text style={styles.chipText}>
-                                {contact?.display_name || contactId}
-                              </Text>
-                              <Ionicons name="close" size={12} color={theme.colors.mutedInk} />
-                            </Pressable>
-                          );
-                        })}
-                      </View>
-                    ) : (
-                      <Text style={styles.helperText}>No people selected.</Text>
-                    )}
-                    <ContactPicker
-                      query={participantQueryById[proposal.proposal_id] || ''}
-                      onQueryChange={(value) =>
-                        setParticipantQueryById((current) => ({
-                          ...current,
-                          [proposal.proposal_id]: value,
-                        }))
-                      }
-                      contacts={availableContacts}
-                      groups={contactGroups}
-                      selectedContactIds={new Set(draftContactIdsById[proposal.proposal_id] || [])}
-                      includeGroups
-                      maxResults={5}
-                      inputStyle={styles.input}
-                      onSelectContact={(contact) =>
-                        addProposalContacts(proposal.proposal_id, [contact.contact_id])
-                      }
-                      onSelectGroup={(group) =>
-                        addProposalContacts(
-                          proposal.proposal_id,
-                          group.members.map((member) => member.contact_id),
-                        )
-                      }
-                    />
-                    <Text style={styles.fieldLabel}>Title</Text>
-                    <TextInput
-                      value={draftTitleById[proposal.proposal_id] ?? proposal.suggested_title ?? ''}
-                      onChangeText={(value) =>
-                        setDraftTitleById((current) => ({
-                          ...current,
-                          [proposal.proposal_id]: value,
-                        }))
-                      }
-                      style={styles.input}
-                      placeholder="Event title"
-                      placeholderTextColor={theme.colors.mutedInk}
-                    />
-                    <Text style={styles.fieldLabel}>Summary</Text>
-                    <TextInput
-                      value={
-                        draftSummaryById[proposal.proposal_id] ?? proposal.suggested_summary ?? ''
-                      }
-                      onChangeText={(value) =>
-                        setDraftSummaryById((current) => ({
-                          ...current,
-                          [proposal.proposal_id]: value,
-                        }))
-                      }
-                      style={[styles.input, styles.summaryInput]}
-                      multiline
-                      placeholder="What happened?"
-                      placeholderTextColor={theme.colors.mutedInk}
-                    />
+                    {!proposal.event_update ? (
+                      <>
+                        <Text style={styles.fieldLabel}>People</Text>
+                        {(draftContactIdsById[proposal.proposal_id] || []).length ? (
+                          <View style={styles.chipRow}>
+                            {(draftContactIdsById[proposal.proposal_id] || []).map((contactId) => {
+                              const contact = availableContacts.find(
+                                (item) => item.contact_id === contactId,
+                              );
+                              return (
+                                <Pressable
+                                  key={contactId}
+                                  onPress={() =>
+                                    setDraftContactIdsById((current) => ({
+                                      ...current,
+                                      [proposal.proposal_id]: (
+                                        current[proposal.proposal_id] || []
+                                      ).filter((id) => id !== contactId),
+                                    }))
+                                  }
+                                  style={styles.chip}
+                                >
+                                  <Text style={styles.chipText}>
+                                    {contact?.display_name || contactId}
+                                  </Text>
+                                  <Ionicons name="close" size={12} color={theme.colors.mutedInk} />
+                                </Pressable>
+                              );
+                            })}
+                          </View>
+                        ) : (
+                          <Text style={styles.helperText}>No people selected.</Text>
+                        )}
+                        <ContactPicker
+                          query={participantQueryById[proposal.proposal_id] || ''}
+                          onQueryChange={(value) =>
+                            setParticipantQueryById((current) => ({
+                              ...current,
+                              [proposal.proposal_id]: value,
+                            }))
+                          }
+                          contacts={availableContacts}
+                          groups={contactGroups}
+                          selectedContactIds={
+                            new Set(draftContactIdsById[proposal.proposal_id] || [])
+                          }
+                          includeGroups
+                          maxResults={5}
+                          inputStyle={styles.input}
+                          onSelectContact={(contact) =>
+                            addProposalContacts(proposal.proposal_id, [contact.contact_id])
+                          }
+                          onSelectGroup={(group) =>
+                            addProposalContacts(
+                              proposal.proposal_id,
+                              group.members.map((member) => member.contact_id),
+                            )
+                          }
+                        />
+                        <Text style={styles.fieldLabel}>Title</Text>
+                        <TextInput
+                          value={
+                            draftTitleById[proposal.proposal_id] ?? proposal.suggested_title ?? ''
+                          }
+                          onChangeText={(value) =>
+                            setDraftTitleById((current) => ({
+                              ...current,
+                              [proposal.proposal_id]: value,
+                            }))
+                          }
+                          style={styles.input}
+                          placeholder="Event title"
+                          placeholderTextColor={theme.colors.mutedInk}
+                        />
+                        <Text style={styles.fieldLabel}>Summary</Text>
+                        <TextInput
+                          value={
+                            draftSummaryById[proposal.proposal_id] ??
+                            proposal.suggested_summary ??
+                            ''
+                          }
+                          onChangeText={(value) =>
+                            setDraftSummaryById((current) => ({
+                              ...current,
+                              [proposal.proposal_id]: value,
+                            }))
+                          }
+                          style={[styles.input, styles.summaryInput]}
+                          multiline
+                          placeholder="What happened?"
+                          placeholderTextColor={theme.colors.mutedInk}
+                        />
+                      </>
+                    ) : null}
                     {proposal.reason ? (
                       <>
                         <Text style={styles.fieldLabel}>Why suggested</Text>
@@ -903,7 +934,7 @@ export default function ProposedEventsScreen() {
                     />
                     <View style={styles.actions}>
                       <Button
-                        label="Create event"
+                        label={proposal.event_update ? 'Update event' : 'Create event'}
                         onPress={() => {
                           void updateProposal(proposal, 'accept');
                         }}

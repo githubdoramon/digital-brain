@@ -207,6 +207,8 @@ path; the original goal and latest user message remain intact for planning and v
 - [ADDING_INTENTS.md](./ADDING_INTENTS.md)
 ### Proposed event review content
 
+A single blocking timed overlap can instead produce a reviewable update to the existing event when the observed stay suggests a different time or place. The suggestion keeps the earlier start and later end, and requires the user to confirm that the event and stay match. Multiple blocking overlaps remain suppressed. Acceptance checks the recorded event time and place for changes before updating the local event. Calendar imports remain authoritative and can overwrite local edits on a later sync; this workflow does not update the external calendar.
+
 The mobile proposed-event review screen exposes editable title, summary, local start/end, participants, and linked place fields before acceptance. A user-entered place name is sent explicitly with acceptance: the backend reuses a near-exact existing place or creates a new internal place and links it to the accepted event. Generated summaries must add meaningful event content; when location evidence only establishes that the user stayed somewhere for a known duration, `suggested_summary` remains blank and the duration stays in proposal metadata/reason.
 
 - Mobile location diagnostics rotate at 2MiB with one previous file. Export reads a bounded 256KiB recent JSONL tail using Base64 byte ranges, skips incomplete boundary records, and includes bounded in-memory events. Oversized individual events retain a marked preview. Existing oversized logs can be exported without loading the full file.
