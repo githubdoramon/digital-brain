@@ -11,6 +11,7 @@ import { theme } from '@/theme';
 import Digibrain from '@/assets/images/digibrain.svg';
 import { TopNoticeProvider } from '@/components/top-notice';
 import { primeClientContext } from '@/location/clientContext';
+import { useKeyboardVisibility } from '@/components/KeyboardVisibility';
 
 const leftTabs = [
   {
@@ -31,6 +32,7 @@ const LEFT_INDICATOR_WIDTH_TRIM = -8;
 
 function TabBar({ state, navigation }: BottomTabBarProps) {
   const insets = useSafeAreaInsets();
+  const { visible: keyboardVisible } = useKeyboardVisibility();
   const currentRoute = state.routes[state.index]?.name;
   const isChatFocused = currentRoute === chatRoute;
   const indicatorX = React.useRef(new Animated.Value(0)).current;
@@ -117,6 +119,8 @@ function TabBar({ state, navigation }: BottomTabBarProps) {
       }),
     ]).start();
   }, [brainWiggle, isChatFocused]);
+
+  if (keyboardVisible) return null;
 
   return (
     <View style={[styles.barWrap, { paddingBottom: Math.max(insets.bottom, 14) }]}>

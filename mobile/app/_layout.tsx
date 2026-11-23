@@ -15,6 +15,7 @@ import { AuthProvider, useAuth } from '@/auth/AuthContext';
 import { clearRetiredDebugArtifacts } from '@/debug/retiredDebugArtifacts';
 import { syncGlassesSignedIn } from '@/glasses/runtime';
 import { TopNoticeProvider } from '@/components/top-notice';
+import { KeyboardVisibilityProvider } from '@/components/KeyboardVisibility';
 import { syncBackgroundLocationTracking } from '@/location/backgroundLocation';
 import { ensureAppStateTracking } from '@/location/runtimeState';
 import { theme } from '@/theme';
@@ -64,9 +65,11 @@ export default function RootLayout() {
   return (
     <AuthProvider>
       <SafeAreaProvider>
-        <TopNoticeProvider>
-          <RootLayoutNav loaded={loaded} />
-        </TopNoticeProvider>
+        <KeyboardVisibilityProvider>
+          <TopNoticeProvider>
+            <RootLayoutNav loaded={loaded} />
+          </TopNoticeProvider>
+        </KeyboardVisibilityProvider>
       </SafeAreaProvider>
     </AuthProvider>
   );

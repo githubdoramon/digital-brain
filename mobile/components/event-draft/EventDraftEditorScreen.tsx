@@ -4,7 +4,6 @@ import { useRouter } from 'expo-router';
 import React from 'react';
 import {
   Animated,
-  Keyboard,
   KeyboardAvoidingView,
   Platform,
   StyleSheet,
@@ -105,11 +104,6 @@ function formatCandidateWhen(value: string | null): string {
   return formatInstantDateTime(value);
 }
 
-function floatingOffset(insetBottom: number, keyboardHeight: number) {
-  const keyboardInset =
-    Platform.OS === 'ios' ? Math.max(0, keyboardHeight - insetBottom) : keyboardHeight;
-  return insetBottom + 20 + keyboardInset;
-}
 
 function readOnlyText(value: string, fallback: string) {
   const trimmed = value.trim();
@@ -190,7 +184,6 @@ export function EventDetailsForm({
 }: EventDetailsFormProps) {
   const insets = useSafeAreaInsets();
   const scrollY = React.useRef(new Animated.Value(0)).current;
-  const [keyboardHeight, setKeyboardHeight] = React.useState(0);
   const [showWhenPicker, setShowWhenPicker] = React.useState(false);
   const [showEndDateTimePicker, setShowEndDateTimePicker] = React.useState(false);
 
@@ -255,26 +248,7 @@ export function EventDetailsForm({
     };
   }, []);
 
-  React.useEffect(() => {
-    if (!editable) {
-      setKeyboardHeight(0);
-      return;
-    }
 
-    const showEvent = Platform.OS === 'ios' ? 'keyboardWillChangeFrame' : 'keyboardDidShow';
-    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
-
-    const showListener = Keyboard.addListener(showEvent, (event) => {
-      setKeyboardHeight(Math.max(0, event.endCoordinates?.height ?? 0));
-    });
-    const hideListener = Keyboard.addListener(hideEvent, () => {
-      setKeyboardHeight(0);
-    });
-    return () => {
-      showListener.remove();
-      hideListener.remove();
-    };
-  }, [editable]);
 
   const initialParticipants = React.useMemo(
     () => initialDraft.participants ?? [],
@@ -462,8 +436,9 @@ export function EventDetailsForm({
       <KeyboardAvoidingView
         style={styles.screen}
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-        keyboardVerticalOffset={Platform.OS === 'ios' ? 72 : 0}
+        keyboardVerticalOffset={0}
       >
+        <View style={styles.screen}>
         <Animated.ScrollView
           onScroll={Animated.event([{ nativeEvent: { contentOffset: { y: scrollY } } }], {
             useNativeDriver: false,
@@ -471,7 +446,7 @@ export function EventDetailsForm({
           scrollEventThrottle={16}
           showsVerticalScrollIndicator={false}
           keyboardShouldPersistTaps="always"
-          keyboardDismissMode="none"
+          keyboardDismissMode="on-drag"
           automaticallyAdjustKeyboardInsets={Platform.OS === 'ios'}
           contentContainerStyle={[
             styles.content,
@@ -936,9 +911,10 @@ export function EventDetailsForm({
             label={doneLabel}
             onPress={() => onDone?.(currentDraft)}
             disabled={!onDone}
-            bottomOffset={floatingOffset(insets.bottom, keyboardHeight)}
+            bottomOffset={insets.bottom + 20}
           />
         ) : null}
+        </View>
       </KeyboardAvoidingView>
 
       {editable && showWhenPicker ? (

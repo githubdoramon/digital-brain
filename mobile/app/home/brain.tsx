@@ -106,6 +106,7 @@ import { useSingleImagePicker } from '@/hooks/useImagePicker';
 import { normalizeSearch } from '@/utils/text';
 
 import { getHomeTabBarClearance } from './tabBarMetrics';
+import { useKeyboardVisibility } from '@/components/KeyboardVisibility';
 
 type Message = {
   id: string;
@@ -1310,7 +1311,7 @@ export function ChatConversationScreen({
   chatIdentityRef.current = { token, isMainChat, initialThreadId };
   const pendingResumeRef = useRef<symbol | null>(null);
   const [composerHeight, setComposerHeight] = useState(0);
-  const [keyboardVisible, setKeyboardVisible] = useState(() => Keyboard.isVisible());
+  const { visible: keyboardVisible, reset: resetKeyboardVisibility } = useKeyboardVisibility();
   const commandsEnabled = isMainChat;
   // KeyboardAvoidingView already moves the composer above the keyboard.
   const composerBottomOffset = 0;
@@ -1749,33 +1750,13 @@ export function ChatConversationScreen({
     });
   }, [pendingEventId]);
 
-  useEffect(() => {
-    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
-    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
-
-    const showListener = Keyboard.addListener(showEvent, () => {
-      setKeyboardVisible(true);
-    });
-    const hideListener = Keyboard.addListener(hideEvent, () => {
-      setKeyboardVisible(false);
-    });
-    const appStateListener = AppState.addEventListener('change', (nextState) => {
-      if (nextState === 'active') {
-        setKeyboardVisible(Keyboard.isVisible());
-      }
-    });
-
-    return () => {
-      showListener.remove();
-      hideListener.remove();
-      appStateListener.remove();
-    };
-  }, []);
-
   useFocusEffect(
     useCallback(() => {
-      setKeyboardVisible(Keyboard.isVisible());
-    }, []),
+      if (!inputRef.current?.isFocused()) {
+        Keyboard.dismiss();
+        resetKeyboardVisibility();
+      }
+    }, [resetKeyboardVisibility]),
   );
 
   const removeComposerMediaAttachment = useCallback((attachmentId: string) => {
@@ -2857,11 +2838,8 @@ export function ChatConversationScreen({
     <LinearGradient colors={theme.gradients.dusk} style={styles.container}>
       <KeyboardAvoidingView
         style={styles.container}
-        behavior={keyboardVisible ? (Platform.OS === 'ios' ? 'padding' : 'height') : undefined}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         keyboardVerticalOffset={0}
-        // Ignore a stale internal offset after dismissal/resume. The composer
-        // and avoiding view must switch keyboard spacing together.
-        enabled={keyboardVisible}
       >
         <View style={[styles.screen, !isMainChat && styles.threadScreen]}>
         <FlatList

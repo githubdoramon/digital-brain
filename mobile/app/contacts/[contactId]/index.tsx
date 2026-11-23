@@ -5,7 +5,6 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Animated,
-  Keyboard,
   KeyboardAvoidingView,
   Platform,
   ScrollView,
@@ -89,11 +88,6 @@ function changeYearPreservingMonthAndDay(value: Date, year: number) {
   return next;
 }
 
-function floatingOffset(insetBottom: number, keyboardHeight: number) {
-  const keyboardInset =
-    Platform.OS === 'ios' ? Math.max(0, keyboardHeight - insetBottom) : keyboardHeight;
-  return insetBottom + 20 + keyboardInset;
-}
 
 function resolvePickerDate(value: DateType): Date | null {
   if (!value) return null;
@@ -160,8 +154,6 @@ export default function ContactDetailScreen() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [knowledgeSummary, setKnowledgeSummary] = useState<string | null>(null);
   const [contactsIndex, setContactsIndex] = useState<Map<string, string>>(new Map());
-  const [keyboardVisible, setKeyboardVisible] = useState(false);
-  const [keyboardHeight, setKeyboardHeight] = useState(0);
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [includeBirthYear, setIncludeBirthYear] = useState(true);
   const [draftDate, setDraftDate] = useState<Date | null>(null);
@@ -280,21 +272,6 @@ export default function ContactDetailScreen() {
       }),
     ]).start();
   }, [heroOpacity, heroTranslate]);
-
-  useEffect(() => {
-    const showSubscription = Keyboard.addListener('keyboardDidShow', (event) => {
-      setKeyboardVisible(true);
-      setKeyboardHeight(event.endCoordinates.height);
-    });
-    const hideSubscription = Keyboard.addListener('keyboardDidHide', () => {
-      setKeyboardVisible(false);
-      setKeyboardHeight(0);
-    });
-    return () => {
-      showSubscription.remove();
-      hideSubscription.remove();
-    };
-  }, []);
 
   const relationshipChips = useMemo(() => {
     if (!contact) return [];
@@ -475,16 +452,18 @@ export default function ContactDetailScreen() {
       behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
       keyboardVerticalOffset={0}
     >
+      <View style={styles.container}>
       <ScrollView
+        automaticallyAdjustKeyboardInsets={Platform.OS === 'ios'}
         contentContainerStyle={[
           styles.content,
           {
             paddingTop: insets.top + 56,
-            paddingBottom: insets.bottom + (keyboardVisible ? 16 : 32),
+            paddingBottom: insets.bottom + 120,
           },
         ]}
         keyboardShouldPersistTaps="always"
-        keyboardDismissMode="none"
+        keyboardDismissMode="on-drag"
       >
         <Animated.View
           style={[
@@ -673,8 +652,9 @@ export default function ContactDetailScreen() {
         onPress={handleSave}
         disabled={isSaving}
         loading={isSaving}
-        bottomOffset={floatingOffset(insets.bottom, keyboardHeight)}
+        bottomOffset={insets.bottom + 20}
       />
+      </View>
       <BottomSheet visible={showDatePicker} onClose={handleCloseDatePicker} baseBottomPadding={12}>
         <View style={styles.datePickerHeader}>
           <Pressable

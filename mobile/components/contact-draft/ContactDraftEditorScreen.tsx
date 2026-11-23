@@ -4,7 +4,6 @@ import { useRouter } from 'expo-router';
 import React from 'react';
 import {
   Animated,
-  Keyboard,
   KeyboardAvoidingView,
   Platform,
   StyleSheet,
@@ -47,11 +46,6 @@ type Props = {
   sessionId?: string | null;
 };
 
-function floatingOffset(insetBottom: number, keyboardHeight: number) {
-  const keyboardInset =
-    Platform.OS === 'ios' ? Math.max(0, keyboardHeight - insetBottom) : keyboardHeight;
-  return insetBottom + 20 + keyboardInset;
-}
 
 function buildPlaceSearchText(place: EventPlaceOption): string {
   return [place.name, place.address, place.city, place.country, ...(place.aliases || [])]
@@ -352,27 +346,13 @@ export function ContactDraftEditorScreen({ sessionId }: Props) {
   const [draft, setDraft] = React.useState<ContactProposalDraft | null>(
     session?.initialDraft ?? null,
   );
-  const [keyboardHeight, setKeyboardHeight] = React.useState(0);
   const [birthdayPickerContactId, setBirthdayPickerContactId] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     setDraft(session?.initialDraft ?? null);
   }, [session]);
 
-  React.useEffect(() => {
-    const showEvent = Platform.OS === 'ios' ? 'keyboardWillChangeFrame' : 'keyboardDidShow';
-    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
-    const showListener = Keyboard.addListener(showEvent, (event) => {
-      setKeyboardHeight(Math.max(0, event.endCoordinates?.height ?? 0));
-    });
-    const hideListener = Keyboard.addListener(hideEvent, () => {
-      setKeyboardHeight(0);
-    });
-    return () => {
-      showListener.remove();
-      hideListener.remove();
-    };
-  }, []);
+
 
   const selectedBirthdayContact = React.useMemo(
     () => draft?.contacts.find((contact) => contact.proposalId === birthdayPickerContactId) ?? null,
@@ -410,9 +390,10 @@ export function ContactDraftEditorScreen({ sessionId }: Props) {
     <LinearGradient colors={theme.gradients.dusk} style={styles.container}>
       <KeyboardAvoidingView
         style={styles.screen}
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-        keyboardVerticalOffset={Platform.OS === 'ios' ? 72 : 0}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        keyboardVerticalOffset={0}
       >
+        <View style={styles.screen}>
         <Animated.ScrollView
           onScroll={Animated.event([{ nativeEvent: { contentOffset: { y: scrollY } } }], {
             useNativeDriver: false,
@@ -420,6 +401,8 @@ export function ContactDraftEditorScreen({ sessionId }: Props) {
           scrollEventThrottle={16}
           showsVerticalScrollIndicator={false}
           keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+          automaticallyAdjustKeyboardInsets={Platform.OS === 'ios'}
           contentContainerStyle={[
             styles.content,
             {
@@ -900,8 +883,9 @@ export function ContactDraftEditorScreen({ sessionId }: Props) {
           visible
           label="Done"
           onPress={handleSave}
-          bottomOffset={floatingOffset(insets.bottom, keyboardHeight)}
+          bottomOffset={insets.bottom + 20}
         />
+        </View>
       </KeyboardAvoidingView>
 
       {selectedBirthdayContact ? (

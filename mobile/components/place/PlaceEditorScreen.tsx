@@ -5,7 +5,6 @@ import * as Location from 'expo-location';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
-  Keyboard,
   KeyboardAvoidingView,
   Platform,
   ScrollView,
@@ -106,11 +105,6 @@ function getRegionFromDraft(draft: Draft): Region {
   };
 }
 
-function floatingOffset(insetBottom: number, keyboardHeight: number) {
-  const keyboardInset =
-    Platform.OS === 'ios' ? Math.max(0, keyboardHeight - insetBottom) : keyboardHeight;
-  return insetBottom + 20 + keyboardInset;
-}
 
 export function PlaceEditorScreen({ placeId }: { placeId?: string }) {
   const router = useRouter();
@@ -129,24 +123,8 @@ export function PlaceEditorScreen({ placeId }: { placeId?: string }) {
   const [isLoading, setIsLoading] = useState(!isCreating);
   const [isMapReady, setIsMapReady] = useState(false);
   const [mapKey, setMapKey] = useState(0);
-  const [keyboardHeight, setKeyboardHeight] = useState(0);
 
-  useEffect(() => {
-    const showEvent = Platform.OS === 'ios' ? 'keyboardWillChangeFrame' : 'keyboardDidShow';
-    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
 
-    const showListener = Keyboard.addListener(showEvent, (event) => {
-      setKeyboardHeight(Math.max(0, event.endCoordinates?.height ?? 0));
-    });
-    const hideListener = Keyboard.addListener(hideEvent, () => {
-      setKeyboardHeight(0);
-    });
-
-    return () => {
-      showListener.remove();
-      hideListener.remove();
-    };
-  }, []);
 
   useEffect(() => {
     if (isCreating) {
@@ -481,16 +459,17 @@ export function PlaceEditorScreen({ placeId }: { placeId?: string }) {
   return (
     <KeyboardAvoidingView
       style={styles.container}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
       keyboardVerticalOffset={0}
     >
+      <View style={styles.container}>
       <ScrollView
         automaticallyAdjustKeyboardInsets={Platform.OS === 'ios'}
         contentContainerStyle={[
           styles.content,
           {
             paddingTop: insets.top + 56,
-            paddingBottom: floatingOffset(insets.bottom, keyboardHeight) + 96,
+            paddingBottom: insets.bottom + 116,
           },
         ]}
         keyboardShouldPersistTaps="handled"
@@ -676,8 +655,9 @@ export function PlaceEditorScreen({ placeId }: { placeId?: string }) {
         onPress={handleSave}
         disabled={isSaving}
         loading={isSaving}
-        bottomOffset={floatingOffset(insets.bottom, keyboardHeight)}
+        bottomOffset={insets.bottom + 20}
       />
+      </View>
     </KeyboardAvoidingView>
   );
 }
