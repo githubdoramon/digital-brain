@@ -165,14 +165,14 @@ def set_selected_calendars(owner_email: str, calendar_ids: list[str]) -> dict[st
 def list_calendars(owner_email: str) -> list[dict[str, Any]]:
     calendars: list[dict[str, Any]] = []
     url = f"{GRAPH_BASE}/me/calendars"
-    params: dict[str, Any] | None = {"$select": "id,name,canEdit,owner"}
+    params: dict[str, Any] | None = {"$select": "id,name,canEdit,isDefaultCalendar"}
     while url:
         page = _graph_get(owner_email, url, params=params)
         calendars.extend(
             {
                 "id": item.get("id"),
                 "summary": item.get("name") or item.get("id"),
-                "primary": False,
+                "primary": item.get("isDefaultCalendar") is True,
                 "time_zone": None,
                 "access_role": "writer" if item.get("canEdit") else "reader",
             }
@@ -195,14 +195,11 @@ def list_events(
     end = _graph_datetime(time_max)
     calendar_path = quote(str(calendar_id), safe="")
     url = f"{GRAPH_BASE}/me/calendars/{calendar_path}/calendarView"
+    # calendarView only returns lastModifiedDateTime when queried without $select.
     params: dict[str, Any] | None = {
         "startDateTime": start,
         "endDateTime": end,
         "$top": 1000,
-        "$select": (
-            "id,subject,body,start,end,location,attendees,isCancelled,lastModifiedDateTime,"
-            "seriesMasterId,originalStart,webLink,type"
-        ),
     }
     events: list[dict[str, Any]] = []
     while url:

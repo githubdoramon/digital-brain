@@ -4,9 +4,10 @@ import Constants from 'expo-constants';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useRouter } from 'expo-router';
 import React from 'react';
-import { Animated, Platform, StyleSheet, Text, View } from 'react-native';
+import { Alert, Animated, Linking, Platform, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { API_BASE_URL } from '@/api/client';
 import { useAuth } from '@/auth/AuthContext';
 import { AppPressable as Pressable } from '@/components/AppPressable';
 import { Button } from '@/components/Button';
@@ -127,6 +128,26 @@ export default function SettingsScreen() {
               </Text>
             </View>
             <Ionicons name="chevron-forward" size={20} color={theme.colors.mutedInk} />
+          </Pressable>
+        </Card>
+
+        <Card style={[styles.card, styles.navCard]}>
+          <Pressable
+            accessibilityRole="link"
+            style={styles.navRow}
+            onPress={() => {
+              void Linking.openURL(`${API_BASE_URL.replace(/\/+$/, '')}/system/calendars`).catch(
+                () => Alert.alert('Could not open Calendar Sync', 'Please try again.'),
+              );
+            }}
+          >
+            <View style={styles.textBlock}>
+              <Text style={styles.rowTitle}>Calendar sync</Text>
+              <Text style={styles.rowSubtitle}>
+                Connect Google or Microsoft 365 calendars in your browser.
+              </Text>
+            </View>
+            <Ionicons name="open-outline" size={20} color={theme.colors.mutedInk} />
           </Pressable>
         </Card>
 

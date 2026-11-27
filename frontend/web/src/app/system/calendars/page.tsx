@@ -52,7 +52,7 @@ function CalendarConnectionCard({ provider }: { provider: Provider }) {
   const details = PROVIDERS[provider];
   const apiRoot = `/integrations/${provider}-calendar`;
   const [connection, setConnection] = useState<ConnectionStatus | null>(null);
-  const [calendars, setCalendars] = useState<CalendarOption[]>([]);
+  const [calendars, setCalendars] = useState<CalendarOption[] | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -70,13 +70,13 @@ function CalendarConnectionCard({ provider }: { provider: Provider }) {
       if (queryProvider === provider && query.get("error")) {
         setError(OAUTH_ERRORS[query.get("error") ?? ""] ?? "The Calendar connection could not be completed.");
       }
-      if (queryProvider === provider && query.get("connected")) {
-        setNotice(`${details.title} is connected. Choose the calendars to sync.`);
-      }
       if (status.connected) {
         const response = await api.get<{ calendars: CalendarOption[] }>(`${apiRoot}/calendars`);
-        setCalendars(response.calendars ?? []);
+        setCalendars(response.calendars);
         setSelected(status.selected_calendar_ids ?? []);
+        if (queryProvider === provider && query.get("connected")) {
+          setNotice(`${details.title} is connected. Choose the calendars to sync.`);
+        }
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not load Calendar settings.");
@@ -114,10 +114,11 @@ function CalendarConnectionCard({ provider }: { provider: Provider }) {
     if (!window.confirm(`Disconnect ${details.title}? Synced meetings will remain in Digital Brain.`)) return;
     setSaving(true);
     setError(null);
+    setNotice(null);
     try {
       await api.delete(`${apiRoot}/connection`);
       setConnection({ connected: false });
-      setCalendars([]);
+      setCalendars(null);
       setSelected([]);
       setNotice(`${details.title} disconnected. Synced meetings remain available.`);
     } catch (err) {
@@ -132,7 +133,9 @@ function CalendarConnectionCard({ provider }: { provider: Provider }) {
       <div style={{ display: "grid", gap: 8 }}>
         <h2 style={{ fontSize: "1.25rem", fontWeight: 600, margin: 0 }}>{details.title}</h2>
         <p style={{ color: "#555", margin: 0 }}>
-          Choose which calendars Digital Brain keeps in sync with your meetings.
+          {provider === "microsoft"
+            ? "Connect your work or school account and choose which calendars to sync."
+            : "Choose which calendars Digital Brain keeps in sync with your meetings."}
         </p>
       </div>
 
@@ -167,7 +170,9 @@ function CalendarConnectionCard({ provider }: { provider: Provider }) {
 
           <fieldset style={{ border: 0, borderTop: "1px solid #ddd", padding: "16px 0 0", margin: 0 }}>
             <legend style={{ fontWeight: 600, padding: "0 8px 0 0" }}>Calendars to sync</legend>
-            {calendars.length === 0 ? <p>No calendars were found for this account.</p> : (
+            {calendars === null ? (
+              <button type="button" onClick={() => void loadSettings()}>Retry loading calendars</button>
+            ) : calendars.length === 0 ? <p>No calendars were found for this account.</p> : (
               <div style={{ display: "grid", gap: 10 }}>
                 {calendars.map((calendar) => (
                   <label key={calendar.id} style={{ display: "flex", gap: 10, alignItems: "center" }}>
@@ -184,7 +189,7 @@ function CalendarConnectionCard({ provider }: { provider: Provider }) {
           </fieldset>
 
           <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
-            <button type="button" onClick={() => void saveCalendars()} disabled={saving}>
+            <button type="button" onClick={() => void saveCalendars()} disabled={saving || calendars === null}>
               {saving ? "Saving…" : "Save calendars"}
             </button>
             <button type="button" onClick={() => void disconnect()} disabled={saving}>

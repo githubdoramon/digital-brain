@@ -89,9 +89,11 @@ OAuth authorization. The connection belongs to the signed-in Digital Brain
 user, while the connected Microsoft mailbox address may differ. Refresh tokens
 are sent server-to-server and encrypted by the orchestrator in
 `microsoft_calendar_connections`; they are never returned to the browser.
-Calendar IDs are selected in the web frontend. The worker polls every five
-minutes for the prior 14 days through the next 60 days and reconciles the prior
-and next 14 days each Sunday at 03:00 Europe/Lisbon. Canceled meetings remain
+Connect and choose calendars in the web frontend at **System → Calendar Sync**.
+The mobile app opens the same page in your browser from **Settings → Calendar sync**.
+The worker polls every five minutes for the prior 14 days through the next 60
+days and reconciles the prior and next 14 days each Sunday at 03:00 Europe/Lisbon.
+Canceled meetings remain
 in history with related records, are hidden from upcoming views and briefings,
 and the Microsoft Calendar description is appended as a replaceable section in
 the existing Digital Brain summary.
