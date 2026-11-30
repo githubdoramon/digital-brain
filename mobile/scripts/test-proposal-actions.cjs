@@ -111,3 +111,8 @@ test('clarifications require a valid answer for every person, without defaulting
   choices[0].candidates = [];
   assert.deepEqual(pendingContactChoices(proposal, resolutions), [choices[0]]);
 });
+
+test('project membership and creation show distinct review actions', () => {
+  assert.equal(proposalAction({ kind: 'project_link' }).label, 'Link to project');
+  assert.equal(proposalAction({ kind: 'project' }).label, 'Create project');
+});

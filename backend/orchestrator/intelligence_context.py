@@ -58,7 +58,7 @@ FIELDS = {
         "requested_at",
     ),
     "proposals": ("proposal_id", "kind", "status", "payload"),
-    "projects": ("project_id", "title", "description", "status"),
+    "projects": ("project_id", "title", "goal", "description", "archived", "linked_source", "linked_refs"),
     "lookback": ("message_id", "body", "sent_at", "sender_identity_id", "outgoing",
                  "conversation_id", "anchor_ref", "direction", "reply_id", "forwarded"),
     "related": ("kind", "id", "title"),
@@ -152,13 +152,15 @@ def compact_context(context, *, extraction=False, query="", anchors=()):
     result = {}
     for section, fields in FIELDS.items():
         result[section] = []
-        if extraction and section not in IDENTITY_SECTIONS | {"lookback"}:
+        if extraction and section not in IDENTITY_SECTIONS | {"lookback", "projects"}:
             continue
         rows = []
         for row in context.get(section, []):
             item = {key: compact(row[key]) for key in fields if key in row}
             if section == "contacts":
                 item["subject_ref"] = contact_ref(row["contact_id"])
+            elif section == "projects":
+                item["entity_ref"] = "project:" + row["project_id"]
             elif section == "people":
                 item["subject_ref"] = "identity:" + row["identity_id"]
             elif section == "contact_relationships":
@@ -181,6 +183,8 @@ def compact_context(context, *, extraction=False, query="", anchors=()):
                     }
                 }
             score = len(words & set(re.findall(r"[^\W_]{3,}", json_for(item).casefold())))
+            if section == "projects" and row.get("linked_source"):
+                score += 100
             if section in {"contacts", "people"}:
                 names = [row.get("display_name", ""), *(row.get("aliases") or [])]
                 if any(

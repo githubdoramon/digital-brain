@@ -49,6 +49,39 @@ def test_inspected_message_evidence_gets_a_controller_checked_source_link(inspec
         assert LinkedItemOut(**messages[0]).source_url == url
 
 
+def test_inspected_project_goal_and_members_reach_answer_and_mobile_link():
+    from datetime import date
+
+    from agent.read_synthesis import build_read_synthesis_messages
+    from schemas import LinkedItemOut
+
+    controller = _build_controller()
+    state = AgentState(goal="What is left for Lark?")
+    state.remember_information_candidate(
+        kind="project",
+        candidate_id="p1",
+        inspected=True,
+        label="Lark",
+        source_tool="get_project",
+        metadata={"goal": "Open a library"},
+    )
+    links = controller._build_linked_items(state, answer="Lark still needs shelving.")
+    assert LinkedItemOut(**links[0]).entity_id == "p1"
+    result = {
+        "project": {"project_id": "p1", "title": "Lark", "goal": "Open a library"},
+        "rows": [{"todo_id": "t1", "description": "Buy shelves", "due_date": date(2027, 1, 4)}],
+        "section": "open_tasks",
+        "has_more": False,
+    }
+    payload = controller.tool_executor.build_tool_message_payload("get_project", result)
+    messages = build_read_synthesis_messages(
+        state.goal, state.goal, [("get_project", payload, True)]
+    )
+    assert all(
+        word in messages[-1]["content"] for word in ("Open a library", "Buy shelves", "2027-01-04")
+    )
+
+
 class TestAgentControllerInitialization:
     """Tests for AgentController initialization."""
 

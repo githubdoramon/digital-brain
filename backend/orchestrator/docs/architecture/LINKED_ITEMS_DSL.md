@@ -22,6 +22,7 @@ The runtime keeps ownership of deep-link metadata:
 
 Linked items may now include:
 
+- `project` (owner-checked project inspected with `get_project`)
 - `event`
 - `document`
 - `contact`

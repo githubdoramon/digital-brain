@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from psycopg.types.json import Jsonb
 
 import knowledge_prose
+import projects as project_store
 from db import get_conn
 from evidence_provenance import is_app_generated
 from intelligence_conversation import (
@@ -331,17 +332,19 @@ def context_for(owner, batch, extra_text=""):
         knowledge = [dict(r) for r in cur.fetchall()]
         cur.execute(
             """SELECT t.* FROM todos t WHERE (analysis_owner IS NULL OR analysis_owner = %s)
+            AND NOT EXISTS (SELECT 1 FROM intelligence_projects p
+                WHERE p.project_id=t.project_id AND p.user_email<>%s)
             AND (to_tsvector('simple', description) @@ to_tsquery('simple', %s)
                 OR (status='pending' AND due_date <= CURRENT_DATE + 14)
                 OR todo_id IN (SELECT todo_id FROM todo_contacts WHERE contact_id = ANY(%s)))
             ORDER BY updated_at DESC LIMIT 80""",
-            (owner, query, contact_ids),
+            (owner, owner, query, contact_ids),
         )
         tasks = [dict(r) for r in cur.fetchall()]
         cur.execute(
             """SELECT p.* FROM intelligence_proposals p WHERE user_email = %s
             AND (to_tsvector('simple', payload::text) @@ to_tsquery('simple', %s)
-                OR (p.kind='task' AND p.status='pending' AND EXISTS (
+                OR (p.kind IN ('task','project') AND p.status='pending' AND EXISTS (
                     SELECT 1 FROM jsonb_array_elements(p.evidence) e
                     JOIN intelligence_sources s ON s.source_id=(e->>'source_id')::bigint
                     WHERE s.payload->>'conversation_id'=ANY(%s)
@@ -370,11 +373,25 @@ def context_for(owner, batch, extra_text=""):
                         "requested_at": proposal_requested_at(cur, owner, p, request_sources),
                     }
                 )
+        source_records = []
+        for row in batch:
+            kind, record_id = row["kind"], row["entity_id"]
+            if kind == "message":
+                kind, record_id = "conversation", row["payload"].get("conversation_id")
+            elif kind == "chat":
+                kind, record_id = "thread", row["payload"].get("thread_id")
+            source_records.append({"kind": kind, "record_id": record_id, "ref": row["ref"]})
         cur.execute(
-            """SELECT * FROM intelligence_projects WHERE user_email = %s
-            AND to_tsvector('simple', title || ' ' || description) @@ to_tsquery('simple', %s)
-            ORDER BY created_at DESC LIMIT 30""",
-            (owner, query),
+            """WITH linked AS (
+                SELECT l.project_id,array_agg(DISTINCT s.ref ORDER BY s.ref) AS linked_refs FROM project_record_links l
+                JOIN jsonb_to_recordset(%s) AS s(kind text, record_id text, ref text) USING(kind,record_id)
+                GROUP BY l.project_id
+            ) SELECT p.project_id,p.title,p.goal,p.description,p.archived,p.version,linked.linked_refs,linked.project_id IS NOT NULL AS linked_source
+            FROM intelligence_projects p LEFT JOIN linked USING(project_id)
+            WHERE p.user_email=%s AND (linked.project_id IS NOT NULL OR p.project_id=ANY(%s) OR
+                p.search_text @@ to_tsquery('simple',%s))
+            ORDER BY linked_source DESC, ts_rank(p.search_text,to_tsquery('simple',%s)) DESC,created_at DESC LIMIT 30""",
+            (Jsonb(source_records), owner, [t["project_id"] for t in tasks if t.get("project_id")], query, query),
         )
         projects = [dict(r) for r in cur.fetchall()]
         lookback = surrounding_messages(cur, owner, batch, utcnow())
@@ -537,7 +554,7 @@ def validate_findings(result, batch, context, *, knowledge_only=False):
     subjects.update(contact_ref(p["contact_id"]) for p in context["contacts"])
     known_tasks = {t["todo_id"]: t for t in context["tasks"]}
     known_knowledge = {k["knowledge_id"]: k for k in context["knowledge"]}
-    projects = {p["project_id"] for p in context["projects"]}
+    projects = {p["project_id"]: p for p in context["projects"]}
     refs = {r["source_id"]: r for r in batch}
     validated = []
     for f in findings:
@@ -546,6 +563,7 @@ def validate_findings(result, batch, context, *, knowledge_only=False):
             "knowledge",
             "task",
             "project",
+            "project_link",
             "task_change",
             "complete",
             "contact_change",
@@ -570,8 +588,40 @@ def validate_findings(result, batch, context, *, knowledge_only=False):
 
             validated.append({**contact_learning.validate(f, context, e), "evidence": e})
             continue
-        if f.get("project_id") and f["project_id"] not in projects:
-            raise ValueError("invalid_project")
+        if f["kind"] == "project" and (f.get("project_id") or f.get("existing_id")):
+            from learning_validation import reject
+
+            reject(
+                "invalid_project",
+                "A new project must have null project_id and existing_id. "
+                "For a source about an existing project use project_link with the supplied project_id "
+                "and null existing_id, citing what connects the record to its goal.",
+                finding=f,
+            )
+        if project_id := f.get("project_id"):
+            keeps_primary = (
+                f["kind"] == "task_change"
+                and known_tasks.get(f.get("existing_id"), {}).get("project_id") == project_id
+            )
+            if project_id not in projects or (
+                projects[project_id].get("archived") and not keeps_primary
+            ):
+                raise ValueError("invalid_project")
+        if f["kind"] == "project_link":
+            if not project_id or f.get("existing_id"):
+                raise ValueError("invalid_project")
+            if f.get("confidence") != "high" or not (f.get("reason") or "").strip():
+                continue
+            target = project_store.cited_target([refs[item["source_id"]] for item in e])
+            if not target or not all(refs[item["source_id"]]["actionable"] for item in e):
+                continue
+            kind, record_id = target
+            f = {
+                **f,
+                "record_kind": kind,
+                "record_id": record_id,
+                "project_version": projects[project_id]["version"],
+            }
         if f.get("existing_id"):
             existing = known_knowledge if f["kind"] == "knowledge" else known_tasks
             if f["existing_id"] not in existing:
@@ -899,6 +949,8 @@ def _save_knowledge_base(cur, owner, f):
 def _save_proposal(cur, owner, f):
     # Semantic reconciliation happens before this controller-derived replay key.
     # An unchanged dismissed proposal must never resurface on a later run.
+    if f["kind"] == "project" and project_store.matching_title(cur, owner, f["statement"]):
+        return "proposals_suppressed"
     dedupe = key(
         f["kind"],
         f["subject_ref"],
@@ -910,10 +962,60 @@ def _save_proposal(cur, owner, f):
         f.get("project_id"),
         f.get("requested_status"),
     )
+    if f["kind"] == "project_link":
+        cur.execute(
+            """SELECT p.title,r.title AS record_title FROM intelligence_projects p
+            JOIN project_record_catalog r ON r.kind=%s AND r.record_id=%s
+            AND (r.owner_email IS NULL OR r.owner_email=p.user_email)
+            WHERE p.user_email=%s AND p.project_id=%s AND NOT p.archived AND p.version=%s
+            AND NOT EXISTS (SELECT 1 FROM project_members m WHERE m.project_id=p.project_id
+                AND m.kind=r.kind AND m.record_id=r.record_id)""",
+            (f["record_kind"], f["record_id"], owner, f["project_id"], f["project_version"]),
+        )
+        row = cur.fetchone()
+        if not row:
+            return "proposals_suppressed"
+        f = {**f, "statement": f"Link {row['record_title']} to {row['title']}"}
+        dedupe = key(
+            "project_link",
+            f["project_id"],
+            f["project_version"],
+            f["record_kind"],
+            f["record_id"],
+            sorted({e["source_id"] for e in f["evidence"]}),
+        )
+        cur.execute(
+            """SELECT proposal_id, payload, evidence FROM intelligence_proposals
+            WHERE user_email=%s AND kind='project_link' AND status='pending'
+            AND payload->>'project_id'=%s AND payload->>'record_kind'=%s AND payload->>'record_id'=%s
+            FOR UPDATE""",
+            (owner, f["project_id"], f["record_kind"], f["record_id"]),
+        )
+        pending = cur.fetchone()
+        if pending:
+            # Several messages can independently establish the same conversation link.
+            # Keep the first review while its project and cited revisions remain current.
+            ids = {e["source_id"] for e in pending["evidence"]}
+            cur.execute(
+                """SELECT * FROM intelligence_sources WHERE source_id=ANY(%s)
+                AND (owner_email IS NULL OR owner_email=%s)""",
+                (list(ids), owner),
+            )
+            sources = cur.fetchall()
+            if (
+                pending["payload"]["project_version"] == f["project_version"]
+                and len(sources) == len(ids)
+                and all(_current(cur, s, owner) for s in sources)
+            ):
+                return "proposals_suppressed"
+            cur.execute(
+                "UPDATE intelligence_proposals SET status='expired',resolved_at=NOW() WHERE proposal_id=%s",
+                (pending["proposal_id"],),
+            )
     cur.execute(
         """INSERT INTO intelligence_proposals(proposal_id, user_email, kind, dedupe_key,
         payload, evidence, reason) VALUES (%s,%s,%s,%s,%s,%s,%s)
-        ON CONFLICT(user_email, dedupe_key) DO NOTHING""",
+        ON CONFLICT DO NOTHING""",
         (
             "intel_" + key(owner, dedupe),
             owner,
@@ -1027,6 +1129,7 @@ def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None):
         ident = None
         if accept:
             # Verify each cited revision still exists and is the current observed source.
+            sources = []
             for e in row["evidence"]:
                 cur.execute(
                     "SELECT * FROM intelligence_sources WHERE source_id = %s AND (owner_email IS NULL OR owner_email = %s)",
@@ -1039,6 +1142,7 @@ def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None):
                     or source["payload"].get("deleted")
                 ):
                     return {"accepted": False, "reason": "source_changed"}
+                sources.append(source)
             f = row["payload"]
             if row["kind"] == "contact_change":
                 import contact_learning
@@ -1049,10 +1153,18 @@ def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None):
                     return {"accepted": False, "reason": "contact_changed"}
                 conn.commit()
                 return result
-            if f.get("project_id"):
+            if row["kind"] == "project_link":
+                ident = f["project_id"]
+                cur.execute("""SELECT 1 FROM intelligence_projects WHERE user_email=%s AND project_id=%s
+                    AND NOT archived AND version=%s FOR UPDATE""", (owner, ident, f["project_version"]))
+                if not cur.fetchone() or project_store.cited_target(sources) != (f["record_kind"], f["record_id"]):
+                    return {"accepted": False, "reason": "related_item_changed"}
+            elif f.get("project_id"):
                 cur.execute(
-                    "SELECT 1 FROM intelligence_projects WHERE project_id=%s AND user_email=%s FOR SHARE",
-                    (f["project_id"], owner),
+                    """SELECT 1 FROM intelligence_projects p WHERE p.project_id=%s AND p.user_email=%s
+                    AND (NOT p.archived OR (%s AND EXISTS (SELECT 1 FROM todos t
+                        WHERE t.todo_id=%s AND t.project_id=p.project_id))) FOR SHARE OF p""",
+                    (f["project_id"], owner, row["kind"] == "task_change", f.get("existing_id")),
                 )
                 if not cur.fetchone():
                     return {"accepted": False, "reason": "related_item_changed"}
@@ -1072,12 +1184,18 @@ def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None):
                     return {"accepted": False, "reason": "related_item_changed"}
             cur.execute("SELECT set_config('brain.intelligence_write', 'on', TRUE)")
             ident = "intel_" + key(owner, proposal_id)
-            if row["kind"] == "project":
+            if row["kind"] == "project_link":
+                ident = f["project_id"]
+                project_store.set_link(cur, owner, ident, f["record_kind"], f["record_id"], add=True)
+            elif row["kind"] == "project":
+                if project_store.matching_title(cur, owner, f["statement"]):
+                    return {"accepted": False, "reason": "project_exists"}
                 cur.execute(
-                    """INSERT INTO intelligence_projects(project_id, user_email, title, description, evidence)
-                    VALUES (%s,%s,%s,%s,%s)""",
-                    (ident, owner, f["statement"], f.get("reason", ""), Jsonb(row["evidence"])),
+                    """INSERT INTO intelligence_projects(project_id,user_email,title,description,goal,evidence)
+                    VALUES (%s,%s,%s,%s,%s,%s)""",
+                    (ident, owner, f["statement"], f.get("reason", ""), f.get("project_goal") or "", Jsonb(row["evidence"])),
                 )
+                project_store.link_cited_sources(cur, owner, ident, sources)
             elif row["kind"] == "task":
                 cur.execute(
                     """INSERT INTO todos(todo_id, description, status, due_date,

@@ -6,6 +6,7 @@ import learning_progress
 import messaging_archive
 from auth import get_current_user
 from db import get_conn
+from routes.projects import create_projects_router
 
 
 def create_intelligence_router():
@@ -18,14 +19,7 @@ def create_intelligence_router():
         dependencies=[Depends(private_response)],
     )
 
-    @router.get("/projects")
-    def projects(user=Depends(get_current_user)):
-        with get_conn() as conn, conn.cursor() as cur:
-            cur.execute(
-                "SELECT * FROM intelligence_projects WHERE user_email=%s ORDER BY created_at DESC LIMIT 100",
-                (user["email"],),
-            )
-            return {"projects": [dict(r) for r in cur.fetchall()]}
+    router.include_router(create_projects_router())
 
     @router.get("/sources/{source_id}")
     def source(

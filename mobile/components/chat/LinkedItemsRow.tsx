@@ -13,6 +13,7 @@ type LinkedItemsRowProps = {
 };
 
 function iconForItem(item: LinkedItem): keyof typeof Ionicons.glyphMap {
+  if (item.entity_type === 'project') return 'folder-open-outline';
   if (item.entity_type === 'event') return 'calendar-outline';
   if (item.entity_type === 'document') return 'document-text-outline';
   if (item.entity_type === 'contact') return 'person-outline';

@@ -60,6 +60,8 @@ export function proposalAction(
       return supported('Add relationship');
     case 'task':
       return supported('Create task');
+    case 'project_link':
+      return supported('Link to project');
     case 'project':
       return supported('Create project');
     case 'task_change':

@@ -37,8 +37,12 @@ from llm_context import CompactionPolicy
 from llm_policy import LLMRequestRejected, request_timeout
 from location_inference import infer_current_place
 from observability import trace
+from observability.instrumentation import (
+    record_agent_run_metrics,
+    timed_workflow_stage,
+    traced_agent_run,
+)
 from observability.logger import get_runtime_logger
-from observability.instrumentation import record_agent_run_metrics, timed_workflow_stage, traced_agent_run
 from search_normalization import normalize_search_text
 from time_context import with_request_time
 from tools.action_enums import GetEventsAction
@@ -1368,7 +1372,7 @@ class AgentController:
             if not call.success or contract is None or "read_only" not in contract.constraints:
                 continue
             payload = self.tool_executor.build_tool_message_payload(call.tool_name, call.result, args=call.arguments)
-            detailed = call.tool_name != "search_memories" and (
+            detailed = call.tool_name not in {"search_projects", "search_memories"} and (
                 call.tool_name != "get_events" or call.arguments.get("action") == "by_ids"
             )
             sources.append((call.tool_name, payload, detailed))
@@ -2792,7 +2796,7 @@ class AgentController:
                 continue
             entity_type = str(candidate.get("kind") or "").strip().lower()
             entity_id = str(candidate.get("candidate_id") or "").strip()
-            if entity_type not in {"event", "document", "contact", "place", "conversation", "message"} or not entity_id:
+            if entity_type not in {"event", "document", "contact", "place", "conversation", "message", "project"} or not entity_id:
                 continue
 
             payload = self._linked_item_entity_payload(
@@ -2973,6 +2977,9 @@ class AgentController:
                 "searchable_text": " ".join(str(part) for part in searchable_parts if part),
             }
 
+        if entity_type == "project" and candidate.get("inspected"):
+            return {**base_payload, "searchable_text": f"{label} {metadata.get('goal') or ''}"}
+
         if entity_type == "message":
             from messaging_links import trusted_url
 
@@ -3068,7 +3075,7 @@ class AgentController:
         direct_lookup_score = 0.0
         if source_tool in {"lookup_contact", "lookup_places", "lookup_contact_places", "lookup_place_contacts", "resolve_contacts", "pre_resolved_contacts"}:
             direct_lookup_score = 0.2
-        elif source_tool in {"get_events", "get_document"}:
+        elif source_tool in {"get_events", "get_document", "get_project"}:
             direct_lookup_score = 0.12
 
         primary = overlap + (answer_overlap * 0.35) + (label_in_answer * 0.65) + query_match + retrieval_score + inspection_score + direct_lookup_score

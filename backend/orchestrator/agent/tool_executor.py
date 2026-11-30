@@ -9,8 +9,8 @@ from time import perf_counter
 from typing import Any, cast
 
 from observability import trace
-from observability.logger import get_runtime_logger
 from observability.instrumentation import traced_tool_call
+from observability.logger import get_runtime_logger
 from tools.action_enums import HomeAssistantAction
 from ui_dsl.clarification import extract_need_user_input
 
@@ -20,6 +20,8 @@ from .state import AgentState, ToolCallRecord
 logger = get_runtime_logger(__name__)
 
 PARALLEL_SAFE_TOOLS = {
+    "get_project",
+    "search_projects",
     "get_message",
     "get_conversation",
     "search_memories",
@@ -31,6 +33,8 @@ PARALLEL_SAFE_TOOLS = {
 }
 
 DEDUPLICATION_SAFE_TOOLS = {
+    "get_project",
+    "search_projects",
     "get_message",
     "get_conversation",
     "search_memories",
@@ -836,7 +840,7 @@ class ToolExecutionCoordinator:
             if parsed_action is HomeAssistantAction.CALL_TOOL:
                 return f"Executed HA tool: {args.get('tool_name', 'unknown')}"
 
-        if tool_name in ("search_memories", "get_events", "web_search"):
+        if tool_name in ("search_projects", "search_memories", "get_events", "web_search"):
             count = result.get("count", 0)
             if count > 0:
                 return f"{tool_name}: found {count} results"
@@ -844,6 +848,10 @@ class ToolExecutionCoordinator:
             if rows:
                 return f"{tool_name}: retrieved {len(rows)} items"
             return None
+
+        if tool_name == "get_project":
+            project = result.get("project")
+            return f"Retrieved project: {project['title']}" if project else None
 
         if tool_name == "get_document":
             doc = result.get("document")

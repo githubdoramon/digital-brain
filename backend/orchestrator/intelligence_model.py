@@ -70,7 +70,7 @@ class EntityCandidate(StrictResponse):
 
 
 class Finding(StrictResponse):
-    kind: Literal["knowledge", "task", "project", "task_change", "complete", "contact_change"]
+    kind: Literal["knowledge", "task", "project", "project_link", "task_change", "complete", "contact_change"]
     statement: str = Field(min_length=3, max_length=2000)
     subject_ref: str
     predicate: str | None = Field(pattern=r"^[a-z0-9_.-]{1,100}$")
@@ -79,10 +79,11 @@ class Finding(StrictResponse):
     valid_from: str | None
     valid_until: str | None
     context: Literal["work", "personal", "mixed", "unclassified"]
-    existing_id: str | None
+    existing_id: str | None = Field(description="Existing fact or task being revised. Always null for project and project_link.")
     assignee_kind: Literal["user", "contact", "identity", "unknown"]
     assignee_ref: str | None
-    project_id: str | None
+    project_id: str | None = Field(description="Existing project ID for a task or project_link. Always null for a new project.")
+    project_goal: str | None = Field(default=None, max_length=2000)
     due_date: str | None
     reason: str = Field(max_length=2000)
     explicit_completion: bool
@@ -155,7 +156,8 @@ inference in inference_reason; keep direct experiences alongside broader prefere
 Do not turn one disliked product into a universal dislike of its brand or category.
 Never treat an assistant statement, generated summary, question or hypothetical as evidence.
 Facts can involve multiple subjects. Use related_subjects for their additional refs.
-For an existing non-person entity use its supplied entity_ref. To introduce a new
+For an existing non-person entity use its supplied entity_ref. For knowledge about a
+recognized project, copy its entity_ref into subject_ref or related_subjects. To introduce a new
 non-person entity use a local ref such as new:laptop and include in entities
 {ref,kind,label}; label MUST be copied literally from a supporting source quote.
 Kinds: organization, product, device, software, game, topic, place, project, event, document.
@@ -238,6 +240,32 @@ and correct assignee. An assignee can be user, contact, identity or unknown. A
 recipient is not necessarily the assignee. Do not create a task that was already
 completed or a hypothetical suggestion with no meaningful actionable consequence.
 Do not produce work or completion based only on sources marked actionable=false.
+Evaluate the overarching outcome separately from individual tasks. When current evidence
+describes an initiative with a concrete outcome and multiple related steps, milestones,
+or coordinated deliverables, emit a distinct kind=project finding alongside supported
+tasks or knowledge. The word "project" and a formal project name are unnecessary.
+For example, choosing a venue and arranging speakers for the same upcoming workshop
+can support one workshop project. A single booking, recurring chore, loose topic,
+past activity or hypothetical idea alone does not qualify. Use a concise recognizable
+project title as statement, the intended outcome and supporting steps as reason,
+subject_ref=general, null project_id/existing_id and assignee_kind=user. Cite the
+primary spans that establish the effort. Put the concrete intended outcome in project_goal
+when supported; leave it null when unknown. Use the title, goal and description when
+recognizing an existing project. Resolve existing projects BEFORE considering creation.
+Example: the project "Beacon" has the goal "open a pottery studio". A studio opening
+plan which never says Beacon can be a project_link to Beacon. If the outcome matches
+an existing project, do not propose a second project under a descriptive title.
+For a current event, document or messenger conversation
+clearly about an existing active project, propose kind=project_link, project_id copied
+from projects, confidence=high, subject_ref=general, existing_id=null. Cite actionable
+primary spans for ONE record and explain the specific connection to the project's outcome.
+Only propose a whole conversation when evidence establishes its project scope; incidental
+mentions, shared people, generic vocabulary or an ambiguous goal are insufficient.
+A task assignment and a source-record link are separate decisions. A project entity inside a knowledge fact
+alone does not propose a project. Check existing projects and pending or dismissed
+proposals for the same outcome. Use an existing active project's supplied ID on
+related tasks only when the evidence supports that association. linked_refs identifies the specific
+source refs already linked to that project; a conversation may cover unrelated subjects.
 Knowledge-only runs may return knowledge and contact_change, never work proposals or completion.
 The lookback context contains bounded BEFORE and AFTER messages from the same
 conversation, with source times and reply IDs. Read subsequent replies before
@@ -272,6 +300,7 @@ KNOWLEDGE_WIRE_DEFAULTS = {
     "assignee_kind": "user",
     "assignee_ref": None,
     "project_id": None,
+    "project_goal": None,
     "due_date": None,
     "explicit_completion": False,
     "requested_status": "pending",
@@ -286,12 +315,14 @@ def request_schema(knowledge_only):
     evidence["properties"]["quote"] = {"type": "null"}
     evidence["properties"]["span_index"] = {"type": "integer", "minimum": 0, "maximum": 100}
     evidence["required"] = ["ref", "span_index", "quote"]
+    finding = schema["$defs"]["Finding"]
     if knowledge_only:
-        finding = schema["$defs"]["Finding"]
         finding["properties"]["kind"]["enum"] = ["knowledge", "contact_change"]
         for field in KNOWLEDGE_WIRE_DEFAULTS:
             finding["properties"].pop(field, None)
         finding["required"] = [f for f in finding["required"] if f not in KNOWLEDGE_WIRE_DEFAULTS]
+    else:
+        finding["required"].extend(["confidence", "project_goal"])
     return schema
 
 
@@ -429,8 +460,16 @@ def _ask_validated(payload, *, phase):
                     ],
                 }
             result = Analysis.model_validate(result).model_dump()
-            if "candidates" in payload and len(result["findings"]) > len(payload["candidates"]):
-                raise InvalidModelOutput("invalid_schema")
+            if "candidates" in payload:
+                candidates = payload["candidates"]
+                # Recover one overlooked initiative from the same cited spans.
+                extra_project = (
+                    not knowledge_only
+                    and not any(f.get("kind") in {"project", "project_link"} for f in candidates)
+                    and sum(f["kind"] in {"project", "project_link"} for f in result["findings"]) == 1
+                )
+                if len(result["findings"]) > len(candidates) + int(extra_project):
+                    raise InvalidModelOutput("invalid_schema")
             if context_rejected:
                 remember_constraint(get_smart_model(), input_budget=budget)
             return result
@@ -713,7 +752,7 @@ def _reconcile(owner, batch, payload, candidates, context):
     refs = {e["ref"] for finding in candidates for e in finding["evidence"]}
     cited_batch = [row for row in batch if row["ref"] in refs]
     related = intelligence.context_for(
-        owner, cited_batch, " ".join(f["statement"] for f in candidates)
+        owner, cited_batch, " ".join(f["statement"] + " " + (f.get("project_goal") or "") for f in candidates)
     )
     # References already resolved during extraction must remain visible in phase 2.
     anchors = {
@@ -725,7 +764,9 @@ def _reconcile(owner, batch, payload, candidates, context):
                     else None]
         if ref
     }
+    anchors.update("project:" + f["project_id"] for f in candidates if f.get("project_id"))
     for section, field, prefix in (
+        ("projects", "project_id", "project:"),
         ("people", "identity_id", "identity:"),
         ("contacts", "contact_id", "contact:"),
         ("entities", "entity_ref", ""),
@@ -749,7 +790,16 @@ def _reconcile(owner, batch, payload, candidates, context):
     try:
         result = _ask(
             scoped,
-            phase="Reconcile only these candidates against matching records. Return at most one finding per candidate. Only non-null text_spans and exact_quotes are supplied evidence; retain their original refs and span indices. Remove duplicates and unsupported or dismissed unchanged work.",
+            phase=(
+                "Reconcile these candidates against matching records. "
+                + (
+                    "Keep only knowledge and contact changes. "
+                    if payload.get("knowledge_only")
+                    else "Also check whether the cited work together supports a missing project or an evidenced link to an existing project. "
+                    "Retain a distinct supported project alongside its tasks. "
+                )
+                + "Only non-null text_spans and exact_quotes are supplied evidence; retain their original refs and span indices. Remove duplicates and unsupported or dismissed unchanged work."
+            ),
         )
     except (LLMRequestRejected, LLMOutputExhaustedError) as exc:
         if (
@@ -901,7 +951,7 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None):
         }
     candidates = _ask(
         payload,
-        phase="Extract supported candidates from primary_refs. Every finding must cite a primary source; other sources only clarify it. Existing facts and work will be retrieved in reconciliation. Empty findings is valid.",
+        phase="Extract supported candidates from primary_refs. Every finding must cite a primary source; other sources only clarify it. Check supplied project goals first. For records directly about an existing project use kind=project_link with its project_id, existing_id=null and confidence=high. Empty findings is valid.",
     )
     if (
         len(candidates["findings"]) >= intelligence.MAX_FINDINGS

@@ -90,6 +90,18 @@ Detailed architecture docs live in `backend/orchestrator/docs/architecture/`:
 
 ## Services & Runtime
 
+**Projects**: Entities → Projects in the mobile app manages owner-scoped projects and
+their links to shared events/documents, owner-visible tasks, Brain threads and archived
+messenger conversations. Migration 0096 adds many-to-many membership for records and
+keeps the existing single primary project per task. Archive preserves all links.
+Current extraction considers evidence of a coordinated outcome separately from its
+tasks. Accepted project suggestions link their surviving cited sources transactionally.
+Migration 0097 adds an optional goal for outcome-based recognition. Scheduled intelligence
+can suggest an existing project link for a current event, document or project-specific
+messenger conversation. Acceptance checks the evidence, owner and project version.
+Chat resolves project names, goals or current-thread membership with `search_projects`
+and retrieves bounded sections with `get_project`. A conversation link supplies context only. Historical learning stays knowledge-only.
+
 **Scheduled intelligence**: `intelligence_jobs.py` reviews new messaging, event,
 and document evidence at 05:00/19:00 Europe/Lisbon. Its one-time historical pass is
 knowledge-only. Facts/contact knowledge update automatically; tasks/projects/edits

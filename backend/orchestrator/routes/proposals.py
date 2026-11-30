@@ -54,6 +54,7 @@ def create_proposals_router() -> APIRouter:
         if not result.get("accepted"):
             detail = {
                 "source_changed": "The source has changed. Dismiss this suggestion and review the latest information.",
+                "project_exists": "A project with this name already exists. Review it in Projects before dismissing this suggestion.",
                 "task_changed": "This task has changed. Review the task before accepting a suggestion.",
                 "related_item_changed": "A related person or project has changed. Review this suggestion again.",
                 "already_resolved": "This suggestion has already been handled.",

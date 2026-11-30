@@ -19,6 +19,7 @@ _ENTITY_DISTINCT: dict[str, set[str]] = {
     "places": {"places", "events", "contacts"},
     "documents": {"documents", "contacts"},
     "todos": {"todos"},
+    "projects": {"projects"},
 }
 
 _ENTITY_GROUP_BY: dict[str, set[str]] = {
@@ -26,6 +27,7 @@ _ENTITY_GROUP_BY: dict[str, set[str]] = {
     "contacts": {"tag", "place"},
     "places": {"city", "country"},
     "documents": {"tag", "month", "week", "day", "file_mime", "contact"},
+    "projects": {"status"},
     "todos": {"status", "month", "week", "day", "contact"},
 }
 
@@ -245,7 +247,20 @@ def _build_todo_filters(args: dict[str, Any]) -> tuple[list[str], list[Any], dic
     return filters, params, applied
 
 
+def _build_project_filters(args: dict[str, Any]) -> tuple[list[str], list[Any], dict[str, Any]]:
+    filters = ["p.user_email=%s"]
+    params = [args["_project_owner"]]
+    applied = {}
+    status = args.get("status")
+    if status:
+        filters.append("p.archived=%s")
+        params.append(status == "archived")
+        applied["status"] = status
+    return filters, params, applied
+
+
 _FILTER_BUILDERS: dict[str, Callable[[dict[str, Any]], tuple[list[str], list[Any], dict[str, Any]]]] = {
+    "projects": _build_project_filters,
     "events": _build_event_filters,
     "contacts": _build_contact_filters,
     "places": _build_place_filters,
@@ -330,7 +345,12 @@ def _count_query_todos(filters: list[str], _distinct: str) -> tuple[str, list[st
     )
 
 
+def _count_query_projects(filters: list[str], _distinct: str) -> tuple[str, list[str]]:
+    return f"SELECT COUNT(*) AS total FROM intelligence_projects p {_where_clause(filters)}", filters
+
+
 _COUNT_QUERY_BUILDERS = {
+    "projects": _count_query_projects,
     "events": _count_query_events,
     "contacts": _count_query_contacts,
     "places": _count_query_places,
@@ -374,6 +394,9 @@ def _run_count(entity: str, args: dict[str, Any]) -> dict[str, Any]:
 
 
 _GROUP_BY_SQL: dict[str, dict[str, tuple[str, str, str, Optional[str]]]] = {
+    "projects": {
+        "status": ("FROM intelligence_projects p", "CASE WHEN p.archived THEN 'archived' ELSE 'active' END", "p.project_id", None),
+    },
     "events": {
         "type": (
             "FROM events e, unnest(COALESCE(e.types, ARRAY[]::text[])) AS type_value",
@@ -611,6 +634,12 @@ def handle_query_graph(
             "entity": entity,
         }
 
+    if entity == "todos" and args.get("status") in {"active", "archived"}:
+        return {"error": "Todo status must be pending or completed"}
+    if entity == "projects":
+        if args.get("status") not in (None, "active", "archived"):
+            return {"error": "Project status must be active or archived"}
+        args = {**args, "_project_owner": kwargs.get("user_email")}
     result = _run_count(entity, args) if operation == "count" else _run_group_by(entity, args)
 
     if state is not None and not result.get("error"):

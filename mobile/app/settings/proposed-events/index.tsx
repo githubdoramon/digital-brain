@@ -90,7 +90,7 @@ type PlaceCandidate = {
 
 type ProposedEnrichment = {
   proposal_id: string;
-  kind: 'profession' | 'relationship' | 'task' | 'project' | 'task_change' | 'contact_change';
+  kind: 'profession' | 'relationship' | 'task' | 'project' | 'project_link' | 'task_change' | 'contact_change';
   contact_id: string;
   contact_name: string;
   related_contact_id?: string | null;
@@ -102,6 +102,7 @@ type ProposedEnrichment = {
   confidence: 'low' | 'medium' | 'high';
   evidence?: string | null;
   payload?: {
+    project_goal?: string | null;
     due_date?: string | null;
     assignee_kind?: string;
     assignee_name?: string | null;
@@ -975,7 +976,7 @@ export default function ProposedEventsScreen() {
                 const isSaving = savingId === proposal.proposal_id;
                 const isRelationship = proposal.kind === 'relationship';
                 const isContactChange = proposal.kind === 'contact_change';
-                const isWork = ['task', 'project', 'task_change'].includes(proposal.kind);
+                const isWork = ['task', 'project', 'project_link', 'task_change'].includes(proposal.kind);
                 const graph = proposal.payload?.contact_changes;
                 const action = proposalAction(proposal, contactResolutions[proposal.proposal_id]);
                 const choices = proposal.payload?.contact_plan?.choices || [];
@@ -1013,7 +1014,7 @@ export default function ProposedEventsScreen() {
                           {isContactChange
                             ? `${pendingChoices.length ? 'Needs your answer · ' : ''}${action.label}`
                             : isWork
-                              ? `${proposal.kind === 'project' ? 'Project' : proposal.kind === 'task_change' ? (proposal.payload?.requested_status === 'cancelled' ? 'Task cancellation' : 'Task update') : 'Task'}${proposal.payload?.due_date ? ` · Due ${proposal.payload.due_date}` : ''}`
+                              ? `${proposal.kind === 'project' ? 'Project' : proposal.kind === 'project_link' ? 'Project link' : proposal.kind === 'task_change' ? (proposal.payload?.requested_status === 'cancelled' ? 'Task cancellation' : 'Task update') : 'Task'}${proposal.payload?.due_date ? ` · Due ${proposal.payload.due_date}` : ''}`
                               : isRelationship
                                 ? `${proposal.suggested_value}${proposal.reciprocal_value ? ` · ${proposal.reciprocal_value}` : ''}`
                                 : proposal.kind === 'profession'
@@ -1026,7 +1027,7 @@ export default function ProposedEventsScreen() {
                               ? `From ${proposal.source_event_title}`
                               : `${proposal.confidence} confidence`}
                           </Text>
-                        ) : isWork && proposal.kind !== 'project' ? (
+                        ) : isWork && (proposal.kind === 'task' || proposal.kind === 'task_change') ? (
                           <Text style={styles.proposalMeta}>
                             {proposal.payload?.assignee_kind === 'user'
                               ? 'Assigned to you'
@@ -1056,6 +1057,9 @@ export default function ProposedEventsScreen() {
                           </Text>
                         ))}
                       </View>
+                    ) : null}
+                    {proposal.kind === 'project' && proposal.payload?.project_goal ? (
+                      <Text style={styles.reasonText}>Goal · {proposal.payload.project_goal}</Text>
                     ) : null}
                     {proposal.evidence ? (
                       <Text style={styles.reasonText}>{proposal.evidence}</Text>

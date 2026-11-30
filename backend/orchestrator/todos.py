@@ -88,10 +88,10 @@ def ingest_todo(todo: TodoIn) -> None:
         conn.commit()
 
 
-def list_todos(*, open_only: bool = False, order: str | None = None) -> list[dict[str, Any]]:
+def list_todos(*, open_only: bool = False, order: str | None = None, user_email: str | None = None) -> list[dict[str, Any]]:
     status_expr = _status_sql_expression("status")
     where_clause = ""
-    params: list[Any] = list(_status_sql_params())
+    params: list[Any] = [*_status_sql_params(), user_email]
     if open_only:
         where_clause = f"WHERE ({status_expr}) = %s"
         params.extend(_status_sql_params())
@@ -120,7 +120,8 @@ def list_todos(*, open_only: bool = False, order: str | None = None) -> list[dic
         cur.execute(
             f"""
             SELECT todo_id, description, ({status_expr}) AS status, due_date, created_at, updated_at,
-                   assignee_kind, assignee_ref, project_id
+                   assignee_kind, assignee_ref, (SELECT p.project_id FROM intelligence_projects p
+                       WHERE p.project_id=todos.project_id AND p.user_email=%s) AS project_id
             FROM todos
             {where_clause}
             {order_clause}
@@ -298,13 +299,13 @@ def get_todo(todo_id: str, *, user_email: str | None = None) -> dict[str, Any] |
         cur.execute(
             """
             SELECT t.todo_id, t.description, t.status, t.due_date, t.created_at, t.updated_at,
-                   t.assignee_kind, t.assignee_ref, t.project_id, p.title AS project_title,
+                   t.assignee_kind, t.assignee_ref, p.project_id, p.title AS project_title,
                    c.display_name AS assignee_name
-            FROM todos t LEFT JOIN intelligence_projects p ON p.project_id=t.project_id
+            FROM todos t LEFT JOIN intelligence_projects p ON p.project_id=t.project_id AND p.user_email=%s
             LEFT JOIN contacts c ON t.assignee_kind='contact' AND c.contact_id=t.assignee_ref
             WHERE t.todo_id = %s
             """,
-            (todo_id,),
+            (user_email, todo_id),
         )
         raw_row = cur.fetchone()
         row = dict(raw_row) if raw_row else None

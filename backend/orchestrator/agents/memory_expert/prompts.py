@@ -33,6 +33,7 @@ def get_memory_expert_protocol_prompt() -> str:
         "  * Do NOT use search_memories for this — semantic search adds noise and misses events that don't match keyword terms.\n"
         "  * Count counterpart occurrences from the returned events to answer the ranking question.\n"
         "  * Only fall back to search_memories if get_events returns no results or the question requires semantic matching (e.g. 'meetings about project X').\n"
+        "- For a named project or recognizable goal, resolve it with search_projects then use get_project with the requested section. For an implicit follow-up, use current_thread_only=true. Ask which project when matches are ambiguous. Inspect linked source originals for reasons and decisions. Use topic search when project evidence runs out.\n"
         "- For topic-specific memory retrieval (e.g. 'what did we discuss about project X'), use search_memories with a focused semantic query.\n"
         "- For recap/report questions with explicit time windows (e.g. 'summarize my work last week', 'important topics from meetings this month'):\n"
         "  * Prefer structured retrieval first: use summarize_memories when available, or get_events(action=by_time_span) with precise bounds and domain hints.\n"

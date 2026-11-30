@@ -889,6 +889,11 @@ export default function EntitiesScreen() {
 
   const listHeader = (
     <View style={styles.header}>
+      <Pressable accessibilityRole="button" style={styles.projectsRow} onPress={() => router.push('/projects' as Href)}>
+        <Ionicons name="folder-open-outline" size={21} color={theme.colors.teal} />
+        <Text style={styles.projectsLabel}>Projects</Text>
+        <Ionicons name="chevron-forward" size={18} color={theme.colors.mutedInk} />
+      </Pressable>
       <ScrollView
         ref={chipScrollRef}
         horizontal
@@ -1242,6 +1247,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: 20,
     gap: 14,
   },
+  projectsRow: {
+    flexDirection: 'row', alignItems: 'center', gap: 12, padding: 14,
+    borderRadius: theme.radius.md, backgroundColor: theme.colors.card, borderWidth: 1, borderColor: theme.colors.line,
+  },
+  projectsLabel: { flex: 1, color: theme.colors.ink, fontSize: 16, fontWeight: '600' },
   header: {
     paddingTop: COLLAPSING_SECONDARY_TITLE_BLOCK_HEIGHT,
     paddingBottom: 12,

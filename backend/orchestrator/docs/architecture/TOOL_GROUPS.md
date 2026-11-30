@@ -2,13 +2,15 @@
 
 Tool groups are the canonical capability taxonomy and are now used both for metadata and runtime visibility policy.
 
+Project reads use the authenticated owner. `query_graph` can count projects or group them by active and archived status.
+
 ## Canonical Source
 
 `backend/orchestrator/tools/registry.py` is the single source of truth.
 
 ```python
 TOOL_GROUPS = {
-    "memory": ["search_memories", "get_events", "get_document", "get_conversation", "get_message", "summarize_memories"],
+    "memory": ["search_projects", "get_project", "search_memories", "get_events", "get_document", "get_conversation", "get_message", "summarize_memories"],
     "graph": ["query_graph"],
     "resolution": [
         "resolve_contacts",

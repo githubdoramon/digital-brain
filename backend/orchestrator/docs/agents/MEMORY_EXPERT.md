@@ -8,6 +8,13 @@ This document captures memory-expert profile behavior around retrieval, contact 
 - Prefer precise retrieval over broad unscoped search.
 - Clarify ambiguity instead of guessing the wrong person/entity.
 
+## Project retrieval
+
+Use `search_projects` for a project name, goal, or a follow-up in a linked Brain thread.
+Use the returned titles and goals to disambiguate. Request the relevant section with
+`get_project` and follow source IDs to inspect original evidence for decisions or
+discussion. A linked group can contain unrelated exchanges.
+
 ## Contact-Aware Retrieval
 
 When a query is person-referential and memory search lacks `contact_ids`:

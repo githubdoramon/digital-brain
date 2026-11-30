@@ -269,6 +269,25 @@ class PostExecutionValidator:
                     suggested_next_tools=suggested_next_tools,
                 )
 
+        if tool_name == "search_projects":
+            matches = result.get("results") or []
+            return PostExecutionResult(
+                coverage=GoalCoverage.NEEDS_MORE_TOOLS,
+                reason="Use the matching project goals to resolve or clarify the intended project",
+                extracted_facts=[f"Found {len(matches)} matching projects on this page"],
+                suggested_next_tools=["get_project"] if matches else [],
+            )
+
+        if tool_name == "get_project":
+            project = result.get("project")
+            fact = (f"Retrieved {params.get('section', 'overview')} for project {project['title']}"
+                    if project else "Project unavailable")
+            return PostExecutionResult(
+                coverage=GoalCoverage.NEEDS_MORE_TOOLS,
+                reason="Answer from the retrieved section or inspect original evidence as needed",
+                extracted_facts=[fact],
+            )
+
         if tool_name in {"get_conversation", "get_message"}:
             if result.get("conversation"):
                 return PostExecutionResult(
@@ -872,7 +891,7 @@ class GoalCompletionValidator:
             intent in {None, "unknown"}
             and (
                 any(tc.tool_name in {
-                    "search_memories", "get_events", "get_document", "get_conversation",
+                    "search_projects", "get_project", "search_memories", "get_events", "get_document", "get_conversation",
                     "get_message", "web_search", "lookup_contact", "resolve_contacts",
                     "fetch_web_page",
                 } for tc in tool_calls)
@@ -1061,6 +1080,7 @@ class GoalCompletionValidator:
             for tc in tool_calls
             if tc.tool_name
             in (
+                "search_projects", "get_project",
                 "search_memories",
                 "get_events",
                 "get_document",
@@ -1242,6 +1262,9 @@ class GoalCompletionValidator:
         """Check if a tool result contains actual data."""
         if not result or not isinstance(result, dict):
             return False
+
+        if isinstance(result.get("project"), dict) and result["project"].get("project_id"):
+            return True
 
         # Check common result containers
         for key in [

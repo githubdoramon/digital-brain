@@ -1,6 +1,7 @@
 import type { Href } from 'expo-router';
 
 export type LinkedItemType =
+  | 'project'
   | 'event'
   | 'document'
   | 'contact'
@@ -31,6 +32,7 @@ export function routeForLinkedItem(item: LinkedItem): Href | null {
     };
   }
 
+  if (item.entity_type === 'project') return ('/projects/' + encodeURIComponent(entityId)) as Href;
   if (item.entity_type === 'event') {
     return { pathname: '/events/[eventId]', params: { eventId: entityId } };
   }

@@ -87,7 +87,7 @@ def source_items(metadata: Any) -> list[dict[str, Any]]:
         {key: ref.get(key) for key in ("entity_type", "entity_id", "message_id", "title")}
         for ref in refs[:8]
         if isinstance(ref, dict)
-        and ref.get("entity_type") in {"event", "document", "contact", "place", "conversation"}
+        and ref.get("entity_type") in {"event", "document", "contact", "place", "conversation", "project"}
         and isinstance(ref.get("entity_id"), str)
     ]
 

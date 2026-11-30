@@ -39,7 +39,7 @@ def database(monkeypatch, request):
     try:
         with connect() as conn:
             conn.execute("""
-                CREATE TABLE conversation_threads(id TEXT PRIMARY KEY,user_email TEXT);
+                CREATE TABLE conversation_threads(id TEXT PRIMARY KEY,user_email TEXT,title TEXT,updated_at TIMESTAMPTZ DEFAULT NOW());
                 CREATE TABLE conversation_messages(message_id BIGSERIAL PRIMARY KEY,thread_id TEXT REFERENCES conversation_threads,
                     role TEXT,content TEXT,created_at TIMESTAMPTZ DEFAULT NOW(),metadata JSONB DEFAULT '{}');
                 CREATE TABLE user_facts(fact_id TEXT PRIMARY KEY,user_email TEXT,content TEXT,category TEXT,
@@ -85,7 +85,11 @@ def database(monkeypatch, request):
                 "0092_messenger_identity_profiles.sql",
                 "0093_learning_failure_isolation.sql",
                 "0095_generated_document_provenance.sql",
+                "0096_project_records.sql",
+                "0097_project_context.sql",
             ):
+                if name in {"0096_project_records.sql", "0097_project_context.sql"} and getattr(request, "param", None) == "pre_project_links":
+                    continue
                 if name == "0093_learning_failure_isolation.sql" and getattr(request, "param", None) in {
                     "pre_efficiency", "pre_fairness", "pre_context", "pre_reliability",
                 }:
@@ -1251,4 +1255,348 @@ def test_first_observed_edit_without_original_cannot_generate_work(database):
     assert batch and not batch[0]["actionable"]
     assert not store.validate_findings(
         {"findings": [finding(batch[0], kind="task")]}, batch, context(batch)
+    )
+
+
+def test_project_recovered_in_reconciliation_then_linked_on_acceptance(database, monkeypatch):
+    setup_owner(database)
+    ingest(
+        database,
+        body="We will assemble the lending shelves and arrange donations for the seed library.",
+    )
+    batch = store.next_batch(OWNER, FUTURE)
+    task = {**finding(batch[0], kind="task"), "statement": "Assemble lending shelves"}
+    project = {**finding(batch[0], kind="project"), "statement": "Seed library", "project_goal": "Open a lending library for seeds."}
+    replies = iter([{"findings": [task]}, {"findings": [task, project]}])
+    monkeypatch.setattr(model, "call_llm_json", lambda *a, **k: next(replies))
+    ctx, findings = model.analyze(OWNER, batch)
+    store.apply_batch(OWNER, run(database), batch, ctx, findings)
+    suggestion = next(p for p in store.list_proposals(OWNER) if p["kind"] == "project")
+    with database() as conn:
+        assert not conn.execute("SELECT 1 FROM intelligence_projects").fetchone()
+    accepted = store.resolve_proposal(OWNER, suggestion["proposal_id"], accept=True)
+    assert accepted["accepted"]
+    linked = store.context_for(OWNER, batch, "unrelated vocabulary")["projects"]
+    assert linked[0]["linked_refs"] == [batch[0]["ref"]]
+    assert linked[0]["goal"] == project["project_goal"]
+    assert [(p["project_id"], p["linked_source"]) for p in linked] == [(accepted["id"], True)]
+    with database() as conn:
+        assert conn.execute("SELECT kind,record_id FROM project_members").fetchall() == [
+            {"kind": "conversation", "record_id": batch[0]["payload"]["conversation_id"]}
+        ]
+    assert store.validate_findings({"findings": [project]}, batch, ctx, knowledge_only=True) == []
+
+
+def test_project_management_and_membership_through_mobile_routes(database, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from auth import get_current_user
+    from routes import projects as project_routes
+    from routes.intelligence import create_intelligence_router
+
+    monkeypatch.setattr(project_routes, "get_conn", database)
+    app = FastAPI()
+    app.include_router(create_intelligence_router())
+    account = {"email": OWNER}
+    app.dependency_overrides[get_current_user] = lambda: account
+    client = TestClient(app)
+    base = "/mobile/intelligence/projects"
+
+    def create(title):
+        response = client.post(base, json={"title": title, "goal": " Open to local gardeners "})
+        assert response.status_code == 201
+        return base + "/" + response.json()["project_id"]
+
+    with database() as conn:
+        conn.execute("INSERT INTO events(id,title,start_date) VALUES('event','Seed fair',NOW())")
+        conn.execute("INSERT INTO documents(document_id,title) VALUES('doc','Seed catalog')")
+        conn.execute("INSERT INTO todos(todo_id,description) VALUES('task','Order shelves')")
+        conn.execute(
+            "INSERT INTO conversation_threads(id,user_email,title) VALUES('mine',%s,'Supplies'),('theirs',%s,'Supplies')",
+            (OWNER, OTHER),
+        )
+    ingest(database)
+    ingest(database, owner=OTHER)
+    with database() as conn:
+        chats = {
+            r["user_email"]: r["conversation_id"]
+            for r in conn.execute(
+                "SELECT a.user_email,c.conversation_id FROM messaging_conversations c JOIN messaging_accounts a USING(account_id)"
+            )
+        }
+    first, second = create("Seed library"), create("Spring fair")
+    assert client.post(base, json={"title": " seed LIBRARY "}).status_code == 409
+
+    for kind, record_id in [
+        ("event", "event"),
+        ("document", "doc"),
+        ("thread", "mine"),
+        ("conversation", chats[OWNER]),
+        ("task", "task"),
+    ]:
+        params = {"kind": kind, "record_id": record_id}
+        assert client.put(first + "/links", params=params).status_code == 200
+        assert client.put(first + "/links", params=params).status_code == 200
+        assert client.put(second + "/links", params=params).status_code == (
+            409 if kind == "task" else 200
+        )
+    assert len(client.get(first + "/records").json()["records"]) == 5
+    assert (
+        client.get(
+            first + "/records", params={"candidates": True, "kind": "thread", "q": "Supplies"}
+        ).json()["records"]
+        == []
+    )
+    for kind, record_id in [("conversation", chats[OTHER]), ("thread", "theirs")]:
+        assert (
+            client.put(first + "/links", params={"kind": kind, "record_id": record_id}).status_code
+            == 404
+        )
+    assert client.delete(
+        first + "/links", params={"kind": "event", "record_id": "event"}
+    ).is_success
+    assert (
+        client.get(second + "/records", params={"kind": "event"}).json()["records"][0]["title"]
+        == "Seed fair"
+    )
+    with database() as conn:
+        conn.execute("DELETE FROM events WHERE id='event'")
+    assert not client.get(second + "/records", params={"kind": "event"}).json()["records"]
+
+    fields = {
+        "title": "Library opening",
+        "description": "Prepare for opening day",
+        "archived": True,
+        "version": 1,
+    }
+    assert client.get(first).json()["goal"] == "Open to local gardeners"
+    assert client.put(first, json=fields).json()["goal"] == "Open to local gardeners"
+    assert client.put(first, json=fields).status_code == 409
+    assert (
+        client.get(base, params={"archived": True}).json()["projects"][0]["title"]
+        == fields["title"]
+    )
+    assert (
+        client.delete(first + "/links", params={"kind": "task", "record_id": "task"}).status_code
+        == 409
+    )
+    assert client.put(first, json={**fields, "archived": False, "goal": "Welcome school groups", "version": 2}).json()["goal"] == "Welcome school groups"
+    assert client.delete(first + "/links", params={"kind": "task", "record_id": "task"}).is_success
+    assert client.put(second + "/links", params={"kind": "task", "record_id": "task"}).is_success
+
+    account["email"] = OTHER
+    assert client.get(base).json()["projects"] == []
+    assert client.get(first + "/records").status_code == 404
+    assert client.put(first, json=fields).status_code == 404
+    assert (
+        client.delete(first + "/links", params={"kind": "document", "record_id": "doc"}).status_code
+        == 404
+    )
+
+
+@pytest.mark.parametrize("database", ["pre_project_links"], indirect=True)
+def test_project_upgrade_backfills_surviving_visible_citations(database):
+    ingest(database)
+    ingest(database, owner=OTHER)
+    with database() as conn:
+        conn.execute("INSERT INTO events(id,title,start_date) VALUES('fair','Seed fair',NOW())")
+        conn.execute("INSERT INTO documents(document_id,title) VALUES('catalog','Seed catalog')")
+        conn.execute("INSERT INTO documents(document_id,title) VALUES('gone','Discarded draft')")
+        conn.execute("DELETE FROM documents WHERE document_id='gone'")
+        conn.execute(
+            """INSERT INTO intelligence_projects(project_id,user_email,title,description,evidence)
+            SELECT 'original',%s,'Seed library','',jsonb_agg(jsonb_build_object('source_id',source_id))
+            FROM intelligence_sources""",
+            (OWNER,),
+        )
+        conn.execute(
+            "INSERT INTO todos(todo_id,description,project_id) VALUES ('shelves','Order shelves','original')"
+        )
+        migration = Path(__file__).resolve().parents[1] / "db_migrations/0096_project_records.sql"
+        conn.execute(migration.read_text())
+        own_chat = conn.execute(
+            """SELECT conversation_id FROM messaging_conversations
+            JOIN messaging_accounts USING(account_id) WHERE user_email=%s""",
+            (OWNER,),
+        ).fetchone()
+        members = conn.execute(
+            "SELECT kind,record_id FROM project_members WHERE project_id='original'"
+        ).fetchall()
+        assert {(r["kind"], r["record_id"]) for r in members} == {
+            ("task", "shelves"),
+            ("event", "fair"),
+            ("document", "catalog"),
+            ("conversation", own_chat["conversation_id"]),
+        }
+
+
+def test_project_suggestion_cannot_attach_sources_to_same_named_manual_project(database):
+    setup_owner(database)
+    ingest(database)
+    batch = store.next_batch(OWNER, FUTURE)
+    candidate = {**finding(batch[0], kind="project"), "statement": "Seed library"}
+    ctx = context(batch)
+    validated = store.validate_findings({"findings": [candidate]}, batch, ctx)
+    store.apply_batch(OWNER, run(database), batch, ctx, validated)
+    proposal = store.list_proposals(OWNER)[0]
+    with database() as conn:
+        conn.execute(
+            """INSERT INTO intelligence_projects(project_id,user_email,title,description,evidence)
+            VALUES ('manual',%s,'Seed Library','','[]')""",
+            (OWNER,),
+        )
+    assert (
+        store.resolve_proposal(OWNER, proposal["proposal_id"], accept=True)["reason"]
+        == "project_exists"
+    )
+    with database() as conn:
+        assert not conn.execute("SELECT 1 FROM project_members").fetchone()
+
+
+def test_goal_recognition_and_reviewed_membership(database, monkeypatch):
+    from agent.state import AgentState
+    from tools.handlers import projects as reads
+
+    setup_owner(database)
+    monkeypatch.setattr(reads, "get_conn", database)
+    with database() as conn:
+        conn.execute(
+            """INSERT INTO intelligence_projects(project_id,user_email,title,goal,description,evidence)
+            VALUES('lark',%s,'Lark','Open a seed library','','[]'),
+                  ('other',%s,'Private','Open a seed library','','[]')""",
+            (OWNER, OTHER),
+        )
+        conn.execute("""INSERT INTO documents(document_id,title,content,document_date)
+            VALUES('doc','Opening checklist','Open a seed library for borrowers.',NOW())""")
+    batch = store.next_batch(OWNER, FUTURE)
+    ctx = store.context_for(OWNER, batch)
+    assert [p["goal"] for p in ctx["projects"]] == ["Open a seed library"]
+    source = batch[0]
+    link = {**finding(source, kind="project_link"), "confidence": "high", "project_id": "lark"}
+    validated = store.validate_findings({"findings": [link]}, batch, ctx, knowledge_only=False)
+    assert store.validate_findings({"findings": [link]}, batch, ctx, knowledge_only=True) == []
+    assert (
+        store.validate_findings(
+            {"findings": [{**link, "confidence": "medium"}]}, batch, ctx, knowledge_only=False
+        )
+        == []
+    )
+    assert validated[0]["record_kind"] == "document"
+    store.apply_batch(OWNER, run(database), batch, ctx, validated)
+    (suggestion,) = store.list_proposals(OWNER)
+    assert reads.handle_get_project({"project_id": "lark"}, user_email=OWNER)["member_counts"] == {}
+    assert store.resolve_proposal(OTHER, suggestion["proposal_id"], accept=True) is None
+    assert store.resolve_proposal(OWNER, suggestion["proposal_id"], accept=True)["id"] == "lark"
+    assert (
+        store.resolve_proposal(OWNER, suggestion["proposal_id"], accept=True)["reason"]
+        == "already_resolved"
+    )
+    assert (
+        reads.handle_get_project({"project_id": "lark", "section": "document"}, user_email=OWNER)[
+            "rows"
+        ][0]["record_id"]
+        == "doc"
+    )
+
+    ingest(database, body="This group coordinates all the seed library volunteers.")
+    batch = store.next_batch(OWNER, FUTURE)
+    ctx = store.context_for(OWNER, batch)
+    link = {**finding(batch[0], kind="project_link"), "confidence": "high", "project_id": "lark"}
+    valid = store.validate_findings({"findings": [link]}, batch, ctx, knowledge_only=False)
+    assert valid[0]["record_kind"] == "conversation"
+    store.apply_batch(OWNER, run(database), batch, ctx, valid)
+    (suggestion,) = store.list_proposals(OWNER)
+    ingest(database, ident="2", body="This seed library group coordinates the garden volunteers.")
+    follow_up = store.next_batch(OWNER, FUTURE)
+    ctx2 = store.context_for(OWNER, follow_up)
+    another = {
+        **finding(follow_up[0], kind="project_link"),
+        "confidence": "high",
+        "project_id": "lark",
+    }
+    valid2 = store.validate_findings({"findings": [another]}, follow_up, ctx2, knowledge_only=False)
+    store.apply_batch(OWNER, run(database), follow_up, ctx2, valid2)
+    assert [row["proposal_id"] for row in store.list_proposals(OWNER)] == [
+        suggestion["proposal_id"]
+    ]
+    with database() as conn:
+        conn.execute(
+            "UPDATE intelligence_projects SET goal='Restore wetlands',version=version+1 WHERE project_id='lark'"
+        )
+    assert (
+        store.resolve_proposal(OWNER, suggestion["proposal_id"], accept=True)["reason"]
+        == "related_item_changed"
+    )
+
+    thread = AgentState(goal="What is still open?", current_thread_id="chat")
+    with database() as conn:
+        conn.execute(
+            "INSERT INTO conversation_threads(id,user_email,title) VALUES('chat',%s,'Work')",
+            (OWNER,),
+        )
+        conn.execute("INSERT INTO project_record_links(project_id,thread_id) VALUES('lark','chat')")
+        conn.execute(
+            "INSERT INTO project_record_links(project_id,conversation_id) VALUES('lark',%s)",
+            (batch[0]["payload"]["conversation_id"],),
+        )
+        conn.execute(
+            "INSERT INTO todos(todo_id,project_id,description,status) VALUES('todo','lark','Plant reeds','pending'),('old','lark','Buy tools','completed')"
+        )
+        conn.execute(
+            """INSERT INTO intelligence_knowledge(knowledge_id,user_email,subject_ref,predicate,statement,category,status,evidence)
+            VALUES('choice',%s,'project:lark','plant','Use native reeds','decision','current','[]')""",
+            (OWNER,),
+        )
+    search = reads.handle_search_projects
+    assert search({"query": "wetlands"}, user_email=OWNER)["results"][0]["title"] == "Lark"
+    assert (
+        search({"current_thread_only": True}, thread, user_email=OWNER)["results"][0]["project_id"]
+        == "lark"
+    )
+    assert not search({"current_thread_only": True}, thread, user_email=OTHER)["results"]
+    assert not search({"current_thread_only": True}, user_email=OWNER)["results"]
+    get = reads.handle_get_project
+    assert get({"project_id": "lark"}, user_email=OTHER)["project"] is None
+    assert [
+        r["todo_id"]
+        for r in get({"project_id": "lark", "section": "open_tasks"}, thread, user_email=OWNER)[
+            "rows"
+        ]
+    ] == ["todo"]
+    assert thread.information_candidates[0]["inspected"]
+    assert [
+        r["statement"]
+        for r in get({"project_id": "lark", "section": "decisions"}, user_email=OWNER)["rows"]
+    ] == ["Use native reeds"]
+    hits = get(
+        {"project_id": "lark", "section": "messages", "query": "coordinates all"},
+        thread,
+        user_email=OWNER,
+    )["rows"]
+    assert [(h["conversation_id"], h["message_id"]) for h in hits] == [
+        (batch[0]["payload"]["conversation_id"], batch[0]["entity_id"])
+    ]
+    with database() as conn:
+        conn.execute("UPDATE intelligence_projects SET archived=true WHERE project_id='lark'")
+    assert not search({"query": "wetlands"}, user_email=OWNER)["results"]
+    assert search({"query": "wetlands", "include_archived": True}, user_email=OWNER)["results"][0][
+        "archived"
+    ]
+    import db
+    from tools.handlers.graph import handle_query_graph
+
+    monkeypatch.setattr(db, "get_conn", database)
+    counts = {"entity": "projects", "operation": "group_by", "group_by": "status"}
+    assert handle_query_graph(counts, user_email=OWNER)["groups"] == [
+        {"key": "archived", "count": 1}
+    ]
+    assert handle_query_graph({**counts, "_project_owner": OWNER}, user_email=OTHER)["groups"] == [
+        {"key": "active", "count": 1}
+    ]
+    assert (
+        handle_query_graph(
+            {"entity": "projects", "operation": "count", "status": "active"}, user_email=OWNER
+        )["count"]
+        == 0
     )

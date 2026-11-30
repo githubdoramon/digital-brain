@@ -699,7 +699,7 @@ class UiDirectivesOut(BaseModel):
 
 
 class LinkedItemOut(BaseModel):
-    entity_type: Literal["event", "document", "contact", "place", "conversation", "message"]
+    entity_type: Literal["project", "event", "document", "contact", "place", "conversation", "message"]
     source_url: str | None = None
     entity_id: str
     title: str

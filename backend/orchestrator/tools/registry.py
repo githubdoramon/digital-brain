@@ -24,7 +24,7 @@ logger = get_runtime_logger(__name__)
 
 # Tool group definitions - maps group names to tool names
 TOOL_GROUPS = {
-    "memory": ["search_memories", "get_events", "get_document", "get_conversation", "get_message", "summarize_memories"],
+    "memory": ["search_projects", "get_project", "search_memories", "get_events", "get_document", "get_conversation", "get_message", "summarize_memories"],
     "graph": ["query_graph"],
     "resolution": [
         "resolve_contacts",
@@ -193,6 +193,83 @@ def get_registry() -> ToolRegistry:
 
 def _register_all_tools(registry: ToolRegistry) -> None:
     """Register all tool contracts with the registry."""
+
+    registry.register(
+        ToolContract(
+            name="search_projects",
+            description="Find the user's projects by title, goal or description. Omit query to list active projects. Clarify ambiguous matches before fetching members.",
+            parameters=[
+                ToolParameter(
+                    name="query",
+                    type="string",
+                    max_length=200,
+                    description="Project name or distinctive outcome keywords.",
+                ),
+                ToolParameter(
+                    name="current_thread_only",
+                    type="boolean",
+                    description="Only projects linked to this Brain chat. Use for an implicit project follow-up.",
+                ),
+                ToolParameter(
+                    name="include_archived",
+                    type="boolean",
+                    description="Include archived projects when relevant.",
+                ),
+                ToolParameter(
+                    name="offset",
+                    type="integer",
+                    minimum=0,
+                    description="Skip this many prior results (pages of ten).",
+                ),
+            ],
+            constraints=["read_only"],
+        )
+    )
+    registry.register(
+        ToolContract(
+            name="get_project",
+            description="Read one resolved project and the requested part of its graph. Use open_tasks for outstanding work, decisions for project decisions. Inspect linked event/document/message evidence for explanations. Conversation membership alone does not establish relevance.",
+            parameters=[
+                ToolParameter(
+                    name="project_id",
+                    type="string",
+                    required=True,
+                    min_length=1,
+                    description="Exact project ID returned by search_projects.",
+                ),
+                ToolParameter(
+                    name="section",
+                    type="string",
+                    enum=[
+                        "overview",
+                        "tasks",
+                        "open_tasks",
+                        "event",
+                        "document",
+                        "thread",
+                        "conversation",
+                        "knowledge",
+                        "decisions",
+                        "messages",
+                    ],
+                    description="The information needed to answer the question.",
+                ),
+                ToolParameter(
+                    name="query",
+                    type="string",
+                    max_length=200,
+                    description="Optional literal text filter for messages in linked conversations.",
+                ),
+                ToolParameter(
+                    name="offset",
+                    type="integer",
+                    minimum=0,
+                    description="Skip this many prior rows (pages of ten).",
+                ),
+            ],
+            constraints=["read_only"],
+        )
+    )
 
     # search_memories
     registry.register(
@@ -557,7 +634,7 @@ def _register_all_tools(registry: ToolRegistry) -> None:
                 "and grouped breakdowns. "
                 "Pick `entity` to choose what to query: `events` (meetings/interactions), "
                 "`contacts` (people in the directory), `places` (locations), `documents` (uploaded notes/files), "
-                "or `todos` (tasks). "
+                "`todos` (tasks), or `projects` (owner-scoped initiatives). "
                 "Filters and group-by dimensions are interpreted relative to the chosen entity; unsupported "
                 "filters are silently ignored. "
                 "Examples: 'how many meetings did I have last month' → entity=events, count; "
@@ -575,12 +652,12 @@ def _register_all_tools(registry: ToolRegistry) -> None:
                     name="entity",
                     type="string",
                     description=(
-                        "What to query: `events` (default), `contacts`, `places`, `documents`, or `todos`. "
+                        "What to query: `events` (default), `contacts`, `places`, `documents`, `todos`, or `projects`. "
                         "Determines which filters and group-by dimensions are valid."
                     ),
                     required=False,
                     default="events",
-                    enum=["events", "contacts", "places", "documents", "todos"],
+                    enum=["events", "contacts", "places", "documents", "todos", "projects"],
                 ),
                 ToolParameter(
                     name="operation",
@@ -626,11 +703,11 @@ def _register_all_tools(registry: ToolRegistry) -> None:
                     name="status",
                     type="string",
                     description=(
-                        "Only for entity=`todos`. Filter by todo status (legacy values are normalized): "
+                        "For projects use active or archived. For todos filter by status (legacy values are normalized): "
                         "`pending` for open todos, `completed` for finished. Omit to include all."
                     ),
                     required=False,
-                    enum=["pending", "completed"],
+                    enum=["pending", "completed", "active", "archived"],
                 ),
                 ToolParameter(
                     name="contact_ids",
@@ -694,10 +771,10 @@ def _register_all_tools(registry: ToolRegistry) -> None:
                     description=(
                         "For operation=`count`: what to count distinctly. Defaults to the entity itself. "
                         "Per entity: events → events|contacts|places; contacts → contacts|places; "
-                        "places → places|events|contacts; documents → documents|contacts; todos → todos."
+                        "places → places|events|contacts; documents → documents|contacts; todos → todos; projects → projects."
                     ),
                     required=False,
-                    enum=["events", "contacts", "places", "documents", "todos"],
+                    enum=["events", "contacts", "places", "documents", "todos", "projects"],
                 ),
                 ToolParameter(
                     name="group_by",
@@ -707,7 +784,7 @@ def _register_all_tools(registry: ToolRegistry) -> None:
                         "Per entity: events → type|month|week|day|place|tag|contact; "
                         "contacts → tag|place; places → city|country; "
                         "documents → tag|month|week|day|file_mime|contact; "
-                        "todos → status|month|week|day|contact (month/week/day use the column chosen by `time_field`)."
+                        "projects → status; todos → status|month|week|day|contact (month/week/day use the column chosen by `time_field`)."
                     ),
                     required=False,
                     enum=[

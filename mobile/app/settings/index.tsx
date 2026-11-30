@@ -88,7 +88,7 @@ export default function SettingsScreen() {
             <View style={styles.textBlock}>
               <Text style={styles.rowTitle}>Proposed items</Text>
               <Text style={styles.rowSubtitle}>
-                Review possible events and contact suggestions.
+                Review suggested events, contacts, tasks, and projects.
               </Text>
             </View>
             <Ionicons name="chevron-forward" size={20} color={theme.colors.mutedInk} />

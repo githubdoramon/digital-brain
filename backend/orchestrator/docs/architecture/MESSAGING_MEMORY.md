@@ -1,8 +1,8 @@
 # Messaging archive, projects, and proactive intelligence
 
 Status: agreed product direction with WhatsApp/Telegram archives and the scheduled
-knowledge/proposal pipeline implemented. Broader project management and external
-action execution remain future work. See [SCHEDULED_INTELLIGENCE.md](SCHEDULED_INTELLIGENCE.md)
+knowledge/proposal pipeline implemented. Mobile project management and record linking
+are available under Entities → Projects. External action execution remains future work. See [SCHEDULED_INTELLIGENCE.md](SCHEDULED_INTELLIGENCE.md)
 and WHATSAPP_INGESTION.md for the implemented boundaries.
 Decisions recorded on 2026-10-17. WhatsApp was the first connector; see
 [WHATSAPP_INGESTION.md](WHATSAPP_INGESTION.md).
@@ -152,7 +152,22 @@ Associations can be many-to-many. Each task has one optional primary project and
 may reference others. Linking a whole conversation supplies a default, not proof
 that every exchange concerns that project or every member owns its tasks.
 
-Project suggestions enter Proposed items. User-created projects need no proposal.
+Migration 0096 implements owner-scoped projects and many-to-many links to events,
+documents, Brain threads and WhatsApp/Telegram conversations. Each task retains one
+optional primary project. The app supports creating, editing, archiving and restoring
+projects, selecting existing records by type and title, and removing individual links.
+Entity deletion cascades through membership. Archives keep their records and links.
+Per-exchange associations, secondary task projects and project monitoring settings
+remain design goals.
+
+Migration 0097 adds a dedicated goal. Existing projects start with a blank goal.
+The mobile editor stores the outcome separately from the description. Chat resolves
+active projects by title, goal or description, and can scope a follow-up to this
+Brain thread's linked projects. It can inspect membership, outstanding work, linked
+decisions and source messages with bounded owner-scoped reads. Mobile project pages
+open the same canonical project subject in Knowledge.
+
+Project and membership suggestions enter Proposed items. User-created projects need no proposal.
 Archive/search inclusion and proactive monitoring are independent controls, with
 account/conversation defaults and project-level settings. Resolve conflicts with
 explicit source monitoring exclusions taking precedence over project inclusion.
@@ -237,6 +252,6 @@ analytics, traces, metrics labels, or general diagnostic exports.
 
 ## Remaining extensions
 
-Richer project management, executable external-action proposals, and broader
+Project-level monitoring, executable external-action proposals, and broader
 cross-source association screens remain extensions of the implemented scheduled
 pipeline. Archive purge/backup policy remains a separate product decision.

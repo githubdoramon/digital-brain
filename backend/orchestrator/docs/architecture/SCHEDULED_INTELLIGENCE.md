@@ -103,6 +103,17 @@ evidence cannot roll it back. Manual corrections retain a revision and block lat
 automatic overwrites. Identity-scoped knowledge follows confirmed contact links
 dynamically, including corrections to those links, without name-based merging.
 
+Current-work extraction evaluates concrete outcomes with coordinated steps or deliverables
+as project candidates, even when the source never names a project. Reconciliation can
+recover a missing project or membership suggestion from the candidates' cited spans.
+Both stages see bounded owner-scoped candidates retrieved by title, goal, description,
+linked source or relevant task. The model can propose a concrete goal for a new project.
+For an existing active project, a high-confidence link suggestion must cite one current
+event, document or project-specific messenger conversation. The controller derives the
+target from the citations and rechecks evidence and project version on acceptance. Linking a conversation supplies
+context for interpretation and never assigns every subsequent task in it to that project.
+Historical and other knowledge-only requests keep their existing work exclusion.
+
 New tasks/projects and proposed changes remain pending until accepted. Acceptance
 rechecks source revisions; task changes also require the unchanged target version.
 Accepted task/project creation and proposal resolution are atomic and replay-safe.
@@ -132,7 +143,10 @@ becoming new work after it has already been accomplished.
   relevant attributed knowledge separately from user-authored hard rules.
 - Existing mobile Proposed items includes task/project/change suggestions with
   reasons, assignees, dates and inspectable evidence, alongside contact suggestions.
-- Task details expose assignment, project and analysis evidence.
+- Mobile Entities → Projects manages manual projects and membership. Acceptance attaches
+  the cited events, documents and source messaging conversations in the same transaction.
+  Migration 0096 also links surviving cited records for previously accepted projects.
+- Task details expose assignment, owner-visible project and analysis evidence.
 - `/mobile/knowledge`, `/mobile/rules` and intelligence `/projects`, `/sources/{id}` and `/status` use
   existing authenticated frontend proxy routing. Knowledge corrections use PATCH.
   No message-sending or external-action execution endpoint is introduced.

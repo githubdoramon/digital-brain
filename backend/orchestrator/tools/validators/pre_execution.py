@@ -187,7 +187,7 @@ class PreExecutionValidator:
                             normalized_values.append(normalized.strip())
                     obj[key] = normalized_values
 
-        read_tools = {"search_memories", "get_events", "get_document", "get_message",
+        read_tools = {"search_projects", "get_project", "search_memories", "get_events", "get_document", "get_message",
                       "get_conversation", "summarize_memories", "lookup_contact",
                       "resolve_contacts", "query_graph", "lookup_places",
                       "lookup_contact_places", "lookup_place_contacts",

@@ -16,6 +16,7 @@ from .memory import (
     handle_summarize_memories,
 )
 from .pdf import handle_create_pdf, handle_ingest_generated_pdf
+from .projects import handle_get_project, handle_search_projects
 from .resolution import (
     handle_lookup_contact,
     handle_lookup_contact_places,
@@ -32,6 +33,8 @@ from .web import handle_fetch_web_page, handle_web_search
 
 # Handler dispatch table
 HANDLERS = {
+    "search_projects": handle_search_projects,
+    "get_project": handle_get_project,
     "search_memories": handle_search_memories,
     "get_conversation": handle_get_conversation,
     "get_message": handle_get_message,
@@ -71,6 +74,7 @@ __all__ = [
     "handle_fetch_web_page",
     "handle_get_document",
     "handle_get_events",
+    "handle_get_project",
     "handle_home_assistant",
     "handle_ingest_generated_pdf",
     "handle_lookup_contact",
@@ -81,6 +85,7 @@ __all__ = [
     "handle_resolve_contacts",
     "handle_run_skill_script",
     "handle_search_memories",
+    "handle_search_projects",
     "handle_select_contacts",
     "handle_summarize_memories",
     "handle_visual_inspect",

@@ -1,13 +1,28 @@
 """Build a small, evidence-only request for final answers after retrieval."""
 
 import json
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from .evidence_requirements import topic_terms
 
 _SOURCE_FIELDS = (
     "kind",
     "id",
+    "project_id",
+    "project_title",
+    "goal",
+    "description",
+    "archived",
+    "section",
+    "has_more",
+    "offset",
+    "todo_id",
+    "record_id",
+    "record_date",
+    "due_date",
+    "excerpt",
+    "source_time",
+    "conversation_id",
     "event_id",
     "document_id",
     "knowledge_id",
@@ -48,6 +63,23 @@ def meeting_notes_search(event):
 
 
 def _source_rows(payload):
+    if isinstance(project := payload.get("project"), dict):
+        scope = {
+            "project_id": project["project_id"],
+            "project_title": project["title"],
+            "section": payload.get("section"),
+            "offset": payload.get("offset", 0),
+        }
+        yield {
+            **project,
+            **scope,
+            "kind": "project",
+            "member_counts": payload.get("member_counts"),
+            "has_more": payload.get("has_more", False),
+        }
+        for row in payload.get("rows", []):
+            yield {**row, **scope}
+        return
     for key in ("events", "documents", "results"):
         if isinstance(rows := payload.get(key), list):
             yield from (row for row in rows if isinstance(row, dict))
@@ -64,6 +96,22 @@ def _source_excerpt(row):
         for key in _SOURCE_FIELDS
         if isinstance(value := row.get(key), (str, bool, int, float)) and value != ""
     }
+    for key in (
+        "record_date",
+        "due_date",
+        "source_time",
+        "valid_from",
+        "valid_until",
+        "created_at",
+    ):
+        if isinstance(value := row.get(key), date):
+            excerpt[key] = value.isoformat()
+    if isinstance(counts := row.get("member_counts"), dict):
+        excerpt["member_counts"] = {k: v for k, v in counts.items() if isinstance(v, int)}
+    if isinstance(citation := row.get("citation"), dict):
+        excerpt["citation"] = {
+            k: str(citation[k])[:600] for k in ("source_id", "ref", "quote") if k in citation
+        }
     people = [
         person.get("display_name") for person in row.get("people") or [] if isinstance(person, dict)
     ]
@@ -110,6 +158,9 @@ def build_read_synthesis_messages(
                                 "statement",
                                 "summary",
                                 "snippet",
+                                "goal",
+                                "description",
+                                "excerpt",
                                 "content_preview",
                                 "text",
                             )
