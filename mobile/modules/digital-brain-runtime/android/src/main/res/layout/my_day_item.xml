@@ -2,5 +2,10 @@
     android:id="@+id/my_day_row" android:layout_height="42dp" android:gravity="center_vertical">
     <TextView android:id="@+id/my_day_check" style="@style/MyDayAction" android:layout_width="44dp" android:textSize="24sp" android:text="☐"/>
     <TextView android:id="@+id/my_day_time" style="@style/MyDayText" android:textSize="12sp" android:textStyle="bold" android:textColor="#783321" android:background="@drawable/my_day_badge" android:paddingHorizontal="5dp" android:paddingVertical="3dp"/>
-    <TextView android:id="@+id/my_day_title" style="@style/MyDayText" android:textSize="16sp" android:layout_marginStart="6dp" android:layout_width="match_parent" android:layout_height="match_parent"/>
+    <LinearLayout android:id="@+id/my_day_details" android:layout_width="0dp" android:layout_weight="1" android:layout_height="match_parent"
+        android:layout_marginStart="6dp" android:gravity="center_vertical" android:orientation="vertical">
+        <TextView android:id="@+id/my_day_title" style="@style/MyDayText" android:textSize="16sp" android:layout_width="match_parent"/>
+        <TextView android:id="@+id/my_day_due" style="@style/MyDayText" android:textSize="11sp"
+            android:textColor="#594B44" android:visibility="gone"/>
+    </LinearLayout>
 </LinearLayout>

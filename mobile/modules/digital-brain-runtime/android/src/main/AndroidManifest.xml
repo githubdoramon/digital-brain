@@ -23,6 +23,8 @@
     <receiver android:name=".MyDayWidget" android:label="@string/my_day_name" android:exported="false">
       <intent-filter>
         <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+        <action android:name="android.intent.action.BOOT_COMPLETED" />
+        <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
         <action android:name="android.intent.action.DATE_CHANGED" />
         <action android:name="android.intent.action.TIMEZONE_CHANGED" />
       </intent-filter>

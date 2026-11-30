@@ -38,16 +38,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     configureGoogleSignIn();
   }, []);
 
+  const widgetOwner = token ? email : null;
   useEffect(() => {
     if (isLoading || !RuntimeNative?.setMyDayAccount) return;
-    const owner = token ? email : null;
-    void RuntimeNative.setMyDayAccount(owner, API_BASE_URL, process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID ?? '')
+    void RuntimeNative.setMyDayAccount(widgetOwner, API_BASE_URL, process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID ?? '')
       .catch(() => console.warn('My Day could not sync the account'));
     setAgendaChangeListener(() => {
       void RuntimeNative?.refreshMyDay?.().catch(() => console.warn('My Day could not refresh'));
     });
     return () => setAgendaChangeListener(null);
-  }, [isLoading, email, token]);
+  }, [isLoading, widgetOwner]);
 
   const refreshToken = useCallback(() => {
     if (refreshPromiseRef.current) {

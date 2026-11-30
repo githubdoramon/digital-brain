@@ -416,6 +416,7 @@ export default function EntitiesScreen() {
   const [focusTick, setFocusTick] = React.useState(0);
 
   const filterSignature = React.useMemo(() => JSON.stringify(filters), [filters]);
+  const projectIds = React.useMemo(() => filters.projects.map(({ id }) => id), [filters.projects]);
   const query = queries[selectedEntity];
   const searchQuery = debouncedQueries[selectedEntity];
   const showingProjects = selectedEntity === 'projects';
@@ -497,7 +498,12 @@ export default function EntitiesScreen() {
   const activeFilterCount = React.useMemo(() => countActiveFilters(filters), [filters]);
   const listData = React.useMemo<EntityListRow[]>(() => {
     if (selectedEntity === 'contacts') {
+      const matchingMembers = projectIds.length ? new Set(contacts.map((c) => c.contact_id)) : null;
       const matchingGroups = contactGroups
+        .filter(
+          (group) =>
+            !matchingMembers || group.members.some((m) => matchingMembers.has(m.contact_id)),
+        )
         .filter((group) => matchesContactGroupSearch(group, query))
         .map((group): ContactGroupRow => ({ isContactGroupRow: true, group }));
       const visibleContacts = filters.groupsOnly ? [] : contacts;
@@ -517,6 +523,7 @@ export default function EntitiesScreen() {
     documents,
     events,
     filters.groupsOnly,
+    projectIds,
     projectPage.items,
     places,
     query,
@@ -586,6 +593,7 @@ export default function EntitiesScreen() {
     (kind: EntityKind, id: string) => {
       if (kind === 'contacts') return filters.contactIds.includes(id);
       if (kind === 'places') return filters.placeIds.includes(id);
+      if (kind === 'projects') return projectIds.includes(id);
       if (kind === 'documents') {
         const document = documents.find((item) => item.document_id === id);
         const linkedContactIds = (document?.linked_contacts || []).map(
@@ -598,12 +606,18 @@ export default function EntitiesScreen() {
       }
       return filters.eventIds.includes(id);
     },
-    [documents, filters.contactIds, filters.eventIds, filters.placeIds],
+    [documents, filters.contactIds, filters.eventIds, filters.placeIds, projectIds],
   );
 
   const toggleFilter = React.useCallback(
-    (kind: EntityKind, id: string) => {
+    (kind: EntityKind, id: string, label?: string) => {
       setFilters((current) => {
+        if (kind === 'projects') {
+          const projects = current.projects.some((p) => p.id === id)
+            ? current.projects.filter((p) => p.id !== id)
+            : [...current.projects, { id, label: label ?? id }];
+          return { ...current, projects };
+        }
         if (kind === 'documents') {
           const document = documents.find((item) => item.document_id === id);
           const linkedContactIds = (document?.linked_contacts || [])
@@ -652,8 +666,16 @@ export default function EntitiesScreen() {
     if (selectedEntity !== 'events') {
       appendIds(searchParams, 'event_ids', filters.eventIds);
     }
+    appendIds(searchParams, 'project_ids', projectIds);
     return searchParams;
-  }, [filters.contactIds, filters.eventIds, filters.placeIds, searchQuery, selectedEntity]);
+  }, [
+    filters.contactIds,
+    filters.eventIds,
+    filters.placeIds,
+    projectIds,
+    searchQuery,
+    selectedEntity,
+  ]);
 
   const loadContacts = React.useCallback(
     async ({ showInitialLoader = false, showRefreshSpinner = false } = {}) => {
@@ -789,12 +811,14 @@ export default function EntitiesScreen() {
             body: JSON.stringify({
               query: searchQuery.trim(),
               contact_ids: filters.contactIds,
+              project_ids: projectIds,
               limit: 50,
             }),
           })) as DocumentCollectionResponse;
         } else {
           const searchParams = new URLSearchParams({ limit: '100' });
           appendIds(searchParams, 'contact_ids', filters.contactIds);
+          appendIds(searchParams, 'project_ids', projectIds);
           result = (await apiFetch(
             `/mobile/documents?${searchParams.toString()}`,
           )) as DocumentCollectionResponse;
@@ -812,7 +836,7 @@ export default function EntitiesScreen() {
         }
       }
     },
-    [filters.contactIds, searchQuery],
+    [filters.contactIds, projectIds, searchQuery],
   );
 
   const loadCurrentEntity = React.useCallback(
@@ -1000,29 +1024,28 @@ export default function EntitiesScreen() {
               Archived
             </Text>
           </Pressable>
-        ) : (
-          <Pressable
-            onPress={() => setShowFilterSheet(true)}
-            accessibilityRole="button"
-            accessibilityLabel="Open filters"
-            style={({ pressed }) => [
-              styles.filterButton,
-              activeFilterCount > 0 && styles.filterButtonActive,
-              pressed && styles.filterButtonPressed,
-            ]}
-          >
-            <Ionicons
-              name="options-outline"
-              size={20}
-              color={activeFilterCount > 0 ? theme.colors.teal : theme.colors.ink}
-            />
-            {activeFilterCount ? (
-              <View style={styles.filterBadge}>
-                <Text style={styles.filterBadgeText}>{activeFilterCount}</Text>
-              </View>
-            ) : null}
-          </Pressable>
-        )}
+        ) : null}
+        <Pressable
+          onPress={() => setShowFilterSheet(true)}
+          accessibilityRole="button"
+          accessibilityLabel="Open filters"
+          style={({ pressed }) => [
+            styles.filterButton,
+            activeFilterCount > 0 && styles.filterButtonActive,
+            pressed && styles.filterButtonPressed,
+          ]}
+        >
+          <Ionicons
+            name="options-outline"
+            size={20}
+            color={activeFilterCount > 0 ? theme.colors.teal : theme.colors.ink}
+          />
+          {activeFilterCount ? (
+            <View style={styles.filterBadge}>
+              <Text style={styles.filterBadgeText}>{activeFilterCount}</Text>
+            </View>
+          ) : null}
+        </Pressable>
       </View>
     </View>
   );
@@ -1106,29 +1129,52 @@ export default function EntitiesScreen() {
           ) : null
         }
         renderItem={({ item }) => {
-          if ('project_id' in item)
+          if ('project_id' in item) {
+            const selected = isFilterSelected('projects', item.project_id);
             return (
               <Card variant="elevated" style={styles.simpleCard}>
-                <Pressable
-                  accessibilityRole="button"
-                  style={styles.simpleCardTapArea}
-                  onPress={() =>
-                    router.push(('/projects/' + encodeURIComponent(item.project_id)) as Href)
-                  }
-                >
-                  <View style={styles.cardBody}>
-                    <Text style={styles.cardTitle}>{item.title}</Text>
-                    <Text style={styles.cardMeta}>{PROJECT_STATUSES[item.status]}</Text>
-                    {item.goal || item.description ? (
-                      <Text numberOfLines={2} style={styles.cardSubtitle}>
-                        {item.goal || item.description}
-                      </Text>
-                    ) : null}
-                  </View>
-                  <Ionicons name="chevron-forward" size={18} color={theme.colors.mutedInk} />
-                </Pressable>
+                <View style={styles.rowShell}>
+                  <Pressable
+                    accessibilityRole="button"
+                    style={styles.simpleCardTapArea}
+                    onPress={() =>
+                      router.push(('/projects/' + encodeURIComponent(item.project_id)) as Href)
+                    }
+                  >
+                    <View style={styles.cardBody}>
+                      <Text style={styles.cardTitle}>{item.title}</Text>
+                      <Text style={styles.cardMeta}>{PROJECT_STATUSES[item.status]}</Text>
+                      {item.goal || item.description ? (
+                        <Text numberOfLines={2} style={styles.cardSubtitle}>
+                          {item.goal || item.description}
+                        </Text>
+                      ) : null}
+                    </View>
+                    <Ionicons name="chevron-forward" size={18} color={theme.colors.mutedInk} />
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      selected ? 'Remove project from filter' : 'Add project to filter'
+                    }
+                    accessibilityState={{ selected }}
+                    onPress={() => toggleFilter('projects', item.project_id, item.title)}
+                    style={({ pressed }) => [
+                      styles.filterToggleButton,
+                      selected && styles.filterToggleButtonActive,
+                      pressed && styles.filterToggleButtonPressed,
+                    ]}
+                  >
+                    <Ionicons
+                      name={selected ? 'remove-circle' : 'add-circle-outline'}
+                      size={20}
+                      color={selected ? theme.colors.teal : theme.colors.mutedInk}
+                    />
+                  </Pressable>
+                </View>
               </Card>
             );
+          }
           if (selectedEntity === 'contacts') {
             if ('isContactGroupRow' in item) {
               return (

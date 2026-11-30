@@ -460,6 +460,7 @@ class DocumentUpdateIn(BaseModel):
 
 class DocumentSearchIn(BaseModel):
     query: str
+    project_ids: list[str] | None = None
     tags: list[str] | None = Field(default_factory=list)
     contact_ids: list[str] | None = Field(default=None)
     limit: int | None = 20

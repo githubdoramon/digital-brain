@@ -7,10 +7,11 @@ import android.net.Uri
 import android.view.View
 import android.widget.RemoteViews
 import org.json.JSONObject
-import java.time.Instant
+import java.time.OffsetDateTime
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeParseException
 import java.util.Locale
 
 /** Keep every visible item actionable, including at small launcher sizes. */
@@ -34,6 +35,8 @@ internal class MyDayLayout(private val c: Context, private val id: Int, private 
       else -> date.format(DateTimeFormatter.ofPattern("EEEE", Locale.getDefault()))
     }
     views.setTextViewText(R.id.my_day_heading, heading)
+    visible(R.id.my_day_initial_date, false)
+    visible(R.id.my_day_subtitle, true)
     views.setTextViewText(R.id.my_day_subtitle, date.format(DateTimeFormatter.ofPattern("EEE, d MMM", Locale.getDefault())))
     for ((view, op) in listOf(R.id.my_day_prev to "prev", R.id.my_day_next to "next", R.id.my_day_date to "date")) {
       views.setOnClickPendingIntent(view, MyDayWidget.action(c, id, op))
@@ -55,10 +58,11 @@ internal class MyDayLayout(private val c: Context, private val id: Int, private 
 
     val items = data?.optJSONArray("items")
     val count = items?.length() ?: 0
+    visible(R.id.my_day_spinner, signedIn && data == null && error == null)
     val message = when {
       !signedIn -> "Sign in to see your day  ›"
       error != null -> error
-      data == null -> "Loading your day…"
+      data == null -> null
       count == 0 && pages.isNotEmpty() -> "End of list"
       count == 0 && overdueMode -> "No overdue tasks"
       count == 0 -> "No tasks or events for this day"
@@ -78,21 +82,22 @@ internal class MyDayLayout(private val c: Context, private val id: Int, private 
     var shown = 0
     var previous: String? = null
     var group: RemoteViews? = null
+    var groupSlot = 0
     for (row in rows) {
       val project = row.optString("project_id", "")
       val newGroup = previous != project
       val rowHeight = itemHeight + if (newGroup) groupHeight else 0
       if (shown > 0 && used + rowHeight > budget) break
       if (newGroup) {
-        group?.let { views.addView(R.id.my_day_body, it) }
+        group?.let { views.addRow(R.id.my_day_body, it, groupSlot++) }
         group = projectGroup(row)
       }
-      requireNotNull(group).addView(R.id.my_day_group_items, itemView(row))
+      requireNotNull(group).addRow(R.id.my_day_group_items, itemView(row), shown)
       previous = project
       used += rowHeight
       shown++
     }
-    group?.let { views.addView(R.id.my_day_body, it) }
+    group?.let { views.addRow(R.id.my_day_body, it, groupSlot) }
     val more = shown < count || hasMore
     visible(R.id.my_day_pages, more || pages.isNotEmpty())
     visible(R.id.my_day_back, pages.isNotEmpty())
@@ -102,15 +107,25 @@ internal class MyDayLayout(private val c: Context, private val id: Int, private 
     return views
   }
 
-  private fun rowsHeight(rows: List<JSONObject>): Int =
-    rows.size * itemHeight + rows.map { it.optString("project_id") }.distinct().size * groupHeight
+  private fun RemoteViews.addRow(parent: Int, child: RemoteViews, slot: Int) {
+    if (Build.VERSION.SDK_INT >= 31) addStableView(parent, child, slot) else addView(parent, child)
+  }
+
+  private fun rowsHeight(rows: List<JSONObject>): Int {
+    val groups = rows.indices.count { i ->
+      i == 0 || rows[i].optString("project_id") != rows[i - 1].optString("project_id")
+    }
+    return rows.size * itemHeight + groups * groupHeight
+  }
 
   private fun projectGroup(row: JSONObject): RemoteViews {
     val group = RemoteViews(c.packageName, R.layout.my_day_group)
     val linked = !row.isNull("project_id")
     group.setTextViewText(R.id.my_day_project, if (linked) row.getString("project") + "  ›" else "Other")
-    if (linked) group.setOnClickPendingIntent(R.id.my_day_group, MyDayWidget.open(c, "projects/" + Uri.encode(row.getString("project_id"))))
-    if (roomy && Build.VERSION.SDK_INT >= 31) group.setViewLayoutHeight(R.id.my_day_group, (groupHeight - 8).toFloat(), TypedValue.COMPLEX_UNIT_DIP)
+    group.removeAllViews(R.id.my_day_group_items)
+    group.setOnClickPendingIntent(R.id.my_day_group, if (linked)
+      MyDayWidget.open(c, "projects/" + Uri.encode(row.getString("project_id"))) else null)
+    if (Build.VERSION.SDK_INT >= 31) group.setViewLayoutHeight(R.id.my_day_group, (groupHeight - 8).toFloat(), TypedValue.COMPLEX_UNIT_DIP)
     return group
   }
 
@@ -122,26 +137,46 @@ internal class MyDayLayout(private val c: Context, private val id: Int, private 
     val open = MyDayWidget.open(c, (if (task) "todos/" else "events/") + Uri.encode(recordId))
     item.setViewVisibility(R.id.my_day_check, if (task) View.VISIBLE else View.GONE)
     item.setViewVisibility(R.id.my_day_time, if (task) View.GONE else View.VISIBLE)
+    item.setViewVisibility(R.id.my_day_due, if (task) View.VISIBLE else View.GONE)
     if (task) {
+      item.setTextViewText(R.id.my_day_due, taskDueLabel(row))
       val saving = MyDayWidget.state(c, id).getString("saving", null) == recordId
       item.setTextViewText(R.id.my_day_check, if (saving) "…" else "☐")
       item.setContentDescription(R.id.my_day_check, if (saving) "Completing $title" else "Complete $title")
       item.setOnClickPendingIntent(R.id.my_day_check, MyDayWidget.action(c, id, "done", recordId))
     } else {
-      val instant = Instant.parse(row.getString("starts"))
-      val local = instant.atZone(ZoneId.systemDefault())
-      val time = when {
-        row.optBoolean("all_day") -> "All day"
-        local.toLocalDate().isBefore(date) -> "Ongoing"
-        else -> android.text.format.DateFormat.getTimeFormat(c).format(java.util.Date.from(instant))
-      }
+      val time = if (row.optBoolean("all_day")) "All day" else eventTime(row.optString("starts"))
       item.setTextViewText(R.id.my_day_time, time)
       item.setOnClickPendingIntent(R.id.my_day_time, open)
     }
     item.setTextViewText(R.id.my_day_title, title)
-    item.setOnClickPendingIntent(R.id.my_day_title, open)
-    if (roomy && Build.VERSION.SDK_INT >= 31) item.setViewLayoutHeight(R.id.my_day_row, itemHeight.toFloat(), TypedValue.COMPLEX_UNIT_DIP)
+    item.setOnClickPendingIntent(R.id.my_day_details, open)
+    if (Build.VERSION.SDK_INT >= 31) item.setViewLayoutHeight(R.id.my_day_row, itemHeight.toFloat(), TypedValue.COMPLEX_UNIT_DIP)
     return item
+  }
+
+  private fun taskDueLabel(row: JSONObject): String {
+    if (row.isNull("due_date")) return "No due date"
+    val due = try {
+      LocalDate.parse(row.getString("due_date"))
+    } catch (_: DateTimeParseException) {
+      return "Date unavailable"
+    }
+    val today = LocalDate.now()
+    if (due == today) return "Due today"
+    if (due == today.plusDays(1)) return "Due tomorrow"
+    val pattern = if (due.year == today.year) "d MMM" else "d MMM yyyy"
+    return "Due " + due.format(DateTimeFormatter.ofPattern(pattern, Locale.getDefault()))
+  }
+
+  private fun eventTime(starts: String): String {
+    val instant = try {
+      OffsetDateTime.parse(starts).toInstant()
+    } catch (_: DateTimeParseException) {
+      return "Event"
+    }
+    if (instant.atZone(ZoneId.systemDefault()).toLocalDate().isBefore(date)) return "Ongoing"
+    return android.text.format.DateFormat.getTimeFormat(c).format(java.util.Date.from(instant))
   }
 
   private fun visible(view: Int, show: Boolean) = views.setViewVisibility(view, if (show) View.VISIBLE else View.GONE)

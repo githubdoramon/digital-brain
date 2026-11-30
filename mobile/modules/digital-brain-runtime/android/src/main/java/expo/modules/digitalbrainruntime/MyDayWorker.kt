@@ -8,6 +8,14 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 
+/** Background fallback when Android defers the interactive minute alarm. */
+class MyDayPeriodicRefreshWorker(private val c: Context, params: WorkerParameters) : Worker(c, params) {
+  override fun doWork(): Result {
+    MyDayWidget.refreshAll(c)
+    return Result.success()
+  }
+}
+
 class MyDayWorker(private val c: Context, params: WorkerParameters) : Worker(c, params) {
   private val widget = inputData.getInt("widget", -1)
   private val session = inputData.getString("session")
@@ -31,12 +39,12 @@ class MyDayWorker(private val c: Context, params: WorkerParameters) : Worker(c, 
         synchronized(MyDayWidget::class.java) {
           if (currentSession()) {
             clearSaving()
-            MyDayWidget.refreshAll(c)
+            MyDayWidget.refreshAll(c, immediate = true)
           }
         }
       } else {
         val path = Uri.Builder().path("my-day").appendQueryParameter("day", inputData.getString("day"))
-          .appendQueryParameter("timezone", inputData.getString("zone"))
+          .appendQueryParameter("include_other_tasks", "true").appendQueryParameter("timezone", inputData.getString("zone"))
           .appendQueryParameter("overdue", inputData.getBoolean("overdue", false).toString())
           .appendQueryParameter("offset", inputData.getInt("offset", 0).toString()).build().toString()
         val data = request(config.apiBaseUrl, path, token, false)
@@ -55,7 +63,7 @@ class MyDayWorker(private val c: Context, params: WorkerParameters) : Worker(c, 
           clearSaving()
           val edit = MyDayWidget.state(c, widget).edit()
           if (error is AccessDenied) edit.remove("data")
-          edit.putString("error", if (task != null) "Check task status · Refresh  ↻" else "Couldn’t refresh · Retry  ↻").apply()
+          edit.putString("error", if (task != null) "Check task status · Refresh  ↻" else MyDayWidget.RETRY_MESSAGE).apply()
           MyDayWidget.render(c, widget)
         }
       }

@@ -31,7 +31,7 @@ export function EntityFilterSheet({
       <View style={styles.headerRow}>
         <View>
           <Text style={styles.title}>Filters</Text>
-          <Text style={styles.subtitle}>Mix contacts, places, and events to narrow the list.</Text>
+          <Text style={styles.subtitle}>Use the + on an entity to filter related records.</Text>
         </View>
         <Pressable onPress={onClose} style={styles.closeButton} accessibilityRole="button">
           <Ionicons name="close" size={20} color={theme.colors.ink} />
@@ -39,7 +39,7 @@ export function EntityFilterSheet({
       </View>
 
       <ScrollView style={styles.optionsScroll} contentContainerStyle={styles.optionsContent}>
-        {(['contacts', 'places', 'events', 'documents'] as const).map((kind) => {
+        {(['contacts', 'places', 'events', 'projects', 'documents'] as const).map((kind) => {
           const sectionChips = chips.filter((chip) => chip.kind === kind);
           return (
             <View key={kind} style={styles.section}>
@@ -113,13 +113,7 @@ export function EntityFilterSheet({
           label="Clear all"
           variant="secondary"
           onPress={() => {
-            onApply({
-              contactIds: [...EMPTY_ENTITY_FILTERS.contactIds],
-              placeIds: [...EMPTY_ENTITY_FILTERS.placeIds],
-              eventIds: [...EMPTY_ENTITY_FILTERS.eventIds],
-              includeFutureEvents: EMPTY_ENTITY_FILTERS.includeFutureEvents,
-              groupsOnly: EMPTY_ENTITY_FILTERS.groupsOnly,
-            });
+            onApply(EMPTY_ENTITY_FILTERS);
             onClose();
           }}
           style={styles.footerButton}

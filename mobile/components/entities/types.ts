@@ -4,13 +4,14 @@ export type EntityFilters = {
   contactIds: string[];
   placeIds: string[];
   eventIds: string[];
+  projects: { id: string; label: string }[];
   includeFutureEvents: boolean;
   groupsOnly: boolean;
 };
 
 export type EntityFilterOption = {
   id: string;
-  kind: Exclude<EntityKind, 'projects'>;
+  kind: EntityKind;
   label: string;
   description?: string | null;
 };
@@ -86,6 +87,7 @@ export const EMPTY_ENTITY_FILTERS: EntityFilters = {
   contactIds: [],
   placeIds: [],
   eventIds: [],
+  projects: [],
   includeFutureEvents: false,
   groupsOnly: false,
 };

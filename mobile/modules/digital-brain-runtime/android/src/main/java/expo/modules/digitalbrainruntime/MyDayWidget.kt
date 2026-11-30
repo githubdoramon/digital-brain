@@ -1,6 +1,7 @@
 package expo.modules.digitalbrainruntime
 
 import android.app.DatePickerDialog
+import android.app.AlarmManager
 import android.app.Activity
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
@@ -11,28 +12,41 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
+import android.os.PowerManager
+import android.os.SystemClock
+import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.workDataOf
+import org.json.JSONException
 import org.json.JSONObject
 import java.time.LocalDate
 import java.time.ZoneId
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 /** Each pinned instance owns its selected day and page. A null day follows local midnight. */
 class MyDayWidget : AppWidgetProvider() {
   override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
-    ids.forEach { refresh(context, it) }
+    syncRefreshSchedule(context)
+    // A host requesting a full update can be displaying the initial layout again.
+    ids.forEach { refresh(context, it, hostRequested = true) }
   }
 
   override fun onAppWidgetOptionsChanged(c: Context, manager: AppWidgetManager, id: Int, options: Bundle) {
     refresh(c, id)
   }
 
+  override fun onDisabled(c: Context) {
+    syncRefreshSchedule(c, disable = true)
+  }
+
   override fun onDeleted(c: Context, ids: IntArray) {
     synchronized(MyDayWidget::class.java) {
       for (id in ids) {
+        lastPublished.remove(id)
         state(c, id).edit().clear().apply()
         WorkManager.getInstance(c).cancelUniqueWork("my-day-read-$id")
       }
@@ -41,6 +55,11 @@ class MyDayWidget : AppWidgetProvider() {
 
   override fun onReceive(c: Context, intent: Intent) {
     when (intent.action) {
+      Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED -> {
+        syncRefreshSchedule(c, reset = true)
+        ids(c).forEach { refresh(c, it, hostRequested = true) }
+      }
+      MINUTE -> if (c.getSystemService(PowerManager::class.java).isInteractive) refreshAll(c)
       Intent.ACTION_DATE_CHANGED, Intent.ACTION_TIMEZONE_CHANGED -> refreshAll(c)
       ACTION -> synchronized(MyDayWidget::class.java) {
         val id = intent.getIntExtra("widget", -1)
@@ -55,7 +74,7 @@ class MyDayWidget : AppWidgetProvider() {
           "next" -> select(c, id, date.plusDays(1))
           "overdue" -> {
             state.edit().putBoolean("overdue", !state.getBoolean("overdue", false))
-              .remove("pages").apply()
+              .remove("pages").remove("error").apply()
             refresh(c, id)
           }
           "more", "back" -> {
@@ -63,7 +82,7 @@ class MyDayWidget : AppWidgetProvider() {
             if (intent.getStringExtra("op") == "more") {
               pages.add(intent.getIntExtra("offset", 0))
             } else if (pages.isNotEmpty()) pages.removeAt(pages.lastIndex)
-            state.edit().putString("pages", pages.joinToString(",")).apply()
+            state.edit().putString("pages", pages.joinToString(",")).remove("error").apply()
             refresh(c, id)
           }
           "done" -> {
@@ -75,7 +94,7 @@ class MyDayWidget : AppWidgetProvider() {
             )).build()
             WorkManager.getInstance(c).enqueueUniqueWork("my-day-done-${session(c)}-$task", ExistingWorkPolicy.KEEP, work)
           }
-          "refresh" -> refresh(c, id)
+          "refresh" -> refresh(c, id, immediate = true)
         }
       }
       else -> super.onReceive(c, intent)
@@ -83,6 +102,17 @@ class MyDayWidget : AppWidgetProvider() {
   }
 
   companion object {
+    // Process-local so a restarted provider always republishes to the launcher.
+    private data class PublishedDay(
+      val session: String, val key: String, val today: LocalDate, val height: Int,
+      val configuration: Configuration, val clock24: Boolean, val data: String?,
+      val pending: Int, val error: String?, val saving: String?,
+    )
+    private val lastPublished = mutableMapOf<Int, PublishedDay>()
+    internal const val RETRY_MESSAGE = "Couldn’t refresh · Retry  ↻"
+    private const val PERIODIC_REFRESH = "my-day-periodic-refresh"
+    private const val MINUTE = "digitalbrain.widget.MY_DAY_MINUTE"
+    private const val INTERVAL_MS = 60_000L
     private const val ACTION = "digitalbrain.widget.MY_DAY"
     internal fun ids(c: Context) = AppWidgetManager.getInstance(c).getAppWidgetIds(ComponentName(c, MyDayWidget::class.java))
     private fun account(c: Context) = c.getSharedPreferences("my_day_account", Context.MODE_PRIVATE)
@@ -96,34 +126,75 @@ class MyDayWidget : AppWidgetProvider() {
     internal fun key(c: Context, id: Int) = listOf(day(c, id), ZoneId.systemDefault(),
       state(c, id).getBoolean("overdue", false), history(c, id).lastOrNull() ?: 0).joinToString("|")
 
+    private fun syncRefreshSchedule(c: Context, disable: Boolean = false, reset: Boolean = false): Unit = synchronized(MyDayWidget::class.java) {
+      val work = WorkManager.getInstance(c)
+      val alarm = c.getSystemService(AlarmManager::class.java)
+      val intent = Intent(c, MyDayWidget::class.java).setAction(MINUTE)
+      val existing = PendingIntent.getBroadcast(c, 0, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_NO_CREATE)
+      if (disable || owner(c) == null || ids(c).isEmpty()) {
+        work.cancelUniqueWork(PERIODIC_REFRESH)
+        if (existing != null) {
+          alarm.cancel(existing)
+          existing.cancel()
+        }
+        return@synchronized
+      }
+
+      // Own the background refresh for the lifetime of the widget. With only one-shot
+      // reads, WorkManager toggles RescheduleReceiver when the queue drains, which
+      // causes Android to reset even an already-populated AppWidgetHostView.
+      val periodic = PeriodicWorkRequestBuilder<MyDayPeriodicRefreshWorker>(30, TimeUnit.MINUTES)
+        .setInitialDelay(30, TimeUnit.MINUTES).build()
+      work.enqueueUniquePeriodicWork(PERIODIC_REFRESH, ExistingPeriodicWorkPolicy.KEEP, periodic)
+      if (existing == null || reset) {
+        val tick = existing ?: PendingIntent.getBroadcast(c, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+        alarm.setRepeating(AlarmManager.ELAPSED_REALTIME, SystemClock.elapsedRealtime() + INTERVAL_MS, INTERVAL_MS, tick)
+      }
+    }
+
     fun setAccount(c: Context, email: String?) = synchronized(MyDayWidget::class.java) {
       if (email != owner(c)) {
+        lastPublished.clear()
         account(c).edit().putString("owner", email).putString("session", UUID.randomUUID().toString()).apply()
         ids(c).forEach { state(c, it).edit().clear().apply() }
       }
+      syncRefreshSchedule(c)
       refreshAll(c)
     }
 
-    fun refreshAll(c: Context) = ids(c).forEach { refresh(c, it) }
+    fun refreshAll(c: Context, immediate: Boolean = false) = ids(c).forEach { refresh(c, it, immediate = immediate) }
 
-    internal fun refresh(c: Context, id: Int) = synchronized(MyDayWidget::class.java) {
-      val readId = UUID.randomUUID().toString()
-      state(c, id).edit().putString("read", readId).remove("error").apply()
-      render(c, id)
-      if (owner(c) != null) {
+    internal fun refresh(c: Context, id: Int, hostRequested: Boolean = false, immediate: Boolean = false): Unit =
+      synchronized(MyDayWidget::class.java) {
+        if (hostRequested) lastPublished.remove(id)
+        render(c, id)
+        if (owner(c) == null) return@synchronized
+
+        val prefs = state(c, id)
+        val target = key(c, id)
+        val sameTarget = prefs.getString("readKey", null) == target
+        val now = SystemClock.elapsedRealtime()
+        if (!immediate && sameTarget && now - prefs.getLong("readAt", 0L) in 0L until INTERVAL_MS) {
+          return@synchronized
+        }
+        // Keep an already queued or running read valid even if Android delays it past a minute.
+        val previous = prefs.getString("read", null)
+        val reuse = sameTarget && !immediate && previous != null
+        val readId = if (reuse) previous else UUID.randomUUID().toString()
+        prefs.edit().putString("read", readId).putString("readKey", target).putLong("readAt", now).apply()
         val work = OneTimeWorkRequestBuilder<MyDayWorker>().setInputData(workDataOf(
-          "widget" to id, "session" to session(c), "read" to readId, "key" to key(c, id),
+          "widget" to id, "session" to session(c), "read" to readId, "key" to target,
           "day" to day(c, id).toString(), "zone" to ZoneId.systemDefault().id,
-          "overdue" to state(c, id).getBoolean("overdue", false), "offset" to (history(c, id).lastOrNull() ?: 0),
+          "overdue" to prefs.getBoolean("overdue", false), "offset" to (history(c, id).lastOrNull() ?: 0),
         )).build()
-        WorkManager.getInstance(c).enqueueUniqueWork("my-day-read-$id", ExistingWorkPolicy.REPLACE, work)
+        val policy = if (reuse) ExistingWorkPolicy.KEEP else ExistingWorkPolicy.REPLACE
+        WorkManager.getInstance(c).enqueueUniqueWork("my-day-read-$id", policy, work)
       }
-    }
 
     internal fun select(c: Context, id: Int, date: LocalDate) = synchronized(MyDayWidget::class.java) {
       if (date.year !in 2..9998) return@synchronized
       state(c, id).edit().putString("day", date.takeUnless { it == LocalDate.now() }?.toString())
-        .putBoolean("overdue", false).remove("pages").apply()
+        .putBoolean("overdue", false).remove("pages").remove("error").apply()
       refresh(c, id)
     }
 
@@ -158,7 +229,7 @@ class MyDayWidget : AppWidgetProvider() {
       return PendingIntent.getActivity(c, 0, launch, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
     }
 
-    internal fun render(c: Context, id: Int) {
+    internal fun render(c: Context, id: Int) = synchronized(MyDayWidget::class.java) {
       val manager = AppWidgetManager.getInstance(c)
       val options = manager.getAppWidgetOptions(id)
       val landscape = c.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -167,10 +238,31 @@ class MyDayWidget : AppWidgetProvider() {
       val s = state(c, id)
       val cached = s.getString("data", null)?.takeIf {
         s.getString("session", null) == session(c) && owner(c) != null
-      }?.let(::JSONObject)
-      val dayData = cached?.takeIf { s.getString("key", null) == key(c, id) }
-      manager.updateAppWidget(id, MyDayLayout(c, id, height).build(dayData, cached?.optInt("pending") ?: 0,
-        s.getString("error", null)))
+      }
+      val currentKey = key(c, id)
+      val payload = try {
+        cached?.let(::JSONObject)
+      } catch (_: JSONException) {
+        s.edit().remove("data").putString("error", RETRY_MESSAGE).apply()
+        null
+      }
+      val dayData = cached?.takeIf { payload != null && s.getString("key", null) == currentKey }
+      val state = PublishedDay(session(c), currentKey, LocalDate.now(), height,
+        Configuration(c.resources.configuration), android.text.format.DateFormat.is24HourFormat(c),
+        dayData, payload?.optInt("pending") ?: 0, s.getString("error", null), s.getString("saving", null))
+      if (state != lastPublished[id]) {
+        var published = state
+        val views = try {
+          MyDayLayout(c, id, height).build(payload.takeIf { dayData != null }, state.pending, state.error)
+        } catch (_: JSONException) {
+          // Older or incomplete cached rows must not prevent the next read from being scheduled.
+          s.edit().remove("data").putString("error", RETRY_MESSAGE).apply()
+          published = state.copy(data = null, pending = 0, error = RETRY_MESSAGE)
+          MyDayLayout(c, id, height).build(null, 0, RETRY_MESSAGE)
+        }
+        manager.updateAppWidget(id, views)
+        lastPublished[id] = published
+      }
     }
   }
 }

@@ -8,6 +8,7 @@ import contacts as contacts_service
 import places as places_service
 from auth import get_current_user
 from db import get_conn
+from projects import PROJECT_PLACE_IDS
 from schemas import PlaceIn
 
 
@@ -24,6 +25,8 @@ def _search_mobile_places(
     place_ids: list[str] | None,
     contact_ids: list[str] | None,
     event_ids: list[str] | None,
+    project_ids: list[str] | None = None,
+    user_email: str | None = None,
 ) -> list[dict[str, Any]]:
     filters: list[str] = []
     params: list[Any] = []
@@ -69,6 +72,10 @@ def _search_mobile_places(
             """
         )
         params.extend([contact_ids, len(contact_ids)])
+
+    if project_ids:
+        filters.append(f"p.place_id IN ({PROJECT_PLACE_IDS})")
+        params.extend([user_email, project_ids])
 
     if event_ids is not None:
         if not event_ids:
@@ -126,12 +133,13 @@ def create_places_router() -> APIRouter:
         contact_ids: list[str] | None = Query(default=None),
         place_ids: list[str] | None = Query(default=None),
         event_ids: list[str] | None = Query(default=None),
+        project_ids: list[str] | None = Query(default=None),
     ):
         clean_contact_ids = _clean_id_list(contact_ids)
         clean_place_ids = _clean_id_list(place_ids)
         clean_event_ids = _clean_id_list(event_ids)
         effective_query = query if query is not None else q
-        if effective_query or clean_contact_ids is not None or clean_place_ids is not None or clean_event_ids is not None:
+        if effective_query or project_ids or any(ids is not None for ids in (clean_contact_ids, clean_place_ids, clean_event_ids)):
             return {
                 "places": _search_mobile_places(
                     query=effective_query,
@@ -139,6 +147,8 @@ def create_places_router() -> APIRouter:
                     place_ids=clean_place_ids,
                     contact_ids=clean_contact_ids,
                     event_ids=clean_event_ids,
+                    project_ids=project_ids,
+                    user_email=user["email"],
                 )
             }
         return {"places": places_service.list_places(q, limit=limit)}

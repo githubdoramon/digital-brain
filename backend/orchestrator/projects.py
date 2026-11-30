@@ -17,6 +17,29 @@ LINK_COLUMNS = {
 }
 
 
+# Parameters for these entity-filter subqueries are the signed-in owner and selected project IDs.
+_SELECTED_MEMBERS = """
+    SELECT m.kind, m.record_id FROM project_members m
+    JOIN intelligence_projects p USING (project_id)
+    WHERE p.user_email = %s AND p.project_id = ANY(%s)
+"""
+PROJECT_EVENT_IDS = f"SELECT record_id FROM ({_SELECTED_MEMBERS}) m WHERE kind = 'event'"
+PROJECT_DOCUMENT_IDS = f"SELECT record_id FROM ({_SELECTED_MEMBERS}) m WHERE kind = 'document'"
+PROJECT_CONTACT_IDS = f"""
+    WITH members AS ({_SELECTED_MEMBERS})
+    SELECT contact_id FROM event_contacts WHERE event_id IN (SELECT record_id FROM members WHERE kind='event')
+    UNION ALL SELECT contact_id FROM document_contacts WHERE document_id IN (SELECT record_id FROM members WHERE kind='document')
+    UNION ALL SELECT contact_id FROM todo_contacts WHERE todo_id IN (SELECT record_id FROM members WHERE kind='task')
+    UNION ALL SELECT assignee_ref FROM todos WHERE assignee_kind='contact'
+        AND todo_id IN (SELECT record_id FROM members WHERE kind='task')
+"""
+PROJECT_PLACE_IDS = f"""
+    WITH members AS ({_SELECTED_MEMBERS})
+    SELECT place_id FROM events WHERE id IN (SELECT record_id FROM members WHERE kind='event')
+    UNION ALL SELECT place_id FROM todo_places WHERE todo_id IN (SELECT record_id FROM members WHERE kind='task')
+"""
+
+
 def matching_title(cur, owner, title):
     # Serialize synchronous creation and proposal acceptance for this owner's title.
     cur.execute(

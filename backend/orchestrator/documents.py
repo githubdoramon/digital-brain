@@ -27,6 +27,7 @@ from document_processing import (
 from embeddings import embed_text
 from llm_config import get_smart_model
 from observability.logger import get_runtime_logger
+from projects import PROJECT_DOCUMENT_IDS
 from search_normalization import normalize_search_list, normalize_search_text
 from tags_manager import _merge_tag_lists, _normalize_strings, _suggest_additional_tags
 
@@ -202,6 +203,8 @@ def list_documents(
     offset: int = 0,
     contact_ids: Sequence[str] | None = None,
     *,
+    project_ids: Sequence[str] | None = None,
+    user_email: str | None = None,
     sort_by: str = "document_date",
     sort_direction: str = "desc",
     missing_enhancement: bool = False,
@@ -212,6 +215,9 @@ def list_documents(
     with get_conn() as conn, conn.cursor() as cur:
         filters: list[str] = []
         params: list[Any] = []
+        if project_ids:
+            filters.append(f"document_id IN ({PROJECT_DOCUMENT_IDS})")
+            params.extend([user_email, list(project_ids)])
         if normalized_contact_ids:
             filters.append(
                 "EXISTS (SELECT 1 FROM document_contacts dc WHERE dc.document_id = documents.document_id AND dc.contact_id = ANY(%s))"
@@ -428,6 +434,8 @@ def search_documents(
     *,
     tags: Sequence[str] | None = None,
     contact_ids: Sequence[str] | None = None,
+    project_ids: Sequence[str] | None = None,
+    user_email: str | None = None,
     limit: int = 20,
     missing_enhancement: bool = False,
 ) -> list[dict[str, Any]]:
@@ -435,10 +443,21 @@ def search_documents(
     normalized_tags = normalize_search_list(tags)
     normalized_contact_ids = _normalize_contact_ids(contact_ids)
 
+    candidates = None
+    if project_ids:
+        with get_conn() as conn, conn.cursor() as cur:
+            cur.execute(PROJECT_DOCUMENT_IDS, (user_email, list(project_ids)))
+            candidates = {row["record_id"] for row in cur.fetchall()}
+        if normalized_contact_ids:
+            candidates.intersection_update(_search_document_ids_by_contacts(normalized_contact_ids))
+        if not candidates:
+            return []
+
     scores: dict[str, float] = {}
     if search_query:
-        vec_scores = _vector_search_documents(search_query, 50)
-        bm_scores = _bm25_search_documents(search_query, 50)
+        scope = list(candidates) if candidates is not None else None
+        vec_scores = _vector_search_documents(search_query, 50, scope)
+        bm_scores = _bm25_search_documents(search_query, 50, scope)
         for doc_id, score in vec_scores.items():
             scores[doc_id] = scores.get(doc_id, 0.0) + 0.6 * score
         for doc_id, score in bm_scores.items():
@@ -446,6 +465,8 @@ def search_documents(
 
     if normalized_tags:
         tag_scores = _tag_search_documents(normalized_tags)
+        if candidates is not None:
+            tag_scores = {key: score for key, score in tag_scores.items() if key in candidates}
         if scores:
             for doc_id in list(scores.keys()):
                 if doc_id not in tag_scores:
@@ -453,10 +474,12 @@ def search_documents(
                     scores.pop(doc_id, None)
                 else:
                     scores[doc_id] += tag_scores[doc_id]
-        else:
+        elif candidates is None or not search_query:
             scores = tag_scores
 
-    if normalized_contact_ids:
+    if candidates is not None and not search_query and not normalized_tags:
+        scores = dict.fromkeys(sorted(candidates), 1.0)
+    if candidates is None and normalized_contact_ids:
         contact_scoped_ids = _search_document_ids_by_contacts(normalized_contact_ids)
         if scores:
             scores = {
@@ -1524,7 +1547,7 @@ def _upsert_document(
     return row
 
 
-def _vector_search_documents(query: str, k: int) -> dict[str, float]:
+def _vector_search_documents(query: str, k: int, candidates: list[str] | None = None) -> dict[str, float]:
     cleaned_query = normalize_search_text(query)
     if not cleaned_query:
         return {}
@@ -1549,6 +1572,7 @@ def _vector_search_documents(query: str, k: int) -> dict[str, float]:
                     document_id,
                     (1 - (chunk_embed <=> %s::vector)) + ({quality_boost_sql}) AS score
                 FROM document_chunks
+                {"WHERE document_id = ANY(%s)" if candidates is not None else ""}
                 ORDER BY chunk_embed <=> %s::vector
                 LIMIT %s
             ),
@@ -1576,6 +1600,8 @@ def _vector_search_documents(query: str, k: int) -> dict[str, float]:
         """
         query_params: list[Any] = [query_vector]
         query_params.extend(quality_boost_params)
+        if candidates is not None:
+            query_params.append(candidates)
         query_params.extend([query_vector, chunk_candidate_limit, query_vector, k])
         cur.execute(
             query_sql,
@@ -1598,29 +1624,24 @@ def _vector_search_documents(query: str, k: int) -> dict[str, float]:
         if fallback_limit <= 0:
             return document_scores
 
+        filters = ["content_embed IS NOT NULL"]
+        params: list[Any] = [query_vector]
+        if candidates is not None:
+            filters.append("document_id = ANY(%s)")
+            params.append(candidates)
         if exclude_ids:
-            cur.execute(
-                """
-                SELECT document_id, 1 - (content_embed <=> %s::vector) AS score
-                FROM documents
-                WHERE content_embed IS NOT NULL
-                  AND NOT (document_id = ANY(%s))
-                ORDER BY content_embed <=> %s::vector
-                LIMIT %s
-                """,
-                (query_vector, exclude_ids, query_vector, fallback_limit),
-            )
-        else:
-            cur.execute(
-                """
-                SELECT document_id, 1 - (content_embed <=> %s::vector) AS score
-                FROM documents
-                WHERE content_embed IS NOT NULL
-                ORDER BY content_embed <=> %s::vector
-                LIMIT %s
-                """,
-                (query_vector, query_vector, fallback_limit),
-            )
+            filters.append("NOT (document_id = ANY(%s))")
+            params.append(exclude_ids)
+        cur.execute(
+            f"""
+            SELECT document_id, 1 - (content_embed <=> %s::vector) AS score
+            FROM documents
+            WHERE {" AND ".join(filters)}
+            ORDER BY content_embed <=> %s::vector
+            LIMIT %s
+            """,
+            (*params, query_vector, fallback_limit),
+        )
         fallback_rows = cur.fetchall()
         for row in fallback_rows:
             document_scores[row["document_id"]] = _score_document_match(
@@ -1753,20 +1774,24 @@ def _get_document_chunk_columns(cur: Any | None = None) -> set[str]:
         return {str(row["column_name"]) for row in cur.fetchall()}
 
 
-def _bm25_search_documents(query: str, k: int) -> dict[str, float]:
+def _bm25_search_documents(query: str, k: int, candidates: list[str] | None = None) -> dict[str, float]:
     cleaned_query = normalize_search_text(query)
     if not cleaned_query:
         return {}
+    params: list[Any] = [cleaned_query, cleaned_query]
+    if candidates is not None:
+        params.append(candidates)
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """
+            f"""
             SELECT document_id, ts_rank_cd(content_tsv, plainto_tsquery('english', unaccent(%s))) AS score
             FROM documents
             WHERE content_tsv @@ plainto_tsquery('english', unaccent(%s))
+              {"AND document_id = ANY(%s)" if candidates is not None else ""}
             ORDER BY score DESC
             LIMIT %s
             """,
-            (cleaned_query, cleaned_query, k),
+            (*params, k),
         )
         return {row["document_id"]: float(row["score"]) for row in cur.fetchall()}
 

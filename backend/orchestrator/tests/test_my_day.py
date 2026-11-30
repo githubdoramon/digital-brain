@@ -123,3 +123,28 @@ def test_stable_paging_and_additional_project_links(client, database):  # noqa: 
     assert len(first["items"]) == 50
     assert len({(r["id"], r["project_id"]) for r in items}) == len(items) == 59
     assert {r["project_id"] for r in items if r["id"] == "overnight"} == {"p0", "second"}
+
+
+def test_expanded_agenda_prioritizes_selected_day_and_pages_other_open_tasks(client, database):  # noqa: F811
+    with database() as conn:
+        conn.execute("""
+            INSERT INTO todos(todo_id,description,due_date,project_id) VALUES
+                ('later','Later','2026-03-30','p0'),('undated','Unscheduled',NULL,'p0'),
+                ('private','Private',NULL,'p1');
+            INSERT INTO todos(todo_id,description,due_date)
+                SELECT 'due_' || n,'Day task','2026-03-29' FROM generate_series(1,48) n;
+        """)
+    opts = {"include_other_tasks": True}
+    first = agenda(client, **opts).json()
+    second = agenda(client, offset=50, **opts).json()
+    assert first["has_more"] and not second["has_more"]
+    rows = first["items"] + second["items"]
+    day_count = 48 + 3  # added tasks, two events and the existing due task
+    assert all(r["kind"] == "event" or r["due_date"] == "2026-03-29" for r in rows[:day_count])
+    assert [r["id"] for r in rows[day_count:]] == ["later", "undated", "old"]
+    assert len({(r["id"], r["project_id"]) for r in rows}) == len(rows)
+    assert not {"private", "done", "t1"} & {r["id"] for r in rows}
+    tomorrow = agenda(client, day="2026-03-30", **opts).json()["items"]
+    assert tomorrow[0]["id"] == "later"
+    assert "later" not in {r["id"] for r in agenda(client).json()["items"]}
+    assert agenda(client, overdue=True, **opts).json() == agenda(client, overdue=True).json()

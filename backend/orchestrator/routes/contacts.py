@@ -12,6 +12,7 @@ from auth import get_current_user, require_service_api_key
 from db import get_conn
 from llm_helpers import LLMUnavailableError
 from observability.logger import get_runtime_logger
+from projects import PROJECT_CONTACT_IDS
 from schemas import (
     ContactCommandConfirmation,
     ContactCommandResult,
@@ -40,6 +41,7 @@ def _search_mobile_contacts(
     contact_ids: list[str] | None,
     place_ids: list[str] | None,
     event_ids: list[str] | None,
+    project_ids: list[str] | None = None,
     include_voice_profile: bool = False,
     include_knowledge: bool = True,
     user_email: str | None = None,
@@ -110,6 +112,10 @@ def _search_mobile_contacts(
             """
         )
         params.append(place_ids)
+
+    if project_ids:
+        filters.append(f"c.contact_id IN ({PROJECT_CONTACT_IDS})")
+        params.extend([user_email, project_ids])
 
     if event_ids is not None:
         if not event_ids:
@@ -190,6 +196,7 @@ def create_contacts_router() -> APIRouter:
         contact_ids: list[str] | None = Query(default=None),
         place_ids: list[str] | None = Query(default=None),
         event_ids: list[str] | None = Query(default=None),
+        project_ids: list[str] | None = Query(default=None),
     ):
         include_voice_profile = not _is_mobile_request(request)
         clean_contact_ids = _clean_id_list(contact_ids)
@@ -199,6 +206,7 @@ def create_contacts_router() -> APIRouter:
             query
             or clean_contact_ids is not None
             or clean_place_ids is not None
+            or project_ids
             or clean_event_ids is not None
         ):
             return {
@@ -207,6 +215,7 @@ def create_contacts_router() -> APIRouter:
                     contact_ids=clean_contact_ids,
                     place_ids=clean_place_ids,
                     event_ids=clean_event_ids,
+                    project_ids=project_ids,
                     include_voice_profile=include_voice_profile,
                     include_knowledge=include_knowledge,
                     user_email=user["email"],

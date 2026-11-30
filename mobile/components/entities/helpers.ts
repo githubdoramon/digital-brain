@@ -88,6 +88,9 @@ export function buildActiveFilterChips(
     const option = optionMap.get(`events:${eventId}`);
     if (option) entries.push({ id: eventId, kind: 'events', label: option.label });
   }
+  for (const project of filters.projects) {
+    entries.push({ ...project, kind: 'projects' });
+  }
   return entries;
 }
 
@@ -96,6 +99,7 @@ export function countActiveFilters(filters: EntityFilters): number {
     filters.contactIds.length +
     filters.placeIds.length +
     filters.eventIds.length +
+    filters.projects.length +
     Number(filters.groupsOnly)
   );
 }

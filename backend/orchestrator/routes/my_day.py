@@ -18,6 +18,7 @@ def my_day(
     day: date,
     timezone: str = Query(max_length=100),
     overdue: bool = False,
+    include_other_tasks: bool = False,
     offset: int = Query(0, ge=0),
     user: dict = Depends(get_current_user),
 ):
@@ -39,6 +40,7 @@ def my_day(
         "end": end,
         "today": today,
         "overdue": overdue,
+        "include_other_tasks": include_other_tasks,
         "offset": offset,
     }
     with get_conn() as conn, conn.cursor() as cur:
@@ -72,7 +74,8 @@ def my_day(
             """
             + open_tasks
             + """
-                AND CASE WHEN %(overdue)s THEN t.due_date<%(today)s ELSE t.due_date=%(day)s END
+                AND CASE WHEN %(overdue)s THEN t.due_date<%(today)s
+                    ELSE (%(include_other_tasks)s OR t.due_date=%(day)s) END
                 UNION ALL
                 SELECT 'event',e.id,coalesce(nullif(e.title,''),'Untitled event'),NULL,e.start_date,
                        coalesce(e.raw->>'all_day',e.raw->>'is_all_day',e.raw->>'allDay','false')='true'
@@ -90,7 +93,8 @@ def my_day(
             SELECT i.kind,i.id,left(i.title,240) AS title,i.due_date,i.starts,i.all_day,
                    m.project_id,left(m.title,120) AS project
             FROM items i LEFT JOIN memberships m ON m.kind=i.kind AND m.record_id=i.id
-            ORDER BY lower(m.title) NULLS LAST,m.project_id,i.kind,i.all_day DESC,i.starts,
+            ORDER BY CASE WHEN %(overdue)s OR i.kind='event' OR i.due_date=%(day)s THEN 0 ELSE 1 END,
+                     lower(m.title) NULLS LAST,m.project_id,i.kind,i.all_day DESC,i.starts,
                      i.due_date,lower(i.title),i.id
             LIMIT 51 OFFSET %(offset)s
         """,

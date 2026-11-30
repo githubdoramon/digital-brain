@@ -15,7 +15,7 @@ class DigitalBrainRuntimeModule : Module() {
       if (owner != null && clientId.isNotBlank()) RuntimeLocationUploadConfigStore.save(context(), url, clientId)
       MyDayWidget.setAccount(context(), owner)
     }
-    AsyncFunction("refreshMyDay") { MyDayWidget.refreshAll(context()) }
+    AsyncFunction("refreshMyDay") { MyDayWidget.refreshAll(context(), immediate = true) }
     AsyncFunction("setRuntimeLocationEnabled") { enabled: Boolean ->
       DigitalBrainRuntime.setFeature(context(), RuntimeFeature.LOCATION.key, enabled)
     }

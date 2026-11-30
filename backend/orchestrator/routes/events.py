@@ -24,6 +24,7 @@ from auth import get_current_user, require_service_api_key
 from commands.event import confirm_event_command as confirm_event_command_impl
 from db import get_conn
 from observability.logger import get_runtime_logger
+from projects import PROJECT_EVENT_IDS
 from schemas import (
     EventCommandConfirmation,
     EventCommandResult,
@@ -223,6 +224,7 @@ def create_events_router(
         contact_ids: list[str] | None = Query(default=None),
         place_ids: list[str] | None = Query(default=None),
         event_ids: list[str] | None = Query(default=None),
+        project_ids: list[str] | None = Query(default=None),
     ):
         trimmed = (query or "").strip()
         clean_contact_ids = _clean_id_list(contact_ids)
@@ -253,6 +255,10 @@ def create_events_router(
                 "EXISTS (SELECT 1 FROM unnest(COALESCE(e.types, ARRAY[]::text[])) AS event_type "
                 "WHERE lower(event_type) = 'meeting')"
             )
+
+        if project_ids:
+            where_clauses.append(f"e.id IN ({PROJECT_EVENT_IDS})")
+            params.extend([user["email"], project_ids])
 
         if clean_contact_ids:
             where_clauses.append(
