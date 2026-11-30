@@ -58,7 +58,7 @@ FIELDS = {
         "requested_at",
     ),
     "proposals": ("proposal_id", "kind", "status", "payload"),
-    "projects": ("project_id", "title", "goal", "description", "archived", "linked_source", "linked_refs"),
+    "projects": ("project_id", "title", "goal", "description", "status", "archived", "linked_source", "linked_refs"),
     "lookback": ("message_id", "body", "sent_at", "sender_identity_id", "outgoing",
                  "conversation_id", "anchor_ref", "direction", "reply_id", "forwarded"),
     "related": ("kind", "id", "title"),

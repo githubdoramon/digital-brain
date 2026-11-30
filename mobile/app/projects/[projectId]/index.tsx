@@ -9,6 +9,7 @@ import { Button } from '@/components/Button';
 import { Card } from '@/components/Card';
 import { ProjectEditor, ProjectScreen, styles } from '@/components/projects/ProjectScreen';
 import {
+  PROJECT_STATUSES,
   type Project,
   type ProjectRecord,
   type RecordKind,
@@ -236,6 +237,7 @@ export default function ProjectPage() {
     description: string,
     archived: boolean,
     goal = project?.goal ?? '',
+    status = project?.status,
   ) {
     if (!project || busy) return;
     setBusy(true);
@@ -247,6 +249,7 @@ export default function ProjectPage() {
             title,
             description,
             goal,
+            status,
             archived,
             version: editVersion ?? project.version,
           }),
@@ -294,17 +297,19 @@ export default function ProjectPage() {
             <ProjectEditor
               title={project.title}
               goal={project.goal}
+              status={project.status}
               description={project.description}
               submitLabel="Save changes"
               busy={busy}
-              onSave={(title, description, goal) =>
-                void update(title, description, project.archived, goal)
+              onSave={(title, description, goal, status) =>
+                void update(title, description, project.archived, goal, status)
               }
               onCancel={() => setEditVersion(null)}
             />
           ) : (
             <Card style={styles.card}>
               <Text style={styles.title}>{project.title}</Text>
+              <Text style={styles.body}>{PROJECT_STATUSES[project.status]}</Text>
               {project.goal ? (
                 <View>
                   <Text style={styles.body}>Goal</Text>

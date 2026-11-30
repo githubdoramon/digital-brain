@@ -275,7 +275,7 @@ def list_unlinked_relevant_todos(
     return _serialize_todo_rows(rows)
 
 
-def update_todo_status(todo_id: str, status: str) -> bool:
+def update_todo_status(todo_id: str, status: str, *, user_email: str) -> bool:
     if not todo_id:
         return False
     cleaned_status = normalize_todo_status(status)
@@ -285,9 +285,12 @@ def update_todo_status(todo_id: str, status: str) -> bool:
             UPDATE todos
             SET status = %s,
                 updated_at = NOW()
-            WHERE todo_id = %s
+            WHERE todo_id = %s AND EXISTS (
+                SELECT 1 FROM project_record_catalog r WHERE r.kind='task' AND r.record_id=todos.todo_id
+                AND (r.owner_email IS NULL OR r.owner_email=%s)
+            )
             """,
-            (cleaned_status, todo_id),
+            (cleaned_status, todo_id, user_email),
         )
         updated = cur.rowcount > 0
         conn.commit()

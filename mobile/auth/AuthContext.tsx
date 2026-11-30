@@ -3,11 +3,12 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import * as SecureStore from 'expo-secure-store';
 import { Alert } from 'react-native';
 
-import { apiFetch, setAuthDiagnosticsProvider, setAuthRefreshHandler, setAuthTokenProvider } from '@/api/client';
+import { API_BASE_URL, setAgendaChangeListener, apiFetch, setAuthDiagnosticsProvider, setAuthRefreshHandler, setAuthTokenProvider } from '@/api/client';
 import { configureGoogleSignIn } from '@/auth/googleSignin';
 import { AUTH_EMAIL_KEY, AUTH_NAME_KEY, AUTH_PHOTO_KEY, AUTH_TOKEN_KEY } from '@/auth/storageKeys';
 import { getTokenDiagnostics } from '@/auth/tokenDiagnostics';
 import { syncGlassesSignedIn } from '@/glasses/runtime';
+import RuntimeNative from '@/modules/digital-brain-runtime/src';
 
 type AuthContextValue = {
   token: string | null;
@@ -36,6 +37,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     configureGoogleSignIn();
   }, []);
+
+  useEffect(() => {
+    if (isLoading || !RuntimeNative?.setMyDayAccount) return;
+    const owner = token ? email : null;
+    void RuntimeNative.setMyDayAccount(owner, API_BASE_URL, process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID ?? '')
+      .catch(() => console.warn('My Day could not sync the account'));
+    setAgendaChangeListener(() => {
+      void RuntimeNative?.refreshMyDay?.().catch(() => console.warn('My Day could not refresh'));
+    });
+    return () => setAgendaChangeListener(null);
+  }, [isLoading, email, token]);
 
   const refreshToken = useCallback(() => {
     if (refreshPromiseRef.current) {
@@ -202,6 +214,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const signOut = useCallback(async () => {
     console.info('[auth] signOut');
+    await RuntimeNative?.setMyDayAccount?.(null, API_BASE_URL, '');
     await syncGlassesSignedIn(false);
     setToken(null);
     setEmail(null);

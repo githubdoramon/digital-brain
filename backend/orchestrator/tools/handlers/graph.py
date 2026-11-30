@@ -252,9 +252,13 @@ def _build_project_filters(args: dict[str, Any]) -> tuple[list[str], list[Any], 
     params = [args["_project_owner"]]
     applied = {}
     status = args.get("status")
-    if status:
+    if status in {"active", "archived"}:
         filters.append("p.archived=%s")
         params.append(status == "archived")
+    elif status:
+        filters.append("p.status=%s")
+        params.append(status)
+    if status:
         applied["status"] = status
     return filters, params, applied
 
@@ -395,7 +399,7 @@ def _run_count(entity: str, args: dict[str, Any]) -> dict[str, Any]:
 
 _GROUP_BY_SQL: dict[str, dict[str, tuple[str, str, str, Optional[str]]]] = {
     "projects": {
-        "status": ("FROM intelligence_projects p", "CASE WHEN p.archived THEN 'archived' ELSE 'active' END", "p.project_id", None),
+        "status": ("FROM intelligence_projects p", "p.status", "p.project_id", None),
     },
     "events": {
         "type": (
@@ -634,11 +638,11 @@ def handle_query_graph(
             "entity": entity,
         }
 
-    if entity == "todos" and args.get("status") in {"active", "archived"}:
+    if entity == "todos" and args.get("status") in {"active", "archived", "planned", "ongoing", "done", "cancelled"}:
         return {"error": "Todo status must be pending or completed"}
     if entity == "projects":
-        if args.get("status") not in (None, "active", "archived"):
-            return {"error": "Project status must be active or archived"}
+        if args.get("status") not in (None, "planned", "ongoing", "done", "cancelled", "active", "archived"):
+            return {"error": "Choose a valid project status"}
         args = {**args, "_project_owner": kwargs.get("user_email")}
     result = _run_count(entity, args) if operation == "count" else _run_group_by(entity, args)
 

@@ -236,6 +236,7 @@ function RootLayoutNav({ loaded }: { loaded: boolean }) {
     >
       <StatusBar style="dark" backgroundColor="#f7f2ec" />
       <Stack initialRouteName="home">
+        <Stack.Screen name="projects/new" options={{ headerShown: false }} />
         <Stack.Screen name="projects/index" options={{ headerShown: false }} />
         <Stack.Screen name="projects/[projectId]/index" options={{ headerShown: false }} />
         <Stack.Screen name="knowledge/index" options={{ headerShown: false }} />

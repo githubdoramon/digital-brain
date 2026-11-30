@@ -83,6 +83,7 @@ class Finding(StrictResponse):
     assignee_kind: Literal["user", "contact", "identity", "unknown"]
     assignee_ref: str | None
     project_id: str | None = Field(description="Existing project ID for a task or project_link. Always null for a new project.")
+    project_status: Literal["planned", "ongoing"] | None = None
     project_goal: str | None = Field(default=None, max_length=2000)
     due_date: str | None
     reason: str = Field(max_length=2000)
@@ -250,7 +251,10 @@ past activity or hypothetical idea alone does not qualify. Use a concise recogni
 project title as statement, the intended outcome and supporting steps as reason,
 subject_ref=general, null project_id/existing_id and assignee_kind=user. Cite the
 primary spans that establish the effort. Put the concrete intended outcome in project_goal
-when supported; leave it null when unknown. Use the title, goal and description when
+when supported; leave it null when unknown. For a new project set project_status to
+ongoing only if work has already begun, otherwise planned. Use null for other kinds.
+Done and cancelled projects provide historical context. Do not reopen them, assign
+new work to them or recreate them under another name. Use the title, goal and description when
 recognizing an existing project. Resolve existing projects BEFORE considering creation.
 Example: the project "Beacon" has the goal "open a pottery studio". A studio opening
 plan which never says Beacon can be a project_link to Beacon. If the outcome matches
@@ -301,6 +305,7 @@ KNOWLEDGE_WIRE_DEFAULTS = {
     "assignee_ref": None,
     "project_id": None,
     "project_goal": None,
+    "project_status": None,
     "due_date": None,
     "explicit_completion": False,
     "requested_status": "pending",
@@ -322,7 +327,7 @@ def request_schema(knowledge_only):
             finding["properties"].pop(field, None)
         finding["required"] = [f for f in finding["required"] if f not in KNOWLEDGE_WIRE_DEFAULTS]
     else:
-        finding["required"].extend(["confidence", "project_goal"])
+        finding["required"].extend(["confidence", "project_goal", "project_status"])
     return schema
 
 

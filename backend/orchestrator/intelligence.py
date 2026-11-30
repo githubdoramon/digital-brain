@@ -386,7 +386,7 @@ def context_for(owner, batch, extra_text=""):
                 SELECT l.project_id,array_agg(DISTINCT s.ref ORDER BY s.ref) AS linked_refs FROM project_record_links l
                 JOIN jsonb_to_recordset(%s) AS s(kind text, record_id text, ref text) USING(kind,record_id)
                 GROUP BY l.project_id
-            ) SELECT p.project_id,p.title,p.goal,p.description,p.archived,p.version,linked.linked_refs,linked.project_id IS NOT NULL AS linked_source
+            ) SELECT p.project_id,p.title,p.goal,p.description,p.status,p.archived,p.version,linked.linked_refs,linked.project_id IS NOT NULL AS linked_source
             FROM intelligence_projects p LEFT JOIN linked USING(project_id)
             WHERE p.user_email=%s AND (linked.project_id IS NOT NULL OR p.project_id=ANY(%s) OR
                 p.search_text @@ to_tsquery('simple',%s))
@@ -607,6 +607,12 @@ def validate_findings(result, batch, context, *, knowledge_only=False):
                 projects[project_id].get("archived") and not keeps_primary
             ):
                 raise ValueError("invalid_project")
+            if (
+                projects[project_id].get("status") in {"done", "cancelled"}
+                and f["kind"] in {"project_link", "task", "task_change"}
+                and not keeps_primary
+            ):
+                continue
         if f["kind"] == "project_link":
             if not project_id or f.get("existing_id"):
                 raise ValueError("invalid_project")
@@ -946,10 +952,32 @@ def _save_knowledge_base(cur, owner, f):
         return "facts_created"
 
 
+def _project_accepts_work(cur, owner, finding):
+    """Allow edits to an existing primary assignment after the project closes."""
+    cur.execute(
+        """SELECT 1 FROM intelligence_projects p WHERE p.project_id=%s AND p.user_email=%s
+        AND ((NOT p.archived AND p.status IN ('planned','ongoing')) OR (%s AND EXISTS (
+            SELECT 1 FROM todos t WHERE t.todo_id=%s AND t.project_id=p.project_id))) FOR SHARE OF p""",
+        (
+            finding["project_id"],
+            owner,
+            finding["kind"] == "task_change",
+            finding.get("existing_id"),
+        ),
+    )
+    return cur.fetchone() is not None
+
+
 def _save_proposal(cur, owner, f):
     # Semantic reconciliation happens before this controller-derived replay key.
     # An unchanged dismissed proposal must never resurface on a later run.
     if f["kind"] == "project" and project_store.matching_title(cur, owner, f["statement"]):
+        return "proposals_suppressed"
+    if (
+        f["kind"] in {"task", "task_change"}
+        and f.get("project_id")
+        and not _project_accepts_work(cur, owner, f)
+    ):
         return "proposals_suppressed"
     dedupe = key(
         f["kind"],
@@ -967,7 +995,7 @@ def _save_proposal(cur, owner, f):
             """SELECT p.title,r.title AS record_title FROM intelligence_projects p
             JOIN project_record_catalog r ON r.kind=%s AND r.record_id=%s
             AND (r.owner_email IS NULL OR r.owner_email=p.user_email)
-            WHERE p.user_email=%s AND p.project_id=%s AND NOT p.archived AND p.version=%s
+            WHERE p.user_email=%s AND p.project_id=%s AND NOT p.archived AND p.status IN ('planned','ongoing') AND p.version=%s
             AND NOT EXISTS (SELECT 1 FROM project_members m WHERE m.project_id=p.project_id
                 AND m.kind=r.kind AND m.record_id=r.record_id)""",
             (f["record_kind"], f["record_id"], owner, f["project_id"], f["project_version"]),
@@ -1156,18 +1184,11 @@ def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None):
             if row["kind"] == "project_link":
                 ident = f["project_id"]
                 cur.execute("""SELECT 1 FROM intelligence_projects WHERE user_email=%s AND project_id=%s
-                    AND NOT archived AND version=%s FOR UPDATE""", (owner, ident, f["project_version"]))
+                    AND NOT archived AND status IN ('planned','ongoing') AND version=%s FOR UPDATE""", (owner, ident, f["project_version"]))
                 if not cur.fetchone() or project_store.cited_target(sources) != (f["record_kind"], f["record_id"]):
                     return {"accepted": False, "reason": "related_item_changed"}
-            elif f.get("project_id"):
-                cur.execute(
-                    """SELECT 1 FROM intelligence_projects p WHERE p.project_id=%s AND p.user_email=%s
-                    AND (NOT p.archived OR (%s AND EXISTS (SELECT 1 FROM todos t
-                        WHERE t.todo_id=%s AND t.project_id=p.project_id))) FOR SHARE OF p""",
-                    (f["project_id"], owner, row["kind"] == "task_change", f.get("existing_id")),
-                )
-                if not cur.fetchone():
-                    return {"accepted": False, "reason": "related_item_changed"}
+            elif f.get("project_id") and not _project_accepts_work(cur, owner, f):
+                return {"accepted": False, "reason": "related_item_changed"}
             if f["assignee_kind"] in {"contact", "identity"}:
                 if f["assignee_kind"] == "contact":
                     cur.execute(
@@ -1186,14 +1207,16 @@ def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None):
             ident = "intel_" + key(owner, proposal_id)
             if row["kind"] == "project_link":
                 ident = f["project_id"]
-                project_store.set_link(cur, owner, ident, f["record_kind"], f["record_id"], add=True)
+                project_store.set_link(
+                    cur, owner, ident, f["record_kind"], f["record_id"], add=True
+                )
             elif row["kind"] == "project":
                 if project_store.matching_title(cur, owner, f["statement"]):
                     return {"accepted": False, "reason": "project_exists"}
                 cur.execute(
-                    """INSERT INTO intelligence_projects(project_id,user_email,title,description,goal,evidence)
-                    VALUES (%s,%s,%s,%s,%s,%s)""",
-                    (ident, owner, f["statement"], f.get("reason", ""), f.get("project_goal") or "", Jsonb(row["evidence"])),
+                    """INSERT INTO intelligence_projects(project_id,user_email,title,description,goal,status,evidence)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                    (ident, owner, f["statement"], f.get("reason", ""), f.get("project_goal") or "", f.get("project_status") or "planned", Jsonb(row["evidence"])),
                 )
                 project_store.link_cited_sources(cur, owner, ident, sources)
             elif row["kind"] == "task":

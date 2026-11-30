@@ -1,4 +1,4 @@
-export type EntityKind = 'contacts' | 'places' | 'events' | 'documents';
+export type EntityKind = 'contacts' | 'places' | 'events' | 'projects' | 'documents';
 
 export type EntityFilters = {
   contactIds: string[];
@@ -10,7 +10,7 @@ export type EntityFilters = {
 
 export type EntityFilterOption = {
   id: string;
-  kind: EntityKind;
+  kind: Exclude<EntityKind, 'projects'>;
   label: string;
   description?: string | null;
 };
@@ -94,7 +94,12 @@ export const ENTITY_META: Record<
   EntityKind,
   {
     label: string;
-    icon: 'people-outline' | 'location-outline' | 'sparkles-outline' | 'document-text-outline';
+    icon:
+      | 'people-outline'
+      | 'location-outline'
+      | 'sparkles-outline'
+      | 'folder-open-outline'
+      | 'document-text-outline';
     placeholder: string;
   }
 > = {
@@ -113,6 +118,7 @@ export const ENTITY_META: Record<
     icon: 'sparkles-outline',
     placeholder: 'Search events',
   },
+  projects: { label: 'Projects', icon: 'folder-open-outline', placeholder: 'Search projects' },
   documents: {
     label: 'Documents',
     icon: 'document-text-outline',

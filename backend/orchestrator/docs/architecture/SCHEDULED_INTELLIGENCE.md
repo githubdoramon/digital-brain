@@ -112,6 +112,11 @@ For an existing active project, a high-confidence link suggestion must cite one 
 event, document or project-specific messenger conversation. The controller derives the
 target from the citations and rechecks evidence and project version on acceptance. Linking a conversation supplies
 context for interpretation and never assigns every subsequent task in it to that project.
+Project proposals start as planned, or ongoing when evidence shows work has begun.
+Done and cancelled projects remain available as context. The controller checks status
+during validation, persistence and acceptance before assigning new work or proposing
+new source links. Changes to an existing task can retain its primary project. Users
+manage project status in the editor; closing tasks does not close their parent project.
 Historical and other knowledge-only requests keep their existing work exclusion.
 
 New tasks/projects and proposed changes remain pending until accepted. Acceptance

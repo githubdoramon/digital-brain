@@ -6,11 +6,14 @@ import {
   KeyboardAvoidingView,
   Platform,
   StyleSheet,
+  Text,
   TextInput,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { AppPressable } from '@/components/AppPressable';
+import { PROJECT_STATUSES, type ProjectStatus } from './data';
 import { Button } from '@/components/Button';
 import { Card } from '@/components/Card';
 import {
@@ -67,12 +70,14 @@ type EditorProps = {
   title?: string;
   description?: string;
   goal?: string;
+  status?: ProjectStatus;
   busy: boolean;
   submitLabel: string;
-  onSave: (title: string, description: string, goal: string) => void;
+  onSave: (title: string, description: string, goal: string, status: ProjectStatus) => void;
   onCancel: () => void;
 };
 export function ProjectEditor(props: EditorProps) {
+  const [status, setStatus] = React.useState<ProjectStatus>(props.status ?? 'planned');
   const [title, setTitle] = React.useState(props.title ?? '');
   const [goal, setGoal] = React.useState(props.goal ?? '');
   const [description, setDescription] = React.useState(props.description ?? '');
@@ -107,12 +112,26 @@ export function ProjectEditor(props: EditorProps) {
         maxLength={2000}
         onChangeText={setDescription}
       />
+      <Text style={styles.body}>Status</Text>
+      <View style={styles.actions} accessibilityRole="radiogroup">
+        {(Object.keys(PROJECT_STATUSES) as ProjectStatus[]).map((value) => (
+          <AppPressable
+            key={value}
+            accessibilityRole="radio"
+            accessibilityState={{ checked: status === value }}
+            onPress={() => setStatus(value)}
+            style={[styles.chip, status === value && styles.selected]}
+          >
+            <Text style={styles.body}>{PROJECT_STATUSES[value]}</Text>
+          </AppPressable>
+        ))}
+      </View>
       <View style={styles.actions}>
         <Button
           label={props.submitLabel}
           disabled={!title.trim()}
           loading={props.busy}
-          onPress={() => props.onSave(title.trim(), description.trim(), goal.trim())}
+          onPress={() => props.onSave(title.trim(), description.trim(), goal.trim(), status)}
         />
         <Button label="Cancel" variant="clear" disabled={props.busy} onPress={props.onCancel} />
       </View>

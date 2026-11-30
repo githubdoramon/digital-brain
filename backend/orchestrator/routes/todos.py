@@ -46,7 +46,7 @@ def create_todos_router() -> APIRouter:
         payload: TodoStatusUpdateIn,
         user: dict = Depends(get_current_user),
     ):
-        updated = todos_service.update_todo_status(todo_id, payload.status)
+        updated = todos_service.update_todo_status(todo_id, payload.status, user_email=user["email"])
         if not updated:
             raise HTTPException(status_code=404, detail="Todo not found")
         return {"ok": True}

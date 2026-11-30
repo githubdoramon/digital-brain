@@ -14,6 +14,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { PROJECT_STATUSES, type ProjectStatus } from '@/components/projects/data';
 import { apiFetch } from '@/api/client';
 import { useAuth } from '@/auth/AuthContext';
 import { AppPressable as Pressable } from '@/components/AppPressable';
@@ -102,6 +103,7 @@ type ProposedEnrichment = {
   confidence: 'low' | 'medium' | 'high';
   evidence?: string | null;
   payload?: {
+    project_status?: ProjectStatus | null;
     project_goal?: string | null;
     due_date?: string | null;
     assignee_kind?: string;
@@ -1057,6 +1059,9 @@ export default function ProposedEventsScreen() {
                           </Text>
                         ))}
                       </View>
+                    ) : null}
+                    {proposal.kind === 'project' ? (
+                      <Text style={styles.proposalMeta}>{PROJECT_STATUSES[proposal.payload?.project_status ?? 'planned']}</Text>
                     ) : null}
                     {proposal.kind === 'project' && proposal.payload?.project_goal ? (
                       <Text style={styles.reasonText}>Goal · {proposal.payload.project_goal}</Text>

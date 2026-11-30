@@ -162,10 +162,15 @@ remain design goals.
 
 Migration 0097 adds a dedicated goal. Existing projects start with a blank goal.
 The mobile editor stores the outcome separately from the description. Chat resolves
-active projects by title, goal or description, and can scope a follow-up to this
+unarchived projects by title, goal or description, and can scope a follow-up to this
 Brain thread's linked projects. It can inspect membership, outstanding work, linked
 decisions and source messages with bounded owner-scoped reads. Mobile project pages
 open the same canonical project subject in Knowledge.
+
+The Projects chip follows Events in the mobile Entities list. Project status is planned,
+ongoing, done or cancelled. Archiving and restoring preserve that status and all links.
+Migration 0098 sets existing projects to ongoing. New manual projects default to planned.
+Chat can retrieve the recorded status, search by it and count projects in each state.
 
 Project and membership suggestions enter Proposed items. User-created projects need no proposal.
 Archive/search inclusion and proactive monitoring are independent controls, with

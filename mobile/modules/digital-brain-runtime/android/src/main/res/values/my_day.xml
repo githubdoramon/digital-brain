@@ -1,0 +1,19 @@
+<resources>
+    <string name="my_day_name">My Day</string>
+    <string name="my_day_description">Daily tasks and events grouped by project.</string>
+    <style name="MyDayText">
+        <item name="android:layout_width">wrap_content</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:textColor">#242321</item>
+        <item name="android:textSize">15sp</item>
+        <item name="android:gravity">center_vertical</item>
+        <item name="android:maxLines">1</item>
+        <item name="android:ellipsize">end</item>
+    </style>
+    <style name="MyDayAction" parent="MyDayText">
+        <item name="android:gravity">center</item>
+        <item name="android:textColor">#943C25</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:layout_height">match_parent</item>
+    </style>
+</resources>

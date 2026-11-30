@@ -2,10 +2,12 @@ import React from 'react';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { useBottomTabBarHeight } from '@react-navigation/bottom-tabs';
 import { useFocusEffect } from '@react-navigation/native';
-import { useRouter, type Href } from 'expo-router';
+import { useLocalSearchParams, useRouter, type Href } from 'expo-router';
 import {
   ActivityIndicator,
   Animated,
+  KeyboardAvoidingView,
+  Platform,
   Easing,
   LayoutChangeEvent,
   FlatList,
@@ -52,6 +54,12 @@ import {
   type EventSearchResponse,
   type PlaceListItem,
 } from '@/components/entities/types';
+import {
+  PROJECT_STATUSES,
+  projectsPath,
+  useProjectPage,
+  type Project,
+} from '@/components/projects/data';
 import { RelationshipChips } from '@/components/RelationshipChips';
 import {
   fetchContactGroups,
@@ -64,11 +72,7 @@ import { theme } from '@/theme';
 const EVENT_PAGE_SIZE = 30;
 type ContactGroupRow = { isContactGroupRow: true; group: ContactGroup };
 type EntityListRow =
-  | ContactListItem
-  | ContactGroupRow
-  | PlaceListItem
-  | EventListItem
-  | DocumentListItem;
+  ContactListItem | ContactGroupRow | PlaceListItem | EventListItem | DocumentListItem | Project;
 
 function getEventSortTime(event: EventListItem): number {
   if (!event.start_date) return Number.NEGATIVE_INFINITY;
@@ -102,6 +106,8 @@ function EntityChip({
   return (
     <Pressable
       onPress={onPress}
+      accessibilityRole="button"
+      accessibilityState={{ selected }}
       style={({ pressed }) => [
         styles.entityChip,
         selected && styles.entityChipSelected,
@@ -366,7 +372,7 @@ export default function EntitiesScreen() {
   );
   const chipScrollXRef = React.useRef(0);
   const chipViewportWidthRef = React.useRef(0);
-  const hasLoadedOnceRef = React.useRef<Record<EntityKind, boolean>>({
+  const hasLoadedOnceRef = React.useRef<Record<Exclude<EntityKind, 'projects'>, boolean>>({
     contacts: false,
     places: false,
     events: false,
@@ -377,11 +383,19 @@ export default function EntitiesScreen() {
   const eventHasMoreRef = React.useRef(false);
   const eventLoadingMoreRef = React.useRef(false);
 
-  const [selectedEntity, setSelectedEntity] = React.useState<EntityKind>('contacts');
+  const { entity } = useLocalSearchParams<{ entity?: string }>();
+  const [selectedEntity, setSelectedEntity] = React.useState<EntityKind>(
+    entity === 'projects' ? 'projects' : 'contacts',
+  );
+  const [archivedProjects, setArchivedProjects] = React.useState(false);
+  React.useEffect(() => {
+    if (entity === 'projects') setSelectedEntity('projects');
+  }, [entity]);
   const [queries, setQueries] = React.useState<Record<EntityKind, string>>({
     contacts: '',
     places: '',
     events: '',
+    projects: '',
     documents: '',
   });
   const [debouncedQueries, setDebouncedQueries] = React.useState(queries);
@@ -404,6 +418,16 @@ export default function EntitiesScreen() {
   const filterSignature = React.useMemo(() => JSON.stringify(filters), [filters]);
   const query = queries[selectedEntity];
   const searchQuery = debouncedQueries[selectedEntity];
+  const showingProjects = selectedEntity === 'projects';
+  const projectPage = useProjectPage<Project>(
+    projectsPath +
+      '?archived=' +
+      archivedProjects +
+      '&q=' +
+      encodeURIComponent(debouncedQueries.projects.trim()),
+    'projects',
+    showingProjects,
+  );
 
   React.useEffect(() => {
     const timeout = setTimeout(() => setDebouncedQueries(queries), 350);
@@ -483,6 +507,7 @@ export default function EntitiesScreen() {
         return normalizeSearch(leftName).localeCompare(normalizeSearch(rightName));
       });
     }
+    if (selectedEntity === 'projects') return projectPage.items;
     if (selectedEntity === 'places') return places;
     if (selectedEntity === 'documents') return documents;
     return events;
@@ -492,6 +517,7 @@ export default function EntitiesScreen() {
     documents,
     events,
     filters.groupsOnly,
+    projectPage.items,
     places,
     query,
     selectedEntity,
@@ -827,10 +853,11 @@ export default function EntitiesScreen() {
   }, [addMenuOpen, addMenuProgress]);
 
   React.useEffect(() => {
+    if (showingProjects) return;
     const shouldShowInitialLoader = !hasLoadedOnceRef.current[selectedEntity];
     void loadCurrentEntity({ showInitialLoader: shouldShowInitialLoader });
     hasLoadedOnceRef.current[selectedEntity] = true;
-  }, [focusTick, filterSignature, loadCurrentEntity, selectedEntity]);
+  }, [focusTick, filterSignature, loadCurrentEntity, selectedEntity, showingProjects]);
 
   const handleRefresh = React.useCallback(() => {
     void loadCurrentEntity({ showRefreshSpinner: true });
@@ -877,23 +904,22 @@ export default function EntitiesScreen() {
     (kind: EntityKind) => {
       setAddMenuOpen(false);
       setSelectedEntity(kind);
-      setTimeout(() => ensureChipVisible(kind), 0);
+      ensureChipVisible(kind);
     },
     [ensureChipVisible],
   );
 
-  const handleChipLayout = React.useCallback((kind: EntityKind, event: LayoutChangeEvent) => {
-    const { x, width } = event.nativeEvent.layout;
-    chipLayoutsRef.current[kind] = { x, width };
-  }, []);
+  const handleChipLayout = React.useCallback(
+    (kind: EntityKind, event: LayoutChangeEvent) => {
+      const { x, width } = event.nativeEvent.layout;
+      chipLayoutsRef.current[kind] = { x, width };
+      if (kind === selectedEntity) ensureChipVisible(kind);
+    },
+    [selectedEntity, ensureChipVisible],
+  );
 
   const listHeader = (
     <View style={styles.header}>
-      <Pressable accessibilityRole="button" style={styles.projectsRow} onPress={() => router.push('/projects' as Href)}>
-        <Ionicons name="folder-open-outline" size={21} color={theme.colors.teal} />
-        <Text style={styles.projectsLabel}>Projects</Text>
-        <Ionicons name="chevron-forward" size={18} color={theme.colors.mutedInk} />
-      </Pressable>
       <ScrollView
         ref={chipScrollRef}
         horizontal
@@ -901,13 +927,14 @@ export default function EntitiesScreen() {
         contentContainerStyle={styles.entityChipRow}
         onLayout={(event) => {
           chipViewportWidthRef.current = event.nativeEvent.layout.width;
+          ensureChipVisible(selectedEntity);
         }}
         onScroll={(event) => {
           chipScrollXRef.current = event.nativeEvent.contentOffset.x;
         }}
         scrollEventThrottle={16}
       >
-        {(['contacts', 'places', 'events', 'documents'] as const).map((kind) => (
+        {(['contacts', 'places', 'events', 'projects', 'documents'] as const).map((kind) => (
           <View key={kind} onLayout={(event) => handleChipLayout(kind, event)}>
             <EntityChip
               key={kind}
@@ -930,6 +957,7 @@ export default function EntitiesScreen() {
                 [selectedEntity]: value,
               }))
             }
+            maxLength={showingProjects ? 200 : undefined}
             placeholder={ENTITY_META[selectedEntity].placeholder}
             placeholderTextColor={theme.colors.mutedInk}
             style={styles.searchInput}
@@ -953,37 +981,65 @@ export default function EntitiesScreen() {
             </Pressable>
           ) : null}
         </View>
-        <Pressable
-          onPress={() => setShowFilterSheet(true)}
-          accessibilityRole="button"
-          accessibilityLabel="Open filters"
-          style={({ pressed }) => [
-            styles.filterButton,
-            activeFilterCount > 0 && styles.filterButtonActive,
-            pressed && styles.filterButtonPressed,
-          ]}
-        >
-          <Ionicons
-            name="options-outline"
-            size={20}
-            color={activeFilterCount > 0 ? theme.colors.teal : theme.colors.ink}
-          />
-          {activeFilterCount ? (
-            <View style={styles.filterBadge}>
-              <Text style={styles.filterBadgeText}>{activeFilterCount}</Text>
-            </View>
-          ) : null}
-        </Pressable>
+        {showingProjects ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ selected: archivedProjects }}
+            accessibilityLabel="Show archived projects"
+            onPress={() => setArchivedProjects(!archivedProjects)}
+            style={[styles.entityChip, archivedProjects && styles.entityChipSelected]}
+          >
+            <Ionicons
+              name="archive-outline"
+              size={16}
+              color={archivedProjects ? '#fff' : theme.colors.mutedInk}
+            />
+            <Text
+              style={[styles.entityChipText, archivedProjects && styles.entityChipTextSelected]}
+            >
+              Archived
+            </Text>
+          </Pressable>
+        ) : (
+          <Pressable
+            onPress={() => setShowFilterSheet(true)}
+            accessibilityRole="button"
+            accessibilityLabel="Open filters"
+            style={({ pressed }) => [
+              styles.filterButton,
+              activeFilterCount > 0 && styles.filterButtonActive,
+              pressed && styles.filterButtonPressed,
+            ]}
+          >
+            <Ionicons
+              name="options-outline"
+              size={20}
+              color={activeFilterCount > 0 ? theme.colors.teal : theme.colors.ink}
+            />
+            {activeFilterCount ? (
+              <View style={styles.filterBadge}>
+                <Text style={styles.filterBadgeText}>{activeFilterCount}</Text>
+              </View>
+            ) : null}
+          </Pressable>
+        )}
       </View>
     </View>
   );
 
   return (
-    <View style={styles.container}>
+    <KeyboardAvoidingView
+      style={styles.container}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+    >
       <FlatList<EntityListRow>
         data={listData}
+        automaticallyAdjustKeyboardInsets
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
         keyExtractor={(item) => {
           if ('isContactGroupRow' in item) return `group:${item.group.group_id}`;
+          if ('project_id' in item) return item.project_id;
           if ('contact_id' in item) return item.contact_id;
           if ('place_id' in item) return item.place_id;
           if ('document_id' in item) return item.document_id;
@@ -993,11 +1049,17 @@ export default function EntitiesScreen() {
           useNativeDriver: false,
         })}
         scrollEventThrottle={16}
-        refreshing={isRefreshing}
-        onRefresh={handleRefresh}
-        onEndReachedThreshold={selectedEntity === 'events' ? 0.35 : undefined}
+        refreshing={showingProjects ? projectPage.refreshing : isRefreshing}
+        onRefresh={showingProjects ? projectPage.refresh : handleRefresh}
+        onEndReachedThreshold={0.35}
         onEndReached={
-          selectedEntity === 'events' ? () => void loadEvents({ append: true }) : undefined
+          showingProjects
+            ? projectPage.failed
+              ? undefined
+              : projectPage.loadMore
+            : selectedEntity === 'events'
+              ? () => void loadEvents({ append: true })
+              : undefined
         }
         progressViewOffset={insets.top + COLLAPSING_TOP_BAR_HEIGHT + 16}
         contentContainerStyle={[
@@ -1009,10 +1071,12 @@ export default function EntitiesScreen() {
         ]}
         ListHeaderComponent={listHeader}
         ListEmptyComponent={
-          isLoading ? (
+          (showingProjects ? projectPage.loading : isLoading) ? (
             <ActivityIndicator size="small" color={theme.colors.accent} style={styles.loader} />
-          ) : loadError ? (
-            <Text style={[styles.empty, styles.errorText]}>{loadError}</Text>
+          ) : (showingProjects ? projectPage.failed : loadError) ? (
+            <Text style={[styles.empty, styles.errorText]}>
+              {showingProjects ? 'Unable to load projects. Pull to refresh.' : loadError}
+            </Text>
           ) : (
             <Text style={styles.empty}>
               No{' '}
@@ -1024,11 +1088,47 @@ export default function EntitiesScreen() {
           )
         }
         ListFooterComponent={
-          isLoadingMore ? (
+          showingProjects && projectPage.items.length > 0 && projectPage.failed ? (
+            <Pressable
+              style={styles.entityChip}
+              accessibilityRole="button"
+              disabled={projectPage.loading}
+              onPress={projectPage.loadMore}
+            >
+              <Text style={styles.entityChipText}>Retry loading projects</Text>
+            </Pressable>
+          ) : (
+              showingProjects
+                ? projectPage.loading && projectPage.items.length > 0 && !projectPage.refreshing
+                : isLoadingMore
+            ) ? (
             <ActivityIndicator size="small" color={theme.colors.accent} style={styles.loader} />
           ) : null
         }
         renderItem={({ item }) => {
+          if ('project_id' in item)
+            return (
+              <Card variant="elevated" style={styles.simpleCard}>
+                <Pressable
+                  accessibilityRole="button"
+                  style={styles.simpleCardTapArea}
+                  onPress={() =>
+                    router.push(('/projects/' + encodeURIComponent(item.project_id)) as Href)
+                  }
+                >
+                  <View style={styles.cardBody}>
+                    <Text style={styles.cardTitle}>{item.title}</Text>
+                    <Text style={styles.cardMeta}>{PROJECT_STATUSES[item.status]}</Text>
+                    {item.goal || item.description ? (
+                      <Text numberOfLines={2} style={styles.cardSubtitle}>
+                        {item.goal || item.description}
+                      </Text>
+                    ) : null}
+                  </View>
+                  <Ionicons name="chevron-forward" size={18} color={theme.colors.mutedInk} />
+                </Pressable>
+              </Card>
+            );
           if (selectedEntity === 'contacts') {
             if ('isContactGroupRow' in item) {
               return (
@@ -1209,13 +1309,27 @@ export default function EntitiesScreen() {
             </Animated.View>
           </Pressable>
         </>
-      ) : selectedEntity === 'places' || selectedEntity === 'documents' ? (
+      ) : selectedEntity === 'places' ||
+        selectedEntity === 'documents' ||
+        (showingProjects && !archivedProjects) ? (
         <Pressable
           onPress={() =>
-            router.push(selectedEntity === 'documents' ? '/documents/new' : '/places/new')
+            router.push(
+              showingProjects
+                ? ('/projects/new' as Href)
+                : selectedEntity === 'documents'
+                  ? '/documents/new'
+                  : '/places/new',
+            )
           }
           accessibilityRole="button"
-          accessibilityLabel={selectedEntity === 'documents' ? 'Upload document' : 'Create place'}
+          accessibilityLabel={
+            showingProjects
+              ? 'Create project'
+              : selectedEntity === 'documents'
+                ? 'Upload document'
+                : 'Create place'
+          }
           style={({ pressed }) => [
             styles.fab,
             { bottom: insets.bottom + tabBarHeight + 24 },
@@ -1234,7 +1348,7 @@ export default function EntitiesScreen() {
         onRemove={handleRemoveActiveFilter}
         onClose={() => setShowFilterSheet(false)}
       />
-    </View>
+    </KeyboardAvoidingView>
   );
 }
 
@@ -1247,11 +1361,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 20,
     gap: 14,
   },
-  projectsRow: {
-    flexDirection: 'row', alignItems: 'center', gap: 12, padding: 14,
-    borderRadius: theme.radius.md, backgroundColor: theme.colors.card, borderWidth: 1, borderColor: theme.colors.line,
-  },
-  projectsLabel: { flex: 1, color: theme.colors.ink, fontSize: 16, fontWeight: '600' },
   header: {
     paddingTop: COLLAPSING_SECONDARY_TITLE_BLOCK_HEIGHT,
     paddingBottom: 12,

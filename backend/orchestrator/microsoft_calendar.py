@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import html
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import quote
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 from cryptography.fernet import Fernet, InvalidToken
+from tzlocal.windows_tz import win_tz
 
 from db import get_conn
 
@@ -219,7 +221,7 @@ def get_event(owner_email: str, calendar_id: str, event_id: str) -> dict[str, An
         response = requests.get(
             url,
             headers=_headers(owner_email, immutable_ids=True),
-            params={"$select": "id,subject,body,start,end,location,attendees,isCancelled,lastModifiedDateTime,seriesMasterId,originalStart,webLink,type"},
+            params={"$select": "id,subject,body,start,end,location,attendees,isCancelled,isAllDay,originalStartTimeZone,originalEndTimeZone,lastModifiedDateTime,seriesMasterId,originalStart,webLink,type"},
             timeout=GRAPH_TIMEOUT_SECONDS,
         )
     except requests.RequestException as exc:
@@ -334,6 +336,19 @@ def _normalize_event(item: dict[str, Any]) -> dict[str, Any]:
             return None
         return {"dateTime": str(value["dateTime"]), "timeZone": "UTC"}
 
+    def civil_day(field: str, original_zone: str) -> str | None:
+        value = date_value(item.get(field))
+        if not item.get("isAllDay") or not value:
+            return None
+        # Graph is requested in UTC. Retain the original calendar day across device timezones.
+        name = item.get(original_zone) or "UTC"
+        try:
+            zone = ZoneInfo(win_tz.get(name, name))
+        except (ValueError, ZoneInfoNotFoundError):
+            zone = timezone.utc
+        instant = datetime.fromisoformat(value["dateTime"])
+        return (instant if instant.tzinfo else instant.replace(tzinfo=timezone.utc)).astimezone(zone).date().isoformat()
+
     attendees = [
         {"email": str((attendee.get("emailAddress") or {}).get("address") or "").strip()}
         for attendee in item.get("attendees", [])
@@ -345,6 +360,9 @@ def _normalize_event(item: dict[str, Any]) -> dict[str, Any]:
         "summary": item.get("subject") or "",
         "description": _plain_text(body.get("content")),
         "start": date_value(item.get("start")),
+        "all_day": bool(item.get("isAllDay")),
+        "start_day": civil_day("start", "originalStartTimeZone"),
+        "end_day": civil_day("end", "originalEndTimeZone"),
         "end": date_value(item.get("end")),
         "location": (item.get("location") or {}).get("displayName"),
         "attendees": attendees,

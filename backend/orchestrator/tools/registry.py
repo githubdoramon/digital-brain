@@ -197,13 +197,17 @@ def _register_all_tools(registry: ToolRegistry) -> None:
     registry.register(
         ToolContract(
             name="search_projects",
-            description="Find the user's projects by title, goal or description. Omit query to list active projects. Clarify ambiguous matches before fetching members.",
+            description="Find the user's projects by title, goal or description. Omit query to list unarchived projects. Clarify ambiguous matches before fetching members.",
             parameters=[
                 ToolParameter(
                     name="query",
                     type="string",
                     max_length=200,
                     description="Project name or distinctive outcome keywords.",
+                ),
+                ToolParameter(
+                    name="status", type="string", enum=["planned", "ongoing", "done", "cancelled"],
+                    description="Filter by project lifecycle status.",
                 ),
                 ToolParameter(
                     name="current_thread_only",
@@ -703,11 +707,11 @@ def _register_all_tools(registry: ToolRegistry) -> None:
                     name="status",
                     type="string",
                     description=(
-                        "For projects use active or archived. For todos filter by status (legacy values are normalized): "
+                        "For projects use planned, ongoing, done or cancelled. Legacy active/archived filters select archive visibility. For todos filter by status (legacy values are normalized): "
                         "`pending` for open todos, `completed` for finished. Omit to include all."
                     ),
                     required=False,
-                    enum=["pending", "completed", "active", "archived"],
+                    enum=["pending", "completed", "planned", "ongoing", "done", "cancelled", "active", "archived"],
                 ),
                 ToolParameter(
                     name="contact_ids",

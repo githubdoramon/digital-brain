@@ -222,3 +222,10 @@ The mobile proposed-event review screen exposes editable title, summary, local s
 Telegram shares the messaging archive and memory-tool path, using official
 MTProto access through Telethon in the existing container. Manage it on web
 System → Messengers → Telegram. See [TELEGRAM_INGESTION.md](TELEGRAM_INGESTION.md).
+
+
+## Android My Day widget
+
+Each pinned instance follows today or a selected local date. Native RemoteViews render the translucent icon gradient, project sections, task checkboxes, review queue and overdue list. WorkManager obtains a silent Google ID token for the current account and loads `GET /mobile/my-day` through the frontend proxy. Launcher updates, changes to the local date or timezone, navigation and relevant app mutations refresh the view. Account changes clear cached agenda data and invalidate outstanding requests. A failed refresh offers retry.
+
+The agenda uses project-catalog visibility for tasks and owner-scoped memberships for shared events. An event linked to several active projects appears in each group. Timed events use half-open local-day boundaries. Date-only calendar events preserve their civil dates. Review counts follow the same pending, expiration and per-source page limits as Proposed items. The server returns at most 50 records per request, and the launcher fits each visible page to its available height. A task checkbox uses the authenticated status route. Tapping titles opens existing mobile editors and detail screens.

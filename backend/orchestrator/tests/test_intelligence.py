@@ -87,8 +87,9 @@ def database(monkeypatch, request):
                 "0095_generated_document_provenance.sql",
                 "0096_project_records.sql",
                 "0097_project_context.sql",
+                "0098_project_status.sql",
             ):
-                if name in {"0096_project_records.sql", "0097_project_context.sql"} and getattr(request, "param", None) == "pre_project_links":
+                if name in {"0096_project_records.sql", "0097_project_context.sql", "0098_project_status.sql"} and getattr(request, "param", None) == "pre_project_links":
                     continue
                 if name == "0093_learning_failure_isolation.sql" and getattr(request, "param", None) in {
                     "pre_efficiency", "pre_fairness", "pre_context", "pre_reliability",
@@ -1266,7 +1267,7 @@ def test_project_recovered_in_reconciliation_then_linked_on_acceptance(database,
     )
     batch = store.next_batch(OWNER, FUTURE)
     task = {**finding(batch[0], kind="task"), "statement": "Assemble lending shelves"}
-    project = {**finding(batch[0], kind="project"), "statement": "Seed library", "project_goal": "Open a lending library for seeds."}
+    project = {**finding(batch[0], kind="project"), "statement": "Seed library", "project_goal": "Open a lending library for seeds.", "project_status": "ongoing"}
     replies = iter([{"findings": [task]}, {"findings": [task, project]}])
     monkeypatch.setattr(model, "call_llm_json", lambda *a, **k: next(replies))
     ctx, findings = model.analyze(OWNER, batch)
@@ -1278,6 +1279,7 @@ def test_project_recovered_in_reconciliation_then_linked_on_acceptance(database,
     assert accepted["accepted"]
     linked = store.context_for(OWNER, batch, "unrelated vocabulary")["projects"]
     assert linked[0]["linked_refs"] == [batch[0]["ref"]]
+    assert linked[0]["status"] == "ongoing"
     assert linked[0]["goal"] == project["project_goal"]
     assert [(p["project_id"], p["linked_source"]) for p in linked] == [(accepted["id"], True)]
     with database() as conn:
@@ -1370,7 +1372,11 @@ def test_project_management_and_membership_through_mobile_routes(database, monke
         "archived": True,
         "version": 1,
     }
+    assert client.get(first).json()["status"] == "planned"
+    assert client.post(base, json={"title":"Mistyped","status":"complete"}).status_code == 422
+    assert len(client.get(base, params={"q":"library"}).json()["projects"]) == 1
     assert client.get(first).json()["goal"] == "Open to local gardeners"
+    fields["status"] = "done"
     assert client.put(first, json=fields).json()["goal"] == "Open to local gardeners"
     assert client.put(first, json=fields).status_code == 409
     assert (
@@ -1382,6 +1388,10 @@ def test_project_management_and_membership_through_mobile_routes(database, monke
         == 409
     )
     assert client.put(first, json={**fields, "archived": False, "goal": "Welcome school groups", "version": 2}).json()["goal"] == "Welcome school groups"
+    assert client.get(first).json()["status"] == "done"
+    older_client = {"title":"Library opening","description":"","archived":False,"version":3}
+    assert client.put(first,json=older_client).json()["status"] == "done"
+    assert client.put(first,json={**older_client,"status":"ongoing","version":4}).json()["status"] == "ongoing"
     assert client.delete(first + "/links", params={"kind": "task", "record_id": "task"}).is_success
     assert client.put(second + "/links", params={"kind": "task", "record_id": "task"}).is_success
 
@@ -1415,6 +1425,9 @@ def test_project_upgrade_backfills_surviving_visible_citations(database):
         )
         migration = Path(__file__).resolve().parents[1] / "db_migrations/0096_project_records.sql"
         conn.execute(migration.read_text())
+        conn.execute(migration.with_name("0097_project_context.sql").read_text())
+        conn.execute(migration.with_name("0098_project_status.sql").read_text())
+        assert conn.execute("SELECT status FROM intelligence_projects WHERE project_id='original'").fetchone()["status"] == "ongoing"
         own_chat = conn.execute(
             """SELECT conversation_id FROM messaging_conversations
             JOIN messaging_accounts USING(account_id) WHERE user_email=%s""",
@@ -1578,7 +1591,7 @@ def test_goal_recognition_and_reviewed_membership(database, monkeypatch):
         (batch[0]["payload"]["conversation_id"], batch[0]["entity_id"])
     ]
     with database() as conn:
-        conn.execute("UPDATE intelligence_projects SET archived=true WHERE project_id='lark'")
+        conn.execute("UPDATE intelligence_projects SET status='cancelled', archived=true WHERE project_id='lark'")
     assert not search({"query": "wetlands"}, user_email=OWNER)["results"]
     assert search({"query": "wetlands", "include_archived": True}, user_email=OWNER)["results"][0][
         "archived"
@@ -1589,10 +1602,10 @@ def test_goal_recognition_and_reviewed_membership(database, monkeypatch):
     monkeypatch.setattr(db, "get_conn", database)
     counts = {"entity": "projects", "operation": "group_by", "group_by": "status"}
     assert handle_query_graph(counts, user_email=OWNER)["groups"] == [
-        {"key": "archived", "count": 1}
+        {"key": "cancelled", "count": 1}
     ]
     assert handle_query_graph({**counts, "_project_owner": OWNER}, user_email=OTHER)["groups"] == [
-        {"key": "active", "count": 1}
+        {"key": "planned", "count": 1}
     ]
     assert (
         handle_query_graph(
@@ -1600,3 +1613,38 @@ def test_goal_recognition_and_reviewed_membership(database, monkeypatch):
         )["count"]
         == 0
     )
+
+
+@pytest.mark.parametrize("closed_status", ["done", "cancelled"])
+def test_closed_project_visible_to_learning_and_excluded_from_new_work(database, closed_status):
+    setup_owner(database)
+    ingest(database, body="The seed library needs a new cabinet.")
+    with database() as conn:
+        conn.execute(
+            """INSERT INTO intelligence_projects(project_id,user_email,title,description,evidence,status)
+            VALUES('garden',%s,'Seed library','','[]','ongoing')""",
+            (OWNER,),
+        )
+    batch = store.next_batch(OWNER, FUTURE)
+    ctx = store.context_for(OWNER, batch)
+    proposals = [
+        {**finding(batch[0], kind=kind), "project_id": "garden", "confidence": "high"}
+        for kind in ("task", "project_link")
+    ]
+    validated = store.validate_findings({"findings": proposals}, batch, ctx, knowledge_only=False)
+    store.apply_batch(OWNER, run(database), batch, ctx, validated)
+    pending = store.list_proposals(OWNER)
+    assert {p["kind"] for p in pending} == {"task", "project_link"}
+    with database() as conn:
+        conn.execute(
+            "UPDATE intelligence_projects SET status=%s,version=version+1 WHERE project_id='garden'",
+            (closed_status,),
+        )
+    for proposal in pending:
+        assert (
+            store.resolve_proposal(OWNER, proposal["proposal_id"], accept=True)["reason"]
+            == "related_item_changed"
+        )
+    ctx = store.context_for(OWNER, batch)
+    assert ctx["projects"][0]["status"] == closed_status
+    assert not store.validate_findings({"findings": proposals}, batch, ctx, knowledge_only=False)

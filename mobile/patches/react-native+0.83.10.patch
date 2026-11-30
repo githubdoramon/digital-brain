@@ -1,0 +1,26 @@
+diff --git a/node_modules/react-native/Libraries/Components/Keyboard/KeyboardAvoidingView.js b/node_modules/react-native/Libraries/Components/Keyboard/KeyboardAvoidingView.js
+--- a/node_modules/react-native/Libraries/Components/Keyboard/KeyboardAvoidingView.js
++++ b/node_modules/react-native/Libraries/Components/Keyboard/KeyboardAvoidingView.js
+@@ -157,10 +157,11 @@
+       return;
+     }
+ 
+-    const {duration, easing, endCoordinates} = this._keyboardEvent;
++    const keyboardEvent = this._keyboardEvent;
++    const {duration, easing, endCoordinates} = keyboardEvent;
+     const height = await this._relativeKeyboardHeight(endCoordinates);
+ 
+-    if (this._bottom === height) {
++    if (this._keyboardEvent !== keyboardEvent || this._bottom === height) {
+       return;
+     }
+ 
+@@ -208,7 +209,7 @@
+       ];
+     } else {
+       this._subscriptions = [
+-        Keyboard.addListener('keyboardDidHide', this._onKeyboardChange),
++        Keyboard.addListener('keyboardDidHide', this._onKeyboardHide),
+         Keyboard.addListener('keyboardDidShow', this._onKeyboardChange),
+       ];
+     }

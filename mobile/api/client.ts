@@ -19,6 +19,12 @@ type ApiFetchError = Error & {
   fetchFailed?: boolean;
 };
 
+let onAgendaChanged: (() => void) | null = null;
+
+export function setAgendaChangeListener(listener: (() => void) | null) {
+  onAgendaChanged = listener;
+}
+
 let authTokenProvider: (() => string | null | Promise<string | null>) | null = null;
 let authRefreshHandler: (() => Promise<string | null>) | null = null;
 let authDiagnosticsProvider:
@@ -171,6 +177,10 @@ export async function apiFetch(path: string, options: FetchOptions = {}) {
     }
   }
 
+  if (!['GET', 'HEAD'].includes(requestMethod.toUpperCase()) &&
+      /^\/mobile\/(?:ingest\/(?:todo|event)|todos|events|proposals|proposed-events|intelligence\/projects)(?:[/?]|$)/.test(path)) {
+    onAgendaChanged?.();
+  }
   if (response.status === 204) {
     return null;
   }

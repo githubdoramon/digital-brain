@@ -183,6 +183,8 @@ type DigitalBrainRuntimeModule = NativeModule & {
   stopGlassesAlertTest(): Promise<void>;
   refreshGlassesAlerts(): Promise<void>;
   setRuntimeLocationEnabled(enabled: boolean): Promise<void>;
+  setMyDayAccount(owner: string | null, apiBaseUrl: string, clientId: string): Promise<void>;
+  refreshMyDay(): Promise<void>;
   configureRuntimeLocationUploader(apiBaseUrl: string, googleWebClientId: string): Promise<void>;
   getAppRuntimeStatus(): Promise<AppRuntimeStatus>;
   getRuntimeEnergyDiagnostics(): Promise<Record<string, unknown>>;

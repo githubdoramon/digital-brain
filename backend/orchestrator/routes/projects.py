@@ -10,6 +10,7 @@ from db import get_conn
 
 class ProjectFields(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    status: projects.ProjectStatus = "planned"
     title: str = Field(min_length=1, max_length=2000)
     goal: str = Field(default="", max_length=2000)
     description: str = Field(default="", max_length=2000)
@@ -25,13 +26,17 @@ def create_projects_router():
 
     @router.get("")
     def list_projects(
-        archived: bool = False, offset: int = Query(0, ge=0), user=Depends(get_current_user)
+        archived: bool = False,
+        q: str = Query("", max_length=200),
+        offset: int = Query(0, ge=0),
+        user=Depends(get_current_user),
     ):
         with get_conn() as conn, conn.cursor() as cur:
             cur.execute(
-                """SELECT project_id,user_email,title,description,goal,evidence,archived,version,created_at FROM intelligence_projects WHERE user_email=%s AND archived=%s
+                """SELECT project_id,user_email,title,description,goal,status,evidence,archived,version,created_at FROM intelligence_projects WHERE user_email=%s AND archived=%s
+                AND (%s='' OR strpos(lower(title),lower(%s))>0 OR search_text @@ plainto_tsquery('simple',%s))
                 ORDER BY created_at DESC,project_id LIMIT 101 OFFSET %s""",
-                (user["email"], archived, offset),
+                (user["email"], archived, q.strip(), q.strip(), q.strip(), offset),
             )
             rows = cur.fetchall()
         return {"projects": rows[:100], "has_more": len(rows) > 100}
@@ -42,9 +47,16 @@ def create_projects_router():
             if projects.matching_title(cur, user["email"], body.title):
                 raise HTTPException(409, "A project with this name already exists")
             cur.execute(
-                """INSERT INTO intelligence_projects(project_id,user_email,title,description,goal,evidence)
-                VALUES (%s,%s,%s,%s,%s,'[]') RETURNING project_id""",
-                ("project_" + uuid4().hex, user["email"], body.title, body.description, body.goal),
+                """INSERT INTO intelligence_projects(project_id,user_email,title,description,goal,status,evidence)
+                VALUES (%s,%s,%s,%s,%s,%s,'[]') RETURNING project_id""",
+                (
+                    "project_" + uuid4().hex,
+                    user["email"],
+                    body.title,
+                    body.description,
+                    body.goal,
+                    body.status,
+                ),
             )
             row = cur.fetchone()
             conn.commit()
@@ -65,12 +77,13 @@ def create_projects_router():
             if body.title != current["title"] and match and match["project_id"] != project_id:
                 raise HTTPException(422, "A project with this name already exists")
             cur.execute(
-                """UPDATE intelligence_projects SET title=%s,description=%s,goal=%s,archived=%s,version=version+1
+                """UPDATE intelligence_projects SET title=%s,description=%s,goal=%s,status=%s,archived=%s,version=version+1
                 WHERE project_id=%s""",
                 (
                     body.title,
                     body.description,
                     body.goal if "goal" in body.model_fields_set else current["goal"],
+                    body.status if "status" in body.model_fields_set else current["status"],
                     body.archived,
                     project_id,
                 ),

@@ -49,6 +49,7 @@ from routes.knowledge import create_knowledge_router
 from routes.llm_proxy import create_llm_proxy_router
 from routes.messaging import create_messaging_router
 from routes.microsoft_calendar import create_microsoft_calendar_router
+from routes.my_day import router as my_day_router
 from routes.news import create_news_router
 from routes.places import create_places_router
 from routes.proposals import create_proposals_router
@@ -220,6 +221,7 @@ api.include_router(create_places_router())
 api.include_router(create_proposed_events_router())
 api.include_router(create_proposals_router())
 api.include_router(create_todos_router())
+api.include_router(my_day_router)
 api.include_router(create_events_router())
 api.include_router(create_google_calendar_router())
 api.include_router(create_microsoft_calendar_router())

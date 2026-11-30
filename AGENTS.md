@@ -10,6 +10,8 @@ Personal memory orchestrator with a **bounded agent architecture**. Backend: Fas
 
 **Execution**: No need to propose ticket creation or plans for engineers to execute later. You are also the executor here.
 
+**Android My Day widget**: The native launcher widget groups the selected local day's tasks and events by active project. Preserve per-instance date browsing, account-scoped review counts and native WorkManager actions through the authenticated frontend proxy. See `backend/orchestrator/docs/architecture/OVERVIEW.md`.
+
 **Mobile routing convention**: For dynamic mobile routes, prefer folder-based segments with `index.tsx` (for example `mobile/app/contacts/[contactId]/index.tsx`) so nested subroutes can be added without migrating route structure later.
 
 **Product UI copy rule (permanent)**: Never put development notes, implementation details, SDK/codec labels, technical validation caveats, or feature-scope disclaimers in app screens. App copy must help the user understand a state or take an action. Keep engineering details in repository documentation and diagnostic exports. Examples of prohibited UI copy: "No upload. No transcription.", "M4A · AAC", SDK versions and reconnect algorithm details. Apply this rule to all new and edited app screens.
@@ -96,6 +98,10 @@ messenger conversations. Migration 0096 adds many-to-many membership for records
 keeps the existing single primary project per task. Archive preserves all links.
 Current extraction considers evidence of a coordinated outcome separately from its
 tasks. Accepted project suggestions link their surviving cited sources transactionally.
+The Projects chip sits immediately after Events in the Entities list. Migration 0098 adds
+planned, ongoing, done and cancelled status independently of archive visibility. New
+manual projects default to planned and existing projects migrate to ongoing. Current
+intelligence uses project status for work eligibility and chat can retrieve closed projects.
 Migration 0097 adds an optional goal for outcome-based recognition. Scheduled intelligence
 can suggest an existing project link for a current event, document or project-specific
 messenger conversation. Acceptance checks the evidence, owner and project version.

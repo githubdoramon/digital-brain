@@ -116,7 +116,7 @@ function buildTodoSnapshot(params: {
 function NewTodoContent() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
-  const params = useLocalSearchParams<{ todoId?: string | string[] }>();
+  const params = useLocalSearchParams<{ todoId?: string | string[]; due?: string }>();
   const { showNotice } = useTopNotice();
   const todoIdParam = React.useMemo(() => {
     if (Array.isArray(params.todoId)) {
@@ -125,8 +125,10 @@ function NewTodoContent() {
     return params.todoId || '';
   }, [params.todoId]);
   const isEditing = todoIdParam.trim().length > 0;
+  const initialDue = !isEditing && typeof params.due === 'string' && dueDatePattern.test(params.due)
+    ? params.due : '';
   const [description, setDescription] = React.useState('');
-  const [dueDate, setDueDate] = React.useState('');
+  const [dueDate, setDueDate] = React.useState(initialDue);
   const [saving, setSaving] = React.useState(false);
   const [loadingTodo, setLoadingTodo] = React.useState(false);
   const [todoStatus, setTodoStatus] = React.useState('pending');
@@ -145,7 +147,7 @@ function NewTodoContent() {
   const [initialSnapshot, setInitialSnapshot] = React.useState<TodoSnapshot>(() =>
     buildTodoSnapshot({
       description: '',
-      dueDate: '',
+      dueDate: initialDue,
       status: 'pending',
       contactIds: [],
       eventIds: [],
@@ -232,12 +234,13 @@ function NewTodoContent() {
 
   React.useEffect(() => {
     if (!isEditing) {
+      setDueDate(initialDue);
       setLoadingTodo(false);
       setTodoStatus('pending');
       setInitialSnapshot(
         buildTodoSnapshot({
           description: '',
-          dueDate: '',
+          dueDate: initialDue,
           status: 'pending',
           contactIds: [],
           eventIds: [],
@@ -292,7 +295,7 @@ function NewTodoContent() {
     return () => {
       mounted = false;
     };
-  }, [isEditing, showNotice, todoIdParam]);
+  }, [isEditing, initialDue, showNotice, todoIdParam]);
 
   React.useEffect(() => {
     if (contacts.length === 0) return;
@@ -480,6 +483,8 @@ function NewTodoContent() {
               paddingBottom: insets.bottom + (isDirty ? 120 : 32),
             },
           ]}
+          automaticallyAdjustKeyboardInsets
+          keyboardDismissMode="on-drag"
           keyboardShouldPersistTaps="handled"
         >
           <Card style={styles.formCard}>

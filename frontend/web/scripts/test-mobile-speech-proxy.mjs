@@ -88,7 +88,7 @@ test(`${target} carries cancellation, authentication and ephemeral audio without
 });
 }
 
-for (const target of ['chat-state', 'main-session', 'threads/thread-sample']) {
+for (const target of ['chat-state', 'main-session', 'threads/thread-sample', 'my-day']) {
   test(`${target} bypasses caching and propagates cancellation`, async () => {
     const req = new Request(`https://frontend.invalid/api/mobile/${target}`, {
       headers: { authorization: 'Bearer synthetic-token' },

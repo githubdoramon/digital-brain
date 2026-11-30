@@ -7,6 +7,7 @@ from psycopg.errors import ForeignKeyViolation
 
 from messaging_links import source_link
 
+ProjectStatus = Literal["planned", "ongoing", "done", "cancelled"]
 RecordKind = Literal["event", "document", "thread", "conversation", "task"]
 LINK_COLUMNS = {
     "event": "event_id",
@@ -34,7 +35,7 @@ def matching_title(cur, owner, title):
 def get_project(cur, owner, project_id, *, lock=False):
     lock_clause = " FOR UPDATE" if lock else ""
     cur.execute(
-        """SELECT project_id,title,description,goal,archived,version,created_at FROM intelligence_projects
+        """SELECT project_id,title,description,goal,status,archived,version,created_at FROM intelligence_projects
         WHERE user_email=%s AND project_id=%s"""
         + lock_clause,
         (owner, project_id),

@@ -17,8 +17,9 @@ def handle_search_projects(args, state=None, *, user_email=None, **kwargs):
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             """WITH search AS (SELECT plainto_tsquery('simple',%s) AS words)
-            SELECT project_id,title,left(goal,500) AS goal,left(description,300) AS description,archived
+            SELECT project_id,title,left(goal,500) AS goal,left(description,300) AS description,status,archived
             FROM intelligence_projects p,search WHERE user_email=%s AND (%s OR NOT archived)
+            AND (%s::text IS NULL OR p.status=%s)
             AND (NOT %s OR EXISTS (SELECT 1 FROM project_record_links l
                 JOIN conversation_threads t ON t.id=l.thread_id
                 WHERE l.project_id=p.project_id AND t.user_email=p.user_email AND t.id=%s))
@@ -29,6 +30,8 @@ def handle_search_projects(args, state=None, *, user_email=None, **kwargs):
                 query,
                 user_email,
                 args.get("include_archived", False),
+                args.get("status"),
+                args.get("status"),
                 thread_only,
                 thread_id,
                 query,

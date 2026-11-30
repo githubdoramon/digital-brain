@@ -63,3 +63,14 @@ def test_calendar_view_preserves_modification_timestamp_without_select(monkeypat
     assert event["summary"] == "Team meeting"
     assert event["recurringEventId"] == "series"
     assert event["updated"] == updated
+
+
+def test_all_day_retains_original_civil_dates_when_graph_returns_utc():
+    event = microsoft_calendar._normalize_event({
+        "isAllDay": True,
+        "originalStartTimeZone": "Tokyo Standard Time",
+        "originalEndTimeZone": "Tokyo Standard Time",
+        "start": {"dateTime": "2026-03-28T15:00:00", "timeZone": "UTC"},
+        "end": {"dateTime": "2026-03-29T15:00:00", "timeZone": "UTC"},
+    })
+    assert (event["start_day"], event["end_day"]) == ("2026-03-29", "2026-03-30")

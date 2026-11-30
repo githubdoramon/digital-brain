@@ -297,16 +297,32 @@ def ingest_calendar_event(provider: str, calendar_id: str, payload: dict[str, An
         existing_id = _get_event_id_by_external_id(f"google:{provider_event_id}")
     normalized_event_id = existing_id or f"{external_identifier}:{uuid4().hex[:8]}"
     existing_event = _get_event_by_id(normalized_event_id) if existing_id else None
+    start_value = payload.get("start") or {}
+    end_value = payload.get("end") or {}
+    calendar_days = {
+        "calendarStartDay": start_value.get("date") or payload.get("start_day"),
+        "calendarEndDay": end_value.get("date") or payload.get("end_day"),
+        "all_day": bool(start_value.get("date") or payload.get("all_day")),
+    }
     if (
         existing_event
         and not existing_event.get("is_cancelled")
         and payload.get("updated")
         and (existing_event.get("raw") or {}).get("calendarUpdatedAt", (existing_event.get("raw") or {}).get("googleUpdatedAt")) == payload.get("updated")
     ):
+        if "calendarStartDay" not in (existing_event.get("raw") or {}):
+            # Older syncs discarded date-only metadata. Enrich just this field on
+            # the next unchanged poll, without rerunning ingestion and its jobs.
+            with get_conn() as conn, conn.cursor() as cur:
+                cur.execute(
+                    """UPDATE events SET raw=coalesce(raw,'{}'::jsonb) || %s::jsonb
+                       WHERE id=%s AND NOT (coalesce(raw,'{}'::jsonb) ? 'calendarStartDay')
+                       AND coalesce(raw->>'calendarUpdatedAt',raw->>'googleUpdatedAt')=%s""",
+                    (json.dumps(calendar_days), normalized_event_id, payload["updated"]),
+                )
+                conn.commit()
         return normalized_event_id
 
-    start_value = payload.get("start") or {}
-    end_value = payload.get("end") or {}
     start_date = _parse_google_event_datetime(start_value)
     if start_date is None:
         return ""
@@ -325,6 +341,7 @@ def ingest_calendar_event(provider: str, calendar_id: str, payload: dict[str, An
         "calendarSynced": True,
         "calendarId": normalized_calendar_id,
         "calendarEventId": provider_event_id,
+        **calendar_days,
         "calendarStatus": payload.get("status") or "confirmed",
         "calendarUpdatedAt": payload.get("updated"),
         "calendarDescription": description,

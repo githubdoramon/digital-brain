@@ -9,6 +9,7 @@ All mobile requests must start with `/mobile` so the proxy can route them.
 
 Examples:
 
+- `/mobile/my-day` (Android widget agenda, review count and overdue tasks)
 - `/mobile/ask`
 - `/mobile/ask/stream`
 - `/mobile/threads`

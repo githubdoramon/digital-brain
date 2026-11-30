@@ -23,3 +23,9 @@ npx patch-package @mentra/bluetooth-sdk --include '^android/src/main/java/'
 Never include native build outputs or downloaded AARs in the patch.
 
 SDK 3.2.1 supplies the acknowledged LAN gallery-server command upstream; it is no longer part of this patch. Its GATT lifecycle now serializes reconnect work, so external ownership is checked before entering that path.
+
+## React Native 0.83.10 keyboard dismissal
+
+Android sends `keyboardDidHide` with a zero-height keyboard and the visible display frame's height as its Y coordinate. In an edge-to-edge window, treating that coordinate as a keyboard top can leave `KeyboardAvoidingView` shorter after dismissal. The patch routes hide events through the existing reset handler and discards pending measurements when a newer keyboard event has arrived.
+
+When upgrading React Native, open a fresh Brain chat on an Android test device with a docked software keyboard available and the keyboard closed. Run `python3 mobile/scripts/test-android-chat-keyboard.py DEVICE_SERIAL` from the repository root. It checks the open keyboard gap and the input's exact resting bounds across three Back dismissals.

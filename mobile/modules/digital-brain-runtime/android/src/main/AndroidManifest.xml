@@ -20,6 +20,16 @@
     </intent>
   </queries>
   <application>
+    <receiver android:name=".MyDayWidget" android:label="@string/my_day_name" android:exported="false">
+      <intent-filter>
+        <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+        <action android:name="android.intent.action.DATE_CHANGED" />
+        <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+      </intent-filter>
+      <meta-data android:name="android.appwidget.provider" android:resource="@xml/my_day_info" />
+    </receiver>
+    <activity android:name=".MyDayDatePicker" android:exported="false" android:excludeFromRecents="true"
+        android:theme="@android:style/Theme.Material.Light.Dialog.NoActionBar" />
     <service android:name="androidx.work.impl.foreground.SystemForegroundService"
       android:foregroundServiceType="dataSync" tools:node="merge" />
     <meta-data android:name="com.mentra.bluetoothsdk.external_connection_owner" android:value="true" />

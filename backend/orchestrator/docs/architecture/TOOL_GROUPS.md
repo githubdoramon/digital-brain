@@ -2,7 +2,7 @@
 
 Tool groups are the canonical capability taxonomy and are now used both for metadata and runtime visibility policy.
 
-Project reads use the authenticated owner. `query_graph` can count projects or group them by active and archived status.
+Project reads use the authenticated owner. `query_graph` can count projects or group them by lifecycle status (planned, ongoing, done or cancelled). Archive visibility is independent.
 
 ## Canonical Source
 
