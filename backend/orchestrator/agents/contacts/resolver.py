@@ -57,8 +57,8 @@ from llm_json_schemas import (
     RELATIONSHIP_TYPES_RESPONSE_SCHEMA,
 )
 from observability import trace
-from observability.logger import get_runtime_logger
 from observability.instrumentation import timed_workflow_stage
+from observability.logger import get_runtime_logger
 from search_normalization import normalize_search_text
 from ui_dsl.clarification import (
     build_need_user_input,

@@ -21,8 +21,8 @@ from job_leases import HEARTBEAT_SECONDS, LEASE_INTERVAL_SQL, LEASE_SECONDS, lea
 from learning_failures import rejection_details
 from llm_policy import failure_code
 from observability.diagnostics import diagnostic
-from observability.logger import get_runtime_logger
 from observability.instrumentation import traced_intelligence_run
+from observability.logger import get_runtime_logger
 
 _STOP = threading.Event()
 _THREAD = None

@@ -34,8 +34,8 @@ from llm_policy import (
     request_timeout,
 )
 from observability.diagnostics import diagnostic
-from observability.logger import get_runtime_logger
 from observability.instrumentation import traced_llm_request
+from observability.logger import get_runtime_logger
 from time_context import model_time_message
 
 logger = get_runtime_logger(__name__)

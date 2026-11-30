@@ -15,8 +15,8 @@ from db import get_conn
 from job_leases import HEARTBEAT_SECONDS, LEASE_INTERVAL_SQL, LEASE_SECONDS, lease_heartbeat
 from learning_failures import rejection_details
 from llm_policy import LLMRequestRejected, failure_code
-from observability.logger import get_runtime_logger
 from observability.instrumentation import traced_intelligence_run
+from observability.logger import get_runtime_logger
 
 JOB_TYPE = "scheduled_intelligence"
 TIMEZONE = "Europe/Lisbon"
