@@ -19,6 +19,8 @@ import { apiFetch } from '@/api/client';
 import { AppPressable as Pressable } from '@/components/AppPressable';
 import { BottomSheet } from '@/components/BottomSheet';
 import { Card } from '@/components/Card';
+import { Button } from '@/components/Button';
+import { projectsPath, useProjectPage, type Project } from '@/components/projects/data';
 import { ContactPicker } from '@/components/ContactPicker';
 import {
   COLLAPSING_CONTENT_TOP_PADDING,
@@ -113,6 +115,148 @@ function buildTodoSnapshot(params: {
   };
 }
 
+function TaskProjectPicker({
+  todoId,
+  onProject,
+  onClose,
+}: {
+  todoId: string;
+  onProject: (title: string) => void;
+  onClose: () => void;
+}) {
+  const [query, setQuery] = React.useState('');
+  const [search, setSearch] = React.useState('');
+  const [limit, setLimit] = React.useState(8);
+  const [adding, setAdding] = React.useState<string | null>(null);
+  const [error, setError] = React.useState('');
+  const inFlight = React.useRef(false);
+  const active = React.useRef(false);
+  const { showNotice } = useTopNotice();
+  React.useEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+    };
+  }, []);
+  React.useEffect(() => {
+    const timer = setTimeout(() => {
+      setSearch(query.trim());
+      setLimit(8);
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [query]);
+  const page = useProjectPage<Project>(
+    projectsPath + '?q=' + encodeURIComponent(search),
+    'projects',
+  );
+  const searching = query.trim() !== search;
+
+  async function add(project: Project) {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setAdding(project.project_id);
+    setError('');
+    try {
+      await apiFetch(
+        projectsPath +
+          '/' +
+          encodeURIComponent(project.project_id) +
+          '/links?kind=task&record_id=' +
+          encodeURIComponent(todoId),
+        { method: 'PUT' },
+      );
+      if (active.current) {
+        showNotice('Task added to ' + project.title + '.', 'success');
+        onProject(project.title);
+      }
+    } catch (cause) {
+      if (!active.current) return;
+      if ((cause as { status?: number }).status === 409) {
+        // Only reconcile the link. The editor may have other unsaved changes.
+        try {
+          const task: TodoDetail = await apiFetch('/mobile/todos/' + encodeURIComponent(todoId));
+          if (!active.current) return;
+          if (task.project_title) {
+            showNotice('Task already belongs to ' + task.project_title + '.', 'success');
+            onProject(task.project_title);
+            return;
+          }
+        } catch {
+          // Keep the picker available if the current assignment cannot be read.
+        }
+        setError('Couldn’t link this task to that project. Check the project and try again.');
+        void page.refresh();
+      } else {
+        setError('Couldn’t add this task. Try again.');
+      }
+    } finally {
+      inFlight.current = false;
+      if (active.current) setAdding(null);
+    }
+  }
+
+  return (
+    <>
+      <TextInput
+        style={styles.input}
+        accessibilityLabel="Search projects"
+        placeholder="Search projects"
+        placeholderTextColor={theme.colors.mutedInk}
+        value={query}
+        onChangeText={setQuery}
+        editable={!adding}
+        maxLength={200}
+        returnKeyType="search"
+      />
+      {!searching && page.items.length > 0 && (
+        <View style={styles.suggestionList}>
+          {page.items.slice(0, limit).map((project) => (
+            <Pressable
+              key={project.project_id}
+              accessibilityRole="button"
+              accessibilityLabel={'Add task to ' + project.title}
+              disabled={Boolean(adding)}
+              onPress={() => void add(project)}
+              style={({ pressed }) => [styles.suggestionRow, pressed && styles.suggestionPressed]}
+            >
+              <Text style={[styles.suggestionText, styles.eventTextWrap]}>{project.title}</Text>
+              {adding === project.project_id ? (
+                <ActivityIndicator size="small" color={theme.colors.accentDeep} />
+              ) : (
+                <Ionicons name="add" size={18} color={theme.colors.accentDeep} />
+              )}
+            </Pressable>
+          ))}
+        </View>
+      )}
+      {searching || page.loading ? (
+        <ActivityIndicator size="small" color={theme.colors.accentDeep} />
+      ) : page.failed ? (
+        <Button label="Retry loading projects" variant="secondary" onPress={page.loadMore} />
+      ) : page.more || limit < page.items.length ? (
+        <Button
+          label="Show more projects"
+          variant="secondary"
+          onPress={() => {
+            if (limit >= page.items.length) page.loadMore();
+            setLimit(Math.min(limit, page.items.length) + 8);
+          }}
+        />
+      ) : page.items.length === 0 ? (
+        <Text style={styles.helper}>
+          {search ? 'No matching projects.' : 'No projects available.'}
+        </Text>
+      ) : null}
+      {error ? (
+        <Text accessibilityLiveRegion="polite" style={styles.helper}>
+          {error}
+        </Text>
+      ) : null}
+      <Button label="Cancel" variant="clear" disabled={Boolean(adding)} onPress={onClose} />
+    </>
+  );
+}
+
 function NewTodoContent() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
@@ -125,13 +269,16 @@ function NewTodoContent() {
     return params.todoId || '';
   }, [params.todoId]);
   const isEditing = todoIdParam.trim().length > 0;
-  const initialDue = !isEditing && typeof params.due === 'string' && dueDatePattern.test(params.due)
-    ? params.due : '';
+  const initialDue =
+    !isEditing && typeof params.due === 'string' && dueDatePattern.test(params.due)
+      ? params.due
+      : '';
   const [description, setDescription] = React.useState('');
   const [dueDate, setDueDate] = React.useState(initialDue);
   const [saving, setSaving] = React.useState(false);
   const [loadingTodo, setLoadingTodo] = React.useState(false);
   const [todoStatus, setTodoStatus] = React.useState('pending');
+  const [choosingProject, setChoosingProject] = React.useState(false);
   const [analysisDetail, setAnalysisDetail] = React.useState<TodoDetail | null>(null);
   const [contacts, setContacts] = React.useState<Contact[]>([]);
   const [contactGroups, setContactGroups] = React.useState<ContactGroup[]>([]);
@@ -233,6 +380,7 @@ function NewTodoContent() {
   }, []);
 
   React.useEffect(() => {
+    setChoosingProject(false);
     if (!isEditing) {
       setDueDate(initialDue);
       setLoadingTodo(false);
@@ -506,9 +654,6 @@ function NewTodoContent() {
                   : 'Assignee not yet confirmed'}
               </Text>
             ) : null}
-            {analysisDetail?.project_title ? (
-              <Text style={styles.helper}>Project: {analysisDetail.project_title}</Text>
-            ) : null}
             {analysisDetail?.analysis_evidence?.map((item, index) => (
               <View key={index} style={{ gap: 8, marginTop: 12 }}>
                 <Text style={styles.label}>
@@ -560,6 +705,34 @@ function NewTodoContent() {
             <Text style={styles.helper}>Leave blank to keep it open-ended.</Text>
 
             <View style={styles.sectionDivider} />
+
+            {isEditing && analysisDetail?.todo_id === todoIdParam && (
+              <>
+                <Text style={styles.label}>Project</Text>
+                {analysisDetail.project_title ? (
+                  <Text style={styles.suggestionText}>{analysisDetail.project_title}</Text>
+                ) : choosingProject ? (
+                  <TaskProjectPicker
+                    key={todoIdParam}
+                    todoId={todoIdParam}
+                    onClose={() => setChoosingProject(false)}
+                    onProject={(title) => {
+                      setAnalysisDetail((task) =>
+                        task?.todo_id === todoIdParam ? { ...task, project_title: title } : task,
+                      );
+                      setChoosingProject(false);
+                    }}
+                  />
+                ) : (
+                  <Button
+                    label="Add to project"
+                    variant="secondary"
+                    onPress={() => setChoosingProject(true)}
+                  />
+                )}
+                <View style={styles.sectionDivider} />
+              </>
+            )}
 
             <Text style={styles.label}>Link contacts</Text>
             <ContactPicker
