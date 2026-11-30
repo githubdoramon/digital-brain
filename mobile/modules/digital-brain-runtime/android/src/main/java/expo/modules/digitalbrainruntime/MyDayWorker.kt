@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import androidx.work.Worker
 import androidx.work.WorkerParameters
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -45,10 +46,12 @@ class MyDayWorker(private val c: Context, params: WorkerParameters) : Worker(c, 
       } else {
         val path = Uri.Builder().path("my-day").appendQueryParameter("day", inputData.getString("day"))
           .appendQueryParameter("include_other_tasks", "true").appendQueryParameter("timezone", inputData.getString("zone"))
-          .appendQueryParameter("overdue", inputData.getBoolean("overdue", false).toString())
-          .appendQueryParameter("offset", inputData.getInt("offset", 0).toString()).build().toString()
-        val data = request(config.apiBaseUrl, path, token, false)
-        JSONObject(data).getJSONArray("items")
+          .appendQueryParameter("overdue", inputData.getBoolean("overdue", false).toString()).build()
+        val data = readMyDayAgenda { offset ->
+          if (isStopped || !currentRead()) return Result.success()
+          val page = path.buildUpon().appendQueryParameter("offset", offset.toString()).toString()
+          JSONObject(request(config.apiBaseUrl, page, token, false))
+        }.toString()
         synchronized(MyDayWidget::class.java) {
           if (currentRead() && !isStopped) {
             MyDayWidget.state(c, widget).edit().putString("data", data).putString("key", inputData.getString("key"))
@@ -116,4 +119,29 @@ class MyDayWorker(private val c: Context, params: WorkerParameters) : Worker(c, 
       connection.disconnect()
     }
   }
+}
+
+internal fun agendaRowKey(row: JSONObject) =
+  JSONArray().put(row.opt("project_id")).put(row.getString("kind")).put(row.getString("id")).toString()
+
+// Keep the previous snapshot until every page succeeds. The offset counts server rows,
+// including overlaps if a task was inserted between two reads.
+internal inline fun readMyDayAgenda(fetch: (Int) -> JSONObject): JSONObject {
+  val agenda = fetch(0)
+  var page = agenda
+  var offset = 0
+  val items = JSONArray()
+  val seen = HashSet<String>()
+  while (true) {
+    val batch = page.getJSONArray("items")
+    for (index in 0 until batch.length()) {
+      val row = batch.getJSONObject(index)
+      if (seen.add(agendaRowKey(row))) items.put(row)
+    }
+    if (!page.getBoolean("has_more")) break
+    check(batch.length() > 0)
+    offset += batch.length()
+    page = fetch(offset)
+  }
+  return agenda.put("items", items).put("has_more", false)
 }

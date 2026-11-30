@@ -30,6 +30,10 @@
       </intent-filter>
       <meta-data android:name="android.appwidget.provider" android:resource="@xml/my_day_info" />
     </receiver>
+    <service android:name=".MyDayAgendaService" android:exported="false"
+        android:permission="android.permission.BIND_REMOTEVIEWS" />
+    <activity android:name=".MyDayRowAction" android:exported="false" android:excludeFromRecents="true"
+        android:taskAffinity="" android:theme="@android:style/Theme.NoDisplay" />
     <activity android:name=".MyDayDatePicker" android:exported="false" android:excludeFromRecents="true"
         android:theme="@android:style/Theme.Material.Light.Dialog.NoActionBar" />
     <service android:name="androidx.work.impl.foreground.SystemForegroundService"

@@ -27,7 +27,7 @@ import java.time.ZoneId
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
-/** Each pinned instance owns its selected day and page. A null day follows local midnight. */
+/** Each pinned instance owns its selected day. A null day follows local midnight. */
 class MyDayWidget : AppWidgetProvider() {
   override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
     syncRefreshSchedule(context)
@@ -77,14 +77,6 @@ class MyDayWidget : AppWidgetProvider() {
               .remove("pages").remove("error").apply()
             refresh(c, id)
           }
-          "more", "back" -> {
-            val pages = history(c, id).toMutableList()
-            if (intent.getStringExtra("op") == "more") {
-              pages.add(intent.getIntExtra("offset", 0))
-            } else if (pages.isNotEmpty()) pages.removeAt(pages.lastIndex)
-            state.edit().putString("pages", pages.joinToString(",")).remove("error").apply()
-            refresh(c, id)
-          }
           "done" -> {
             val task = intent.getStringExtra("task") ?: return
             state.edit().putString("saving", task).remove("error").apply()
@@ -103,11 +95,12 @@ class MyDayWidget : AppWidgetProvider() {
 
   companion object {
     // Process-local so a restarted provider always republishes to the launcher.
-    private data class PublishedDay(
+    private data class WidgetFrame(
       val session: String, val key: String, val today: LocalDate, val height: Int,
-      val configuration: Configuration, val clock24: Boolean, val data: String?,
-      val pending: Int, val error: String?, val saving: String?,
+      val configuration: Configuration, val clock24: Boolean, val loaded: Boolean,
+      val hasRows: Boolean, val pending: Int, val overdue: Int, val error: String?,
     )
+    private data class PublishedDay(val frame: WidgetFrame, val data: String?, val saving: String?)
     private val lastPublished = mutableMapOf<Int, PublishedDay>()
     internal const val RETRY_MESSAGE = "Couldn’t refresh · Retry  ↻"
     private const val PERIODIC_REFRESH = "my-day-periodic-refresh"
@@ -121,10 +114,9 @@ class MyDayWidget : AppWidgetProvider() {
     internal fun owner(c: Context) = account(c).getString("owner", null)
     internal fun day(c: Context, id: Int): LocalDate =
       state(c, id).getString("day", null)?.let(LocalDate::parse) ?: LocalDate.now()
-    internal fun history(c: Context, id: Int) =
-      state(c, id).getString("pages", "").orEmpty().split(",").mapNotNull(String::toIntOrNull)
+    // Reuse the first page cached by widgets installed before the scrollable agenda.
     internal fun key(c: Context, id: Int) = listOf(day(c, id), ZoneId.systemDefault(),
-      state(c, id).getBoolean("overdue", false), history(c, id).lastOrNull() ?: 0).joinToString("|")
+      state(c, id).getBoolean("overdue", false), 0).joinToString("|")
 
     private fun syncRefreshSchedule(c: Context, disable: Boolean = false, reset: Boolean = false): Unit = synchronized(MyDayWidget::class.java) {
       val work = WorkManager.getInstance(c)
@@ -185,7 +177,7 @@ class MyDayWidget : AppWidgetProvider() {
         val work = OneTimeWorkRequestBuilder<MyDayWorker>().setInputData(workDataOf(
           "widget" to id, "session" to session(c), "read" to readId, "key" to target,
           "day" to day(c, id).toString(), "zone" to ZoneId.systemDefault().id,
-          "overdue" to prefs.getBoolean("overdue", false), "offset" to (history(c, id).lastOrNull() ?: 0),
+          "overdue" to prefs.getBoolean("overdue", false),
         )).build()
         val policy = if (reuse) ExistingWorkPolicy.KEEP else ExistingWorkPolicy.REPLACE
         WorkManager.getInstance(c).enqueueUniqueWork("my-day-read-$id", policy, work)
@@ -214,19 +206,21 @@ class MyDayWidget : AppWidgetProvider() {
         putExtra("session", session(c))
         putExtra("op", op)
         if (op == "done") putExtra("task", value)
-        if (op == "more") putExtra("offset", value.toInt())
       }
       val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
       return if (pick) PendingIntent.getActivity(c, id, intent, flags)
       else PendingIntent.getBroadcast(c, id, intent, flags)
     }
 
-    internal fun open(c: Context, path: String): PendingIntent {
+    internal fun open(c: Context, path: String): PendingIntent = PendingIntent.getActivity(c, 0, openIntent(c, path),
+      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+
+    internal fun openIntent(c: Context, path: String): Intent {
       val launch = requireNotNull(c.packageManager.getLaunchIntentForPackage(c.packageName))
       launch.action = Intent.ACTION_VIEW
       launch.data = Uri.parse("${c.packageName}:///$path")
       launch.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
-      return PendingIntent.getActivity(c, 0, launch, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+      return launch
     }
 
     internal fun render(c: Context, id: Int) = synchronized(MyDayWidget::class.java) {
@@ -241,28 +235,38 @@ class MyDayWidget : AppWidgetProvider() {
       }
       val currentKey = key(c, id)
       val payload = try {
-        cached?.let(::JSONObject)
+        cached?.let(::JSONObject)?.also { data ->
+          // A malformed legacy cache must not reach the launcher's collection factory.
+          val rows = data.getJSONArray("items")
+          for (index in 0 until rows.length()) {
+            val row = rows.getJSONObject(index)
+            row.getString("id")
+            row.getString("kind")
+            row.getString("title")
+          }
+        }
       } catch (_: JSONException) {
         s.edit().remove("data").putString("error", RETRY_MESSAGE).apply()
         null
       }
       val dayData = cached?.takeIf { payload != null && s.getString("key", null) == currentKey }
-      val state = PublishedDay(session(c), currentKey, LocalDate.now(), height,
+      val agenda = payload.takeIf { dayData != null }
+      val frame = WidgetFrame(session(c), currentKey, LocalDate.now(), height,
         Configuration(c.resources.configuration), android.text.format.DateFormat.is24HourFormat(c),
-        dayData, payload?.optInt("pending") ?: 0, s.getString("error", null), s.getString("saving", null))
-      if (state != lastPublished[id]) {
-        var published = state
-        val views = try {
-          MyDayLayout(c, id, height).build(payload.takeIf { dayData != null }, state.pending, state.error)
-        } catch (_: JSONException) {
-          // Older or incomplete cached rows must not prevent the next read from being scheduled.
-          s.edit().remove("data").putString("error", RETRY_MESSAGE).apply()
-          published = state.copy(data = null, pending = 0, error = RETRY_MESSAGE)
-          MyDayLayout(c, id, height).build(null, 0, RETRY_MESSAGE)
-        }
+        agenda != null, (agenda?.optJSONArray("items")?.length() ?: 0) > 0, payload?.optInt("pending") ?: 0,
+        agenda?.optInt("overdue") ?: 0, s.getString("error", null))
+      val state = PublishedDay(frame, dayData, s.getString("saving", null))
+      val previous = lastPublished[id]
+      if (frame != previous?.frame) {
+        // A new adapter binding reads the current snapshot. Also invalidating the old
+        // binding can asynchronously republish yesterday's entire widget on newer hosts.
+        val views = MyDayLayout(c, id, height).build(agenda, frame.pending, frame.error)
         manager.updateAppWidget(id, views)
-        lastPublished[id] = published
+      } else if (state != previous && frame.hasRows) {
+        @Suppress("DEPRECATION")
+        manager.notifyAppWidgetViewDataChanged(id, MyDayLayout.listId(day(c, id), s.getBoolean("overdue", false)))
       }
+      lastPublished[id] = state
     }
   }
 }

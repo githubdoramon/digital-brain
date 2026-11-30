@@ -12,20 +12,16 @@
         <TextView android:id="@+id/my_day_next" style="@style/MyDayAction" android:layout_width="38dp" android:textSize="28sp" android:text="›" android:contentDescription="Next day"/>
         <TextView android:id="@+id/my_day_add" style="@style/MyDayAction" android:layout_height="38dp" android:layout_marginStart="6dp" android:background="@drawable/my_day_button" android:paddingHorizontal="12dp" android:textColor="#FFFFFF" android:text="+ Add task"/>
     </LinearLayout>
+    <TextView android:id="@+id/my_day_message" style="@style/MyDayAction" android:layout_width="match_parent"
+        android:layout_height="34dp" android:visibility="gone"/>
     <FrameLayout android:id="@+id/my_day_content" android:layout_width="match_parent"
         android:layout_height="0dp" android:layout_weight="1">
-        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
-            <LinearLayout android:id="@+id/my_day_body" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical"/>
-            <TextView android:id="@+id/my_day_message" style="@style/MyDayAction" android:layout_width="match_parent" android:layout_height="34dp" android:visibility="gone"/>
-        </LinearLayout>
+        <FrameLayout android:id="@+id/my_day_list_container" android:layout_width="match_parent"
+            android:layout_height="match_parent"/>
         <ProgressBar android:id="@+id/my_day_spinner" android:layout_width="32dp" android:layout_height="32dp"
             android:layout_gravity="center" android:indeterminate="true" android:indeterminateTint="#B94A2B"
             android:contentDescription="@string/my_day_loading"/>
     </FrameLayout>
-    <LinearLayout android:id="@+id/my_day_pages" android:layout_width="match_parent" android:layout_height="32dp" android:gravity="center" android:visibility="gone">
-        <TextView android:id="@+id/my_day_back" style="@style/MyDayAction" android:layout_width="90dp" android:text="‹ Previous"/>
-        <TextView android:id="@+id/my_day_more" style="@style/MyDayAction" android:layout_width="90dp" android:text="More ›"/>
-    </LinearLayout>
     <ImageView android:id="@+id/my_day_divider" android:visibility="gone" android:layout_width="match_parent" android:layout_height="1dp" android:background="#50877E75"/>
     <LinearLayout android:id="@+id/my_day_footer" android:visibility="gone" android:layout_width="match_parent" android:layout_height="40dp" android:gravity="center_vertical">
         <LinearLayout android:id="@+id/my_day_review" android:layout_width="0dp" android:layout_weight="1.5" android:layout_height="match_parent" android:gravity="center">
