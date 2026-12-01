@@ -347,6 +347,16 @@ def system_prompt(knowledge_only, phase):
         shared = shared.replace(
             "assignee_kind=user, null existing_id/project_id,", "null existing_id,"
         )
+        if phase.startswith("Extract"):
+            phase += (
+                "\n\nBefore returning findings, check each one against its source. "
+                "For a first-person fact in a message from a known non-owner author, copy the "
+                "matching context.people entry’s identity subject_ref even if the source also "
+                "lists a linked contact. Every finding needs direct support from a source in "
+                "primary_refs. When a primary correction supersedes a value mentioned only in "
+                "supporting context, extract the corrected fact and omit a separate finding "
+                "for the superseded value."
+            )
     return (
         "Return exactly one compact JSON object with findings and deferred_refs, then stop. "
         'For no useful durable information return {"findings":[],"deferred_refs":[]}. '

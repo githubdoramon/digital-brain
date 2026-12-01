@@ -1306,7 +1306,14 @@ def _extract_event_entities_with_llm(
     )
     clarification_context = _format_clarification_history(clarification_messages)
     conversation_json = _format_conversation_json(message, clarification_messages)
-    need_user_input_guidance = build_need_user_input_prompt_guidance(exclude_people=True)
+    need_user_input_guidance = build_need_user_input_prompt_guidance(
+        exclude_people=True,
+        missing_information_instruction=(
+            "If the date is unknown, leave when null. When a critical detail needs clarification, "
+            'put the question in need_user_input.prompt and set submission_mode to "text", '
+            "or use the structured fields format below."
+        ),
+    )
     conversation_context = (
         f"Conversation messages (JSON array, most recent last):\n{conversation_json}\n\n"
     )
@@ -1330,12 +1337,12 @@ Extract the following information:
 2. **When**: Parse event start date and time. Time is optional. Return ISO date (YYYY-MM-DD) when only date is known, or ISO datetime when time is known.
    - Interpret user-provided clock times as the user's local wall time in the client timezone when available.
    - Do not convert a stated local clock time to UTC. If the user says "10am" in a +01:00 timezone, return 10:00 with that local offset, not 09:00Z or 10:00Z.
-   - Include a numeric offset in ISO datetimes when the timezone is known.
+   - Use the numeric UTC offset that the named client time zone observes on the event date. Apply that date’s daylight-saving rules to the start and end. Keep the stated local clock time.
    - When the user names a moment that can be used to infer time, use a conventional local time for it instead of date-only midnight: breakfast 08:30, brunch 11:00, lunch 12:30, dinner 19:30, morning 9:00, afternoon 17:00, etc.
    - If the user says the event just happened (for example: "I just had lunch", "just now", "10 minutes ago"), infer an immediate past datetime instead of asking for clarification. But if the sentence doesn't imply it is happening now, ask for clarification.
 3. **End**: Parse optional end date/time if present. Return null if not mentioned.
 4. **Where**: Location/place name (if mentioned) - only one. Be aware that more than once place might be mentioned, and you should only extract the one where the event took place (For example, "I will start running from the Bakery to my house now", the event is taking place at the Bakery, the starting point, the "from").
-5. **Documents**: References to documents/files (if mentioned)
+5. **Documents**: List only documents the user explicitly identifies as files, attachments, or particular written artifacts. Copy the reference as stated. A topic discussed or reviewed is insufficient evidence of a document. If no document is identified, return an empty list.
 6. **Event types**: Choose from: generic, meeting, communication, task, creation, consumption, travel, personal, system, financial, observation, interaction, education, celebration, purchase, health
 
 People extraction is handled separately. Do NOT include any people/person list.

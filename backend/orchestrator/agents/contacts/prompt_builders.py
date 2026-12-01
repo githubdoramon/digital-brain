@@ -9,7 +9,7 @@ def build_people_extraction_prompt(
     conversation_block: str,
     user_facts_block: str,
 ) -> str:
-    prompt = f"""Extract all person references from this text.
+    return f"""Extract all person references from this text.
 
 Text: \"{text}\"
 
@@ -23,13 +23,13 @@ IMPORTANT CONTEXT USAGE:
   future meeting or motivation does not add participants to the topic being recalled.
 - Use Conversation messages only to resolve references inside this Text.
 - Do NOT include people that appear only in conversation history.
-- If the text is an analytical question asking for an unknown person (e.g., \"who did I meet most\"), do NOT output placeholders.
+- First decide whether the request asks to discover an unknown person. If it does and supplies no target identity, return {{"people":[]}} immediately. The speaker supplies the search scope in this type of question.
 
 Extract ONLY people references including:
 - Proper names (e.g., \"John Smith\")
 - Relational terms (e.g., \"my daughter\", \"the doctor\")
-- Nested relationships when clear (e.g., \"my daughter's doctor\")
-- The current user as \"user\" IF THEY are an active participant in the event (referred to, for example, as "I", "me", "my", "mine", "myself", "we", "us", "our", "ours")
+- A chain of relationships identifies one person. Output the whole phrase as one mention. Include an intermediate relative only if the request also targets that relative.
+- Include "user" for a described event or interaction in which the speaker participates. A first-person possessive in a lookup only describes whose relationship to follow.
 
 Event participant extraction:
 - When the text says an event happened "with X", "with X and Y", "along with X", or similar, treat each listed person as an event participant and include every listed name.
@@ -62,7 +62,6 @@ OUTPUT CONTRACT:
 - Invalid example: {{\"people_references\": [{{\"name\": \"John Smith\"}}]}}
 
 Return ONLY a JSON object matching the supplied response schema."""
-    return append_clarification_guidelines(prompt)
 
 
 def build_collective_selector_prompt(
@@ -85,6 +84,8 @@ Text: \"{text}\"
 - Do NOT infer a collective selector from a singular organization mention like \"I was fired from Acme\" or \"I met Pat at Acme\".
 - Only return a selector when the text explicitly refers to a plural or collective set such as \"everyone\", \"all\", \"team\", \"people\", \"staff\", or \"employees\".
 - Do NOT return vague crowd references like \"lots of people\", \"many people\", \"some people\", \"a bunch of people\", or \"the people there\". Those are not resolvable selectors.
+
+Decide who is being selected. An explicit request for members of the speaker’s unnamed workplace selects a group. Use workplace as the value, copy the raw phrase, and set deterministic to false. When a team or company identifies the role of one requested individual, return {{"selectors":[]}} unless other members are independently requested.
 
 OUTPUT CONTRACT:
 - Return exactly one top-level JSON object.

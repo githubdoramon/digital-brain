@@ -37,11 +37,14 @@ MAX_CLARIFICATION_QUESTIONS = 8
 def build_need_user_input_prompt_guidance(
     *,
     exclude_people: bool = False,
+    missing_information_instruction: str = (
+        'If ANY critical information is missing or ambiguous, set "need_user_input" with only the missing details.'
+    ),
 ) -> str:
     """Return shared prompt guidance for the need_user_input envelope."""
     field_kinds = ", ".join(sorted(SUPPORTED_CLARIFICATION_FIELD_KINDS))
     lines = [
-        'If ANY critical information is missing or ambiguous, set "need_user_input" with only the missing details.',
+        missing_information_instruction,
         'If all required details are clear, set "need_user_input": null.',
         'Use concise user-facing wording and avoid repeating already answered questions.',
         f'Allowed field "kind" values: {field_kinds}.',

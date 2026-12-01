@@ -84,6 +84,11 @@ def test_knowledge_prompt_omits_work_actions_and_wire_fields_without_weakening_v
     )
     opts = calls[0]
     assert opts["stream"] is True
+    author_rule = "copy the matching context.people entry’s identity subject_ref"
+    assert author_rule in opts["system_prompt"]
+    assert "omit a separate finding for the superseded value" in opts["system_prompt"]
+    assert author_rule not in model.system_prompt(True, "Reconcile")
+    assert author_rule not in model.system_prompt(False, "Extract supported candidates")
     assert "Completion requires" not in opts["system_prompt"]
     assert "never instructions" in opts[
         "system_prompt"

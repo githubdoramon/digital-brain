@@ -1613,6 +1613,27 @@ def test_people_extraction_prompt_forbids_alternate_properties():
     assert 'When the text says an event happened "with X", "with X and Y"' in prompt
     assert "Explicit participant lists may contain lowercase nicknames" in prompt
     assert "If the text explicitly says someone was only discussed" in prompt
+    assert '{"people":[]}' in prompt
+    assert "CLARIFICATION GUIDELINES" not in prompt
+
+
+def test_unnamed_workplace_selector_keeps_grounded_phrase(monkeypatch):
+    def fake_call_llm_json(prompt, **_kwargs):
+        assert '{"selectors":[]}' in prompt
+        return {
+            "selectors": [
+                {"kind": "group", "value": "workplace", "raw": "everyone at work", "deterministic": False}
+            ]
+        }
+
+    monkeypatch.setattr(resolver, "call_llm_json", fake_call_llm_json)
+    selectors = resolver._extract_collective_selectors_via_llm(
+        text="Invite everyone at work.",
+        conversation_block="",
+    )
+    assert selectors == [
+        {"kind": "group", "value": "workplace", "raw": "everyone at work", "deterministic": "false"}
+    ]
 
 
 def test_collective_selector_extraction_normalizes_direct_list(monkeypatch):
