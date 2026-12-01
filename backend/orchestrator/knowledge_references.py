@@ -44,6 +44,29 @@ def normalize_finding(finding, context):
             matches = {c["contact_id"] for c in contacts if contact_ref(c["contact_id"]) == value}
             if len(matches) == 1:
                 result["assignee_ref"] = next(iter(matches))
+    if finding.get("assignee_kind") in {"identity", "contact"} and finding.get("kind") in {
+        "task",
+        "task_change",
+        "complete",
+    }:
+        value = result.get("assignee_ref")
+        known_contacts = {c["contact_id"] for c in contacts}
+        if value and not (result["assignee_kind"] == "contact" and value in known_contacts):
+            people = context.get("people", [])
+            matches = [p for p in people if p["identity_id"] == value]
+            if not matches:
+                matches = [p for p in people if "identity:" + p["identity_id"] == value]
+            if len(matches) == 1:
+                person = matches[0]
+                if person.get("is_self"):
+                    result.update(assignee_kind="user", assignee_ref=None)
+                elif (
+                    result["assignee_kind"] == "contact"
+                    and person.get("contact_id") in known_contacts
+                ):
+                    result["assignee_ref"] = person["contact_id"]
+                else:
+                    result.update(assignee_kind="identity", assignee_ref=person["identity_id"])
     if isinstance(graph := finding.get("contact_changes"), dict):
         result["contact_changes"] = {
             **graph,

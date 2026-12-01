@@ -299,7 +299,8 @@ receipt or independently trigger historical work. Generated documents remain ine
 Before a task enters Proposed items, an independent reviewer checks its actual performer,
 outstanding deliverable and the owner's commitment or concrete dependency against exact
 excerpts. The controller checks the disposition, assignee, primary evidence and live
-revisions. Confirmed attendance produces an editable event draft. A date alone leaves the
+revisions. A focused attendance check distinguishes agreeing to go from agreeing to do work
+for an occasion when a personal commitment could be either. Confirmed attendance produces an editable event draft. A date alone leaves the
 time open. Accepted drafts use Lisbon wall time and write the event, selected people,
 optional project membership and proposal resolution atomically. Duplicate checks consider
 existing events, date and known time. Project-linked constraints and decisions surface in
@@ -308,6 +309,9 @@ project overview and daily briefing context.
 Open tasks receive a separate completion check even after an empty extraction. Direct
 assignee speech, manual overrides and transaction guards still apply. An original document
 can withdraw a pending proposal when its dated state establishes the exact deliverable.
+When the relevance reviewer classifies work as open, a separate document check tests newer
+evidence linked through the request, its project or a confirmed contact. The controller checks
+the cited revision and relationship again before retiring the proposal.
 For accepted tasks, independently verified newer documents from the task's project are
 counted in `document_completions_observed` by default. Setting
 `INTELLIGENCE_DOCUMENT_COMPLETION_MODE=apply` opts into writing those completions with the

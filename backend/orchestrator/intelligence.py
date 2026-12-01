@@ -591,6 +591,10 @@ def validate_findings(result, batch, context, *, knowledge_only=False):
         ):
             # Old imports are valid knowledge evidence but never actionable work.
             continue
+        if f["kind"] == "event":
+            # Event proposals represent the owner's attendance. Host/addressee IDs are
+            # never task assignees. Independent RSVP review verifies the owner attended or agreed.
+            f = {**f, "subject_ref": "self", "assignee_kind": "user", "assignee_ref": None, "due_date": None}
         if f.get("subject_ref") not in subjects and f["kind"] != "knowledge":
             from learning_validation import reject
 
@@ -755,7 +759,10 @@ def apply_batch(owner, run, batch, context, findings, *, review=False, advance_r
                 else:
                     # An unproved resolution is never grounds to persist unreviewed work.
                     outcome = "findings_skipped"
-            elif f["kind"] == "task" and resolution_is_current(cur, owner, f, batch):
+            elif f["kind"] == "task" and (
+                resolution_is_current(cur, owner, f, batch)
+                or intelligence_work.confirmed_document_resolution(cur, owner, f, evidence_rows)
+            ):
                 outcome = "proposals_suppressed"
             else:
                 outcome = _save_proposal(cur, owner, f)
@@ -1109,7 +1116,7 @@ def _save_proposal(cur, owner, f):
             owner,
             f["kind"],
             dedupe,
-            Jsonb({k: v for k, v in f.items() if k not in {"evidence", "verified_resolution"}}),
+            Jsonb({k: v for k, v in f.items() if k not in {"evidence", "verified_resolution", "document_resolution"}}),
             Jsonb(f["evidence"]),
             f.get("reason", ""),
             bool(f.get("work_basis")),

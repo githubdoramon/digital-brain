@@ -63,9 +63,9 @@ def answer(outcome, records, **kw):
     }
 
 
-@pytest.mark.parametrize("linked", [True, False])
+@pytest.mark.parametrize("linked, classified_open", [(True, False), (False, False), (True, True)])
 def test_project_document_can_retire_existing_proposal_without_creating_task(
-    database, monkeypatch, linked
+    database, monkeypatch, linked, classified_open
 ):
     setup_owner(database)
     source(database, "I will sign the studio agreement.")
@@ -90,6 +90,24 @@ def test_project_document_can_retire_existing_proposal_without_creating_task(
         )
 
     def decide(prompt, **kwargs):
+        payload = json.loads(prompt)
+        if "action" in payload:
+            return {
+                "confirmed_attendance": False,
+                "title": "",
+                "date": None,
+                "local_time": None,
+                "evidence": [],
+            }
+        if "request" in payload:
+            [doc] = payload["context"]["related"]
+            return {
+                "completed": True,
+                "citation": {"ref": doc["ref"], "quote": "Signed by both parties."},
+            }
+        if classified_open:
+            request = next(r for r in payload["context"]["lookback"] if r["kind"] == "message")
+            return answer("owner_task", [request])
         sources = json.loads(prompt)["context"]["lookback"]
         signed = next(r for r in sources if r["kind"] == "document")
         assert "Signed by both parties" in signed["text"]
@@ -146,9 +164,9 @@ def test_unreviewed_task_and_unsupported_stake_never_create_work(database, monke
     f = candidate(batch, ctx)
     assert store.apply_batch(OWNER, run(database), batch, ctx, [f])["findings_skipped"] == 1
     monkeypatch.setattr(work, "call_llm_json", lambda *a, **k: answer("tracked_dependency", batch))
-    assert work.review(f, batch, ctx, now=DAY)[0] == "uncertain"
+    assert work.review(f, batch, ctx, now=DAY, owner=OWNER)[0] == "uncertain"
     monkeypatch.setattr(work, "call_llm_json", lambda *a, **k: answer("event", batch))
-    assert work.review(f, batch, ctx, now=DAY)[0] == "uncertain"
+    assert work.review(f, batch, ctx, now=DAY, owner=OWNER)[0] == "uncertain"
 
 
 def test_reclassify_accept_and_deduplicate_attendance(database, monkeypatch):
@@ -162,7 +180,15 @@ def test_reclassify_accept_and_deduplicate_attendance(database, monkeypatch):
 
     def decide(payload, **kw):
         sources = json.loads(payload)["context"]["lookback"]
-        return answer("event", sources, date="2026-02-11")
+        if "action" in json.loads(payload):
+            return {
+                "confirmed_attendance": True,
+                "title": "Studio open day",
+                "date": "2026-02-11",
+                "local_time": None,
+                "evidence": [{"ref": r["ref"], "quote": r["text"]} for r in sources],
+            }
+        return answer("owner_task", sources)
 
     monkeypatch.setattr(work, "call_llm_json", decide)
     assert intelligence_pending.review_next(run(database))
@@ -347,3 +373,28 @@ def test_unrelated_actor_cannot_close_pending_work(database, monkeypatch):
     monkeypatch.setattr(work, "call_llm_json", wrong_actor)
     assert intelligence_pending.review_next(run(database))
     assert [p["proposal_id"] for p in store.list_proposals(OWNER)] == ["intel_old"]
+
+
+def test_attendance_has_no_task_assignee_and_exact_messenger_ids_stay_resolvable(database):
+    setup_owner(database)
+    source(database, "Please come to the open day.", outgoing=False)
+    batch = store.next_batch(OWNER, FUTURE)
+    ctx = store.context_for(OWNER, batch)
+    person = next(p for p in ctx["people"] if not p["is_self"])
+    raw = {
+        **finding(batch[0], kind="event"),
+        "assignee_kind": "contact",
+        "assignee_ref": person["identity_id"],
+    }
+    [event] = store.validate_findings({"findings": [raw]}, batch, ctx)
+    assert (event["subject_ref"], event["assignee_kind"], event["assignee_ref"]) == (
+        "self",
+        "user",
+        None,
+    )
+    [other] = store.validate_findings({"findings": [{**raw, "kind": "task"}]}, batch, ctx)
+    assert (other["assignee_kind"], other["assignee_ref"]) == ("identity", person["identity_id"])
+    with pytest.raises(ValueError, match="invalid_assignee"):
+        store.validate_findings(
+            {"findings": [{**raw, "kind": "task", "assignee_ref": "unseen-identity"}]}, batch, ctx
+        )

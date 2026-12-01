@@ -243,7 +243,7 @@ Only propose an outstanding personal commitment or a third-party deliverable the
 depends on or agreed to track. Cite evidence for the action AND the owner's stake. Treat an
 invitation accepted by the owner as kind=event. A promise to prepare or send something for an
 occasion is a task, including when a delivery deadline is known. Only the owner's actual
-participation is an attendance event. Cite the invitation and acceptance. Temporal
+participation is an attendance event. Set subject_ref=self, assignee_kind=user, assignee_ref=null and due_date=null for owner attendance. Cite the invitation and acceptance. Temporal
 expressions are relative to the speaker's dated evidence. Suppress duplicate calendar entries.
 Never turn attendance, permission questions, courtesy requests, or another person's unrelated
 commitment into a personal task. An independent preparation commitment can be a task.
@@ -1070,7 +1070,7 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None):
     # Run a target-first check even if extraction found nothing durable to learn.
     # Only current, primary evidence can initiate a state transition.
     actionable = [s for s in sources if s["actionable"] and s["ref"] in primary_refs]
-    existing = {f.get("existing_id") for f in candidates["findings"]}
+    existing = {f.get("existing_id") for f in candidates["findings"] if f["kind"] == "complete"}
     targets = _completion_targets(actionable, context, existing) if actionable and not knowledge_only else []
     if actionable and targets and not knowledge_only:
         check = _ask(
@@ -1140,7 +1140,7 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None):
     for f in findings:
         if f["kind"] in {"task", "event"}:
             outcome, decision = intelligence_work.review(
-                f, eligible, context, now=intelligence.utcnow()
+                f, eligible, context, now=intelligence.utcnow(), owner=owner
             )
             if outcome in {"owner_task", "tracked_dependency"}:
                 f = decision
