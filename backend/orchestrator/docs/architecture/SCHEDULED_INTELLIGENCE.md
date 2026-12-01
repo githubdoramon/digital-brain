@@ -306,7 +306,11 @@ optional project membership and proposal resolution atomically. Duplicate checks
 existing events, date and known time. Project-linked constraints and decisions surface in
 project overview and daily briefing context.
 
-Open tasks receive a separate completion check even after an empty extraction. Direct
+Open tasks receive a separate completion check even after an empty extraction. The controller
+supplies pending task IDs and original source spans. The model selects a target and span and a
+second reviewer verifies full completion. Incoming speech can establish owner work only when
+the other speaker directly asks the owner to perform it. A third party's commitment and the
+owner's dependency can be checked against separately attributed quotes. Direct
 assignee speech, manual overrides and transaction guards still apply. An original document
 can withdraw a pending proposal when its dated state establishes the exact deliverable.
 When the relevance reviewer classifies work as open, a separate document check tests newer

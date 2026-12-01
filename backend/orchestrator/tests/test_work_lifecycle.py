@@ -141,17 +141,19 @@ def test_completion_check_runs_after_empty_extraction(database, monkeypatch):
     store.apply_batch(OWNER, run(database), batch, ctx, [])
     source(database, "Signed.", ident="answer", minutes=4)
     batch = store.next_batch(OWNER, FUTURE)
-    complete = {**finding(batch[0], kind="complete"), "existing_id": "intel_old"}
 
     def ask(payload, *, phase):
-        if phase.startswith("Check open work"):
-            assert any(t["todo_id"] == "intel_old" for t in payload["context"]["tasks"])
-            return {"findings": [complete]}
         assert phase.startswith("Extract")
         return {"findings": []}
 
+    def check(prompt, *, response_format, **kwargs):
+        if response_format["json_schema"]["name"] == "open_work_completion":
+            assert any(t["todo_id"] == "intel_old" for t in json.loads(prompt)["context"]["tasks"])
+            return {"matches": [{"todo_id": "intel_old", "ref": batch[0]["ref"], "span_index": 0}]}
+        return {"completed": True}
+
     monkeypatch.setattr(model, "_ask_validated", ask)
-    monkeypatch.setattr(model, "call_llm_json", lambda *a, **kw: {"completed": True})
+    monkeypatch.setattr(model, "call_llm_json", check)
     ctx, findings = model.analyze(OWNER, batch)
     assert store.apply_batch(OWNER, run(database), batch, ctx, findings)["proposals_expired"] == 1
 
@@ -429,12 +431,17 @@ def test_third_party_work_requires_the_owners_own_stake(
     def verify(prompt, *, response_format, **kwargs):
         records = json.loads(prompt)["context"]["lookback"]
         if response_format["json_schema"]["name"] == "dependency_stake":
-            citations = {r["speaker_role"]: {"ref": r["ref"], "quote": r["text"]} for r in records}
-            performer = citations["proposed_third_party_assignee"]
+            payload = json.loads(prompt)
+            [performer] = payload["performer_messages"]
+            [owner] = payload["owner_messages"]
+
+            def cite(r):
+                return {"ref": r["ref"], "quote": r["text"]}
+
             return {
                 "outstanding_dependency": True,
-                "performer_commitment": performer,
-                "owner_stake": citations["account_owner"] if include_stake else performer,
+                "performer_commitment": cite(performer),
+                "owner_stake": cite(owner if include_stake else performer),
             }
         options = response_format["json_schema"]["schema"]["properties"]["decision"]["enum"]
         assert "owner_task" not in options
@@ -452,3 +459,57 @@ def test_third_party_work_requires_the_owners_own_stake(
     monkeypatch.setattr(work, "call_llm_json", verify)
     outcome, _ = work.review(f, batch, ctx, now=DAY, owner=OWNER)
     assert outcome == expected
+
+
+def test_reconciliation_preserves_exact_source_bound_performer():
+    evidence = [{"ref": "1:0", "span_index": 0, "quote": None}]
+    candidate = {
+        "kind": "task",
+        "assignee_kind": "identity",
+        "assignee_ref": "performer",
+        "subject_ref": "general",
+        "statement": "Deliver inspection diagrams",
+        "reason": "The technician committed to delivery.",
+        "evidence": evidence,
+    }
+    rewritten = {
+        **candidate,
+        "assignee_kind": "user",
+        "assignee_ref": None,
+        "statement": "Owner to deliver diagrams",
+    }
+    batch = [
+        {
+            "kind": "message",
+            "ref": "1:0",
+            "payload": {"outgoing": False, "forwarded": False, "identity_id": "performer"},
+        }
+    ]
+    model._restore_speaker_binding([candidate], [rewritten], batch, {})
+    assert rewritten == candidate
+
+
+@pytest.mark.parametrize("requested", [False, True])
+@pytest.mark.parametrize("assignee_kind", ["user", "unknown"])
+def test_incoming_speech_alone_requires_a_direct_request(
+    database, monkeypatch, requested, assignee_kind
+):
+    setup_owner(database)
+    body = "Can you send the diagrams?" if requested else "I will send the diagrams."
+    source(database, body, outgoing=False)
+    batch = store.next_batch(OWNER, FUTURE)
+    ctx = store.context_for(OWNER, batch, work_graph=True)
+    f = candidate(batch, ctx)
+    f.update(statement="Send the diagrams", assignee_kind=assignee_kind)
+
+    def review(prompt, *, response_format, **kwargs):
+        if response_format["json_schema"]["name"] == "direct_owner_request":
+            assert json.loads(prompt)["proof"][0]["quote"] == body
+            return {"asks_owner_to_do_this": requested}
+        return answer("owner_task", batch)
+
+    monkeypatch.setattr(work, "call_llm_json", review)
+    outcome, decision = work.review(f, batch, ctx, now=DAY, owner=OWNER)
+    assert outcome == ("owner_task" if requested else "irrelevant")
+    if requested:
+        assert decision["assignee_kind"] == "user"
