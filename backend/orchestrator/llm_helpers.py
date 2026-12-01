@@ -40,9 +40,7 @@ from time_context import model_time_message
 
 logger = get_runtime_logger(__name__)
 
-_REASONING_EFFORT_ALIASES = {
-    "high": "xhigh",
-}
+_REASONING_EFFORT_ALIASES = {}
 
 # LLM Configuration
 LLM_BASE_URL = os.getenv("LLM_BASE_URL")
