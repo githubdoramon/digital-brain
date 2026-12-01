@@ -136,6 +136,7 @@ def test_build_chat_payload_uses_keep_alive_override_for_any_model(monkeypatch):
 
 
 def test_build_chat_payload_maps_legacy_high_reasoning_to_x_high(monkeypatch):
+    # Removed mapping from high to xhigh as we are not using qwen for now
     monkeypatch.setenv("LLM_BASE_URL", "http://localhost:11434/v1")
     monkeypatch.setenv("LLM_CHAT_MODEL_SMART", "smart-model")
 
@@ -145,8 +146,8 @@ def test_build_chat_payload_maps_legacy_high_reasoning_to_x_high(monkeypatch):
         reasoning_effort="high",
     )
 
-    assert payload["reasoning_effort"] == "xhigh"
-    assert payload["reasoning"] == {"effort": "xhigh"}
+    assert payload["reasoning_effort"] == "high"
+    assert payload["reasoning"] == {"effort": "high"}
 
 
 def test_warm_fast_model_uses_ollama_chat_endpoint(monkeypatch):
