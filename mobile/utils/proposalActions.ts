@@ -58,6 +58,8 @@ export function proposalAction(
       return supported('Add profession');
     case 'relationship':
       return supported('Add relationship');
+    case 'event':
+      return supported('Review event');
     case 'task':
       return supported('Create task');
     case 'project_link':

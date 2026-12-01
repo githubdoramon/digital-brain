@@ -22,6 +22,8 @@ import { Button } from '@/components/Button';
 import { Card } from '@/components/Card';
 import { ArchiveEvidence, type ArchiveSource } from '@/components/ArchiveEvidence';
 import { ContactPicker } from '@/components/ContactPicker';
+import { EventDetailsForm } from '@/components/event-draft/EventDraftEditorScreen';
+import { EMPTY_EVENT_DRAFT, type EventDraft } from '@/components/event-draft/types';
 import { EventMediaSuggestionCard } from '@/components/event-draft/EventMediaSuggestionCard';
 import {
   COLLAPSING_CONTENT_TOP_PADDING,
@@ -91,7 +93,7 @@ type PlaceCandidate = {
 
 type ProposedEnrichment = {
   proposal_id: string;
-  kind: 'profession' | 'relationship' | 'task' | 'project' | 'project_link' | 'task_change' | 'contact_change';
+  kind: 'profession' | 'relationship' | 'event' | 'task' | 'project' | 'project_link' | 'task_change' | 'contact_change';
   contact_id: string;
   contact_name: string;
   related_contact_id?: string | null;
@@ -103,6 +105,8 @@ type ProposedEnrichment = {
   confidence: 'low' | 'medium' | 'high';
   evidence?: string | null;
   payload?: {
+    event_date?: string | null;
+    event_time?: string | null;
     project_status?: ProjectStatus | null;
     project_goal?: string | null;
     due_date?: string | null;
@@ -186,6 +190,7 @@ export default function ProposedEventsScreen() {
   const [loading, setLoading] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
   const [runningScan, setRunningScan] = React.useState(false);
+  const [attendance, setAttendance] = React.useState<ProposedEnrichment | null>(null);
   const [activeId, setActiveId] = React.useState<string | null>(null);
   const [draftTitleById, setDraftTitleById] = React.useState<Record<string, string>>({});
   const [draftSummaryById, setDraftSummaryById] = React.useState<Record<string, string>>({});
@@ -552,6 +557,75 @@ export default function ProposedEventsScreen() {
     },
     [showError, showSuccess, token, contactResolutions],
   );
+
+  const attendanceDraft = React.useMemo(() => {
+    const day = attendance?.payload?.event_date;
+    const time = attendance?.payload?.event_time;
+    return {
+      ...EMPTY_EVENT_DRAFT,
+      title: attendance?.suggested_value || '',
+      when: day && time ? `${day}T${time}` : '',
+    };
+  }, [attendance]);
+
+  async function saveAttendance(draft: EventDraft) {
+    if (!attendance || savingId) return;
+    if (!draft.when || !draft.title.trim()) {
+      showError('Choose a start time and give the event a title.');
+      return;
+    }
+    setSavingId(attendance.proposal_id);
+    try {
+      await apiFetch(`/mobile/proposals/${encodeURIComponent(attendance.proposal_id)}/accept`, {
+        method: 'POST',
+        token,
+        body: JSON.stringify({
+          event: {
+            title: draft.title,
+            summary: draft.summary,
+            start: draftDateTimePickerValue(draft.when),
+            end: draft.endWhen ? draftDateTimePickerValue(draft.endWhen) : null,
+            place_id: draft.placeId,
+            place_name: draft.where,
+            contact_ids: draft.participants.map((p) => p.contactId),
+            tags: draft.tags,
+            types: draft.types,
+          },
+        }),
+      });
+      setEnrichmentProposals((current) =>
+        current.filter((p) => p.proposal_id !== attendance.proposal_id),
+      );
+      setAttendance(null);
+      showSuccess('Event created.');
+    } catch (error) {
+      showError(error instanceof Error ? error.message : 'Could not create the event.');
+    } finally {
+      setSavingId(null);
+    }
+  }
+
+  if (attendance) {
+    return (
+      <EventDetailsForm
+        initialDraft={attendanceDraft}
+        startPickerDate={attendance.payload?.event_date || undefined}
+        availableContacts={availableContacts}
+        availablePlaces={availablePlaces}
+        editable
+        headerKicker="Proposed event"
+        headerTitle="Review event"
+        headerSubtitle={
+          attendance.payload?.event_date
+            ? `Planned for ${attendance.payload.event_date} · Lisbon time`
+            : 'Choose the date and time in Lisbon time.'
+        }
+        doneLabel="Create event"
+        onDone={savingId ? undefined : saveAttendance}
+        onPressBack={() => setAttendance(null)}
+      />
+    );
+  }
 
   const pendingCount =
     proposals.filter((proposal) => proposal.status === 'pending').length +
@@ -978,7 +1052,7 @@ export default function ProposedEventsScreen() {
                 const isSaving = savingId === proposal.proposal_id;
                 const isRelationship = proposal.kind === 'relationship';
                 const isContactChange = proposal.kind === 'contact_change';
-                const isWork = ['task', 'project', 'project_link', 'task_change'].includes(proposal.kind);
+                const isWork = ['event', 'task', 'project', 'project_link', 'task_change'].includes(proposal.kind);
                 const graph = proposal.payload?.contact_changes;
                 const action = proposalAction(proposal, contactResolutions[proposal.proposal_id]);
                 const choices = proposal.payload?.contact_plan?.choices || [];
@@ -994,7 +1068,7 @@ export default function ProposedEventsScreen() {
                           name={
                             isRelationship || isContactChange
                               ? 'people-outline'
-                              : 'briefcase-outline'
+                              : proposal.kind === 'event' ? 'calendar-outline' : 'briefcase-outline'
                           }
                           size={18}
                           color={theme.colors.accentDeep}
@@ -1016,7 +1090,7 @@ export default function ProposedEventsScreen() {
                           {isContactChange
                             ? `${pendingChoices.length ? 'Needs your answer · ' : ''}${action.label}`
                             : isWork
-                              ? `${proposal.kind === 'project' ? 'Project' : proposal.kind === 'project_link' ? 'Project link' : proposal.kind === 'task_change' ? (proposal.payload?.requested_status === 'cancelled' ? 'Task cancellation' : 'Task update') : 'Task'}${proposal.payload?.due_date ? ` · Due ${proposal.payload.due_date}` : ''}`
+                              ? `${proposal.kind === 'event' ? 'Calendar event' : proposal.kind === 'project' ? 'Project' : proposal.kind === 'project_link' ? 'Project link' : proposal.kind === 'task_change' ? (proposal.payload?.requested_status === 'cancelled' ? 'Task cancellation' : 'Task update') : 'Task'}${proposal.payload?.due_date ? ` · Due ${proposal.payload.due_date}` : ''}`
                               : isRelationship
                                 ? `${proposal.suggested_value}${proposal.reciprocal_value ? ` · ${proposal.reciprocal_value}` : ''}`
                                 : proposal.kind === 'profession'
@@ -1134,7 +1208,8 @@ export default function ProposedEventsScreen() {
                               ref: pendingChoices[0].ref,
                             });
                           } else {
-                            void updateEnrichmentProposal(proposal, 'accept');
+                            if (proposal.kind === 'event') setAttendance(proposal);
+                            else void updateEnrichmentProposal(proposal, 'accept');
                           }
                         }}
                         loading={isSaving}

@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 import intelligence
 import intelligence_model
+import intelligence_pending
 import learning_fairness
 import llm_admission
 from db import get_conn
@@ -227,7 +228,7 @@ def _process_run(run):
                 review_retry = bool(review_batch)
                 if not review_batch and not run["reviewed"]:
                     review_batch = intelligence.next_batch(
-                        run["user_email"], run["cutoff"], review=True
+                        run["user_email"], run["cutoff"], review=True, after_source=run.get("review_cursor",0)
                     )
             if review_batch or (not run["knowledge_only"] and not run["reviewed"]):
                 try:
@@ -245,9 +246,19 @@ def _process_run(run):
                     _reject_batch(run, review_batch, exc, review=True)
                     break
                 intelligence.apply_batch(
-                    run["user_email"], run, review_batch, context, findings, review=True
+                    run["user_email"],
+                    run,
+                    review_batch,
+                    context,
+                    findings,
+                    review=True,
+                    advance_review=bool(review_batch) and not review_retry,
+                    finish_review=not review_batch,
                 )
-            finish_run(run, more=review_retry)
+            more = bool(review_batch)
+            if not more and not run["knowledge_only"]:
+                more = intelligence_pending.review_next(run)
+            finish_run(run, more=more)
             return True
         needs_model = bool(intelligence_model.eligible_sources(batch))
         try:

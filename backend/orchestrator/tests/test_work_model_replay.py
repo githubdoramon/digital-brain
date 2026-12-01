@@ -1,0 +1,164 @@
+"""Opt-in state-based replay through the configured smart model and a disposable database."""
+
+import os
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+import intelligence
+import intelligence_model
+from tests.test_intelligence import FUTURE, OWNER, database, ingest, run, setup_owner  # noqa: F401
+
+DAY = datetime(2026, 2, 3, 10, tzinfo=timezone.utc)
+
+# Each step is ingested only after the previous checkpoint has been scored.
+CASES = {
+    "delegated": [([(True, "Pede à tua equipa para imprimir os cartazes da oficina.")], [])],
+    "owner": [
+        ([(True, "I will send the final rehearsal schedule to the conductor tomorrow.")], ["task"])
+    ],
+    "attendance": [
+        (
+            [
+                (False, "Queres vir à mostra de cerâmica no sábado às duas da tarde?"),
+                (True, "Sim, vou contigo à mostra no sábado às duas."),
+            ],
+            ["event"],
+        )
+    ],
+    "resolved": [
+        ([(False, "Please send the costume measurements to the tailor tomorrow.")], ["task"]),
+        ([(True, "I sent the costume measurements to the tailor.")], []),
+    ],
+    "dependency": [
+        (
+            [
+                (False, "I will deliver the kiln diagrams on Friday."),
+                (True, "Please do. I need your diagrams before I can finish my inspection."),
+            ],
+            ["task"],
+        )
+    ],
+}
+
+
+pytestmark = pytest.mark.skipif(
+    not os.getenv("WORK_REPLAY_MODEL"), reason="opt-in live smart-model replay"
+)
+
+
+@pytest.fixture(autouse=True)
+def configured_replay(monkeypatch):
+    monkeypatch.setenv("LLM_CHAT_MODEL_SMART", os.environ["WORK_REPLAY_MODEL"])
+    monkeypatch.setenv("LLM_BASE_URL", os.environ["WORK_REPLAY_BASE_URL"])
+    monkeypatch.setenv("LLM_DIAGNOSTICS_ENABLED", "false")
+    monkeypatch.setattr(intelligence, "utcnow", lambda: DAY + timedelta(hours=2))
+    if os.getenv("WORK_REPLAY_TRACE") == "1":
+        ask = intelligence_model._ask
+
+        def trace_findings(payload, *, phase):
+            result = ask(payload, phase=phase)
+            print(
+                "replay phase",
+                phase.split()[0],
+                [(f["kind"], f["statement"]) for f in result["findings"]],
+                flush=True,
+            )
+            return result
+
+        monkeypatch.setattr(intelligence_model, "_ask", trace_findings)
+        if hasattr(intelligence_model, "intelligence_work"):
+            work = intelligence_model.intelligence_work
+            decide = work.call_llm_json
+
+            def trace_decision(*args, **kwargs):
+                result = decide(*args, **kwargs)
+                print("replay decision", result, flush=True)
+                return result
+
+            monkeypatch.setattr(work, "call_llm_json", trace_decision)
+
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_timeline(case, database):  # noqa: F811
+    setup_owner(database)
+    turn = 0
+    misses = []
+    for messages, expected in CASES[case]:
+        for outgoing, body in messages:
+            turn += 1
+            ingest(
+                database,
+                ident=str(turn),
+                body=body,
+                outgoing=outgoing,
+                sent=(DAY + timedelta(minutes=turn)).isoformat(),
+            )
+        batch = intelligence.next_batch(OWNER, FUTURE)
+        ctx, fs = intelligence_model.analyze(OWNER, batch)
+        intelligence.apply_batch(OWNER, run(database), batch, ctx, fs)
+        proposals = [
+            p for p in intelligence.list_proposals(OWNER) if p["kind"] in {"task", "event"}
+        ]
+        kinds = sorted(p["kind"] for p in proposals)
+        actors = [p["payload"]["assignee_kind"] for p in proposals if p["kind"] == "task"]
+        print(
+            "work_replay",
+            case,
+            turn,
+            "expected",
+            expected,
+            "actual",
+            kinds,
+            "actors",
+            actors,
+            flush=True,
+        )
+        if kinds != expected or (actors and case in {"owner", "resolved"} and actors != ["user"]):
+            misses.append(turn)
+        if case == "dependency" and not any(a in {"contact", "identity"} for a in actors):
+            misses.append(turn)
+    assert not misses, f"Failed checkpoints: {misses}"
+
+
+def test_linked_document_closure(database):  # noqa: F811
+    """A later independent record is the only evidence that resolves the original request."""
+    import intelligence_pending
+    from tests.test_work_lifecycle import candidate, legacy
+
+    setup_owner(database)
+    ingest(
+        database,
+        ident="sign",
+        outgoing=True,
+        body="I'll sign the studio agreement.",
+        sent=DAY.isoformat(),
+    )
+    request = intelligence.next_batch(OWNER, FUTURE)
+    legacy(database, candidate(request, intelligence.context_for(OWNER, request)))
+    assert len(intelligence.list_proposals(OWNER)) == 1
+    with database() as conn:
+        conn.execute(
+            """INSERT INTO intelligence_projects(project_id,user_email,title,description,evidence)
+            VALUES('studio',%s,'Studio refurbishment','','[]')""",
+            (OWNER,),
+        )
+        conn.execute(
+            "INSERT INTO documents(document_id,title,content,document_date) VALUES('instrument','Executed studio agreement','Final execution record. The studio agreement has been signed by both parties.',%s)",
+            (DAY + timedelta(hours=1),),
+        )
+        conn.execute(
+            "INSERT INTO project_record_links(project_id,document_id) VALUES('studio','instrument')"
+        )
+        conn.execute(
+            "INSERT INTO project_record_links(project_id,conversation_id) VALUES('studio',%s)",
+            (request[0]["payload"]["conversation_id"],),
+        )
+    assert intelligence_pending.review_next(run(database))
+    with database() as conn:
+        row = conn.execute(
+            "SELECT status,resolution_evidence FROM intelligence_proposals WHERE proposal_id='intel_old'"
+        ).fetchone()
+        print("work_replay linked_document expected expired actual", row["status"], flush=True)
+        assert row["status"] == "expired"
+        assert row["resolution_evidence"][0]["entity_id"] == "instrument"

@@ -286,3 +286,50 @@ actor and timestamp again. A changed or deleted reply cannot suppress work using
 stale verdict. Reviews run only for eligible new-task candidates, use bounded input
 and output, and do not add LLM calls to ordinary fact-only extraction. Diagnostic
 events record these decisions locally; no source text goes to external telemetry.
+
+### Graph-backed work and attendance review (migration 0099)
+
+Current extraction follows visible project memberships to tasks, original documents, events,
+archived conversations and user-authored Brain turns. Confirmed source contacts and the
+original evidence behind learned assertions also supply bounded context. A second retrieval
+uses the candidate descriptions. Supporting revisions carry their source IDs, actor and
+dates. They can support a current finding but never advance another source's processing
+receipt or independently trigger historical work. Generated documents remain ineligible.
+
+Before a task enters Proposed items, an independent reviewer checks its actual performer,
+outstanding deliverable and the owner's commitment or concrete dependency against exact
+excerpts. The controller checks the disposition, assignee, primary evidence and live
+revisions. Confirmed attendance produces an editable event draft. A date alone leaves the
+time open. Accepted drafts use Lisbon wall time and write the event, selected people,
+optional project membership and proposal resolution atomically. Duplicate checks consider
+existing events, date and known time. Project-linked constraints and decisions surface in
+project overview and daily briefing context.
+
+Open tasks receive a separate completion check even after an empty extraction. Direct
+assignee speech, manual overrides and transaction guards still apply. An original document
+can withdraw a pending proposal when its dated state establishes the exact deliverable.
+For accepted tasks, independently verified newer documents from the task's project are
+counted in `document_completions_observed` by default. Setting
+`INTELLIGENCE_DOCUMENT_COMPLETION_MODE=apply` opts into writing those completions with the
+same source freshness, task version and manual-edit checks.
+
+Normal final review pages through the two-day lookback using a per-run cursor. The worker
+then revisits pending tasks and attendance, one per leased turn, including pre-upgrade
+proposals. A fingerprint avoids repeat inference for identical review inputs. Uncertain
+reviews preserve pending work. Verified irrelevance, cancellation, completion or duplication
+can expire it; reclassification to attendance writes the replacement in the same transaction.
+Older model clients can still dismiss a proposal. Event acceptance requires the reviewed form.
+
+The deterministic lifecycle suite uses disposable PostgreSQL. The opt-in model replay
+uses the same ingestion, extraction, validation and persistence on invented EN/PT timelines.
+Set `MESSAGING_TEST_DSN` to a disposable database, `WORK_REPLAY_MODEL` to the smart model
+and `WORK_REPLAY_BASE_URL` to its provider, then run
+`.venv/bin/python -m pytest -sq tests/test_work_model_replay.py` from the orchestrator.
+Each checkpoint prints expected and actual proposal kinds and actors. Compare the same
+cases on both revisions; failures and unavailable providers should be reported separately.
+
+The replay adopts thread-level argument attribution from [MailEx](https://aclanthology.org/2023.emnlp-main.801/),
+calendar decisions from [ProEvent](https://arxiv.org/abs/2607.17701), temporal updates and
+abstention from [LongMemEval](https://github.com/xiaowu0162/LongMemEval), and the database
+outcome approach of [τ-bench](https://github.com/sierra-research/tau-bench). Its score is
+specific to these local fixtures. Set `WORK_REPLAY_TRACE=1` for per-stage decisions on the synthetic cases.

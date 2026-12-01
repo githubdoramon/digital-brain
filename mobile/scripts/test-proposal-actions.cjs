@@ -116,3 +116,9 @@ test('project membership and creation show distinct review actions', () => {
   assert.equal(proposalAction({ kind: 'project_link' }).label, 'Link to project');
   assert.equal(proposalAction({ kind: 'project' }).label, 'Create project');
 });
+
+test('attendance opens an editable event draft', () => {
+  const suggestion = proposalAction({ kind: 'event' });
+  assert.equal(suggestion.label, 'Review event');
+  assert.equal(suggestion.supported, true);
+});

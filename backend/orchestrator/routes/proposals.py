@@ -8,9 +8,11 @@ from pydantic import BaseModel, Field
 import contact_enrichment_proposals
 import intelligence
 from auth import get_current_user
+from intelligence_events import EventEdits
 
 
 class ContactProposalAcceptance(BaseModel):
+    event: EventEdits | None = None
     contact_resolutions: dict[str, str] = Field(default_factory=dict, max_length=10)
 
 
@@ -45,6 +47,7 @@ def create_proposals_router() -> APIRouter:
                 proposal_id,
                 accept=True,
                 contact_resolutions=body.contact_resolutions if body else None,
+                event_edits=body.event if body else None,
             )
             if proposal_id.startswith("intel_")
             else contact_enrichment_proposals.accept_proposal(_user_email(user), proposal_id)
@@ -53,6 +56,8 @@ def create_proposals_router() -> APIRouter:
             raise HTTPException(status_code=404, detail="Proposal not found")
         if not result.get("accepted"):
             detail = {
+                "event_exists": "This event is already on your calendar.",
+                "event_details_required": "Review the event and choose a start time.",
                 "source_changed": "The source has changed. Dismiss this suggestion and review the latest information.",
                 "project_exists": "A project with this name already exists. Review it in Projects before dismissing this suggestion.",
                 "task_changed": "This task has changed. Review the task before accepting a suggestion.",

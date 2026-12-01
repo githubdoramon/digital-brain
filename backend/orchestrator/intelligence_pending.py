@@ -1,0 +1,176 @@
+"""Revisit outstanding proposals, including those created before graph-backed review."""
+
+import json
+
+from psycopg.types.json import Jsonb
+from pydantic import ValidationError
+
+import intelligence
+import intelligence_work
+from intelligence_context import json_for
+from llm_helpers import LLMEmptyContentError, LLMOutputExhaustedError
+from llm_policy import LLMRequestRejected
+
+
+def review_next(run):
+    owner = run["user_email"]
+    with intelligence.get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """SELECT * FROM intelligence_proposals WHERE user_email=%s AND status='pending'
+            AND kind IN ('task','event') AND created_at<=%s
+            AND (work_reviewed_at IS NULL OR work_reviewed_at<%s)
+            ORDER BY work_reviewed_at NULLS FIRST,created_at,proposal_id LIMIT 1""",
+            (owner, run["cutoff"], run["cutoff"]),
+        )
+        proposal = cur.fetchone()
+        if not proposal:
+            return False
+        ids = list({e["source_id"] for e in proposal["evidence"]})
+        cur.execute(
+            "SELECT * FROM intelligence_sources WHERE source_id=ANY(%s) AND (owner_email IS NULL OR owner_email=%s)",
+            (ids, owner),
+        )
+        sources = {r["source_id"]: r for r in cur.fetchall()}
+        rows = []
+        stale = len(sources) != len(ids)
+        for e in proposal["evidence"]:
+            row = sources.get(e["source_id"])
+            if not row or not intelligence._current(cur, row, owner):
+                stale = True
+                break
+            part = e["part"]
+            rows.append(
+                {
+                    **row,
+                    "part": part,
+                    "ref": f"{row['source_id']}:{part}",
+                    "actionable": False,
+                    "text": row["payload"]["text"][part * intelligence.CHUNK_SIZE :][
+                        : intelligence.CHUNK_SIZE + 400
+                    ],
+                }
+            )
+    candidate = {
+        **proposal["payload"],
+        "proposal_id": proposal["proposal_id"],
+        "evidence": proposal["evidence"],
+    }
+    outcome, decision = "stale", candidate
+    context = {}
+    review_key = None
+    if not stale:
+        context = intelligence.context_for(owner, rows, candidate["statement"], work_graph=True)
+        review_key = intelligence.key(
+            "work-review-v1",
+            candidate["statement"],
+            candidate.get("event_date"),
+            json_for(
+                [
+                    (r["source_id"], r["fingerprint"], r.get("project_id"))
+                    for r in rows + context["graph_sources"]
+                ]
+            ),
+            json_for([(t["todo_id"], t["updated_at"], t["status"]) for t in context["tasks"]]),
+            json_for([(p["project_id"], p["version"]) for p in context["projects"]]),
+            json_for(
+                [
+                    (k["knowledge_id"], k["updated_at"], k["deleted_at"])
+                    for k in context["knowledge"]
+                ]
+            ),
+            json_for([(r["id"], r.get("record_date"), r["title"]) for r in context["related"]]),
+            json_for([(p["identity_id"], p["contact_id"]) for p in context["people"]]),
+            candidate.get("event_date")
+            and candidate["event_date"] < intelligence.utcnow().date().isoformat(),
+        )
+        outcome = "unchanged"
+        if review_key != proposal.get("work_review_key"):
+            try:
+                outcome, decision = intelligence_work.review(
+                    candidate, rows, context, now=intelligence.utcnow()
+                )
+            except (
+                ValidationError,
+                json.JSONDecodeError,
+                LLMEmptyContentError,
+                LLMOutputExhaustedError,
+            ):
+                outcome = "uncertain"
+                review_key = None
+            except LLMRequestRejected as exc:
+                if exc.code != "context_length_exceeded":
+                    raise
+                outcome = "uncertain"
+                review_key = None
+    with intelligence.get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """SELECT 1 FROM intelligence_runs WHERE run_id=%s AND user_email=%s AND
+                    lease_token=%s AND lease_until>now() FOR UPDATE""",
+            (run["run_id"], owner, run["lease_token"]),
+        )
+        if not cur.fetchone():
+            raise ValueError("lease_expired")
+        cur.execute(
+            """SELECT status FROM intelligence_proposals WHERE proposal_id=%s AND user_email=%s FOR UPDATE""",
+            (proposal["proposal_id"], owner),
+        )
+        live_proposal = cur.fetchone()
+        if not live_proposal or live_proposal["status"] != "pending":
+            return True
+        proof = decision.get("review_evidence", [])
+        all_rows = rows + context.get("graph_sources", [])
+        proof_ids = {e["source_id"] for e in proof}
+        live = {
+            r["source_id"]
+            for r in all_rows
+            if r["source_id"] in proof_ids and intelligence._current(cur, r, owner)
+        }
+        if proof_ids != live:
+            outcome = "uncertain"
+            review_key = None
+        if any(not intelligence._current(cur, r, owner) for r in rows):
+            outcome = "stale"
+        expire = outcome in ("irrelevant", "duplicate", "stale")
+        if outcome == "duplicate":
+            duplicate = decision["duplicate_id"]
+            cur.execute(
+                """SELECT EXISTS(SELECT 1 FROM events WHERE id=%s AND NOT is_cancelled)
+                OR EXISTS(SELECT 1 FROM todos t LEFT JOIN intelligence_projects p USING(project_id)
+                    WHERE t.todo_id=%s AND (t.analysis_owner IS NULL OR t.analysis_owner=%s)
+                    AND (p.user_email IS NULL OR p.user_email=%s))
+                OR EXISTS(SELECT 1 FROM intelligence_proposals WHERE proposal_id=%s AND user_email=%s
+                    AND status='pending' AND proposal_id<>%s) AS present""",
+                (duplicate, duplicate, owner, owner, duplicate, owner, proposal["proposal_id"]),
+            )
+            expire = cur.fetchone()["present"]
+        if outcome in ("resolved", "cancelled"):
+            expire = intelligence_work.resolution_supported(cur, owner, decision, all_rows, rows)
+        if outcome == "event":
+            changed = any(
+                candidate.get(k) != decision.get(k) for k in ("kind", "event_date", "event_time")
+            )
+            if changed:
+                intelligence._save_proposal(cur, owner, decision)
+                expire = True
+        if outcome in ("owner_task", "tracked_dependency", "event") and not expire:
+            cur.execute(
+                "UPDATE intelligence_proposals SET reason=%s,evidence=%s WHERE proposal_id=%s",
+                (decision["reason"], Jsonb(decision["evidence"]), proposal["proposal_id"]),
+            )
+        cur.execute(
+            """UPDATE intelligence_proposals SET work_reviewed_at=%s,work_review_key=%s,
+            status=CASE WHEN %s THEN 'expired' ELSE status END,
+            resolved_at=CASE WHEN %s THEN now() ELSE resolved_at END,
+            resolution_evidence=CASE WHEN %s THEN %s ELSE resolution_evidence END WHERE proposal_id=%s""",
+            (
+                run["cutoff"],
+                review_key,
+                expire,
+                expire,
+                expire,
+                Jsonb(proof),
+                proposal["proposal_id"],
+            ),
+        )
+        conn.commit()
+        return True

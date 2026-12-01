@@ -20,8 +20,6 @@ def test_entity_filters_follow_owned_project_records(database, monkeypatch):  # 
                 ADD COLUMN file_size int, ADD COLUMN tags text[], ADD COLUMN updated_at timestamptz DEFAULT now(),
                 ADD COLUMN enhancement_status text, ADD COLUMN enhancement_error text, ADD COLUMN content_tsv tsvector;
             CREATE FUNCTION unaccent(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1';
-            CREATE TABLE event_contacts(event_id text, contact_id text);
-            CREATE TABLE document_contacts(document_id text, contact_id text, role text, source text, confidence float8);
             CREATE TABLE todo_places(todo_id text, place_id text);
             INSERT INTO places(place_id) VALUES ('office'), ('school');
             INSERT INTO events(id,place_id) VALUES ('meeting','office'), ('appointment','school');

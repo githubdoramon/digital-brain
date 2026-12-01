@@ -108,6 +108,14 @@ messenger conversation. Acceptance checks the evidence, owner and project versio
 Chat resolves project names, goals or current-thread membership with `search_projects`
 and retrieves bounded sections with `get_project`. A conversation link supplies context only. Historical learning stays knowledge-only.
 
+**Work relevance and attendance**: Migration 0099 reviews current evidence through project,
+contact and source links. Propose owner commitments and evidenced third-party dependencies.
+Confirmed attendance enters Proposed items as an editable event draft. Check open tasks
+even when new evidence yields no new fact. Page the full final review and revisit older
+pending work. Preserve direct-assignee, provenance and manual-edit guards. Document-based
+completion of accepted tasks defaults to read-only comparison. See
+`backend/orchestrator/docs/architecture/SCHEDULED_INTELLIGENCE.md`.
+
 **Scheduled intelligence**: `intelligence_jobs.py` reviews new messaging, event,
 and document evidence at 05:00/19:00 Europe/Lisbon. Its one-time historical pass is
 knowledge-only. Facts/contact knowledge update automatically; tasks/projects/edits

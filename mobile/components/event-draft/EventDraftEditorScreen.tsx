@@ -48,6 +48,7 @@ import { fetchContactGroups, type ContactGroup } from '@/utils/contactGroups';
 
 type EventDetailsFormProps = {
   initialDraft: EventDraft;
+  startPickerDate?: string;
   updateBaseDraft?: EventDraft | null;
   createFallbackDraft?: EventDraft | null;
   availableContacts: EventContactOption[];
@@ -160,6 +161,7 @@ function buildPlaceSearchText(place: EventPlaceOption): string {
 
 export function EventDetailsForm({
   initialDraft,
+  startPickerDate,
   updateBaseDraft = null,
   createFallbackDraft = null,
   availableContacts,
@@ -921,7 +923,7 @@ export function EventDetailsForm({
         <UiDirectiveDateTimePickerSheet
           visible
           mode="datetime"
-          value={when ? draftDateTimePickerValue(when) : undefined}
+          value={when || startPickerDate ? draftDateTimePickerValue(when || startPickerDate || '') : undefined}
           onClose={() => setShowWhenPicker(false)}
           onConfirm={(nextValue) => {
             setWhen(nextValue);

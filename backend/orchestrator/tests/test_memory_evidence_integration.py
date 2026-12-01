@@ -78,9 +78,6 @@ def test_event_attendees_use_junction_links_and_stored_emails(database, monkeypa
             "ALTER TABLE places ADD COLUMN city text, ADD COLUMN country text, ADD COLUMN lat float8, ADD COLUMN lon float8"
         )
         conn.execute(
-            "CREATE TABLE event_contacts(event_id text,contact_id text,PRIMARY KEY(event_id,contact_id))"
-        )
-        conn.execute(
             "INSERT INTO contacts(contact_id,display_name,emails) VALUES('self','Morgan Brooks',ARRAY[%s]),('participant-alpha','Alex Carter',ARRAY['alex@example.com'])",
             (OWNER,),
         )

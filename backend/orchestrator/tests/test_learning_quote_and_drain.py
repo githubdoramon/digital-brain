@@ -97,6 +97,7 @@ def worker(monkeypatch):
         "reviewed": True,
         "lease_token": "lease",
     }
+    monkeypatch.setattr(jobs.intelligence_pending, "review_next", lambda run: False)
     monkeypatch.setattr(jobs, "claim_run", lambda owners: run)
     monkeypatch.setattr(jobs, "_heartbeat", lambda run: nullcontext())
     finish, apply = MagicMock(), MagicMock()

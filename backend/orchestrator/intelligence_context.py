@@ -56,12 +56,34 @@ FIELDS = {
         "intelligence_manual_at",
         "is_proposal",
         "requested_at",
+        "request_evidence",
+        "graph_link",
     ),
     "proposals": ("proposal_id", "kind", "status", "payload"),
-    "projects": ("project_id", "title", "goal", "description", "status", "archived", "linked_source", "linked_refs"),
-    "lookback": ("message_id", "body", "sent_at", "sender_identity_id", "outgoing",
-                 "conversation_id", "anchor_ref", "direction", "reply_id", "forwarded"),
-    "related": ("kind", "id", "title"),
+    "projects": (
+        "project_id",
+        "title",
+        "goal",
+        "description",
+        "status",
+        "archived",
+        "linked_source",
+        "linked_refs",
+    ),
+    "lookback": (
+        "message_id",
+        "body",
+        "sent_at",
+        "sender_identity_id",
+        "outgoing",
+        "conversation_id",
+        "anchor_ref",
+        "direction",
+        "reply_id",
+        "forwarded",
+        "external_id",
+    ),
+    "related": ("kind", "id", "title", "record_date", "text"),
 }
 IDENTITY_SECTIONS = {"people", "contacts", "contact_relationships", "entities"}
 REFERENCE_FIELDS = (
@@ -132,7 +154,7 @@ def source_pins(sources, people, relationships):
     return pinned
 
 
-def compact_context(context, *, extraction=False, query="", anchors=()):
+def compact_context(context, *, extraction=False, query="", anchors=(), work_graph=False):
     words = set(re.findall(r"[^\W_]{3,}", query.casefold()))
     name_words = set(re.findall(r"[^\W_]+", query.casefold()))
     pinned = source_pins(
@@ -152,11 +174,13 @@ def compact_context(context, *, extraction=False, query="", anchors=()):
     result = {}
     for section, fields in FIELDS.items():
         result[section] = []
-        if extraction and section not in IDENTITY_SECTIONS | {"lookback", "projects"}:
+        if extraction and section not in IDENTITY_SECTIONS | {"lookback", "projects"} and not work_graph:
             continue
         rows = []
         for row in context.get(section, []):
             item = {key: compact(row[key]) for key in fields if key in row}
+            if section == "related" and not work_graph:
+                item.pop("text", None)
             if section == "contacts":
                 item["subject_ref"] = contact_ref(row["contact_id"])
             elif section == "projects":
@@ -183,7 +207,7 @@ def compact_context(context, *, extraction=False, query="", anchors=()):
                     }
                 }
             score = len(words & set(re.findall(r"[^\W_]{3,}", json_for(item).casefold())))
-            if section == "projects" and row.get("linked_source"):
+            if row.get("graph_link") or row.get("is_proposal") or (section == "projects" and row.get("linked_source")):
                 score += 100
             if section in {"contacts", "people"}:
                 names = [row.get("display_name", ""), *(row.get("aliases") or [])]

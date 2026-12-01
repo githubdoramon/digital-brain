@@ -60,6 +60,8 @@ def database(monkeypatch, request):
                     due_date DATE, created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW());
                 CREATE TABLE todo_contacts(todo_id TEXT REFERENCES todos, contact_id TEXT REFERENCES contacts,
                     PRIMARY KEY(todo_id, contact_id));
+                CREATE TABLE document_contacts(document_id TEXT REFERENCES documents,contact_id TEXT REFERENCES contacts, role TEXT, source TEXT, confidence FLOAT8, PRIMARY KEY(document_id,contact_id));
+                CREATE TABLE event_contacts(event_id TEXT REFERENCES events,contact_id TEXT REFERENCES contacts, PRIMARY KEY(event_id,contact_id));
                 INSERT INTO contacts(contact_id, display_name) VALUES ('alex', 'Alex Carter');
             """)
             root = Path(__file__).resolve().parents[1] / "db_migrations"
@@ -88,8 +90,9 @@ def database(monkeypatch, request):
                 "0096_project_records.sql",
                 "0097_project_context.sql",
                 "0098_project_status.sql",
+                "0099_work_review.sql",
             ):
-                if name in {"0096_project_records.sql", "0097_project_context.sql", "0098_project_status.sql"} and getattr(request, "param", None) == "pre_project_links":
+                if name in {"0096_project_records.sql", "0097_project_context.sql", "0098_project_status.sql", "0099_work_review.sql"} and getattr(request, "param", None) == "pre_project_links":
                     continue
                 if name == "0093_learning_failure_isolation.sql" and getattr(request, "param", None) in {
                     "pre_efficiency", "pre_fairness", "pre_context", "pre_reliability",
@@ -243,6 +246,11 @@ def finding(row, *, kind="knowledge", **kwargs):
         evidence=[{"ref": row["ref"], "quote": row["text"]}],
         **kwargs,
     )
+
+
+def reviewed_task(finding):
+    """Controller fixture representing an independently supported work decision."""
+    return {**finding, "work_basis": "owner_task", "review_evidence": finding["evidence"]}
 
 
 def context(batch):
@@ -460,7 +468,7 @@ def test_proposal_acceptance_dismissal_and_replay_are_atomic(database):
     batch = store.next_batch(OWNER, FUTURE)
     ctx = context(batch)
     f = finding(batch[0], kind="task")
-    fs = store.validate_findings({"findings": [f]}, batch, ctx)
+    fs = [reviewed_task(item) for item in store.validate_findings({"findings": [f]}, batch, ctx)]
     store.apply_batch(OWNER, run(database), batch, ctx, fs)
     p = store.list_proposals(OWNER)[0]
     assert store.resolve_proposal(OTHER, p["proposal_id"], accept=True) is None
@@ -879,7 +887,7 @@ def test_duplicate_proposals_are_not_counted_as_creations(database):
     ingest(database)
     batch = store.next_batch(OWNER, FUTURE)
     ctx = context(batch)
-    fs = store.validate_findings({"findings": [finding(batch[0], kind="task")]}, batch, ctx)
+    fs = [reviewed_task(f) for f in store.validate_findings({"findings": [finding(batch[0], kind="task")]}, batch, ctx)]
     active = run(database)
     assert store.apply_batch(OWNER, active, batch, ctx, fs)["proposals_created"] == 1
     duplicate = store.apply_batch(OWNER, active, batch, ctx, fs)
@@ -1181,7 +1189,7 @@ def test_task_detail_exposes_assignment_project_and_owner_checked_evidence(datab
     ingest(database)
     batch = store.next_batch(OWNER, FUTURE)
     ctx = context(batch)
-    fs = store.validate_findings({"findings": [finding(batch[0], kind="task")]}, batch, ctx)
+    fs = [reviewed_task(f) for f in store.validate_findings({"findings": [finding(batch[0], kind="task")]}, batch, ctx)]
     store.apply_batch(OWNER, run(database), batch, ctx, fs)
     proposal = store.list_proposals(OWNER)[0]
     result = store.resolve_proposal(OWNER, proposal["proposal_id"], accept=True)
@@ -1202,7 +1210,7 @@ def test_confirmed_completion_withdraws_a_pending_task_suggestion(database):
     )
     batch = store.next_batch(OWNER, FUTURE)
     ctx = context(batch)
-    fs = store.validate_findings({"findings": [finding(batch[0], kind="task")]}, batch, ctx)
+    fs = [reviewed_task(f) for f in store.validate_findings({"findings": [finding(batch[0], kind="task")]}, batch, ctx)]
     store.apply_batch(OWNER, run(database), batch, ctx, fs)
     p = store.list_proposals(OWNER)[0]
     ingest(database, ident="completion", sent=(now + timedelta(minutes=1)).isoformat())
@@ -1268,6 +1276,18 @@ def test_project_recovered_in_reconciliation_then_linked_on_acceptance(database,
     batch = store.next_batch(OWNER, FUTURE)
     task = {**finding(batch[0], kind="task"), "statement": "Assemble lending shelves"}
     project = {**finding(batch[0], kind="project"), "statement": "Seed library", "project_goal": "Open a lending library for seeds.", "project_status": "ongoing"}
+    monkeypatch.setattr(
+        model.intelligence_work,
+        "call_llm_json",
+        lambda *a, **k: {
+            "decision": "owner_task",
+            "reason": "The sender committed to the work.",
+            "title": task["statement"],
+            "date": None,
+            "local_time": None,
+            "evidence": [{"ref": batch[0]["ref"], "quote": batch[0]["text"]}],
+        },
+    )
     replies = iter([{"findings": [task]}, {"findings": [task, project]}])
     monkeypatch.setattr(model, "call_llm_json", lambda *a, **k: next(replies))
     ctx, findings = model.analyze(OWNER, batch)
@@ -1632,7 +1652,7 @@ def test_closed_project_visible_to_learning_and_excluded_from_new_work(database,
         for kind in ("task", "project_link")
     ]
     validated = store.validate_findings({"findings": proposals}, batch, ctx, knowledge_only=False)
-    store.apply_batch(OWNER, run(database), batch, ctx, validated)
+    store.apply_batch(OWNER, run(database), batch, ctx, [reviewed_task(f) if f["kind"]=="task" else f for f in validated])
     pending = store.list_proposals(OWNER)
     assert {p["kind"] for p in pending} == {"task", "project_link"}
     with database() as conn:

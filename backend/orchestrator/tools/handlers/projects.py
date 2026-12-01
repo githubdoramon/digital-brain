@@ -76,6 +76,15 @@ def handle_get_project(args, state=None, *, user_email=None, **kwargs):
                 (project_id, user_email),
             )
             result["member_counts"] = {r["kind"]: r["count"] for r in cur.fetchall()}
+            cur.execute(
+                """SELECT k.statement,k.status,k.inferred,k.evidence->0 AS citation
+                FROM knowledge_subjects s JOIN intelligence_knowledge k USING(knowledge_id)
+                WHERE s.subject_ref=%s AND k.user_email=%s AND k.deleted_at IS NULL
+                  AND k.status='current' AND (k.valid_until IS NULL OR k.valid_until>=now())
+                ORDER BY k.updated_at DESC,k.knowledge_id LIMIT 5""",
+                ("project:" + project_id, user_email),
+            )
+            result["recent_knowledge"] = cur.fetchall()
             return result
         if section in {"tasks", "open_tasks"}:
             cur.execute(

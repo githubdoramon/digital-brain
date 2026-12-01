@@ -89,7 +89,7 @@ def test_reconciliation_keeps_resolved_people_and_new_entity_bindings(monkeypatc
     monkeypatch.setattr(
         intelligence,
         "context_for",
-        lambda *args: {name: [] for name in intelligence_context.FIELDS},
+        lambda *args, **kwargs: {name: [] for name in intelligence_context.FIELDS},
     )
 
     def ask(payload, **kwargs):

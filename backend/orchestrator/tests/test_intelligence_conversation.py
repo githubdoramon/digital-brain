@@ -15,6 +15,7 @@ from tests.test_intelligence import (  # noqa: F401
     database,
     finding,
     ingest,
+    reviewed_task,
     run,
     setup_owner,
 )
@@ -37,7 +38,7 @@ def request(database):
 def task(batch, context):
     f = finding(batch[0], kind="task")
     f["statement"] = "Send the full quote to Alex"
-    return store.validate_findings({"findings": [f]}, batch, context)[0]
+    return reviewed_task(store.validate_findings({"findings": [f]}, batch, context)[0])
 
 
 def completion(database, **kwargs):

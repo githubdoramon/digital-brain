@@ -9,11 +9,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from datetime import datetime, timezone
 
 from psycopg.types.json import Jsonb
 
+import intelligence_events
+import intelligence_graph
+import intelligence_work
 import knowledge_prose
 import projects as project_store
 from db import get_conn
@@ -97,7 +101,7 @@ def initialize(owner: str):
 
 
 def next_batch(
-    owner: str, cutoff: datetime, *, knowledge_only=False, review=False, retry_only=False
+    owner: str, cutoff: datetime, *, knowledge_only=False, review=False, retry_only=False, after_source=0
 ):
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
@@ -111,7 +115,7 @@ def next_batch(
             CROSS JOIN LATERAL generate_series(0,
                 GREATEST(0, (length(COALESCE(s.payload->>'text', '')) - 1) / %s)) p(part)
             WHERE s.kind IN ('message','event','document') AND st.user_email = %s AND (s.owner_email IS NULL OR s.owner_email = %s)
-              AND s.observed_at <= %s
+              AND s.observed_at <= %s AND s.source_id > %s
               AND (%s = (s.historical OR s.observed_at < st.started_at
                    OR COALESCE((s.payload->>'sent_at')::timestamptz < st.started_at, FALSE)))
               AND (%s = FALSE OR (%s OR (s.observed_at >= %s::timestamptz - INTERVAL '2 days'
@@ -137,6 +141,7 @@ def next_batch(
                 owner,
                 owner,
                 cutoff,
+                after_source,
                 knowledge_only,
                 review,
                 retry_only,
@@ -229,7 +234,7 @@ def whatsapp_mentions(text):
     return list(dict.fromkeys(re.findall(r'(?<![\w@])@([1-9][0-9]{5,19})(?![\w@])', text)))[:50]
 
 
-def context_for(owner, batch, extra_text=""):
+def context_for(owner, batch, extra_text="", *, work_graph=False):
     """Bound related retrieval, including dismissed proposals and completed tasks."""
     query = _query(extra_text or " ".join(r["text"] for r in batch))
     identities = list({r["payload"].get("identity_id") for r in batch} - {None})
@@ -370,6 +375,8 @@ def context_for(owner, batch, extra_text=""):
                         "assignee_ref": p["payload"].get("assignee_ref"),
                         "intelligence_manual_at": None,
                         "is_proposal": True,
+                        "request_evidence": p["evidence"],
+                        "project_id": p["payload"].get("project_id"),
                         "requested_at": proposal_requested_at(cur, owner, p, request_sources),
                     }
                 )
@@ -396,7 +403,7 @@ def context_for(owner, batch, extra_text=""):
         projects = [dict(r) for r in cur.fetchall()]
         lookback = surrounding_messages(cur, owner, batch, utcnow())
         cur.execute(
-            """SELECT 'event' AS kind, id AS id, title, left(summary, 2000) AS text FROM events
+            """SELECT 'event' AS kind, id AS id, title, start_date AS record_date, left(summary, 1200) AS text FROM events
             WHERE NOT is_cancelled AND to_tsvector('simple', coalesce(title,'') || ' ' || coalesce(summary,''))
                 @@ to_tsquery('simple', %s) LIMIT 8""",
             (query,),
@@ -409,6 +416,12 @@ def context_for(owner, batch, extra_text=""):
             (query,),
         )
         related += [dict(r) for r in cur.fetchall()]
+        graph_sources = []
+        message_links = []
+        if work_graph:
+            tasks, knowledge, related, graph_sources, message_links = intelligence_graph.expand(
+                cur, owner, batch, query, projects, tasks, knowledge, people, lookback, related, _current, CHUNK_SIZE,
+            )
     import knowledge as shared_knowledge
 
     entities = shared_knowledge.entities_for(
@@ -448,6 +461,8 @@ def context_for(owner, batch, extra_text=""):
         "projects": projects,
         "lookback": lookback,
         "related": related,
+        "graph_sources": graph_sources,
+        "message_links": message_links,
     }
 
 
@@ -507,7 +522,7 @@ def evidence_for(finding, batch):
     if not isinstance(evidence, list) or not 1 <= len(evidence) <= 8:
         reject("invalid_evidence", "invalid_evidence_count", finding=finding)
     result = []
-    minimum_quote = 1 if finding.get("kind") == "complete" else 8
+    minimum_quote = 1 if finding.get("kind") in {"complete","event"} else 8
     for e in evidence:
         row = refs.get(e.get("ref"))
         quote = e.get("quote", "")
@@ -555,13 +570,14 @@ def validate_findings(result, batch, context, *, knowledge_only=False):
     known_tasks = {t["todo_id"]: t for t in context["tasks"]}
     known_knowledge = {k["knowledge_id"]: k for k in context["knowledge"]}
     projects = {p["project_id"]: p for p in context["projects"]}
-    refs = {r["source_id"]: r for r in batch}
+    refs = {(r["source_id"], r["part"]): r for r in batch}
     validated = []
     for f in findings:
         f = normalize_finding(f, context)
         if f.get("kind") not in {
             "knowledge",
             "task",
+            "event",
             "project",
             "project_link",
             "task_change",
@@ -571,7 +587,7 @@ def validate_findings(result, batch, context, *, knowledge_only=False):
             raise ValueError("invalid_kind")
         e = evidence_for(f, batch)
         if f["kind"] not in {"knowledge", "contact_change"} and (
-            knowledge_only or not any(refs[x["source_id"]]["actionable"] for x in e)
+            knowledge_only or not any(refs[x["source_id"], x["part"]]["actionable"] for x in e)
         ):
             # Old imports are valid knowledge evidence but never actionable work.
             continue
@@ -587,6 +603,8 @@ def validate_findings(result, batch, context, *, knowledge_only=False):
             import contact_learning
 
             validated.append({**contact_learning.validate(f, context, e), "evidence": e})
+            continue
+        if f["kind"] == "event" and f.get("existing_id"):
             continue
         if f["kind"] == "project" and (f.get("project_id") or f.get("existing_id")):
             from learning_validation import reject
@@ -618,8 +636,8 @@ def validate_findings(result, batch, context, *, knowledge_only=False):
                 raise ValueError("invalid_project")
             if f.get("confidence") != "high" or not (f.get("reason") or "").strip():
                 continue
-            target = project_store.cited_target([refs[item["source_id"]] for item in e])
-            if not target or not all(refs[item["source_id"]]["actionable"] for item in e):
+            target = project_store.cited_target([refs[item["source_id"],item["part"]] for item in e])
+            if not target or not all(refs[item["source_id"],item["part"]]["actionable"] for item in e):
                 continue
             kind, record_id = target
             f = {
@@ -680,7 +698,7 @@ def validate_findings(result, batch, context, *, knowledge_only=False):
     return validated
 
 
-def apply_batch(owner, run, batch, context, findings, *, review=False):
+def apply_batch(owner, run, batch, context, findings, *, review=False, advance_review=False, finish_review=True):
     """Commit findings and receipts together, guarded by the claimed run lease."""
     counts = dict.fromkeys(
         (
@@ -691,6 +709,7 @@ def apply_batch(owner, run, batch, context, findings, *, review=False):
             "facts_protected",
             "proposals_created",
             "tasks_completed",
+            "document_completions_observed",
             "proposals_expired",
             "proposals_suppressed",
             "findings_skipped",
@@ -708,10 +727,14 @@ def apply_batch(owner, run, batch, context, findings, *, review=False):
         if not cur.fetchone():
             raise ValueError("lease_expired")
         cur.execute("SELECT set_config('brain.intelligence_write', 'on', TRUE)")
-        current = {r["source_id"] for r in batch if _current(cur, r, owner)}
+        evidence_rows = context.get("graph_sources", []) + batch
+        cited_ids = {
+            e["source_id"] for f in findings for e in f["evidence"] + f.get("review_evidence", [])
+        }
+        current = {r["source_id"] for r in evidence_rows if r["source_id"] in cited_ids and _current(cur, r, owner)}
         tasks = {t["todo_id"]: t for t in context.get("tasks", [])}
         for f in findings:
-            if any(e["source_id"] not in current for e in f["evidence"]):
+            if any(e["source_id"] not in current for e in f["evidence"] + f.get("review_evidence", [])):
                 counts["findings_skipped"] += 1
                 continue
             if f["kind"] == "knowledge":
@@ -721,7 +744,17 @@ def apply_batch(owner, run, batch, context, findings, *, review=False):
 
                 outcome = contact_learning.save(cur, owner, f)
             elif f["kind"] == "complete":
-                outcome = _complete_task(cur, owner, f, tasks[f["existing_id"]], batch, context)
+                outcome = _complete_task(
+                    cur, owner, f, tasks[f["existing_id"]], evidence_rows, context
+                )
+            elif f.get("work_basis") in {"resolved", "cancelled"}:
+                request_ids = {e["source_id"] for e in f["evidence"]}
+                requests = [r for r in evidence_rows if r["source_id"] in request_ids]
+                if intelligence_work.resolution_supported(cur, owner, f, evidence_rows, requests):
+                    outcome = "proposals_suppressed"
+                else:
+                    # An unproved resolution is never grounds to persist unreviewed work.
+                    outcome = "findings_skipped"
             elif f["kind"] == "task" and resolution_is_current(cur, owner, f, batch):
                 outcome = "proposals_suppressed"
             else:
@@ -757,8 +790,13 @@ def apply_batch(owner, run, batch, context, findings, *, review=False):
         cur.execute(
             f"""UPDATE intelligence_runs SET batches = batches + 1,
             lease_until = NOW() + {LEASE_INTERVAL_SQL}, reviewed=reviewed OR %s WHERE run_id = %s""",
-            (review, run["run_id"]),
+            (review and finish_review and not advance_review, run["run_id"]),
         )
+        if advance_review and batch:
+            cur.execute(
+                "UPDATE intelligence_runs SET review_cursor=GREATEST(review_cursor,%s) WHERE run_id=%s",
+                (max(r["source_id"] for r in batch), run["run_id"]),
+            )
         conn.commit()
     # Emit success only after commit; no owner, source IDs, predicates or content.
     logger.info(
@@ -971,10 +1009,24 @@ def _project_accepts_work(cur, owner, finding):
 def _save_proposal(cur, owner, f):
     # Semantic reconciliation happens before this controller-derived replay key.
     # An unchanged dismissed proposal must never resurface on a later run.
+    if f["kind"] in {"task", "event"}:
+        expected = {
+            "user": "owner_task",
+            "identity": "tracked_dependency",
+            "contact": "tracked_dependency",
+        }.get(f["assignee_kind"])
+        if f["kind"] == "event":
+            expected = "event" if f["assignee_kind"] == "user" else None
+        if not expected or f.get("work_basis") != expected or not f.get("review_evidence"):
+            return "findings_skipped"
+    if f["kind"] == "event" and intelligence_events.matching_event(
+        cur, f["statement"], f.get("event_date"), f.get("event_time")
+    ):
+        return "proposals_suppressed"
     if f["kind"] == "project" and project_store.matching_title(cur, owner, f["statement"]):
         return "proposals_suppressed"
     if (
-        f["kind"] in {"task", "task_change"}
+        f["kind"] in {"task", "event", "task_change"}
         and f.get("project_id")
         and not _project_accepts_work(cur, owner, f)
     ):
@@ -989,7 +1041,15 @@ def _save_proposal(cur, owner, f):
         f.get("due_date"),
         f.get("project_id"),
         f.get("requested_status"),
+        *([f.get("event_date"), f.get("event_time")] if f["kind"] == "event" else []),
     )
+    if f["kind"] == "event":
+        dedupe = key(
+            "event",
+            re.sub(r"\W+", " ", f["statement"].casefold()).strip(),
+            f.get("event_date") or sorted(e["source_id"] for e in f["evidence"]),
+            f.get("event_time"),
+        )
     if f["kind"] == "project_link":
         cur.execute(
             """SELECT p.title,r.title AS record_title FROM intelligence_projects p
@@ -1042,7 +1102,7 @@ def _save_proposal(cur, owner, f):
             )
     cur.execute(
         """INSERT INTO intelligence_proposals(proposal_id, user_email, kind, dedupe_key,
-        payload, evidence, reason) VALUES (%s,%s,%s,%s,%s,%s,%s)
+        payload, evidence, reason,work_reviewed_at) VALUES (%s,%s,%s,%s,%s,%s,%s,CASE WHEN %s THEN NOW() END)
         ON CONFLICT DO NOTHING""",
         (
             "intel_" + key(owner, dedupe),
@@ -1052,6 +1112,7 @@ def _save_proposal(cur, owner, f):
             Jsonb({k: v for k, v in f.items() if k not in {"evidence", "verified_resolution"}}),
             Jsonb(f["evidence"]),
             f.get("reason", ""),
+            bool(f.get("work_basis")),
         ),
     )
     return "proposals_created" if cur.rowcount else None
@@ -1061,7 +1122,7 @@ def _complete_task(cur, owner, f, task, batch, _context):
     """Require explicit completion, an actor match and a fresh task version."""
     if not f.get("explicit_completion") or not f.get("verified_completion"):
         return
-    refs = {r["source_id"]: r for r in batch}
+    refs = {(r["source_id"],r["part"]): r for r in batch}
     boundary = task["created_at"]
     if task.get("is_proposal"):
         cur.execute("""SELECT evidence,created_at FROM intelligence_proposals
@@ -1073,8 +1134,29 @@ def _complete_task(cur, owner, f, task, batch, _context):
         boundary = proposal_requested_at(cur, owner, proposal)
     matching = []
     for e in f["evidence"]:
-        row = refs[e["source_id"]]
+        row = refs[e["source_id"], e["part"]]
         p = row["payload"]
+        if (
+            f.get("document_review")
+            and row["kind"] == "document"
+            and row["actionable"]
+            and p.get("sent_at")
+        ):
+            stamp = datetime.fromisoformat(p["sent_at"])
+            if (
+                stamp <= boundary
+                or stamp > utcnow()
+                or (task.get("intelligence_manual_at") and stamp <= task["intelligence_manual_at"])
+            ):
+                continue
+            cur.execute(
+                """SELECT 1 FROM project_record_links l JOIN intelligence_projects p USING(project_id)
+                WHERE l.project_id=%s AND l.document_id=%s AND p.user_email=%s FOR SHARE OF l,p""",
+                (task.get("project_id"), row["entity_id"], owner),
+            )
+            if cur.fetchone():
+                matching.append(e)
+            continue
         if row["kind"] != "message" or not row["actionable"] or p.get("forwarded", True):
             continue
         matches = actor_matches(cur, task, {"outgoing": p.get("outgoing"), "sender_identity_id": p.get("identity_id")})
@@ -1087,6 +1169,12 @@ def _complete_task(cur, owner, f, task, batch, _context):
                 matching.append(e)
     if not matching:
         return
+    if (
+        f.get("document_review")
+        and not task.get("is_proposal")
+        and os.getenv("INTELLIGENCE_DOCUMENT_COMPLETION_MODE", "shadow") != "apply"
+    ):
+        return "document_completions_observed"
     if task.get("is_proposal"):
         cur.execute(
             """UPDATE intelligence_proposals SET status='expired', resolved_at=NOW(),
@@ -1139,7 +1227,7 @@ def list_proposals(owner):
         ]
 
 
-def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None):
+def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None, event_edits=None):
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             "SELECT * FROM intelligence_proposals WHERE user_email = %s AND proposal_id = %s FOR UPDATE",
@@ -1219,6 +1307,10 @@ def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None):
                     (ident, owner, f["statement"], f.get("reason", ""), f.get("project_goal") or "", f.get("project_status") or "planned", Jsonb(row["evidence"])),
                 )
                 project_store.link_cited_sources(cur, owner, ident, sources)
+            elif row["kind"] == "event":
+                failure = intelligence_events.save(cur, owner, ident, row, event_edits)
+                if failure:
+                    return {"accepted": False, "reason": failure}
             elif row["kind"] == "task":
                 cur.execute(
                     """INSERT INTO todos(todo_id, description, status, due_date,
@@ -1274,6 +1366,10 @@ def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None):
             ("accepted" if accept else "dismissed", ident, proposal_id),
         )
         conn.commit()
+        if accept and row["kind"] == "event":
+            from events import _enqueue_event_tag_enrichment
+
+            _enqueue_event_tag_enrichment(ident)
         return {"accepted": accept, "id": ident}
 
 
@@ -1302,10 +1398,16 @@ def knowledge_for(owner, *, contact_id=None, query=None, limit=40):
 def briefing_digest(owner):
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """SELECT statement, status FROM intelligence_knowledge WHERE user_email=%s AND deleted_at IS NULL
+            """SELECT k.statement,k.status,k.inferred,project.title AS project_title
+            FROM intelligence_knowledge k LEFT JOIN LATERAL (
+                SELECT p.title FROM knowledge_subjects s JOIN intelligence_projects p
+                ON s.subject_ref='project:'||p.project_id AND p.user_email=k.user_email
+                WHERE s.knowledge_id=k.knowledge_id AND NOT p.archived AND p.status IN ('ongoing','planned')
+                ORDER BY p.project_id LIMIT 1) project ON TRUE
+            WHERE k.user_email=%s AND k.deleted_at IS NULL
             AND updated_at >= NOW() - INTERVAL '1 day' AND status <> 'historical'
             AND (valid_until IS NULL OR valid_until >= NOW())
-            ORDER BY updated_at DESC LIMIT 5""",
+            ORDER BY (project.title IS NOT NULL AND k.category IN ('constraint','decision','goal')) DESC, updated_at DESC LIMIT 5""",
             (owner,),
         )
         knowledge = [dict(r) for r in cur.fetchall()]

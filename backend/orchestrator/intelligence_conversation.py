@@ -41,7 +41,7 @@ def surrounding_messages(cur, owner, batch, now):
                 AND m.sent_at<=%s ORDER BY (m.reply_id=a.external_id) DESC NULLS LAST,m.sent_at,m.message_id LIMIT 12)
         ) n
     ) SELECT message_id,left(body,1200) AS body,md5(body) AS body_hash,sent_at,sender_identity_id,outgoing,
-        conversation_id,reply_id,forwarded,anchor_ref,direction
+        conversation_id,reply_id,forwarded,anchor_ref,direction,external_id
     FROM neighbors ORDER BY rank,anchor_ref,direction,message_id LIMIT 60""",
         (Jsonb(anchors), owner, now, now),
     )
