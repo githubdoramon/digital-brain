@@ -692,9 +692,6 @@ def create_chat_router() -> APIRouter:
 
             background_tasks.add_task(capture_explicit_rules, **kwargs)
 
-        def _schedule_thread_title(**kwargs):
-            background_tasks.add_task(llm.generate_and_update_thread_title, **kwargs)
-
         async def event_generator():
             heartbeat_seconds = 5.0
             disconnect_event = asyncio.Event()
@@ -715,7 +712,6 @@ def create_chat_router() -> APIRouter:
                         else None,
                         visual_attachments=staged_media_attachments,
                         on_exchange_persisted=_schedule_explicit_rules,
-                        on_thread_title_needed=_schedule_thread_title,
                     ):
                         if event.get("type") == "done":
                             from commands.storage import get_pending_event

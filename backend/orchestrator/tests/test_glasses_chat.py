@@ -219,7 +219,7 @@ def test_same_canonical_answer_is_persisted_and_spoken(monkeypatch):
     monkeypatch.setattr(
         llm.conversations,
         "record_exchange",
-        lambda **kw: persisted.append(kw) or {"message_count_before": 1},
+        lambda **kw: persisted.append(kw) or {"previous_title": "Calendar"},
     )
     with spoken_reply():
         result = asyncio.run(

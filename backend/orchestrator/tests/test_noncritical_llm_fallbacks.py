@@ -111,7 +111,8 @@ def test_thread_title_generation_returns_none_when_llm_unavailable(monkeypatch):
         ),
     )
 
-    assert llm._generate_thread_title("How did my week go?") is None
+    messages = [{"role": "user", "content": "How did my week go?"}]
+    assert llm.generate_thread_title_from_messages(messages) is None
 
 
 def test_memory_summary_uses_fallback_when_llm_unavailable(monkeypatch):

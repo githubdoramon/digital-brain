@@ -67,9 +67,12 @@ def _generate_default_title() -> str:
 
 
 def is_default_title(title: str | None) -> bool:
-    if not title:
+    if not title or not title.strip():
         return True
-    return title.startswith((_DEFAULT_TITLE_PREFIX, _LEGACY_MAIN_SESSION_TITLE_PREFIX))
+    prefix, _, suffix = title.partition(" - ")
+    if prefix not in {_DEFAULT_TITLE_PREFIX, _LEGACY_MAIN_SESSION_TITLE_PREFIX}:
+        return False
+    return title == prefix or re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC", suffix) is not None
 
 
 def _generate_thread_id() -> str:
@@ -475,6 +478,8 @@ def record_exchange(
     assistant_message: str,
     user_metadata: dict[str, Any] | None = None,
     assistant_metadata: dict[str, Any] | None = None,
+    *,
+    defer_title: bool = False,
 ) -> dict[str, Any]:
     if not thread_id or not user_email:
         raise ValueError("thread_id and user_email are required")
@@ -493,7 +498,7 @@ def record_exchange(
     if owner in {"contact", "event"}:
         user_metadata["learning_owner"] = owner
 
-    title_candidate = _normalize_title_candidate(user_message)
+    title_candidate = None if defer_title else _normalize_title_candidate(user_message)
 
     with get_conn() as conn, conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
@@ -676,10 +681,12 @@ def update_default_thread_title(
     thread_id: str,
     user_email: str,
     title: str,
+    *,
+    expected_title: str | None,
 ) -> dict[str, Any] | None:
     """Set an asynchronously generated title only while the thread is untitled."""
     normalized = _normalize_title_candidate(title)
-    if not normalized:
+    if not normalized or not is_default_title(expected_title):
         return None
 
     with get_conn() as conn, conn.cursor(row_factory=dict_row) as cur:
@@ -688,20 +695,10 @@ def update_default_thread_title(
             UPDATE conversation_threads
             SET title = %s, updated_at = NOW()
             WHERE id = %s AND user_email = %s
-              AND (
-                title IS NULL
-                OR title LIKE %s
-                OR title LIKE %s
-              )
+              AND title IS NOT DISTINCT FROM %s
             RETURNING id, user_email, title, created_at, updated_at
             """,
-            (
-                normalized,
-                thread_id,
-                user_email,
-                f"{_DEFAULT_TITLE_PREFIX}%",
-                f"{_LEGACY_MAIN_SESSION_TITLE_PREFIX}%",
-            ),
+            (normalized, thread_id, user_email, expected_title),
         )
         row = cur.fetchone()
         if not row:

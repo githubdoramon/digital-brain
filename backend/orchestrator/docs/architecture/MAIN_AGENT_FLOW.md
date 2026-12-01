@@ -138,7 +138,7 @@ For a straightforward contact name/identity question, the goal validator may acc
 
 - The router emits `should_generate_facts` for LLM-classified messages. High-confidence rule-based routes set it to `false`; LLM routes set it to `true` only for durable first-person facts and `false` for questions, requests, third-party statements, and transient details.
 - Fact extraction runs through the existing background callback only when the route has not explicitly declined it. A `true` signal bypasses the short-message heuristic; an absent signal retains the legacy heuristic as a fallback.
-- New-thread title generation runs as a FastAPI background task after exchange persistence. Other async entry points use a detached worker thread. The generated title is written only while the database title is still a default, preserving user renames.
+- After a chat exchange is saved, a thread with a placeholder title is eligible for background naming. Streaming requests schedule this work independently of the HTTP response so it can also run after a disconnect. The worker summarizes the saved conversation and replaces the exact placeholder it read, preserving concurrent renames. Automatic naming and manual regeneration both request a short title with reasoning disabled and retry an empty or truncated completion once with a larger token budget.
 
 ## Clarification Behavior
 
