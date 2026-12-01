@@ -226,6 +226,8 @@ def search_messages(
     *,
     limit: int | None = 30,
     exclude_thread_id: str | None = None,
+    thread_id: str | None = None,
+    role: str | None = None,
     time_start: str | None = None,
     time_end: str | None = None,
     per_thread: int | None = 2,
@@ -239,6 +241,12 @@ def search_messages(
     if exclude_thread_id:
         clauses.append("m.thread_id <> %s")
         params.append(exclude_thread_id)
+    if thread_id is not None:
+        clauses.append("m.thread_id = %s")
+        params.append(thread_id)
+    if role is not None:
+        clauses.append("m.role = %s")
+        params.append(role)
     for value, operator in ((time_start, ">="), (time_end, "<=")):
         if value:
             clauses.append(f"m.created_at {operator} %s::timestamptz")
@@ -250,12 +258,10 @@ def search_messages(
     elif sort_order == "oldest":
         ranking_order = "created_at ASC, score DESC, message_id ASC"
     candidate_limit = max(50, limit * 5) if limit is not None else None
-    base = f"""FROM conversation_messages m JOIN conversation_threads t ON t.id = m.thread_id
-               WHERE {where}"""
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             f"""WITH search_query AS (
-                  SELECT plainto_tsquery('simple', unaccent(%s)) AS query
+                  SELECT plainto_tsquery('simple', unaccent(%s)) AS query, %s::text AS first_term
                 ), hits AS (
                   SELECT m.message_id, m.thread_id, m.created_at, m.content,
                     ts_rank_cd(m.content_tsv, q.query) + 2 * ts_rank_cd(t.title_tsv, q.query) AS score
@@ -274,11 +280,15 @@ def search_messages(
                            AND i.indexed_revision = i.revision
                            AND POSITION(c.chunk_text IN m.content) > 0
                            AND to_tsvector('simple', unaccent(c.chunk_text)) @@ q.query
-                         ORDER BY c.chunk_index LIMIT 1), LEFT(m.content, 600)) AS snippet
+                         ORDER BY c.chunk_index LIMIT 1),
+                         CASE WHEN q.first_term IS NULL THEN LEFT(m.content, 600) ELSE
+                           SUBSTRING(m.content FROM GREATEST(1, STRPOS(lower(unaccent(m.content)), q.first_term) - 100)
+                                     FOR 600) END) AS snippet
                 FROM ranked m CROSS JOIN search_query q
                 WHERE (%s::integer IS NULL OR m.thread_rank <= %s)
                 ORDER BY {ranking_order} LIMIT %s""",
-            [query, *params, per_thread, per_thread, candidate_limit],
+            [query, query.split(" ", 1)[0] if thread_id is not None else None,
+             *params, per_thread, per_thread, candidate_limit],
         )
         lexical = cur.fetchall()
     semantic = []
@@ -326,12 +336,23 @@ def search_messages(
                 item["snippet"] = row["snippet"]
     if not scores:
         return []
+    fields = "m.message_id, m.thread_id, m.role, m.created_at, m.metadata, t.title"
+    tables = "conversation_messages m JOIN conversation_threads t ON t.id = m.thread_id"
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute(
-            f"""SELECT m.message_id, m.thread_id, m.role, m.created_at, m.metadata, t.title
-                {base} AND m.message_id = ANY(%s)""",
-            [*params, list(scores)],
-        )
+        if thread_id is None:
+            cur.execute(
+                f"SELECT {fields} FROM {tables} WHERE {where} AND m.message_id = ANY(%s)",
+                [*params, list(scores)],
+            )
+        else:
+            # Map an indexed passage back into the original, dropping hits edited since retrieval.
+            cur.execute(
+                f"""SELECT {fields}, STRPOS(m.content, hit.snippet) - 1 AS snippet_offset
+                    FROM {tables} JOIN unnest(%s::bigint[], %s::text[]) AS hit(message_id, snippet)
+                      ON m.message_id = hit.message_id
+                    WHERE {where} AND STRPOS(m.content, hit.snippet) > 0""",
+                [list(scores), [item["snippet"] for item in scores.values()], *params],
+            )
         rows = cur.fetchall()
     rows.sort(
         key=lambda row: (scores[row["message_id"]]["score"], row["created_at"], row["message_id"]),
@@ -347,7 +368,7 @@ def search_messages(
         content_key = normalize_search_text(match["snippet"])
         if (
             per_thread is not None and counts.get(row["thread_id"], 0) >= per_thread
-        ) or content_key in texts:
+        ) or (thread_id is None and content_key in texts):
             continue
         texts.add(content_key)
         counts[row["thread_id"]] = counts.get(row["thread_id"], 0) + 1
@@ -358,6 +379,7 @@ def search_messages(
                 "kind": "conversation",
                 "thread_id": row["thread_id"],
                 "message_id": row["message_id"],
+                **({"offset": row["snippet_offset"]} if thread_id is not None else {}),
                 "title": row["title"] or "Untitled conversation",
                 "role": row["role"],
                 "created_at": row["created_at"].isoformat(),
@@ -367,6 +389,35 @@ def search_messages(
         if limit is not None and len(results) >= limit:
             break
     return results
+
+
+def read_message_page(
+    user_email: str, thread_id: str, message_id: int, *, offset: int = 0, length: int = 1600
+) -> dict[str, Any] | None:
+    """Return exact Unicode characters from one visible message in the authenticated thread."""
+    if not user_email or not thread_id:
+        return None
+    if type(message_id) is not int or not 1 <= message_id <= 9223372036854775807:
+        raise ValueError("Invalid message ID")
+    if type(offset) is not int or type(length) is not int or not 0 <= offset <= 2147483646 or not 1 <= length <= 3000:
+        raise ValueError("Invalid message page bounds")
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """SELECT m.message_id, m.role, m.created_at, LENGTH(m.content) AS total_chars,
+                      SUBSTRING(m.content FROM %s FOR %s) AS content
+               FROM conversation_messages m JOIN conversation_threads t ON t.id = m.thread_id
+               WHERE t.user_email = %s AND m.thread_id = %s AND m.message_id = %s
+                 AND m.role IN ('user', 'assistant')""",
+            (offset + 1, length, user_email, thread_id, message_id),
+        )
+        row = cur.fetchone()
+    if not row:
+        return None
+    end = offset + len(row["content"])
+    return {
+        **row, "created_at": row["created_at"].isoformat(), "offset": offset,
+        "next_offset": end if end < row["total_chars"] else None,
+    }
 
 
 def merge_memory_results(

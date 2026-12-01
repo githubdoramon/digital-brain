@@ -20,6 +20,8 @@ from .state import AgentState, ToolCallRecord
 logger = get_runtime_logger(__name__)
 
 PARALLEL_SAFE_TOOLS = {
+    "search_current_chat",
+    "read_current_chat_message",
     "get_project",
     "search_projects",
     "get_message",
@@ -33,6 +35,8 @@ PARALLEL_SAFE_TOOLS = {
 }
 
 DEDUPLICATION_SAFE_TOOLS = {
+    "search_current_chat",
+    "read_current_chat_message",
     "get_project",
     "search_projects",
     "get_message",
@@ -840,7 +844,7 @@ class ToolExecutionCoordinator:
             if parsed_action is HomeAssistantAction.CALL_TOOL:
                 return f"Executed HA tool: {args.get('tool_name', 'unknown')}"
 
-        if tool_name in ("search_projects", "search_memories", "get_events", "web_search"):
+        if tool_name in ("search_projects", "search_memories", "search_current_chat", "get_events", "web_search"):
             count = result.get("count", 0)
             if count > 0:
                 return f"{tool_name}: found {count} results"
@@ -848,6 +852,10 @@ class ToolExecutionCoordinator:
             if rows:
                 return f"{tool_name}: retrieved {len(rows)} items"
             return None
+
+        if tool_name == "read_current_chat_message":
+            message = result.get("message") or {}
+            return "Retrieved original chat passage" if message.get("content") else None
 
         if tool_name == "get_project":
             project = result.get("project")
@@ -1128,6 +1136,16 @@ class ToolExecutionCoordinator:
                 COMPACT_SEARCH_SNIPPET_CHARS if aggressive else SEARCH_SNIPPET_CHARS,
             ),
         }
+        # A document page is already bounded. Its character offsets address
+        # the exact returned content, including whitespace and Unicode.
+        if "offset" in document and "total_chars" in document:
+            for key in (
+                "content", "text_source", "offset", "next_offset", "total_chars",
+                "match_found", "match_offset", "updated_at",
+            ):
+                if key in document:
+                    compact_document[key] = document[key]
+            return {"document": compact_document}
         preview = self._truncate_text(
             preview_source,
             COMPACT_DOCUMENT_PREVIEW_CHARS if aggressive else DOCUMENT_PREVIEW_CHARS,

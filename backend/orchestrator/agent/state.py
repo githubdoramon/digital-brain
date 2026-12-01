@@ -105,6 +105,13 @@ class AgentState:
     route_confidence: float = 0.0
     route_confidence_tier: str = "low"
     conversational_profile: str = "main"
+    # Private, owner-scoped checkpoint loaded by the chat service. Excluded
+    # from diagnostic serializers; only relevant fields enter a model request.
+    thread_workspace: dict[str, Any] | None = field(default=None, repr=False)
+    workspace_relation: str = "replace"
+    workspace_note_kind: str = "follow_up"
+    addressed_pending: list[int] = field(default_factory=list)
+    workspace_note_quote: str = field(default="", repr=False)
     tool_visibility_mode: str = "full"
     tool_visibility_escalated: bool = False
     tool_visibility_escalations_count: int = 0

@@ -483,6 +483,7 @@ CREATE TABLE IF NOT EXISTS conversation_threads (
   id TEXT PRIMARY KEY,
   user_email TEXT NOT NULL,
   title TEXT,
+  active_workspace JSONB NOT NULL DEFAULT '{}'::JSONB,
   title_tsv TSVECTOR NOT NULL DEFAULT ''::TSVECTOR,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()

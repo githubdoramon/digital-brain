@@ -55,8 +55,11 @@ just as application startup does; `--status` is read-only.
 ## Retrieval and evidence
 
 - All queries check the authenticated thread owner, including context inspection.
-- Memory recall excludes the current thread, which already supplies conversation
-  context. History search includes it.
+- Archive memory recall searches other threads. History search includes the
+  current thread. In chat, `search_current_chat` searches the entire current
+  thread for dated passages and optionally filters by speaker.
+  `read_current_chat_message` reads an exact page at a Unicode character offset
+  using the message ID. Both tools derive the thread and owner on the server.
 - Message capture dates define conversation time bounds and temporal ordering.
   The latest thread update does not move old discussion into a newer date range.
 - Search combines lexical and semantic passage matches, then caps matches per

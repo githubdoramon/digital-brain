@@ -269,6 +269,22 @@ class PostExecutionValidator:
                     suggested_next_tools=suggested_next_tools,
                 )
 
+        if tool_name == "search_current_chat":
+            matches = result.get("results") or []
+            return PostExecutionResult(
+                coverage=GoalCoverage.NEEDS_MORE_TOOLS,
+                reason="Use speaker and date to identify the relevant message",
+                extracted_facts=[f"Found {len(matches)} matching current-chat messages"],
+                suggested_next_tools=["read_current_chat_message"] if matches else [],
+            )
+
+        if tool_name == "read_current_chat_message" and result.get("message"):
+            return PostExecutionResult(
+                coverage=GoalCoverage.NEEDS_MORE_TOOLS,
+                reason="Use the original passage with speaker attribution or continue at next_offset",
+                extracted_facts=["Retrieved an original current-chat passage"],
+            )
+
         if tool_name == "search_projects":
             matches = result.get("results") or []
             return PostExecutionResult(
@@ -537,6 +553,26 @@ Rules:
 - "failed": The tool failed or returned unusable data"""
 
     def _serialize_result_for_prompt(self, tool_name: str, result: dict[str, Any]) -> str:
+        if tool_name == "get_document" and isinstance(result.get("document"), dict):
+            page = result["document"]
+            if {"content", "offset", "total_chars"} <= page.keys():
+                # The handler bounds page text on the JSON wire. Omit adjacent
+                # display metadata first and preserve exact passage coordinates.
+                projection = {
+                    key: page[key] for key in (
+                        "document_id", "title", "updated_at", "text_source", "offset",
+                        "total_chars", "next_offset", "match_found", "match_offset", "content",
+                    ) if key in page
+                }
+                serialized = json.dumps({"document": projection}, ensure_ascii=False, default=str)
+                if len(serialized) <= VALIDATOR_RESULT_CHAR_BUDGET:
+                    return serialized
+                # Defensive fallback for malformed/legacy result producers.
+                # Omitting the passage is preferable to presenting a partial
+                # JSON string or claiming offsets for content we didn't send.
+                return json.dumps({"document": {
+                    "passage_omitted": True, "reason": "Passage exceeds validator budget."
+                }})
         raw = json.dumps(result, default=str)
         if len(raw) <= VALIDATOR_RESULT_CHAR_BUDGET:
             return raw
@@ -892,7 +928,7 @@ class GoalCompletionValidator:
             and (
                 any(tc.tool_name in {
                     "search_projects", "get_project", "search_memories", "get_events", "get_document", "get_conversation",
-                    "get_message", "web_search", "lookup_contact", "resolve_contacts",
+                    "get_message", "search_current_chat", "read_current_chat_message", "web_search", "lookup_contact", "resolve_contacts",
                     "fetch_web_page",
                 } for tc in tool_calls)
                 or bool(re.search(
@@ -1026,6 +1062,8 @@ class GoalCompletionValidator:
         # Look for execution-type calls (not just discovery)
         execution_calls = []
         for tc in successful_calls:
+            if tc.tool_name in {"search_current_chat", "read_current_chat_message"}:
+                continue
             # Skip pure discovery tools
             # Skip discovery actions
             if tc.tool_name in self.DISCOVERY_EXECUTION_PAIRS:
@@ -1085,6 +1123,8 @@ class GoalCompletionValidator:
                 "get_events",
                 "get_document",
                 "get_conversation",
+                "search_current_chat",
+                "read_current_chat_message",
                 "get_message",
                 "web_search",
                 "lookup_contact",
@@ -1264,6 +1304,8 @@ class GoalCompletionValidator:
             return False
 
         if isinstance(result.get("project"), dict) and result["project"].get("project_id"):
+            return True
+        if isinstance(result.get("message"), dict) and result["message"].get("content"):
             return True
 
         # Check common result containers

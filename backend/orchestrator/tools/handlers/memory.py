@@ -11,6 +11,8 @@ Note: Tracing/logging is handled at the controller level via the centralized
 trace module. Handlers focus purely on execution logic.
 """
 
+import json
+import re
 from collections import Counter
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -161,6 +163,33 @@ def handle_search_memories(
     if conversation_scope_note:
         output["conversation_scope_note"] = conversation_scope_note
     return output
+
+
+def handle_search_current_chat(args: dict[str, Any], state=None, *, user_email=None, **kwargs) -> dict[str, Any]:
+    import conversation_search
+
+    if not user_email or state is None or not state.current_thread_id:
+        return {"error": "Current chat is unavailable."}
+    matches = conversation_search.search_messages(
+        user_email, args["query"], thread_id=state.current_thread_id,
+        role=args.get("role"), limit=6, per_thread=None,
+    )
+    fields = ("message_id", "role", "created_at", "snippet", "offset")
+    return {"results": [{key: row[key] for key in fields} for row in matches], "count": len(matches)}
+
+
+def handle_read_current_chat_message(args: dict[str, Any], state=None, *, user_email=None, **kwargs) -> dict[str, Any]:
+    import conversation_search
+
+    if not user_email or state is None or not state.current_thread_id:
+        return {"error": "Current chat is unavailable."}
+    message = conversation_search.read_message_page(
+        user_email, state.current_thread_id, args["message_id"],
+        offset=args.get("offset", 0), length=args.get("length", 1600),
+    )
+    if message is None:
+        return {"error": "Message not found in the current chat."}
+    return {"message": message}
 
 
 def handle_get_message(args: dict[str, Any], state=None, **kwargs) -> dict[str, Any]:
@@ -421,16 +450,44 @@ def handle_get_events(
     return {"events": events, "count": len(events)}
 
 
+def _document_page_metadata(document: dict[str, Any]) -> dict[str, Any]:
+    page = {
+        key: document[key] for key in ("document_id", "created_at", "updated_at", "document_date", "file_size")
+        if key in document
+    }
+    for key, limit in (
+        ("title", 400), ("snippet", 240), ("description", 800), ("file_name", 300), ("file_mime", 120),
+    ):
+        if document.get(key):
+            page[key] = _truncate_text(document[key], limit)
+            if len(str(document[key]).strip()) > limit:
+                page.setdefault("truncated_fields", []).append(key)
+    if document.get("download_url") and len(document["download_url"]) <= 512:
+        page["download_url"] = document["download_url"]
+    # Omit whole excess entries so an abbreviated contact ID or tag is never
+    # presented as a real one. Report the total when the display is partial.
+    for key, allowance in (("tags", 600), ("linked_contacts", 1500)):
+        items = document.get(key)
+        if not isinstance(items, list):
+            continue
+        selected = []
+        for item in items[:16]:
+            cost = len(json.dumps(item, ensure_ascii=False, default=str)) + 2
+            if cost <= allowance:
+                selected.append(item)
+                allowance -= cost
+        page[key] = selected
+        if len(selected) < len(items):
+            page[f"{key}_total"] = len(items)
+    return page
+
+
 def handle_get_document(
     args: dict[str, Any],
     state: Optional["AgentState"] = None,
     **kwargs,
 ) -> dict[str, Any]:
-    """
-    Execute get_document tool.
-
-    Retrieves full document content by ID.
-    """
+    """Return a bounded original passage, with character offsets for subsequent reads."""
     # Lazy import to avoid circular dependencies
     import documents as documents_service
 
@@ -438,17 +495,55 @@ def handle_get_document(
 
     if not document_id:
         return {"error": "document_id is required"}
+    offset = args.get("offset", 0)
+    if type(offset) is not int or offset < 0:
+        return {"error": "offset must be a nonnegative integer"}
+    find_text = args.get("find_text")
+    if find_text is not None and (
+        not isinstance(find_text, str) or not find_text.strip() or len(find_text) > 240
+    ):
+        return {"error": "find_text must contain 1 to 240 characters"}
 
     document = documents_service.get_document(document_id)
 
-    if document:
-        _queue_retrieved_knowledge(kwargs.get("user_email"), [{"kind": "document", "id": document_id}])
-        # Update state if provided
-        if state is not None:
-            state.add_fact(f"Retrieved document: {document.get('title', document_id)}")
-        return {"document": document}
+    if not document:
+        return {"error": f"Document not found: {document_id}"}
+    _queue_retrieved_knowledge(kwargs.get("user_email"), [{"kind": "document", "id": document_id}])
+    if state is not None:
+        state.add_fact(f"Retrieved document: {document.get('title', document_id)}")
 
-    return {"error": f"Document not found: {document_id}"}
+    raw = document.get("raw_metadata")
+    raw = raw if isinstance(raw, dict) else {}
+    source_options = (
+        ("original", raw.get("original_content")),
+        ("original", raw.get("raw_extracted_text")),
+        ("translated" if raw.get("content_translated_for_storage") else "stored", document.get("content")),
+        ("stored", raw.get("content")),
+        ("translated", raw.get("content_english_for_embedding")),
+        ("preview", document.get("content_preview")),
+    )
+    text_source, content = next(
+        ((kind, text) for kind, text in source_options if isinstance(text, str) and text),
+        ("stored", ""),
+    )
+    page = _document_page_metadata(document)
+    page["total_chars"] = len(content)
+    page["text_source"] = text_source
+    offset = min(offset, len(content))
+    if find_text:
+        match = re.compile(re.escape(find_text), re.IGNORECASE).search(content, offset)
+        page["match_found"] = match is not None
+        if match is None:
+            return {"document": {**page, "content": "", "offset": offset, "next_offset": None}}
+        page["match_offset"] = match.start()
+        offset = max(offset, match.start() - 600)
+    passage = content[offset:offset + 4000]
+    if len(json.dumps(passage, ensure_ascii=False)) > 8000:
+        # Control characters can occupy six characters each on the JSON wire.
+        passage = passage[:1300]
+    end = offset + len(passage)
+    page.update(content=passage, offset=offset, next_offset=end if end < len(content) else None)
+    return {"document": page}
 
 
 def _truncate_text(value: Any, limit: int) -> str:

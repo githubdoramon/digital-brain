@@ -1,4 +1,4 @@
-"""Conversational profile registry and intent-to-profile dispatch."""
+"""Conversational profile registry and stable default owner selection."""
 
 from __future__ import annotations
 
@@ -51,7 +51,11 @@ def choose_profile_interface(
     classification: IntentClassification | None,
     profiles: dict[str, ConversationalAgentInterface],
 ) -> ConversationalAgentInterface:
-    """Resolve conversational profile interface from routed intent."""
+    """Return the default conversational owner across routed capabilities.
+
+    The classification argument is retained for existing registry callers.
+    Main selects specialist retrieval guidance when constructing its messages.
+    """
     fallback_interface = next(
         (profile for profile in profiles.values() if profile.is_fallback),
         None,
@@ -59,12 +63,4 @@ def choose_profile_interface(
     if fallback_interface is None:
         raise RuntimeError("Conversational profile registry is missing a fallback profile")
 
-    if classification is None:
-        return fallback_interface
-
-    for profile_interface in profiles.values():
-        if profile_interface.is_fallback:
-            continue
-        if profile_interface.supports_intent(classification.intent):
-            return profile_interface
     return fallback_interface

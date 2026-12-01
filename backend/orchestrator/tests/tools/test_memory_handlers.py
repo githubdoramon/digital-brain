@@ -376,3 +376,75 @@ def test_get_document_includes_full_content(monkeypatch):
     result = handle_get_document({"document_id": "doc:1"})
 
     assert result["document"]["content"] == "full document body"
+
+
+def test_document_passages_preserve_unicode_offsets_and_can_find_late_text(monkeypatch):
+    from tools.handlers.memory import handle_get_document
+    from tools.registry import get_registry
+
+    content = "Text å🚀\n" * 2500 + "WARRANTY. Final clause."
+    source = {"document_id": "doc:1", "content": "English translation of the original",
+              "raw_metadata": {"original_content": content, "content_translated_for_storage": True},
+              "updated_at": "2026-10-12"}
+    monkeypatch.setitem(sys.modules, "documents", SimpleNamespace(get_document=lambda _: source))
+    schema = get_registry().get_contract("get_document").to_json_schema()
+    assert {"find_text", "offset"} <= schema["properties"].keys()
+
+    pages = []
+    offset = 0
+    while offset is not None:
+        page = handle_get_document({"document_id": "doc:1", "offset": offset})["document"]
+        assert page["offset"] == offset
+        assert len(page["content"]) <= 4000
+        assert page["updated_at"] == source["updated_at"]
+        assert page["text_source"] == "original"
+        assert page["total_chars"] == len(content)
+        assert "raw_metadata" not in page
+        pages.append(page["content"])
+        offset = page["next_offset"]
+    assert len(pages) > 1 and "".join(pages) == content
+
+    found = handle_get_document({"document_id": "doc:1", "find_text": "warranty."})["document"]
+    assert found["match_found"] and found["match_offset"] == content.index("WARRANTY.")
+    assert found["content"] == content[found["offset"]:]
+    absent = handle_get_document(
+        {"document_id": "doc:1", "find_text": "warranty.", "offset": found["match_offset"] + 1}
+    )["document"]
+    assert absent["match_found"] is False
+    assert absent["content"] == "" and absent["next_offset"] is None
+
+    del source["raw_metadata"]["original_content"]
+    translated = handle_get_document({"document_id": "doc:1"})["document"]
+    assert translated["content"] == source["content"] and translated["text_source"] == "translated"
+
+
+def test_document_page_and_validation_bound_large_metadata_and_preserve_passage(monkeypatch):
+    import json
+
+    from tools.handlers.memory import handle_get_document
+    from tools.registry import get_registry
+    from tools.validators.post_execution import VALIDATOR_RESULT_CHAR_BUDGET, PostExecutionValidator
+
+    content = "\x01" * 5500 + "end."
+    contact = {"contact_id": "contact:1", "display_name": "Alex"}
+    source = {
+        "document_id": "doc:1", "content": content, "title": "Title " * 9000,
+        "snippet": "Preview " * 15000, "description": "Notes" * 18000,
+        "tags": ["x" * 80000, "real tag"] + ["work"] * 85,
+        "linked_contacts": [dict(contact, display_name="A" * 80000), contact] * 100,
+    }
+    monkeypatch.setitem(sys.modules, "documents", SimpleNamespace(get_document=lambda _: source))
+    result = handle_get_document({"document_id": "doc:1"})
+    assert len(json.dumps(result, ensure_ascii=False)) < 16000
+    page = result["document"]
+    assert page["tags_total"] == len(source["tags"]) and "real tag" in page["tags"]
+    assert page["linked_contacts_total"] == len(source["linked_contacts"])
+    assert contact in page["linked_contacts"]
+    assert set(page["truncated_fields"]) == {"title", "snippet", "description"}
+    assert page["content"] == content[:page["next_offset"]]
+
+    validator = PostExecutionValidator(get_registry())
+    serialized = validator._serialize_result_for_prompt("get_document", result)
+    assert len(serialized) <= VALIDATOR_RESULT_CHAR_BUDGET
+    preview = json.loads(serialized)["document"]
+    assert preview["content"] == page["content"] and preview["next_offset"] == page["next_offset"]

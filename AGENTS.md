@@ -218,11 +218,11 @@ backend/orchestrator/
 ### Request Flow
 
 ```
-User Question → Intent Router → Conversational Profile Dispatch → Tool Visibility Policy → Agent Loop → Response
+User Question → Thread Context → Intent Router → Main Agent + Tool Visibility Policy → Agent Loop → Response
 ```
 
-1. **IntentRouter** classifies the question (rule-based or LLM fallback)
-2. **Conversational profile dispatch** selects the bounded profile (for example `memory_expert`)
+1. **IntentRouter** classifies the latest request and its relation to the saved thread goal. A detour preserves the goal for a later return. A new assignment replaces it.
+2. **Main agent** owns the conversation across intents. Its message builder loads Memory Expert retrieval guidance for memory, graph and contact queries.
 3. **Tool groups** are emitted as routing metadata for observability/hints
 4. **AgentController** runs the loop with limits enforcement
 5. Each tool call goes through **pre-validation → execution → post-validation**
@@ -283,7 +283,7 @@ User Question → Intent Router → Conversational Profile Dispatch → Tool Vis
 - **Open-source anonymization is mandatory**: never copy real names, emails, places, companies, or other identifying strings from logs, screenshots, or production-like data into tests, fixtures, prompts, docs, or comments. Treat any string that came from a user message, exported log, screenshot, or local database as suspect by default; rewrite it to a clearly fake equivalent before it ever lands in code, even temporarily.
 - **Commit gate for backend changes**: never commit or push backend code changes without running backend tests first in the same working session (at minimum affected tests; prefer full `pytest` when feasible). If linting is configured for the changed backend files, run lint checks too before committing.
 - **Backend lint gate is mandatory**: before every backend commit or push, run the backend linter on the changed Python files (currently `ruff check` from `backend/orchestrator/.venv`, and use `--fix` when safe for import/order issues) and confirm it passes in the same session. Do not rely on tests alone.
-- **Profile intent ownership**: conversational profiles should declare intent ownership via `supports_intent` on the profile/interface implementation; avoid hardcoding intent lists inside the central registry.
+- **Conversation ownership**: keep the Main agent as the owner of normal chat. Use the specialist's declared intents to select domain guidance. A change of tools can continue the same task. Recheck channel permissions and explicit command previews independently on every request.
 - **Agent-specific behavior docs**: detailed profile behavior for memory/disambiguation and briefing generation is documented in `backend/orchestrator/docs/agents/MEMORY_EXPERT.md` and `backend/orchestrator/docs/agents/DAILY_BRIEFING.md`.
 - **Daily briefing news quality**: after collection, partition articles into one bounded structured editorial curation bucket per tracked topic plus a general-news bucket (maximum 28 candidates per request). Process buckets synchronously and sequentially with a 300-second per-request timeout to avoid overloading local reasoning models. Keep one representative per underlying story within each bucket and reject semantic topic mismatches caused by keyword collisions; merge multi-topic articles by stable identity and controller-validate labels, fail closed for failed tracked-topic buckets, and retain only bounded general candidates on isolated general-bucket failure. Preserve final URL/cluster dedupe, deterministic ranking, and fallback summary generation. Then render per-article one-sentence summaries after bounded selection (LLM rewrite with deterministic fallback), enforce a per-topic selection hard cap (currently 10) to avoid single-topic dominance, guarantee a small floor of general headlines when available (currently 3), and use confidence-scored topic matching with accent-insensitive normalization as an initial retrieval signal.
 - **Daily briefing summary policy**: keep the summary deterministic and compact (meeting count + pending todo count only), do not include preference-based idea suggestions, omit news digest text, and append weather outlook only when a latest user location from history is available.
@@ -645,7 +645,7 @@ HackerNews? If no, anonymize.
 | ------------------------------- | -------------------------------------------------------- |
 | Agent loop                      | `backend/orchestrator/agent/controller.py`               |
 | Intent routing                  | `backend/orchestrator/agent/router.py`                   |
-| Conversational profile dispatch | `backend/orchestrator/agents/registry.py`                |
+| Thread focus and read handles   | `backend/orchestrator/agent/thread_focus.py`             |
 | Memory expert profile           | `backend/orchestrator/agents/memory_expert/`             |
 | Tool registry                   | `backend/orchestrator/tools/registry.py`                 |
 | Tool contracts                  | `backend/orchestrator/tools/contracts.py`                |

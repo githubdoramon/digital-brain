@@ -24,7 +24,8 @@ logger = get_runtime_logger(__name__)
 
 # Tool group definitions - maps group names to tool names
 TOOL_GROUPS = {
-    "memory": ["search_projects", "get_project", "search_memories", "get_events", "get_document", "get_conversation", "get_message", "summarize_memories"],
+    "memory": ["search_projects", "get_project", "search_memories", "get_events", "get_document", "get_conversation",
+               "search_current_chat", "read_current_chat_message", "get_message", "summarize_memories"],
     "graph": ["query_graph"],
     "resolution": [
         "resolve_contacts",
@@ -282,7 +283,7 @@ def _register_all_tools(registry: ToolRegistry) -> None:
             description=(
                 "Search learned facts and entity relationships with original evidence, personal events, notes, documents, past assistant conversations, and archived WhatsApp and Telegram messages. "
                 "External message retrieval is keyword-based: use concise topic words. Inspect message hits with get_message. "
-                "Conversation results preserve speaker, message date, thread_id and message_id; inspect them with get_conversation. "
+                "Conversation results exclude the current chat; inspect them with get_conversation. For this chat use search_current_chat. "
                 "Contact/tag filters exclude conversations because chat mentions are not verified associations. "
                 "Best for topic-based or content-based discovery (e.g. 'what did we discuss about project X'). "
                 "Can find both formal calendar meetings and informal interactions captured in personal event summaries/snippets. "
@@ -388,6 +389,34 @@ def _register_all_tools(registry: ToolRegistry) -> None:
         )
     )
 
+    registry.register(
+        ToolContract(
+            name="search_current_chat",
+            description="Find earlier messages in this Brain chat by topic or phrase. Returns dated passages with speaker and character offset. Read the original with read_current_chat_message.",
+            parameters=[
+                ToolParameter(name="query", type="string", required=True, min_length=1, max_length=400,
+                              description="Distinctive words from the decision, constraint or discussion."),
+                ToolParameter(name="role", type="string", enum=["user", "assistant"],
+                              description="Optional speaker. Use user when looking for a user's own words."),
+            ],
+            constraints=["read_only"],
+        )
+    )
+    registry.register(
+        ToolContract(
+            name="read_current_chat_message",
+            description="Read an exact passage from a visible message in this Brain chat. Use a message ID from this chat. For more text, continue at next_offset. Attribute the original speaker and prefer later corrections.",
+            parameters=[
+                ToolParameter(name="message_id", type="integer", required=True, minimum=1, maximum=9223372036854775807,
+                              description="ID of the original message in this chat."),
+                ToolParameter(name="offset", type="integer", minimum=0, maximum=2147483646,
+                              description="Zero-based character offset. Defaults to 0; use the search hit's offset to read from the matching passage."),
+                ToolParameter(name="length", type="integer", minimum=1, maximum=3000,
+                              description="Number of characters to read. Defaults to 1600."),
+            ],
+            constraints=["read_only"],
+        )
+    )
     registry.register(
         ToolContract(
             name="get_conversation",
@@ -542,8 +571,8 @@ def _register_all_tools(registry: ToolRegistry) -> None:
         ToolContract(
             name="get_document",
             description=(
-                "Detail retrieval for document candidates surfaced by `search_memories`. Use when answer quality "
-                "depends on exact document fields/content."
+                "Read an original document passage. Use find_text to locate exact wording anywhere in the "
+                "document, or pass next_offset as offset to read the next passage."
             ),
             parameters=[
                 ToolParameter(
@@ -551,6 +580,19 @@ def _register_all_tools(registry: ToolRegistry) -> None:
                     type="string",
                     description="Document ID from search results.",
                     required=True,
+                ),
+                ToolParameter(
+                    name="offset",
+                    type="integer",
+                    minimum=0,
+                    description="Zero-based character offset. Defaults to the start.",
+                ),
+                ToolParameter(
+                    name="find_text",
+                    type="string",
+                    min_length=1,
+                    max_length=240,
+                    description="Optional literal phrase. Find its first case-insensitive occurrence at or after offset.",
                 ),
             ],
             constraints=["read_only"],
