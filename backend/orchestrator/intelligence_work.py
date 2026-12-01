@@ -145,9 +145,28 @@ def review(finding, batch, context, *, now, owner):
     links = {
         m["message_id"]: m for m in context.get("lookback", []) + context.get("message_links", [])
     }
+    people = {p["identity_id"]: p for p in context.get("people", [])}
     records = []
     for r in sorted(rows.values(), key=lambda r: r["source_id"] not in original_ids):
         payload = r["payload"]
+        speaker = people.get(payload.get("identity_id"), {})
+        voice = None
+        if r["kind"] == "message":
+            voice = "account_owner" if payload.get("outgoing") else "other_participant"
+            if voice == "other_participant" and (
+                (
+                    finding["assignee_kind"] == "identity"
+                    and payload.get("identity_id") == finding.get("assignee_ref")
+                )
+                or (
+                    finding["assignee_kind"] == "contact"
+                    and speaker.get("contact_id")
+                    and speaker["contact_id"] == finding.get("assignee_ref")
+                )
+            ):
+                voice = "proposed_third_party_assignee"
+        elif r["kind"] == "chat":
+            voice = "account_owner"
         records.append(
             {
                 "ref": r["ref"],
@@ -162,6 +181,7 @@ def review(finding, batch, context, *, now, owner):
                     and e["quote"] not in r["text"][:1500]
                 ],
                 "time": payload.get("sent_at"),
+                "speaker_role": voice,
                 "speaker_identity": payload.get("identity_id"),
                 "outgoing": payload.get("outgoing"),
                 "forwarded": payload.get("forwarded"),
@@ -210,14 +230,22 @@ def review(finding, batch, context, *, now, owner):
             ],
         },
     }
-    fmt = build_json_schema_response_format(
-        name="work_review", schema=WorkDecision.model_json_schema()
-    )
-    fitted = fit_payload(payload, request_limits()[0], REVIEW_PROMPT, fmt)
+    schema = WorkDecision.model_json_schema()
+    system = REVIEW_PROMPT
+    if finding["assignee_kind"] in {"contact", "identity"}:
+        schema["properties"]["decision"]["enum"].remove("owner_task")
+        system += (
+            "\nThis candidate names another person as performer. The account_owner is a different speaker. "
+            "First find the third party's work. Then find the account_owner's own words establishing "
+            "their dependency or promise to track it. Cite BOTH refs for tracked_dependency. "
+            "If the owner merely passed along an instruction, return irrelevant."
+        )
+    fmt = build_json_schema_response_format(name="work_review", schema=schema)
+    fitted = fit_payload(payload, request_limits()[0], system, fmt)
     result = WorkDecision.model_validate(
         call_llm_json(
             json_for(fitted),
-            system_prompt=REVIEW_PROMPT,
+            system_prompt=system,
             response_format=fmt,
             temperature=0,
             use_fast_model=False,

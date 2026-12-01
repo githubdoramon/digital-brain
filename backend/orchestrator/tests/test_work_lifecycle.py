@@ -398,3 +398,43 @@ def test_attendance_has_no_task_assignee_and_exact_messenger_ids_stay_resolvable
         store.validate_findings(
             {"findings": [{**raw, "kind": "task", "assignee_ref": "unseen-identity"}]}, batch, ctx
         )
+
+
+@pytest.mark.parametrize(
+    "include_stake,expected", [(False, "uncertain"), (True, "tracked_dependency")]
+)
+def test_third_party_work_requires_the_owners_own_stake(
+    database, monkeypatch, include_stake, expected
+):
+    setup_owner(database)
+    source(database, "I will deliver the diagrams on Monday.", outgoing=False)
+    source(database, "I need those diagrams to finish my inspection.", ident="stake", minutes=2)
+    batch = store.next_batch(OWNER, FUTURE)
+    ctx = store.context_for(OWNER, batch, work_graph=True)
+    performer = batch[0]["payload"]["identity_id"]
+    raw = {
+        **finding(batch[0], kind="task"),
+        "assignee_kind": "identity",
+        "assignee_ref": performer,
+        "statement": "Deliver inspection diagrams",
+    }
+    [f] = store.validate_findings({"findings": [raw]}, batch, ctx)
+
+    def verify(prompt, *, response_format, **kwargs):
+        options = response_format["json_schema"]["schema"]["properties"]["decision"]["enum"]
+        assert "owner_task" not in options
+        records = json.loads(prompt)["context"]["lookback"]
+        assert {r["speaker_role"] for r in records} == {
+            "account_owner",
+            "proposed_third_party_assignee",
+        }
+        return answer(
+            "tracked_dependency",
+            records
+            if include_stake
+            else [r for r in records if r["speaker_role"] != "account_owner"],
+        )
+
+    monkeypatch.setattr(work, "call_llm_json", verify)
+    outcome, _ = work.review(f, batch, ctx, now=DAY, owner=OWNER)
+    assert outcome == expected
