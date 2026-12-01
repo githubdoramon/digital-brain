@@ -401,10 +401,16 @@ def test_attendance_has_no_task_assignee_and_exact_messenger_ids_stay_resolvable
 
 
 @pytest.mark.parametrize(
-    "include_stake,expected", [(False, "uncertain"), (True, "tracked_dependency")]
+    "first,include_stake,expected",
+    [
+        ("tracked_dependency", False, "uncertain"),
+        ("tracked_dependency", True, "tracked_dependency"),
+        ("irrelevant", True, "tracked_dependency"),
+        ("irrelevant", False, "irrelevant"),
+    ],
 )
 def test_third_party_work_requires_the_owners_own_stake(
-    database, monkeypatch, include_stake, expected
+    database, monkeypatch, first, include_stake, expected
 ):
     setup_owner(database)
     source(database, "I will deliver the diagrams on Monday.", outgoing=False)
@@ -421,15 +427,23 @@ def test_third_party_work_requires_the_owners_own_stake(
     [f] = store.validate_findings({"findings": [raw]}, batch, ctx)
 
     def verify(prompt, *, response_format, **kwargs):
+        records = json.loads(prompt)["context"]["lookback"]
+        if response_format["json_schema"]["name"] == "dependency_stake":
+            citations = {r["speaker_role"]: {"ref": r["ref"], "quote": r["text"]} for r in records}
+            performer = citations["proposed_third_party_assignee"]
+            return {
+                "outstanding_dependency": True,
+                "performer_commitment": performer,
+                "owner_stake": citations["account_owner"] if include_stake else performer,
+            }
         options = response_format["json_schema"]["schema"]["properties"]["decision"]["enum"]
         assert "owner_task" not in options
-        records = json.loads(prompt)["context"]["lookback"]
         assert {r["speaker_role"] for r in records} == {
             "account_owner",
             "proposed_third_party_assignee",
         }
         return answer(
-            "tracked_dependency",
+            first,
             records
             if include_stake
             else [r for r in records if r["speaker_role"] != "account_owner"],
