@@ -63,9 +63,9 @@ def answer(outcome, records, **kw):
     }
 
 
-@pytest.mark.parametrize("linked", [True, False])
+@pytest.mark.parametrize("linked, classified_open", [(True, False), (False, False), (True, True)])
 def test_project_document_can_retire_existing_proposal_without_creating_task(
-    database, monkeypatch, linked
+    database, monkeypatch, linked, classified_open
 ):
     setup_owner(database)
     source(database, "I will sign the studio agreement.")
@@ -90,6 +90,24 @@ def test_project_document_can_retire_existing_proposal_without_creating_task(
         )
 
     def decide(prompt, **kwargs):
+        payload = json.loads(prompt)
+        if "action" in payload:
+            return {
+                "confirmed_attendance": False,
+                "title": "",
+                "date": None,
+                "local_time": None,
+                "evidence": [],
+            }
+        if "request" in payload:
+            [doc] = payload["context"]["related"]
+            return {
+                "completed": True,
+                "citation": {"ref": doc["ref"], "quote": "Signed by both parties."},
+            }
+        if classified_open:
+            request = next(r for r in payload["context"]["lookback"] if r["kind"] == "message")
+            return answer("owner_task", [request])
         sources = json.loads(prompt)["context"]["lookback"]
         signed = next(r for r in sources if r["kind"] == "document")
         assert "Signed by both parties" in signed["text"]
@@ -123,17 +141,19 @@ def test_completion_check_runs_after_empty_extraction(database, monkeypatch):
     store.apply_batch(OWNER, run(database), batch, ctx, [])
     source(database, "Signed.", ident="answer", minutes=4)
     batch = store.next_batch(OWNER, FUTURE)
-    complete = {**finding(batch[0], kind="complete"), "existing_id": "intel_old"}
 
     def ask(payload, *, phase):
-        if phase.startswith("Check open work"):
-            assert any(t["todo_id"] == "intel_old" for t in payload["context"]["tasks"])
-            return {"findings": [complete]}
         assert phase.startswith("Extract")
         return {"findings": []}
 
+    def check(prompt, *, response_format, **kwargs):
+        if response_format["json_schema"]["name"] == "open_work_completion":
+            assert any(t["todo_id"] == "intel_old" for t in json.loads(prompt)["context"]["tasks"])
+            return {"matches": [{"todo_id": "intel_old", "ref": batch[0]["ref"], "span_index": 0}]}
+        return {"completed": True}
+
     monkeypatch.setattr(model, "_ask_validated", ask)
-    monkeypatch.setattr(model, "call_llm_json", lambda *a, **kw: {"completed": True})
+    monkeypatch.setattr(model, "call_llm_json", check)
     ctx, findings = model.analyze(OWNER, batch)
     assert store.apply_batch(OWNER, run(database), batch, ctx, findings)["proposals_expired"] == 1
 
@@ -146,9 +166,9 @@ def test_unreviewed_task_and_unsupported_stake_never_create_work(database, monke
     f = candidate(batch, ctx)
     assert store.apply_batch(OWNER, run(database), batch, ctx, [f])["findings_skipped"] == 1
     monkeypatch.setattr(work, "call_llm_json", lambda *a, **k: answer("tracked_dependency", batch))
-    assert work.review(f, batch, ctx, now=DAY)[0] == "uncertain"
+    assert work.review(f, batch, ctx, now=DAY, owner=OWNER)[0] == "uncertain"
     monkeypatch.setattr(work, "call_llm_json", lambda *a, **k: answer("event", batch))
-    assert work.review(f, batch, ctx, now=DAY)[0] == "uncertain"
+    assert work.review(f, batch, ctx, now=DAY, owner=OWNER)[0] == "uncertain"
 
 
 def test_reclassify_accept_and_deduplicate_attendance(database, monkeypatch):
@@ -162,7 +182,15 @@ def test_reclassify_accept_and_deduplicate_attendance(database, monkeypatch):
 
     def decide(payload, **kw):
         sources = json.loads(payload)["context"]["lookback"]
-        return answer("event", sources, date="2026-02-11")
+        if "action" in json.loads(payload):
+            return {
+                "confirmed_attendance": True,
+                "title": "Studio open day",
+                "date": "2026-02-11",
+                "local_time": None,
+                "evidence": [{"ref": r["ref"], "quote": r["text"]} for r in sources],
+            }
+        return answer("owner_task", sources)
 
     monkeypatch.setattr(work, "call_llm_json", decide)
     assert intelligence_pending.review_next(run(database))
@@ -347,3 +375,141 @@ def test_unrelated_actor_cannot_close_pending_work(database, monkeypatch):
     monkeypatch.setattr(work, "call_llm_json", wrong_actor)
     assert intelligence_pending.review_next(run(database))
     assert [p["proposal_id"] for p in store.list_proposals(OWNER)] == ["intel_old"]
+
+
+def test_attendance_has_no_task_assignee_and_exact_messenger_ids_stay_resolvable(database):
+    setup_owner(database)
+    source(database, "Please come to the open day.", outgoing=False)
+    batch = store.next_batch(OWNER, FUTURE)
+    ctx = store.context_for(OWNER, batch)
+    person = next(p for p in ctx["people"] if not p["is_self"])
+    raw = {
+        **finding(batch[0], kind="event"),
+        "assignee_kind": "contact",
+        "assignee_ref": person["identity_id"],
+    }
+    [event] = store.validate_findings({"findings": [raw]}, batch, ctx)
+    assert (event["subject_ref"], event["assignee_kind"], event["assignee_ref"]) == (
+        "self",
+        "user",
+        None,
+    )
+    [other] = store.validate_findings({"findings": [{**raw, "kind": "task"}]}, batch, ctx)
+    assert (other["assignee_kind"], other["assignee_ref"]) == ("identity", person["identity_id"])
+    with pytest.raises(ValueError, match="invalid_assignee"):
+        store.validate_findings(
+            {"findings": [{**raw, "kind": "task", "assignee_ref": "unseen-identity"}]}, batch, ctx
+        )
+
+
+@pytest.mark.parametrize(
+    "first,include_stake,expected",
+    [
+        ("tracked_dependency", False, "uncertain"),
+        ("tracked_dependency", True, "tracked_dependency"),
+        ("irrelevant", True, "tracked_dependency"),
+        ("irrelevant", False, "irrelevant"),
+    ],
+)
+def test_third_party_work_requires_the_owners_own_stake(
+    database, monkeypatch, first, include_stake, expected
+):
+    setup_owner(database)
+    source(database, "I will deliver the diagrams on Monday.", outgoing=False)
+    source(database, "I need those diagrams to finish my inspection.", ident="stake", minutes=2)
+    batch = store.next_batch(OWNER, FUTURE)
+    ctx = store.context_for(OWNER, batch, work_graph=True)
+    performer = batch[0]["payload"]["identity_id"]
+    raw = {
+        **finding(batch[0], kind="task"),
+        "assignee_kind": "identity",
+        "assignee_ref": performer,
+        "statement": "Deliver inspection diagrams",
+    }
+    [f] = store.validate_findings({"findings": [raw]}, batch, ctx)
+
+    def verify(prompt, *, response_format, **kwargs):
+        records = json.loads(prompt)["context"]["lookback"]
+        if response_format["json_schema"]["name"] == "dependency_stake":
+            payload = json.loads(prompt)
+            [performer] = payload["performer_messages"]
+            [owner] = payload["owner_messages"]
+
+            def cite(r):
+                return {"ref": r["ref"], "quote": r["text"]}
+
+            return {
+                "outstanding_dependency": True,
+                "performer_commitment": cite(performer),
+                "owner_stake": cite(owner if include_stake else performer),
+            }
+        options = response_format["json_schema"]["schema"]["properties"]["decision"]["enum"]
+        assert "owner_task" not in options
+        assert {r["speaker_role"] for r in records} == {
+            "account_owner",
+            "proposed_third_party_assignee",
+        }
+        return answer(
+            first,
+            records
+            if include_stake
+            else [r for r in records if r["speaker_role"] != "account_owner"],
+        )
+
+    monkeypatch.setattr(work, "call_llm_json", verify)
+    outcome, _ = work.review(f, batch, ctx, now=DAY, owner=OWNER)
+    assert outcome == expected
+
+
+def test_reconciliation_preserves_exact_source_bound_performer():
+    evidence = [{"ref": "1:0", "span_index": 0, "quote": None}]
+    candidate = {
+        "kind": "task",
+        "assignee_kind": "identity",
+        "assignee_ref": "performer",
+        "subject_ref": "general",
+        "statement": "Deliver inspection diagrams",
+        "reason": "The technician committed to delivery.",
+        "evidence": evidence,
+    }
+    rewritten = {
+        **candidate,
+        "assignee_kind": "user",
+        "assignee_ref": None,
+        "statement": "Owner to deliver diagrams",
+    }
+    batch = [
+        {
+            "kind": "message",
+            "ref": "1:0",
+            "payload": {"outgoing": False, "forwarded": False, "identity_id": "performer"},
+        }
+    ]
+    model._restore_speaker_binding([candidate], [rewritten], batch, {})
+    assert rewritten == candidate
+
+
+@pytest.mark.parametrize("requested", [False, True])
+@pytest.mark.parametrize("assignee_kind", ["user", "unknown"])
+def test_incoming_speech_alone_requires_a_direct_request(
+    database, monkeypatch, requested, assignee_kind
+):
+    setup_owner(database)
+    body = "Can you send the diagrams?" if requested else "I will send the diagrams."
+    source(database, body, outgoing=False)
+    batch = store.next_batch(OWNER, FUTURE)
+    ctx = store.context_for(OWNER, batch, work_graph=True)
+    f = candidate(batch, ctx)
+    f.update(statement="Send the diagrams", assignee_kind=assignee_kind)
+
+    def review(prompt, *, response_format, **kwargs):
+        if response_format["json_schema"]["name"] == "direct_owner_request":
+            assert json.loads(prompt)["proof"][0]["quote"] == body
+            return {"asks_owner_to_do_this": requested}
+        return answer("owner_task", batch)
+
+    monkeypatch.setattr(work, "call_llm_json", review)
+    outcome, decision = work.review(f, batch, ctx, now=DAY, owner=OWNER)
+    assert outcome == ("owner_task" if requested else "irrelevant")
+    if requested:
+        assert decision["assignee_kind"] == "user"

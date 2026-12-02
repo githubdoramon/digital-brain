@@ -61,7 +61,7 @@ def review_next(run):
     if not stale:
         context = intelligence.context_for(owner, rows, candidate["statement"], work_graph=True)
         review_key = intelligence.key(
-            "work-review-v1",
+            "work-review-v2",
             candidate["statement"],
             candidate.get("event_date"),
             json_for(
@@ -87,7 +87,7 @@ def review_next(run):
         if review_key != proposal.get("work_review_key"):
             try:
                 outcome, decision = intelligence_work.review(
-                    candidate, rows, context, now=intelligence.utcnow()
+                    candidate, rows, context, now=intelligence.utcnow(), owner=owner
                 )
             except (
                 ValidationError,
@@ -145,6 +145,12 @@ def review_next(run):
             expire = cur.fetchone()["present"]
         if outcome in ("resolved", "cancelled"):
             expire = intelligence_work.resolution_supported(cur, owner, decision, all_rows, rows)
+        if outcome in {
+            "owner_task",
+            "tracked_dependency",
+        } and intelligence_work.confirmed_document_resolution(cur, owner, decision, all_rows):
+            expire = True
+            proof = [decision["document_resolution"]]
         if outcome == "event":
             changed = any(
                 candidate.get(k) != decision.get(k) for k in ("kind", "event_date", "event_time")

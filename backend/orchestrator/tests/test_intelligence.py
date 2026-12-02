@@ -1276,18 +1276,19 @@ def test_project_recovered_in_reconciliation_then_linked_on_acceptance(database,
     batch = store.next_batch(OWNER, FUTURE)
     task = {**finding(batch[0], kind="task"), "statement": "Assemble lending shelves"}
     project = {**finding(batch[0], kind="project"), "statement": "Seed library", "project_goal": "Open a lending library for seeds.", "project_status": "ongoing"}
-    monkeypatch.setattr(
-        model.intelligence_work,
-        "call_llm_json",
-        lambda *a, **k: {
+    def review(_prompt, *, response_format, **kwargs):
+        if response_format["json_schema"]["name"] == "attendance_review":
+            return {"confirmed_attendance": False, "title": "", "date": None, "local_time": None, "evidence": []}
+        return {
             "decision": "owner_task",
             "reason": "The sender committed to the work.",
             "title": task["statement"],
             "date": None,
             "local_time": None,
             "evidence": [{"ref": batch[0]["ref"], "quote": batch[0]["text"]}],
-        },
-    )
+        }
+
+    monkeypatch.setattr(model.intelligence_work, "call_llm_json", review)
     replies = iter([{"findings": [task]}, {"findings": [task, project]}])
     monkeypatch.setattr(model, "call_llm_json", lambda *a, **k: next(replies))
     ctx, findings = model.analyze(OWNER, batch)

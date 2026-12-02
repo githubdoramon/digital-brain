@@ -57,11 +57,22 @@ def configured_replay(monkeypatch):
         ask = intelligence_model._ask
 
         def trace_findings(payload, *, phase):
+            if feedback := payload.get("validation_feedback"):
+                print("replay repair", feedback, flush=True)
             result = ask(payload, phase=phase)
             print(
                 "replay phase",
                 phase.split()[0],
-                [(f["kind"], f["statement"]) for f in result["findings"]],
+                [
+                    (
+                        f["kind"],
+                        f["statement"],
+                        f.get("subject_ref"),
+                        f.get("assignee_kind"),
+                        f.get("assignee_ref"),
+                    )
+                    for f in result["findings"]
+                ],
                 flush=True,
             )
             return result
@@ -95,7 +106,12 @@ def test_timeline(case, database):  # noqa: F811
                 sent=(DAY + timedelta(minutes=turn)).isoformat(),
             )
         batch = intelligence.next_batch(OWNER, FUTURE)
-        ctx, fs = intelligence_model.analyze(OWNER, batch)
+        try:
+            ctx, fs = intelligence_model.analyze(OWNER, batch)
+        except intelligence_model.InvalidModelOutput as exc:
+            if os.getenv("WORK_REPLAY_TRACE") == "1":
+                print("replay rejected", exc.code, exc.details, flush=True)
+            raise
         intelligence.apply_batch(OWNER, run(database), batch, ctx, fs)
         proposals = [
             p for p in intelligence.list_proposals(OWNER) if p["kind"] in {"task", "event"}
@@ -115,6 +131,13 @@ def test_timeline(case, database):  # noqa: F811
             flush=True,
         )
         if kinds != expected or (actors and case in {"owner", "resolved"} and actors != ["user"]):
+            misses.append(turn)
+        if case == "attendance" and any(
+            (p["payload"].get("event_date"), p["payload"].get("event_time"))
+            != ("2026-02-07", "14:00")
+            for p in proposals
+            if p["kind"] == "event"
+        ):
             misses.append(turn)
         if case == "dependency" and not any(a in {"contact", "identity"} for a in actors):
             misses.append(turn)
