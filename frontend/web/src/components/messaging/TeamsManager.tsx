@@ -69,7 +69,7 @@ export default function TeamsManager() {
         {connection?.enabled ? <button disabled={busy} onClick={() => void disconnect()}>Disconnect</button> : <a className={styles.actionLink} href="/api/teams/connect">Connect Teams</a>}
       </div>
       {connection?.enabled && <><hr /><div className={styles.row}><div><h2>Conversations</h2>
-        <p className={styles.muted}>Choose the chats and channels you want in your archive.</p></div>
+        <p className={styles.muted}>Individual and group chats are included automatically. Choose which channels and meeting chats to include.</p></div>
         <button disabled={busy} onClick={() => void load(true)}>Refresh conversations</button></div>
         {connection.last_error && <p role="alert" className={styles.error}>Teams sync needs attention. Try reconnecting your account.</p>}
         {(sources.length > 0 || (!busy && !error)) && <SourcePicker sources={sources} onSelect={(key, selected) => void select(key, selected)} busy={busy} />}

@@ -219,3 +219,64 @@ def test_chat_discovery_makes_people_linkable_without_selecting_messages(databas
     archive.link_identity(owner, identities[0]["identity_id"], "sample-contact", provider=Provider.TEAMS)
     messaging_sources.replace_discovery(owner, account["account_id"], sources, generation=account["generation"])
     assert archive.identities(owner, provider=Provider.TEAMS)[0]["contact_id"] == "sample-contact"
+
+
+def test_direct_and_group_chats_are_auto_selected_but_explicit_opt_out_sticks(database, monkeypatch):
+    with database() as conn:
+        conn.execute("ALTER TABLE messaging_conversations ADD COLUMN analysis_excluded BOOLEAN NOT NULL DEFAULT FALSE")
+        migration = Path(__file__).resolve().parents[1] / "db_migrations/0100_messaging_source_selection.sql"
+        conn.execute(migration.read_text())
+    monkeypatch.setattr(messaging_sources, "get_conn", database)
+    owner = "owner@example.com"
+    account = archive.set_connection(owner, True, Provider.TEAMS)
+    account_id = account["account_id"]
+    # Simulate chats already discovered by the earlier opt-in implementation.
+    legacy = {"source_key": "direct", "kind": "chat", "archive_chat": "direct@teams.chat"}
+    messaging_sources.replace_discovery(owner, account_id, [legacy])
+    sources = [
+        {**legacy, "source_metadata": {"chat_type": "oneOnOne"}},
+        {"source_key": "group", "kind": "chat", "archive_chat": "group@teams.chat", "source_metadata": {"chat_type": "group"}},
+        {"source_key": "meeting", "kind": "chat", "archive_chat": "meeting@teams.chat", "source_metadata": {"chat_type": "meeting"}},
+        {"source_key": "channel", "kind": "channel", "archive_chat": "channel@teams.channel"},
+    ]
+    messaging_sources.replace_discovery(owner, account_id, sources)
+    rows = {row["source_key"]: row for row in messaging_sources.list_sources(owner, account_id)}
+    assert rows["direct"]["selected"] and rows["direct"]["selected_since"]
+    assert rows["group"]["selected"] and rows["group"]["selected_since"]
+    assert not rows["meeting"]["selected"] and not rows["channel"]["selected"]
+    messaging_sources.set_selected(owner, account_id, "direct", False)
+    sources.append({"source_key": "new", "kind": "chat", "archive_chat": "new@teams.chat", "source_metadata": {"chat_type": "oneOnOne"}})
+    messaging_sources.replace_discovery(owner, account_id, sources)
+    rows = {row["source_key"]: row for row in messaging_sources.list_sources(owner, account_id)}
+    assert not rows["direct"]["selected"]
+    assert rows["new"]["selected"]
+    assert rows["group"]["selected"]
+
+
+def test_background_sync_discovers_and_enables_new_direct_chats(database, monkeypatch):
+    import auth
+    import teams_sync
+
+    with database() as conn:
+        conn.execute("ALTER TABLE messaging_conversations ADD COLUMN analysis_excluded BOOLEAN NOT NULL DEFAULT FALSE")
+        migration = Path(__file__).resolve().parents[1] / "db_migrations/0100_messaging_source_selection.sql"
+        conn.execute(migration.read_text())
+    monkeypatch.setattr(messaging_sources, "get_conn", database)
+    monkeypatch.setattr(teams_sync, "get_conn", database)
+    owner = "owner@example.com"
+    monkeypatch.setattr(auth, "ALLOWED_USERS", {owner})
+    account = archive.set_connection(owner, True, Provider.TEAMS)
+    with database() as conn:
+        conn.execute("""INSERT INTO teams_connections(account_id,tenant_id,microsoft_user_id,connected_email)
+                     VALUES (%s,'tenant','self','owner@example.com')""", (account["account_id"],))
+        conn.commit()
+    discovered = [{"source_key": "new", "kind": "chat", "archive_chat": "new@teams.chat",
+                   "source_metadata": {"chat_id": "new", "chat_type": "oneOnOne"}, "people": []}]
+    monkeypatch.setattr(teams_sync.teams_connection, "access_token", lambda _: "token")
+    monkeypatch.setattr(teams_sync.teams_graph, "discover_chats", lambda _: discovered)
+    synced = []
+    monkeypatch.setattr(teams_sync, "sync_source", lambda _token, _account, source: synced.append(source["source_key"]))
+    teams_sync._stop.clear()
+    teams_sync.run_once()
+    assert synced == ["new"]
+    assert messaging_sources.list_sources(owner, account["account_id"])[0]["selected"]

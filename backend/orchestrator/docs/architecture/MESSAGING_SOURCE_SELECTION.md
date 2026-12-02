@@ -8,8 +8,9 @@ shared-channel behavior must be verified with the connected work account.
 
 A connected provider presents its available conversations in a searchable,
 grouped selection interface. Teams groups channels under their team and presents
-chats separately. Users choose the sources to ingest; a newly discovered source
-is off by default. Saving a selection starts historical import and ongoing sync
+chats separately. Teams automatically includes direct and group chats, including newly discovered
+ones; an explicit opt-out is retained. Meeting chats and channels are off until
+selected. Other providers can choose their own defaults. Saving a selection starts historical import and ongoing sync
 only for selected sources. Unselecting stops further collection, including work
 already queued but not yet committed; it does not erase previously archived
 messages or derived knowledge. Show inaccessible or removed sources without
@@ -81,7 +82,9 @@ asks the user to sign in again and verifies the tenant and user identity before
 binding the archive. Reconnecting a different Microsoft identity is rejected.
 
 Open System → Messengers → Teams, connect the account and select the chats and
-channels to archive. Refresh conversations to discover later additions. Chat
+channels and meeting chats to archive. Direct and group chats are included
+automatically, and can be individually disabled. Discovery also runs in the
+background so new direct and group chats do not require a manual refresh. Chat
 participants returned by Graph discovery become linkable Teams identities even
 before a chat is selected; this stores identity metadata, not message content.
 Channel participants appear when their messages are imported. Listing channel

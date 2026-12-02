@@ -120,17 +120,32 @@ def run_once():
     from auth import ALLOWED_USERS
 
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute("""SELECT a.account_id, a.generation, t.tenant_id, t.microsoft_user_id
+        cur.execute("""SELECT a.account_id, a.user_email, a.generation, t.tenant_id, t.microsoft_user_id
             FROM messaging_accounts a JOIN teams_connections t USING(account_id)
             WHERE a.provider='teams' AND a.enabled AND a.user_email = ANY(%s)""", (list(ALLOWED_USERS),))
         accounts = cur.fetchall()
     for account in accounts:
         try:
             token = teams_connection.access_token(account["account_id"])
+            # Discover new chats even when the management screen is closed.
+            # Failed discovery does not prevent already selected sources syncing.
+            try:
+                import messaging_sources
+
+                discovered = teams_graph.discover_chats(token)
+                messaging_sources.replace_discovery(account["user_email"], account["account_id"], discovered,
+                                                    complete=False, generation=account["generation"])
+                discovery_failed = False
+            except teams_graph.TeamsRateLimited as exc:
+                _stop.wait(exc.retry_after)
+                continue
+            except (teams_graph.TeamsGraphError, LookupError, ValueError):
+                discovery_failed = True
+                logger.warning("[teams] source_discovery_failed")
             with get_conn() as conn, conn.cursor() as cur:
                 cur.execute("SELECT * FROM messaging_sources WHERE account_id=%s AND selected AND available", (account["account_id"],))
                 sources = cur.fetchall()
-            failed = False
+            failed = discovery_failed
             for source in sources:
                 if _stop.is_set():
                     return

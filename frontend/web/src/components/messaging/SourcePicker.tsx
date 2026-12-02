@@ -6,6 +6,7 @@ import styles from "./messaging.module.css";
 export type MessagingSource = {
   source_key: string;
   kind: string;
+  chat_type?: string | null;
   title: string;
   parent_title: string | null;
   selected: boolean;
@@ -22,22 +23,31 @@ export default function SourcePicker({ sources, onSelect, busy }: {
     const result = new Map<string, MessagingSource[]>();
     const needle = query.trim().toLocaleLowerCase();
     for (const source of sources) {
-      const group = source.parent_title || "Chats";
+      const group = source.kind === "channel"
+        ? `Channels · ${source.parent_title || "Other"}`
+        : source.chat_type === "meeting"
+          ? "Meeting chats"
+          : source.chat_type === "oneOnOne" || source.chat_type === "group"
+            ? "Individual and group chats"
+            : "Other chats";
       if (needle && !`${group} ${source.title}`.toLocaleLowerCase().includes(needle)) continue;
       result.set(group, [...(result.get(group) || []), source]);
     }
-    return [...result.entries()];
+    const priority = (name: string) => name.startsWith("Channels · ") ? 0
+      : name === "Meeting chats" ? 1
+      : name === "Individual and group chats" ? 3 : 2;
+    return [...result.entries()].sort(([a], [b]) => priority(a) - priority(b) || a.localeCompare(b));
   }, [sources, query]);
   return <div>
     <label>Find a conversation <input type="search" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
     {groups.length === 0 && <p className={styles.muted}>No conversations found.</p>}
-    {groups.map(([group, entries]) => <section key={group}>
-      <h3>{group}</h3>
+    {groups.map(([group, entries]) => <details key={group} open={group !== "Individual and group chats" || !!query.trim() ? true : undefined}>
+      <summary><strong>{group} ({entries.length})</strong></summary>
       {entries.map((source) => <label key={source.source_key} className={styles.sourceRow}>
         <input type="checkbox" checked={source.selected} disabled={busy || (!source.available && !source.selected)}
           onChange={(event) => onSelect(source.source_key, event.target.checked)} />
         <span>{source.title}{!source.available && <small> · Unavailable</small>}</span>
       </label>)}
-    </section>)}
+    </details>)}
   </div>;
 }

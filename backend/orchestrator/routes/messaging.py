@@ -112,7 +112,8 @@ def create_messaging_router() -> APIRouter:
             except (teams_graph.TeamsGraphError, ValueError, LookupError) as exc:
                 raise HTTPException(502, "Could not refresh Teams conversations.") from exc
         rows = messaging_sources.list_sources(owner, account["account_id"])
-        return {"complete": complete, "sources": [{k: row[k] for k in ("source_key", "kind", "title", "parent_title", "selected", "available")} for row in rows]}
+        return {"complete": complete, "sources": [{**{k: row[k] for k in ("source_key", "kind", "title", "parent_title", "selected", "available")},
+                "chat_type": row["source_metadata"].get("chat_type")} for row in rows]}
 
     @router.put("/teams/sources")
     def teams_select(payload: SourceSelection, user: dict = Depends(get_current_user)):

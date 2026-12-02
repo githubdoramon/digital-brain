@@ -49,18 +49,30 @@ def replace_discovery(owner: str, account_id: str, sources: list[dict], *, compl
         if complete:
             cur.execute("UPDATE messaging_sources SET available=FALSE WHERE account_id=%s", (account_id,))
         for source in sources:
+            # Version zero denotes an untouched default. Explicit user choices
+            # always win, including when a previously enabled chat is turned off.
+            default_selected = (account["provider"] == "teams" and source["kind"] == "chat"
+                                and source.get("source_metadata", {}).get("chat_type") in {"oneOnOne", "group"})
             cur.execute(
                 """INSERT INTO messaging_sources
-                (account_id, source_key, kind, title, parent_key, parent_title, archive_chat, source_metadata)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                (account_id, source_key, kind, title, parent_key, parent_title, archive_chat, source_metadata,
+                 selected, selected_since, selection_version)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, CASE WHEN %s THEN NOW() ELSE NULL END,
+                        CASE WHEN %s THEN 1 ELSE 0 END)
                 ON CONFLICT (account_id, source_key) DO UPDATE SET
                     kind=EXCLUDED.kind, title=EXCLUDED.title,
                     parent_key=EXCLUDED.parent_key, parent_title=EXCLUDED.parent_title,
                     archive_chat=EXCLUDED.archive_chat, source_metadata=EXCLUDED.source_metadata,
+                    selected=CASE WHEN EXCLUDED.selected AND messaging_sources.selection_version=0
+                                  THEN TRUE ELSE messaging_sources.selected END,
+                    selected_since=CASE WHEN EXCLUDED.selected AND messaging_sources.selection_version=0
+                                        THEN NOW() ELSE messaging_sources.selected_since END,
+                    selection_version=CASE WHEN EXCLUDED.selected AND messaging_sources.selection_version=0
+                                           THEN 1 ELSE messaging_sources.selection_version END,
                     available=TRUE, last_discovered_at=NOW()""",
                 (account_id, source["source_key"], source["kind"], source.get("title", ""),
                  source.get("parent_key"), source.get("parent_title"), source.get("archive_chat"),
-                 Jsonb(source.get("source_metadata", {}))),
+                 Jsonb(source.get("source_metadata", {})), default_selected, default_selected, default_selected),
             )
         conn.commit()
 

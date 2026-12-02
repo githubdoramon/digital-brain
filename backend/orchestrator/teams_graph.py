@@ -61,10 +61,9 @@ def pages(access_token: str, path: str):
         yield from items
 
 
-def discover(access_token: str) -> tuple[list[dict], bool]:
-    """Return discovered sources and whether all accessible teams were listed."""
+def discover_chats(access_token: str) -> list[dict]:
+    """List chats separately so background discovery avoids polling every team."""
     sources = []
-    seen_channels = set()
     for chat in pages(access_token, "/v1.0/me/chats?$expand=members"):
         chat_id = chat.get("id")
         if not isinstance(chat_id, str) or not chat_id:
@@ -88,6 +87,13 @@ def discover(access_token: str) -> tuple[list[dict], bool]:
         sources.append({"source_key": f"chat:{chat_id}", "archive_chat": stable_id("chat", chat_id) + "@teams.chat", "source_metadata": {"chat_id": chat_id, "chat_type": chat_type}, "kind": "chat",
                         "people": people,
                         "title": chat.get("topic") or ", ".join(names) or ("Direct chat" if chat_type == "oneOnOne" else "Group chat")})
+    return sources
+
+
+def discover(access_token: str) -> tuple[list[dict], bool]:
+    """Return discovered sources and whether all accessible teams were listed."""
+    sources = discover_chats(access_token)
+    seen_channels = set()
     incomplete = False
     for team in pages(access_token, "/v1.0/me/teamwork/associatedTeams"):
         team_id = team.get("id")
