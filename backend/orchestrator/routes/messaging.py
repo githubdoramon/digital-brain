@@ -13,6 +13,18 @@ from messaging_normalization import Provider
 from telegram_native import configured
 
 
+class TeamsCredential(BaseModel):
+    tenant_id: str = Field(min_length=1, max_length=128)
+    user_id: str = Field(min_length=1, max_length=128)
+    email: str = Field(min_length=1, max_length=512)
+    refresh_token: SecretStr = Field(min_length=1)
+
+
+class SourceSelection(BaseModel):
+    source_key: str = Field(min_length=1, max_length=1024)
+    selected: bool
+
+
 class ConnectionUpdate(BaseModel):
     enabled: bool
 
@@ -47,6 +59,72 @@ def _owner(user: dict) -> str:
 def create_messaging_router() -> APIRouter:
     router = APIRouter(prefix="/messaging", tags=["messaging"])
     mobile = APIRouter(prefix="/mobile/messaging", tags=["messaging"])
+
+    @router.post("/teams/connection")
+    def teams_connect(payload: TeamsCredential, user: dict = Depends(get_current_user)):
+        import teams_connection
+        try:
+            teams_connection.store(_owner(user), payload.tenant_id, payload.user_id,
+                                   payload.email, payload.refresh_token.get_secret_value())
+        except ValueError as exc:
+            raise HTTPException(409, "Microsoft account does not match the existing connection.") from exc
+        return {"ok": True}
+
+    @router.get("/teams/connection")
+    def teams_status(user: dict = Depends(get_current_user)):
+        from db import get_conn
+        owner = _owner(user)
+        with get_conn() as conn, conn.cursor() as cur:
+            cur.execute("""SELECT a.enabled, t.connected_email, t.last_sync_at, t.last_error
+                FROM messaging_accounts a JOIN teams_connections t USING(account_id)
+                WHERE a.user_email=%s AND a.provider='teams'""", (owner,))
+            row = cur.fetchone()
+        return row or {"enabled": False}
+
+    @router.delete("/teams/connection")
+    def teams_disconnect(user: dict = Depends(get_current_user)):
+        from db import get_conn
+        owner = _owner(user)
+        with get_conn() as conn, conn.cursor() as cur:
+            cur.execute("""UPDATE messaging_accounts SET enabled=FALSE, state='disconnected', generation=generation+1
+                WHERE user_email=%s AND provider='teams' RETURNING account_id""", (owner,))
+            row = cur.fetchone()
+            if row:
+                cur.execute("UPDATE teams_connections SET refresh_token_encrypted=NULL WHERE account_id=%s", (row["account_id"],))
+            conn.commit()
+        return {"ok": True}
+
+    @router.get("/teams/sources")
+    def teams_sources(refresh: bool = False, user: dict = Depends(get_current_user)):
+        import messaging_sources
+        import teams_connection
+        import teams_graph
+        owner = _owner(user)
+        account = archive.account(owner, Provider.TEAMS)
+        if not account.get("enabled"):
+            raise HTTPException(409, "Connect Teams first.")
+        complete = True
+        if refresh:
+            try:
+                sources, complete = teams_graph.discover(teams_connection.access_token(account["account_id"]))
+                messaging_sources.replace_discovery(owner, account["account_id"], sources, complete=complete)
+            except (teams_graph.TeamsGraphError, ValueError) as exc:
+                raise HTTPException(502, "Could not refresh Teams conversations.") from exc
+        rows = messaging_sources.list_sources(owner, account["account_id"])
+        return {"complete": complete, "sources": [{k: row[k] for k in ("source_key", "kind", "title", "parent_title", "selected", "available")} for row in rows]}
+
+    @router.put("/teams/sources")
+    def teams_select(payload: SourceSelection, user: dict = Depends(get_current_user)):
+        import messaging_sources
+        owner = _owner(user)
+        account = archive.account(owner, Provider.TEAMS)
+        if not account.get("enabled"):
+            raise HTTPException(409, "Connect Teams first.")
+        try:
+            messaging_sources.set_selected(owner, account["account_id"], payload.source_key, payload.selected)
+        except LookupError as exc:
+            raise HTTPException(404, "Conversation is unavailable.") from exc
+        return {"ok": True}
 
     @router.put("/analysis")
     def analysis(payload: AnnouncementGroup, provider: Provider = Provider.WHATSAPP,
@@ -85,7 +163,7 @@ def create_messaging_router() -> APIRouter:
                 else {"history_pending": 0, "history_stalled": 0}
             ),
             "provider": provider.value,
-            "configured": provider == Provider.WHATSAPP or configured(),
+            "configured": provider in (Provider.WHATSAPP, Provider.TEAMS) or configured(),
             "password_challenge": whatsapp_runtime.password_challenge(row.get("account_id", "")),
             "capture_failures": row.get("capture_failures", 0),
             "history_coverage": "observed_only",
@@ -98,6 +176,8 @@ def create_messaging_router() -> APIRouter:
         user: dict = Depends(get_current_user),
     ):
         owner = _owner(user)
+        if provider == Provider.TEAMS:
+            raise HTTPException(400, "Use the Teams connection controls.")
         old = archive.account(owner, provider)
         if payload.enabled and provider == Provider.TELEGRAM and not configured():
             raise HTTPException(409, "Telegram connection setup is required.")

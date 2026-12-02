@@ -23,7 +23,7 @@ def surrounding_messages(cur, owner, batch, now):
         JOIN messaging_messages m USING(message_id)
         JOIN messaging_accounts a USING(account_id)
         JOIN messaging_conversations c USING(account_id,conversation_id)
-        WHERE a.user_email=%s AND NOT m.deleted AND NOT c.analysis_excluded AND c.kind<>'channel'
+        WHERE a.user_email=%s AND NOT m.deleted AND NOT c.analysis_excluded AND (c.kind<>'channel' OR a.provider='teams')
     ), neighbors AS (
         SELECT a.ref AS anchor_ref,n.* FROM anchors a CROSS JOIN LATERAL (
             (SELECT m.*, 'before' AS direction,
@@ -116,7 +116,7 @@ def resolution_is_current(cur, owner, finding, batch):
         """SELECT m.*,md5(m.body) AS body_hash FROM messaging_messages m JOIN messaging_accounts a USING(account_id)
         JOIN messaging_conversations c USING(account_id,conversation_id)
         WHERE m.message_id=%s AND a.user_email=%s AND NOT m.deleted
-          AND NOT c.analysis_excluded AND c.kind<>'channel' FOR SHARE OF m,c""",
+          AND NOT c.analysis_excluded AND (c.kind<>'channel' OR a.provider='teams') FOR SHARE OF m,c""",
         (resolution["message_id"], owner),
     )
     message = cur.fetchone()

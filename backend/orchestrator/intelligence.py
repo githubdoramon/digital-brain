@@ -477,7 +477,7 @@ def _current(cur, row, owner):
         cur.execute(
             """SELECT md5(intelligence_message_payload(m)::text) AS fingerprint,
                 intelligence_message_payload(m) AS payload,
-                c.analysis_excluded OR c.kind = 'channel' AS excluded
+                c.analysis_excluded OR (c.kind = 'channel' AND a.provider <> 'teams') AS excluded
             FROM messaging_messages m JOIN messaging_accounts a USING(account_id)
             JOIN messaging_conversations c USING(conversation_id, account_id)
             WHERE m.message_id = %s AND a.user_email = %s FOR SHARE OF m, c""",

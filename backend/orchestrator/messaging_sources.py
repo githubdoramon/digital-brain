@@ -1,0 +1,78 @@
+"""Provider-neutral, owner-scoped discovery and selection of messaging sources.
+
+Provider adapters are responsible for verifying their external account identity
+before using these functions. Incomplete discovery may add or refresh sources,
+but it is never evidence that an unobserved source was removed.
+"""
+
+from __future__ import annotations
+
+from psycopg.types.json import Jsonb
+
+from db import get_conn
+
+
+def replace_discovery(owner: str, account_id: str, sources: list[dict], *, complete: bool = True) -> None:
+    """Publish discovery without changing saved selections."""
+    keys = [source["source_key"] for source in sources]
+    if len(keys) != len(set(keys)) or any(not key or len(key) > 1024 for key in keys):
+        raise ValueError("invalid_source_keys")
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT account_id FROM messaging_accounts WHERE account_id=%s AND user_email=%s FOR UPDATE",
+            (account_id, owner),
+        )
+        if not cur.fetchone():
+            raise LookupError("account_not_found")
+        if complete:
+            cur.execute("UPDATE messaging_sources SET available=FALSE WHERE account_id=%s", (account_id,))
+        for source in sources:
+            cur.execute(
+                """INSERT INTO messaging_sources
+                (account_id, source_key, kind, title, parent_key, parent_title, archive_chat, source_metadata)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (account_id, source_key) DO UPDATE SET
+                    kind=EXCLUDED.kind, title=EXCLUDED.title,
+                    parent_key=EXCLUDED.parent_key, parent_title=EXCLUDED.parent_title,
+                    archive_chat=EXCLUDED.archive_chat, source_metadata=EXCLUDED.source_metadata,
+                    available=TRUE, last_discovered_at=NOW()""",
+                (account_id, source["source_key"], source["kind"], source.get("title", ""),
+                 source.get("parent_key"), source.get("parent_title"), source.get("archive_chat"),
+                 Jsonb(source.get("source_metadata", {}))),
+            )
+        conn.commit()
+
+
+def list_sources(owner: str, account_id: str) -> list[dict]:
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """SELECT s.* FROM messaging_sources s JOIN messaging_accounts a USING (account_id)
+            WHERE a.user_email=%s AND a.account_id=%s
+            ORDER BY s.parent_title NULLS FIRST, s.title, s.source_key""",
+            (owner, account_id),
+        )
+        return cur.fetchall()
+
+
+def set_selected(owner: str, account_id: str, source_key: str, selected: bool) -> int:
+    """Change one selection and return its version for guarding in-flight work."""
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute("SELECT account_id FROM messaging_accounts WHERE account_id=%s AND user_email=%s FOR UPDATE", (account_id, owner))
+        if not cur.fetchone():
+            raise LookupError("account_not_found")
+        cur.execute(
+            """UPDATE messaging_sources s SET selected=%s,
+              selected_since=CASE WHEN %s AND NOT s.selected THEN NOW() ELSE s.selected_since END,
+              scan_next_url=CASE WHEN s.selected IS DISTINCT FROM %s THEN NULL ELSE s.scan_next_url END,
+              selection_version=s.selection_version + CASE WHEN s.selected IS DISTINCT FROM %s THEN 1 ELSE 0 END
+            FROM messaging_accounts a WHERE a.account_id=s.account_id
+              AND a.user_email=%s AND s.account_id=%s AND s.source_key=%s
+              AND (s.available OR NOT %s)
+            RETURNING s.selection_version""",
+            (selected, selected, selected, selected, owner, account_id, source_key, selected),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise LookupError("source_not_found_or_unavailable")
+        conn.commit()
+        return row["selection_version"]

@@ -181,7 +181,7 @@ def validate_record(record: dict) -> dict:
     return result
 
 
-def stage_records(account_id: str, generation: int, records: list[dict]) -> int:
+def stage_records(account_id: str, generation: int, records: list[dict], *, selection_version: int | None = None) -> int:
     if len(records) > MAX_BATCH:
         raise ValueError("batch_too_large")
     with get_conn() as conn, conn.cursor() as cur:
@@ -197,10 +197,23 @@ def stage_records(account_id: str, generation: int, records: list[dict]) -> int:
         records = [record for record in records if within_history_window(record, cutoff)]
         for record in records:
             for key in ("chat", "sender", "self_jid"):
-                if record[key] and ("@telegram." in record[key]) != (
-                    row["provider"] == Provider.TELEGRAM.value
-                ):
+                if not record[key]:
+                    continue
+                identity_provider = ("telegram" if "@telegram." in record[key]
+                                     else "teams" if "@teams." in record[key]
+                                     else "whatsapp")
+                if identity_provider != row["provider"]:
                     raise ValueError("provider_mismatch")
+        if row["provider"] == Provider.TEAMS.value:
+            chats = list({record["chat"] for record in records})
+            cur.execute("""SELECT archive_chat, selection_version FROM messaging_sources
+                WHERE account_id=%s AND selected AND available AND archive_chat = ANY(%s)""",
+                (account_id, chats))
+            allowed = {item["archive_chat"]: item["selection_version"] for item in cur.fetchall()}
+            records = [{**record, "selection_version": allowed[record["chat"]]}
+                       for record in records if record["chat"] in allowed
+                       and selection_version is not None
+                       and allowed[record["chat"]] == selection_version]
         from messaging_identity import retain_mapping, retain_profile
 
         for record in records:
@@ -399,7 +412,17 @@ def drain_once() -> int:
             # A savepoint permits one malformed item to fail without losing peers.
             try:
                 with conn.transaction():
-                    if within_history_window(row["payload"]):
+                    cur.execute("SELECT provider, enabled, generation FROM messaging_accounts WHERE account_id=%s FOR UPDATE", (row["account_id"],))
+                    account_row = cur.fetchone()
+                    allowed = bool(account_row)
+                    if allowed and account_row["provider"] == Provider.TEAMS.value:
+                        allowed = account_row["enabled"] and account_row["generation"] == row["generation"]
+                        cur.execute("""SELECT 1 FROM messaging_sources WHERE account_id=%s
+                            AND archive_chat=%s AND selected AND available AND selection_version=%s""",
+                            (row["account_id"], row["payload"].get("chat"),
+                             row["payload"].get("selection_version")))
+                        allowed = allowed and bool(cur.fetchone())
+                    if allowed and within_history_window(row["payload"]):
                         _apply(cur, row["account_id"], row["payload"])
                     cur.execute(
                         """UPDATE messaging_inbox SET processed_at = NOW(),
