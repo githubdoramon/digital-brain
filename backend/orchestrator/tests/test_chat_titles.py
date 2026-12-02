@@ -92,9 +92,8 @@ async def test_later_exchange_titles_a_still_untitled_chat(monkeypatch, thread, 
         ),
     )
     monkeypatch.setattr(
-        conversations, "get_conversation_history", Mock(return_value=thread["messages"])
+        conversations, "load_working_context", Mock(return_value=(thread["messages"], {"version": 0}, None))
     )
-    monkeypatch.setattr(conversations, "get_latest_assistant_metadata", Mock(return_value=None))
     persist = Mock(return_value={"previous_title": thread["title"], "message_count_before": 2})
     monkeypatch.setattr(conversations, "record_exchange", persist)
     monkeypatch.setattr(conversations, "get_thread_with_messages", Mock(return_value=thread))

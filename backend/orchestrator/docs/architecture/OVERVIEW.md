@@ -41,26 +41,20 @@ flowchart TD
 
 ## Profile-Based Design
 
-The architecture is split into shared runtime and agent-specific policy:
+The bounded controller shares runtime primitives across agents.
 
 - `backend/orchestrator/agent/`: shared runtime primitives (controller, limits, state, visibility policy, execution pipeline).
-- `backend/orchestrator/agents/registry.py`: intent-to-conversational-profile dispatch for generic `/ask` flows.
-- `backend/orchestrator/agents/main/`: general conversational profile policy (fallback and non-memory intents).
-- `backend/orchestrator/agents/memory_expert/`: memory-focused conversational profile for memory/data/contact intents.
-
-Profile selection contract:
-
-- `ConversationalAgentInterface` includes `supports_intent`.
-- Registry dispatch asks each non-default profile if it supports the routed intent.
-- `main` remains fallback/default when no specialized profile claims the intent.
+- `backend/orchestrator/agents/main/` owns normal chat throughout a thread. The current intent selects guidance and initial tool groups.
+- `backend/orchestrator/agents/memory_expert/` supplies the retrieval protocol for memory, graph and contact requests. A follow-up that needs web research retains the same conversational owner and can reopen evidence by ID.
+- `backend/orchestrator/agent/thread_focus.py` supplies attributed thread context for continuations. A detour preserves the saved goal. A new primary assignment replaces it.
 - `backend/orchestrator/agents/daily_briefing/`: daily briefing profile, bounded tool policy, and executor integration.
 
 ## Routing and Tool Visibility
 
 Routing is hybrid and conservative:
 
-1. High-precision deterministic rule short-circuit when confidence is high.
-2. LLM routing for open/ambiguous language.
+1. High-confidence deterministic rules select known intents.
+2. The LLM router handles open language and relates the request to the active thread goal when one exists. Clear topic changes and explicit detours have deterministic overrides. A high-confidence rule keeps its intent when the model is asked to classify continuity.
    - Family/contact references plus personal-document artifacts (for example prescriptions, lab results, glasses specs, reports, or explicit "doc/document/file" wording) should bias toward `memory_search` with contact pre-resolution, not `web_search`.
 3. Confidence-tiered tool visibility:
    - `high`: restrict to routed groups.
@@ -80,7 +74,7 @@ sequenceDiagram
 
   User->>App: POST /ask
   App->>Ctrl: run(question, context)
-  Ctrl->>Ctrl: classify intent + select conversational profile + choose tool visibility
+  Ctrl->>Ctrl: relate request to thread goal + choose guidance and visible tools
   Ctrl->>Ctrl: optional pre-resolve contacts
   loop bounded steps
     Ctrl->>LLM: messages + visible tools + state
@@ -107,7 +101,7 @@ sequenceDiagram
 | `agent/tool_visibility_policy.py` | Confidence-tier visibility and escalation policy |
 | `agent/state.py` | Canonical runtime state and counters |
 | `agent/router.py` | Hybrid intent classification |
-| `agents/registry.py` | Conversational profile selection by intent |
+| `agent/thread_focus.py` | Thread continuity and inspected evidence handles |
 | `agents/main/message_builder.py` | Main prompt assembly |
 | `agents/memory_expert/message_builder.py` | Memory expert prompt assembly |
 | `agents/main/runtime_policy.py` | Main loop decision helpers |
@@ -117,17 +111,15 @@ sequenceDiagram
 
 ### Conversation scope and history budgets
 
-The intent router receives complete user/assistant messages instead of a three-message,
-400-character preview. Routing and answering use the shared `llm_context` token-budget
-compactor: retain the latest 12 dialogue messages and the current request verbatim,
-summarize older exchanges when input exceeds 80% of the model input budget, and never
-modify persisted conversation messages or knowledge-learning evidence. Summaries retain
+Routing and answering share a bounded recent transcript and an owner-scoped checkpoint.
+Recent excerpts carry exact message IDs. Preflight protects the current request and
+summarizes eligible older dialogue or read results under pressure. Summaries retain
 the original unanswered request, scope corrections, dismissed people/topics, and action
 outcomes. Failed compaction retains originals. If a research turn with only read calls
 still cannot fit, the controller can make one answer-only attempt from a small set
 of evidence excerpts, ranked and deduplicated with source IDs retained. Other turns
 retain the explicit context error. Recovery neither retries tools nor changes stored evidence.
-Compaction caches are request-scoped; this does not introduce persistent thread summaries.
+Compaction caches are request-scoped. The thread retains a source-linked goal and notes.
 
 For past meeting recaps, a single topic-aligned calendar match triggers a bounded lookup
 for discussion notes before synthesis. Multiple plausible matches require a focused

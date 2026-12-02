@@ -4,7 +4,8 @@
 budget. `llm_helpers.py` checks assembled requests before synchronous, synchronous
 streaming and asynchronous streaming chat-completion calls. This runs again for
 every agent round, after tool definitions, response schemas and results are present.
-Small warm-up requests remain fixed-size. No database migration is needed.
+Small warm-up requests remain fixed-size. Request-scoped preflight operates
+independently of the persistent conversation workspace.
 
 Startup model warm-up runs once as a cancellable async background task after job
 workers start; it never gates ASGI readiness. Native Ollama requests use empty
@@ -53,26 +54,35 @@ in the archive. The prompt identifies this as a bounded selection and directs th
 agent to retrieve originals when needed. Explicit user rules are kept separately
 and are never cut to fit this fact budget.
 
-The `conversational` intent handles direct answers, jokes, explanations, drafting
-and dialogue-supported follow-ups. It uses a short protocol, explicit user rules,
-time and dialogue; it does not inject archive facts, tag taxonomy, skills or tool
-schemas. A standalone joke request also skips the router model call. Mixed or
-uncertain requests still use semantic routing. Other main-profile requests inject
-matching skill instructions without the global skill catalogue.
+Main uses a short protocol for direct conversation and the Memory Expert protocol
+for retrieval intents. Tool visibility follows the current request. The router
+relates a follow-up to the active goal using the saved checkpoint and bounded
+dialogue. The full transcript remains available through current-chat search and
+exact message reads. [State management](STATE_MANAGEMENT.md) describes the
+checkpoint fields and transaction boundary.
 
-Above 80% of the available input budget, the preflight attempts LLM summaries of
-older dialogue and successful registered read-only tool results. The summary model
+Above the smaller of the conversation soft target and 80% of the available
+input budget, preflight attempts summaries of older dialogue and successful
+registered read-only tool results. The summary model
 is the model selected for that request, with reasoning disabled, no tools and a
 512-token output limit. Input fragments are bounded before each summary call;
 at most sixteen summary calls are permitted per preflight. This cannot recursively
 invoke another compactor. Summary requests and outputs use the same local
 diagnostic controls as other source-processing requests.
 
+Preflight packs older dialogue into independently summarizable, message-aligned
+ranges. For large transcripts and individual messages/read results that exceed
+the conservative byte allowance it packs fragments by estimated token cost.
+Replacement requires successful coverage of the entire range. Untouched messages
+remain in chronological order, and the final hard-budget check includes them.
+
 The controller owns a separate compaction policy/cache for each run, scoped with
-a `ContextVar`. Cache keys include the model, budget, current-request focus and
-original content; only derived summaries are retained. Later rounds can reuse
-them. Different runs do not share a summary cache. Original message lists and
-controller state are never rewritten. Stored conversation history remains intact.
+a `ContextVar`. Cache keys include the model, budget, a digest of the complete
+request focus, and original range content. Later rounds with identical inputs
+can reuse the derived summary. A different question, range boundary, or model
+can require fresh summarization. This cache serves one run. Conversation
+checkpoints provide cross-turn continuity. Original message lists and controller
+state are never rewritten by preflight.
 
 The following remain verbatim:
 
@@ -81,6 +91,8 @@ The following remain verbatim:
 - Assistant tool calls, arguments and tool-result IDs, preserving their pairing.
 - Unknown/mutating tool results, failures and validation feedback.
 - Multimodal messages.
+- Exact `get_document` and `read_current_chat_message` pages in the most recent
+  tool-call batch.
 
 Before LLM summarization, verbose tool descriptions can be shortened to 240
 characters each. Names, parameter types, required fields, enums, constants and
@@ -93,6 +105,16 @@ generate those values. Summaries explicitly identify themselves as derived,
 untrusted working context that can omit details. Retrieve original sources before
 exact quotations or decisions that require omitted details. A summary does not
 establish a fact or prove a mutation succeeded.
+
+`get_document` returns up to 4,000 Unicode characters from the document with
+its ID, revision timestamp when available, offset, total length and next offset.
+Pass `find_text` to locate a literal phrase without reading intervening pages.
+Offsets refer to the returned text source. The tool prefers stored original
+text and labels translated or preview fallbacks. Metadata excerpts have separate
+limits. A partial tag/contact list reports its original count, and shortened
+descriptive fields are marked. The validator retains page coordinates and exact
+text ahead of this metadata. Older pages that undergo compaction retain their
+source references and offsets for reopening.
 
 ## Source-processing requests
 

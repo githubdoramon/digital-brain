@@ -2,6 +2,31 @@
 
 `AgentState` is the canonical controller-owned runtime state for a single request.
 
+## Across chat turns
+
+Migration 0099 adds one versioned checkpoint to each conversation thread.
+Both chat entry points read it using the authenticated owner. They assemble up to
+twelve recent user and assistant messages within a 3,600 estimated-token budget.
+Excerpts carry message IDs for exact reads. Older threads seed their first
+checkpoint from a recent substantive user message when available. Starting a new
+thread through `/new` or the normal idle timeout gives it its own state.
+
+The active goal and up to eight user notes point to original messages. The
+controller reloads their text and timestamps. When the router highlights a
+decision within a long message, the writer checks the exact quotation and stores
+its character offsets and digest. An edit invalidates the old quotation.
+Bounded entity and passage references point to evidence the controller inspected.
+Pending questions are contextual reminders. Command previews, permissions,
+execution results, and long-term knowledge keep their existing authorities.
+
+A continuation receives the checkpoint alongside recent dialogue. An aside uses
+its own request context and leaves the active goal available. A new assignment
+replaces the goal. The writer locks the owner-checked thread and commits the
+checkpoint with the user and assistant messages before chat signals completion.
+If two runs observed the same version, newer continuations can merge into the
+same goal. An older response finishing late still enters the transcript and
+cannot displace newer work. Deleting the thread removes its checkpoint.
+
 ## Core Rule
 
 The model never mutates state directly. Controller and tool pipeline are the only writers.

@@ -340,6 +340,50 @@ def get_conversation_history(thread_id: str, user_email: str) -> list[dict[str, 
     return history
 
 
+def load_working_context(thread_id: str, user_email: str) -> tuple[list[dict], dict, dict | None]:
+    """Capture a bounded dialogue and its checkpoint at the same thread revision."""
+    import conversation_workspace as workspace
+
+    with get_conn() as conn, conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """SELECT active_workspace, clock_timestamp() AS started_at
+               FROM conversation_threads WHERE id = %s AND user_email = %s FOR SHARE""",
+            (thread_id, user_email),
+        )
+        thread = cur.fetchone()
+        if not thread:
+            raise LookupError("Thread not found for user")
+        saved = thread["active_workspace"]
+        cur.execute(
+            """SELECT message_id, role, left(content, %s) AS content, length(content) AS content_length,
+                      created_at, metadata->'request_time' AS clock, metadata->'resolved_place' AS place,
+                      metadata->>'learning_owner' AS learning_owner
+               FROM conversation_messages WHERE thread_id = %s AND role IN ('user','assistant')
+               ORDER BY created_at DESC, message_id DESC LIMIT %s""",
+            (workspace.MAX_MESSAGE_CHARS, thread_id, workspace.RECENT_MESSAGES),
+        )
+        recent = cur.fetchall()
+        sources = {}
+        if saved.get("goal_message_id"):
+            spans = [{"message_id": saved["goal_message_id"]}, *saved.get("notes", [])]
+            cur.execute(
+                """SELECT m.message_id, left(m.content, 1101) AS content, m.created_at,
+                          m.metadata->'request_time' AS clock,
+                          substr(m.content, span.start_at + 1, span.size) AS selection
+                   FROM unnest(%s::bigint[], %s::int[], %s::int[]) AS span(id, start_at, size)
+                   JOIN conversation_messages m ON m.message_id = span.id
+                   WHERE m.thread_id = %s AND m.role = 'user'""",
+                ([s["message_id"] for s in spans], [s.get("offset", 0) for s in spans],
+                 [s.get("length", 0) for s in spans], thread_id),
+            )
+            sources = {row["message_id"]: row for row in cur.fetchall()}
+        conn.commit()
+    state = workspace.hydrate(saved, sources, recent)
+    state["started_at"] = thread["started_at"].astimezone(timezone.utc).isoformat(timespec="microseconds")
+    latest = next((row for row in recent if row["role"] == "assistant"), {})
+    return workspace.recent_dialogue(recent), state, {"resolved_place": latest.get("place")}
+
+
 def get_latest_assistant_metadata(thread_id: str, user_email: str) -> dict[str, Any] | None:
     """Return metadata from the latest assistant message in a thread."""
     if not thread_id or not user_email:
@@ -480,6 +524,7 @@ def record_exchange(
     assistant_metadata: dict[str, Any] | None = None,
     *,
     defer_title: bool = False,
+    workspace_change: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if not thread_id or not user_email:
         raise ValueError("thread_id and user_email are required")
@@ -506,6 +551,7 @@ def record_exchange(
             SELECT
                 id,
                 title,
+                active_workspace,
                 (
                     SELECT COUNT(*)
                     FROM conversation_messages
@@ -513,6 +559,7 @@ def record_exchange(
                 ) AS message_count
             FROM conversation_threads
             WHERE id = %s AND user_email = %s
+            FOR UPDATE
             """,
             (thread_id, thread_id, user_email),
         )
@@ -541,6 +588,15 @@ def record_exchange(
             ),
         )
         inserted = cur.fetchall()
+
+        if workspace_change is not None:
+            from conversation_workspace import advance
+
+            user_id = next(item["message_id"] for item in inserted if item["role"] == "user")
+            checkpoint = advance(row["active_workspace"], workspace_change, user_id, user_message)
+            if checkpoint is not None:
+                cur.execute("UPDATE conversation_threads SET active_workspace=%s WHERE id=%s",
+                            (Json(checkpoint), thread_id))
 
         if title_candidate:
             cur.execute(

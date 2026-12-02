@@ -214,8 +214,7 @@ def test_same_canonical_answer_is_persisted_and_spoken(monkeypatch):
         return {"answer": "**One meeting.** See [the calendar](https://calendar.example/)."}
 
     monkeypatch.setattr(llm, "_get_main_controller", lambda: SimpleNamespace(run=run))
-    monkeypatch.setattr(llm.conversations, "get_conversation_history", lambda *a: [])
-    monkeypatch.setattr(llm.conversations, "get_latest_assistant_metadata", lambda *a: None)
+    monkeypatch.setattr(llm.conversations, "load_working_context", lambda *a: ([], {"version": 0}, None))
     monkeypatch.setattr(
         llm.conversations,
         "record_exchange",

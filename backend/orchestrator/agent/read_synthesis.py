@@ -16,6 +16,11 @@ _SOURCE_FIELDS = (
     "section",
     "has_more",
     "offset",
+    "next_offset",
+    "total_chars",
+    "match_found",
+    "match_offset",
+    "text_source",
     "todo_id",
     "record_id",
     "record_date",
@@ -35,6 +40,7 @@ _SOURCE_FIELDS = (
     "end_date",
     "document_date",
     "created_at",
+    "updated_at",
     "summary",
     "snippet",
     "statement",
@@ -83,9 +89,19 @@ def _source_rows(payload):
     for key in ("events", "documents", "results"):
         if isinstance(rows := payload.get(key), list):
             yield from (row for row in rows if isinstance(row, dict))
-    for key in ("document", "conversation"):
+    for key in ("document", "conversation", "message"):
         if isinstance(row := payload.get(key), dict):
-            yield row
+            content = row.get("content")
+            if isinstance(content, str) and len(content) > 2000 and "total_chars" in row and "offset" in row:
+                # Each excerpt fits the synthesis budget with exact source coordinates.
+                for start in range(0, len(content), 2000):
+                    end = min(start + 2000, len(content))
+                    yield {
+                        **row, "content": content[start:end], "offset": row["offset"] + start,
+                        "next_offset": row["offset"] + end if end < len(content) else row.get("next_offset"),
+                    }
+            else:
+                yield row
     if any(payload.get(key) for key in ("summary", "text", "content", "content_preview", "url")):
         yield payload
 
@@ -103,6 +119,7 @@ def _source_excerpt(row):
         "valid_from",
         "valid_until",
         "created_at",
+        "updated_at",
     ):
         if isinstance(value := row.get(key), date):
             excerpt[key] = value.isoformat()
@@ -139,7 +156,10 @@ def build_read_synthesis_messages(
     candidates = []
     for tool, payload, detailed in sources:
         for row in _source_rows(payload):
-            kind = row.get("kind") or {"get_events": "event", "get_document": "document"}.get(tool)
+            kind = row.get("kind") or {
+                "get_events": "event", "get_document": "document",
+                "search_current_chat": "current_chat_message", "read_current_chat_message": "current_chat_message",
+            }.get(tool)
             if meeting and kind == "event":
                 if row.get("id") != meeting["id"] or tool != "get_events":
                     continue
@@ -162,6 +182,7 @@ def build_read_synthesis_messages(
                                 "description",
                                 "excerpt",
                                 "content_preview",
+                                "content",
                                 "text",
                             )
                         )
@@ -186,7 +207,8 @@ def build_read_synthesis_messages(
             None,
         )
         key = (
-            (row.get("kind") or tool, identifier) if identifier else json.dumps(row, sort_keys=True)
+            (row.get("kind") or tool, identifier, row.get("offset") if "total_chars" in row else None)
+            if identifier else json.dumps(row, sort_keys=True)
         )
         if key in seen:
             continue

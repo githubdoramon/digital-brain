@@ -47,7 +47,7 @@ into more detailed designs.
 | 2 | One canonical event-producing turn engine | Near term | Eliminate sync/stream drift and emit prompt manifests plus lifecycle telemetry |
 | 3 | Durable run journal and deterministic reconstruction | Near term | Recover runs and derive privacy-aware interaction traces across restarts |
 | 4 | Model-transcript invariant normalization | Near term | Assemble ordered prompt sections and produce a valid, bounded provider transcript |
-| 5 | Conversation context checkpoints and compaction | Deferred | Bound long-session context without losing goals, evidence, or command state |
+| 5 | Conversation context checkpoints and compaction | Implemented for completed chat turns | Retain one active goal, user corrections and inspected source references |
 | 6 | Pending-input steering and cancellation | Deferred | Let users safely redirect or cancel an active run |
 
 The ordering is architectural rather than purely user-visible. Later items may
@@ -440,19 +440,19 @@ not leak into controller state or conversation persistence.
   producing a malformed provider request.
 - Normalization does not alter normal completed conversations.
 
-## 5. Deferred: conversation context checkpoints and compaction
+## 5. Conversation context checkpoints and compaction
 
 ### Objective
 
 Bound long-session model context while preserving the structured state needed
 for reliable follow-ups.
 
-### Why it is deferred
+### Implemented scope
 
-Current tool-result budgeting addresses the more immediate large-result risk.
-Conversation-level compaction becomes more valuable after the run journal and
-normalized transcript exist, because those provide an immutable source and a
-safe derived-context boundary.
+Migration 0099 checkpoints completed exchanges against durable chat message IDs.
+See [State management](STATE_MANAGEMENT.md) and [Request budgets](LLM_CONTEXT.md).
+The remaining run-journal work covers reconstruction of interrupted steps and
+actual action outcomes. The broader design criteria below apply to that work too.
 
 ### Proposed checkpoint contents
 
@@ -618,8 +618,7 @@ topics remain measured design principles rather than standalone initiatives.
 
 - Replacing the bounded controller with autonomous or multi-agent execution.
 - Copying Codex's local JSONL rollout format instead of using PostgreSQL.
-- Adding conversation compaction before there is a durable source and transcript
-  normalization boundary.
+- Treating a completed-turn checkpoint as authority to replay interrupted actions.
 - Automatically resuming arbitrary interrupted mutations.
 - Exposing internal lifecycle events directly as a new public API without a
   compatibility design.

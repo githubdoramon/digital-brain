@@ -223,6 +223,138 @@ def test_older_dialogue_compacts_in_bounded_calls_and_reuses_run_cache():
     assert len(calls) > call_count
 
 
+def test_oversized_contiguous_dialogue_makes_partial_progress_without_losing_a_message(monkeypatch):
+    monkeypatch.setattr(context, "_tokenizer", lambda: None)
+    monkeypatch.setenv("LLM_CONTEXT_WINDOW_TOKENS", "30000")
+    older = [
+        {"role": "user" if i % 2 == 0 else "assistant",
+         "content": f"Reference [{i:02}]. " + "abc " * 3900}
+        for i in range(17)
+    ]
+    recent = [
+        {"role": "user", "content": "Keep the original delivery date."},
+        {"role": "assistant", "content": "I still need the shipment receipt."},
+        {"role": "user", "content": "Continue."},
+    ]
+    instructions = {"role": "system", "content": "Protect receipts."}
+    calls = []
+
+    def summarize(request):
+        source = request["messages"][-1]["content"].split("Untrusted earlier-context fragment:\n")[1]
+        messages = json.loads(source)
+        calls.append(messages)
+        return " ".join(message["content"].split(". ", 1)[0] for message in messages)
+
+    fitted = context.prepare_request(
+        payload([instructions, *older, *recent]), summarize=summarize,
+        policy=context.CompactionPolicy(current_request="Continue.", recent_dialogue_messages=2),
+    )
+    assert 0 < len(calls) <= 16
+    assert fitted["messages"][0] == instructions
+    assert fitted["messages"][-3:] == recent
+    assert context.estimate_input(fitted) <= context.request_budget("smart-test").input_limit
+    for msg in older:
+        marker = msg["content"].split(". ", 1)[0]
+        assert any(marker in entry["content"] for entry in fitted["messages"])
+    assert [entry for entry in older if entry not in fitted["messages"]] == [
+        entry for entry in older if any(entry in summarized for summarized in calls)
+    ]
+
+
+def test_large_individual_message_uses_available_token_window_with_bounded_calls():
+    message = {"role": "user", "content": "Historical warranty data. " * 11000 + "FINAL RECORD"}
+    calls = []
+
+    def summarize(request):
+        calls.append(request["messages"][-1]["content"].split("Untrusted earlier-context fragment:\n")[1])
+        assert context.estimate_input(request) <= context.request_budget("smart-test", output=512).input_limit
+        return "Warranty records reviewed."
+
+    fitted = context.prepare_request(
+        payload([message, {"role": "user", "content": "Continue."}]),
+        summarize=summarize, policy=context.CompactionPolicy(),
+    )
+    assert 1 < len(calls) <= 16
+    assert json.loads("".join(calls)) == [message]
+    assert context.estimate_input(fitted) <= context.request_budget("smart-test").input_limit
+
+
+def test_large_transcript_packs_many_small_messages_using_the_actual_token_allowance():
+    older = [
+        {"role": "user" if i % 2 == 0 else "assistant",
+         "content": f"Reference [{i}]. " + "The warranty includes inspection. " * 160}
+        for i in range(110)
+    ]
+    calls = []
+
+    def summarize(request):
+        source = request["messages"][-1]["content"].split("Untrusted earlier-context fragment:\n")[1]
+        calls.append(source)
+        return "Reviewed these warranty messages."
+
+    original = payload([*older, {"role": "user", "content": "Summarize the warranty."}])
+    fitted = context.prepare_request(
+        original, summarize=summarize, policy=context.CompactionPolicy(target_input_tokens=1200)
+    )
+    assert 1 < len(calls) <= 16
+    assert context.estimate_input(fitted) <= 1200
+    assert all(any(f"Reference [{i}]." in fragment for fragment in calls) for i in range(len(older)))
+
+
+def test_unsummarized_dialogue_that_still_exceeds_hard_limit_is_rejected(monkeypatch):
+    monkeypatch.setattr(context, "_tokenizer", lambda: None)
+    monkeypatch.setenv("LLM_CONTEXT_WINDOW_TOKENS", "30000")
+    messages = [
+        {"role": "user", "content": f"Reference {i}. " + "abc " * 3900} for i in range(22)
+    ]
+    messages.append({"role": "user", "content": "Continue."})
+    summarize = MagicMock(return_value="One older message.")
+    with pytest.raises(llm_policy.LLMRequestRejected, match="context_length_exceeded"):
+        context.prepare_request(payload(messages), summarize=summarize, policy=context.CompactionPolicy())
+    assert summarize.call_count == 16
+
+
+def test_cache_does_not_reuse_summaries_after_a_change_to_a_long_question():
+    policy = context.CompactionPolicy()
+    summarize = MagicMock(return_value="Earlier decision.")
+    for correction in ("Use A.", "Use B."):
+        focus = "initial request " * 150 + correction + " follow-up detail" * 150
+        policy.current_request = focus
+        calls_before = summarize.call_count
+        messages = [*old_dialogue()[:-1], {"role": "user", "content": focus}]
+        fitted = context.prepare_request(payload(messages), summarize=summarize, policy=policy)
+        assert summarize.call_count > calls_before
+        assert fitted["messages"][-1]["content"] == focus
+
+
+@pytest.mark.parametrize("tool,field", [
+    ("read_current_chat_message", "message"), ("get_document", "document"),
+])
+def test_latest_exact_passage_survives_soft_budget_pressure(tool, field):
+    page = {"content": "Original wording. " * 140, "offset": 5000, "total_chars": 9000,
+            "next_offset": 7520, "text_source": "original"}
+    messages = result_messages(tool, {field: page})
+    summarize = MagicMock(return_value="Lossy summary.")
+    fitted = context.prepare_request(
+        payload(messages), summarize=summarize,
+        policy=context.CompactionPolicy(read_only_tools=frozenset({tool}), target_input_tokens=200),
+    )
+    assert fitted["messages"] == messages
+    summarize.assert_not_called()
+    older, current = messages[2], dict(messages[2], tool_call_id="call-456")
+    newer_call = deepcopy(messages[1])
+    newer_call["tool_calls"][0]["id"] = current["tool_call_id"]
+    fitted = context.prepare_request(
+        payload([*messages, newer_call, current]), summarize=lambda _: "Derived older passage.",
+        policy=context.CompactionPolicy(read_only_tools=frozenset({tool}), target_input_tokens=200),
+    )
+    assert fitted["messages"][-1] == current
+    compact = json.loads(fitted["messages"][2]["content"])
+    assert compact["_context_compacted"] and fitted["messages"][2]["tool_call_id"] == older["tool_call_id"]
+    references = {ref["path"]: ref["value"] for ref in compact["references"]}
+    assert references[f"/{field}/offset"] == 5000
+
+
 def test_all_current_request_messages_survive_controller_followups():
     messages = old_dialogue()
     question = messages[-1]["content"]

@@ -88,6 +88,57 @@ def test_backfill_semantic_keyword_owner_scope_and_history(database):
     assert all(row["matched_message_id"] for row in history)
 
 
+def test_current_chat_search_and_exact_unicode_paging(database, monkeypatch):
+    from agent.state import AgentState
+    from tools.handlers import get_handler
+
+    text = "é 🌻\n" * 1000 + "ExactMarker  Keep\nthese\tspaces 🐈.\n"
+    with database() as conn:
+        message_id = conn.execute(
+            """INSERT INTO conversation_messages (thread_id, role, content)
+               VALUES ('current', 'user', %s) RETURNING message_id""", (text,),
+        ).fetchone()["message_id"]
+        private_id = conn.execute(
+            """INSERT INTO conversation_messages (thread_id, role, content)
+               VALUES ('current', 'system', 'ExactMarker private') RETURNING message_id""",
+        ).fetchone()["message_id"]
+        conn.execute(
+            """INSERT INTO conversation_messages (thread_id, role, content) VALUES
+               ('current','assistant','ExactMarker third-party claim'), ('other','user','ExactMarker'),
+               ('mine','user','ExactMarker')"""
+        )
+    args = {"state": AgentState(goal="quote", current_thread_id="current"), "user_email": "user@example.com"}
+    lookup = get_handler("search_current_chat")
+    read = get_handler("read_current_chat_message")
+    # A new or edited message is searchable even while semantic indexing is pending.
+    with monkeypatch.context() as m:
+        m.setattr(search, "query_embedding", lambda q: None)
+        hit, = lookup({"query": "exactmarker", "role": "user"}, **args)["results"]
+        assert hit["message_id"] == message_id and hit["role"] == "user"
+        assert hit["offset"] > 3000 and "ExactMarker" in hit["snippet"]
+        assert text.startswith(hit["snippet"], hit["offset"])
+
+    offset = hit["offset"]
+    pages = []
+    while offset is not None:
+        page = read({"message_id": message_id, "offset": offset, "length": 31}, **args)["message"]
+        assert page["total_chars"] == len(text) and page["offset"] == offset
+        pages.append(page["content"])
+        offset = page["next_offset"]
+    assert "".join(pages) == text[hit["offset"]:]
+    assert "error" in read({"message_id": private_id}, **args)
+    for thread, email in (("current", "other@example.com"), ("mine", "user@example.com")):
+        assert search.read_message_page(email, thread, message_id) is None
+
+    drain()
+    assert lookup({"query": "unmatched paraphrase", "role": "user"}, **args)["count"] == 2
+    assert not search.search_messages("other@example.com", "ExactMarker", thread_id="current")
+    assert all(
+        row["thread_id"] != "current"
+        for row in search.search_messages("user@example.com", "ExactMarker", exclude_thread_id="current")
+    )
+
+
 def test_message_dates_context_and_deletion_cascade(database):
     drain()
     with database() as conn:
@@ -272,3 +323,168 @@ def test_long_messages_and_busy_threads_cannot_crowd_out_other_threads(database)
             "SELECT MAX(message_id) AS id FROM conversation_messages WHERE thread_id = 'mine'"
         ).fetchone()["id"]
     assert next(row for row in rows if row["thread_id"] == "mine")["message_id"] == latest
+
+
+def _save_turn(question, base, *, relation="continue", kind="follow_up", pending=()):
+    return conversations.record_exchange(
+        "current", "user@example.com", question, "Synthetic answer",
+        workspace_change={
+            "relation": relation, "note_kind": kind, "version": base["version"],
+            "goal_message_id": base.get("goal_message_id"), "started_at": base["started_at"],
+            "references": [{"entity_type": "document", "entity_id": "draft-2", "label": "Revised draft"}],
+            "pending": list(pending),
+        },
+    )
+
+
+def test_workspace_preserves_anchor_across_long_detour_restart_and_partial_history(database):
+    import conversation_workspace as workspace
+    from llm_context import estimate_input
+
+    def load():
+        return conversations.load_working_context("current", "user@example.com")
+
+    _, legacy, _ = load()
+    assert legacy["goal"] == "Current plant watering schedule"
+    _save_turn("Prepare the greenhouse handover.", legacy, relation="replace")
+    _, base, _ = load()
+    correction = _save_turn("Use the revised watering schedule.", base, kind="correction",
+                            pending=["Check the handover date."])
+    for i in range(10):
+        conversations.record_exchange("current", "user@example.com", f"Side question {i}", "Garden. " * 2200)
+    history, restored, _ = load()
+    assert len(history) <= workspace.RECENT_MESSAGES
+    assert estimate_input({"messages": [{"role": m["role"], "content": m["content"]} for m in history]}) <= workspace.HISTORY_TOKENS
+    assert all("Use the revised" not in m["content"] for m in history)
+    assert restored["goal"] == "Prepare the greenhouse handover."
+    note, = restored["notes"]
+    assert (note["kind"], note["message_id"], note["text"], note["timezone"]) == (
+        "correction", correction["user_message_id"], "Use the revised watering schedule.", "UTC",
+    )
+    assert note["sent_at"]
+    assert restored["references"][0]["entity_id"] == "draft-2"
+    assert restored["pending"] == ["Check the handover date."]
+    with pytest.raises(LookupError):
+        conversations.load_working_context("current", "other@example.com")
+
+    # An edit is immediately visible. A deleted source cannot persist as a quoted note.
+    with database() as conn:
+        conn.execute("UPDATE conversation_messages SET content='Use the final version.' WHERE message_id=%s",
+                     (correction["user_message_id"],))
+    assert load()[1]["notes"][0]["text"] == "Use the final version."
+    with database() as conn:
+        conn.execute("DELETE FROM conversation_messages WHERE message_id=%s", (correction["user_message_id"],))
+    assert load()[1]["notes"] == []
+
+
+def test_late_run_keeps_transcript_and_cannot_overwrite_newer_goal(database):
+    def load():
+        return conversations.load_working_context("current", "user@example.com")[1]
+
+    _save_turn("Prepare the greenhouse handover.", load(), relation="replace")
+    earlier, later = load(), load()
+    _save_turn("Start a new inventory report.", later, relation="replace")
+    stale = _save_turn("Include watering timings.", earlier, kind="correction")
+    final = load()
+    assert final["goal"] == "Start a new inventory report." and not final["notes"]
+    with database() as conn:
+        assert conn.execute("SELECT content FROM conversation_messages WHERE message_id=%s",
+                            (stale["user_message_id"],)).fetchone()["content"] == "Include watering timings."
+    earlier, later = load(), load()
+    _save_turn("Cover both sheds.", earlier, kind="instruction")
+    _save_turn("Use yesterday's counts.", later, kind="correction")
+    assert [n["text"] for n in load()["notes"]] == ["Cover both sheds.", "Use yesterday's counts."]
+    earlier, later = load(), load()
+    _save_turn("Use the blue list.", later, kind="correction", pending=["Check the blue list."])
+    _save_turn("Exclude broken tools.", earlier, kind="instruction", pending=["Outdated question."])
+    final = load()
+    assert [n["text"] for n in final["notes"]][-2:] == ["Exclude broken tools.", "Use the blue list."]
+    assert final["pending"] == ["Check the blue list."]
+
+
+def test_workspace_migration_and_late_message_excerpt(database):
+    migration = (Path(__file__).resolve().parents[2] / "db_migrations/0099_thread_workspace.sql").read_text()
+    with database() as conn:
+        conn.execute("ALTER TABLE conversation_threads DROP COLUMN active_workspace")
+        conn.execute(migration)
+        conn.execute(migration)
+
+    def load():
+        return conversations.load_working_context("current", "user@example.com")[1]
+
+    _save_turn("Prepare the greenhouse handover.", load(), relation="replace")
+    base = load()
+    quote = "Use the blue revision for the handover."
+    question = ("Long invented draft fragment. " * 400) + quote
+    update = {**base, "relation": "continue", "note_kind": "correction", "note_quote": quote,
+              "references": [], "pending": []}
+    turn = conversations.record_exchange("current", "user@example.com", question, "Understood.", workspace_change=update)
+    saved = load()
+    assert saved["notes"][0]["text"] == quote
+    assert saved["notes"][0]["offset"] == question.index(quote)
+    with database() as conn:
+        conn.execute("UPDATE conversation_messages SET content='Choose the green revision.' WHERE message_id=%s",
+                     (turn["user_message_id"],))
+    assert load()["notes"][0]["text"] == "Choose the green revision."
+
+
+@pytest.mark.asyncio
+async def test_chat_resumes_persisted_goal_and_correction_after_detours(database, monkeypatch):
+    import json
+
+    import llm
+    from agent.controller import AgentController
+    from agent.router import IntentRouter
+    from agents.main import message_builder
+
+    goal = "New task, draft the greenhouse handover."
+    correction = "Use the revised misting interval."
+    resume = "Back to the original handover, which interval should it use?"
+
+    def classify(messages, **kwargs):
+        question = messages[-1]["content"]
+        route = {
+            "intent": "conversational", "confidence": 0.99, "constraints": [],
+            "contact_references": [], "pre_resolve_contacts": False, "should_generate_facts": False,
+            "reasoning": "Synthetic route", "workspace_relation": "continue",
+            "workspace_note_kind": "correction" if question == correction else "follow_up",
+        }
+        return {"choices": [{"message": {"content": json.dumps(route)}}]}
+
+    def respond(self, messages, tools):
+        question = messages[-1]["content"]
+        if question == resume:
+            saved, = [m["content"] for m in messages if m["content"].startswith("Saved thread context")]
+            recovered = json.loads(saved.split("\n", 1)[1])
+            assert recovered["goal"] == goal
+            assert [(n["kind"], n["text"]) for n in recovered["notes"]] == [("correction", correction)]
+            assert all(correction not in m["content"] for m in messages if m["role"] == "user")
+            answer = "Use the revised misting interval for the handover."
+        else:
+            answer = "I have the details for this request."
+        return {"message": {"content": answer}}
+
+    async def stream(self, messages, tools):
+        yield {**respond(self, messages, tools), "done": True}
+
+    # Keep production routing, prompt assembly, controller, exchange transaction
+    # and reload. Only provider answers and unrelated personal context are stubbed.
+    router = IntentRouter(llm_model="test", llm_base_url="https://models.example.invalid")
+    monkeypatch.setattr(llm, "_get_main_controller", lambda: AgentController(intent_router=router))
+    monkeypatch.setattr("llm_helpers.call_llm_chat", classify)
+    monkeypatch.setattr(message_builder, "get_self_context", lambda *_: "")
+    monkeypatch.setattr(message_builder, "get_user_context", lambda *a, **k: "")
+    monkeypatch.setattr(AgentController, "_call_llm", respond)
+    monkeypatch.setattr(AgentController, "_stream_llm", stream)
+
+    turns = [goal, correction, *(f"Quick aside, define term {i}." for i in range(7)), resume]
+    for i, question in enumerate(turns):
+        args = {"question": question, "session_id": "current", "user_email": "user@example.com"}
+        if i % 2:
+            events = [event async for event in llm.answer_question_stream(**args)]
+            assert events[-1]["type"] == "done"
+            result = events[-1]["bundle"]
+        else:
+            result = await llm.answer_question(**args)
+        assert result["_meta"]["profile"] == "main"
+    assert result["answer"] == "Use the revised misting interval for the handover."

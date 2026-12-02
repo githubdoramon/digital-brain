@@ -27,10 +27,7 @@ from contextvars import ContextVar
 from time import perf_counter
 from typing import Any, Optional
 
-from agent.agent_interfaces import (
-    ConversationalAgentInterface,
-    build_default_conversational_interface,
-)
+from agent.agent_interfaces import ConversationalAgentInterface
 from agents.registry import build_conversational_profile_registry, choose_profile_interface
 from llm_config import get_smart_model
 from llm_context import CompactionPolicy
@@ -85,6 +82,12 @@ from .response_guardrails import (
 )
 from .router import IntentClassification, IntentRouter
 from .state import AgentState
+from .thread_focus import (
+    checkpoint_update,
+    resolve_relation,
+    workspace_message,
+    workspace_user_history,
+)
 from .tool_visibility_policy import (
     confidence_tier,
     resolve_tool_visibility,
@@ -140,27 +143,15 @@ class AgentController:
         )
         self.conversational_agent = conversational_agent
         if self.conversational_agent is None:
-            self.conversational_agent = build_default_conversational_interface(
+            profiles = build_conversational_profile_registry(
                 max_steps=self.config.max_steps,
                 max_tool_calls=self.config.max_tool_calls,
                 timeout_seconds=self.llm_timeout,
             )
+            self.conversational_agent = choose_profile_interface(None, profiles)
         base_interface = self.conversational_agent
         if base_interface is None:
             raise RuntimeError("No conversational agent interface provided to AgentController")
-        self._profile_registry: dict[str, ConversationalAgentInterface] = (
-            build_conversational_profile_registry(
-                max_steps=self.config.max_steps,
-                max_tool_calls=self.config.max_tool_calls,
-                timeout_seconds=self.llm_timeout,
-            )
-        )
-        # Controller is process-global in llm.py and can serve concurrent async requests.
-        # Keep selected conversational profile request-scoped to avoid cross-request leakage.
-        self._agent_interface_context: ContextVar[ConversationalAgentInterface | None] = ContextVar(
-            "agent_interface_context",
-            default=base_interface,
-        )
         self._compaction_context: ContextVar[CompactionPolicy | None] = ContextVar(
             "agent_compaction_context", default=None
         )
@@ -253,19 +244,9 @@ class AgentController:
 
     def _agent_interface(self) -> ConversationalAgentInterface:
         """Return bound conversational agent interface or raise clear error."""
-        current_interface = self._agent_interface_context.get()
-        if current_interface is not None:
-            return current_interface
         if self.conversational_agent is None:
             raise RuntimeError("No conversational agent interface provided to AgentController")
         return self.conversational_agent
-
-    def _resolve_agent_interface(
-        self,
-        classification: IntentClassification | None,
-    ) -> ConversationalAgentInterface:
-        """Resolve conversational profile from routed intent metadata."""
-        return choose_profile_interface(classification, self._profile_registry)
 
     async def _prepare_execution_context(
         self,
@@ -284,10 +265,34 @@ class AgentController:
 
         from .evidence_requirements import evidence_goal, message_body
 
-        state.evidence_goal = evidence_goal(question, conversation_history)
+        workspace = state.thread_workspace
+        classification: Optional[IntentClassification] = None
+        if self.config.enable_intent_routing:
+            kwargs = {"workspace": workspace} if workspace else {}
+            classification = await self._run_intent_router(
+                question, conversation_history, run_id, **kwargs
+            )
+            self._apply_classification_to_state(state, classification)
+            state.workspace_note_kind = classification.workspace_note_kind
+            state.addressed_pending = classification.addressed_pending
+            state.workspace_note_quote = classification.workspace_note_quote
+        state.workspace_relation = resolve_relation(
+            workspace, question, classification.workspace_relation if classification else None
+        )
+
+        # Feed the calendar evidence checker the anchored goal even after that
+        # turn has left the recent transcript. An aside starts its own checks.
+        evidence_history = conversation_history
+        if workspace:
+            evidence_history = []
+            if state.workspace_relation == "continue":
+                evidence_history = workspace_user_history(workspace)
+                if conversation_history and conversation_history[-1].get("role") == "assistant":
+                    evidence_history.append(conversation_history[-1])
+        state.evidence_goal = evidence_goal(question, evidence_history)
         clock = current_context()
         if state.evidence_goal != question:
-            for entry in reversed(conversation_history or []):
+            for entry in reversed(evidence_history or []):
                 if entry.get("role") == "user" and message_body(str(entry.get("content") or "")) == state.evidence_goal.split("\nLatest correction:")[0]:
                     if entry.get("sent_at") or entry.get("created_at"):
                         clock = {**clock, "sent_at": str(entry.get("sent_at") or entry["created_at"]),
@@ -296,16 +301,6 @@ class AgentController:
         state.request_context.setdefault("temporal_now_iso", clock.get("sent_at") or state.started_at.isoformat())
         state.request_context.setdefault("timezone", clock.get("timezone") or "UTC")
         state.request_context["temporal_timezone"] = clock.get("timezone") or state.request_context["timezone"]
-        classification: Optional[IntentClassification] = None
-        if self.config.enable_intent_routing:
-            classification = await self._run_intent_router(question, conversation_history, run_id)
-            self._apply_classification_to_state(state, classification)
-
-        selected_interface = self._resolve_agent_interface(classification)
-        self._agent_interface_context.set(selected_interface)
-        self.agent_profile = selected_interface.profile
-        self.runtime_profile = selected_interface.profile.runtime
-        state.conversational_profile = selected_interface.profile.name
 
         if state.intent == "contact_update" and user_email:
             return classification, None, [], []
@@ -329,6 +324,7 @@ class AgentController:
                 conversation_history=conversation_history,
             )
         if clarification_prompt:
+            state.add_question(clarification_prompt)
             return classification, clarification_prompt, [], []
 
         tools, visibility_mode, selected_groups = self._resolve_tool_visibility(classification)
@@ -342,6 +338,10 @@ class AgentController:
             search_limit,
             state.request_context,
         )
+        if workspace and state.workspace_relation == "continue":
+            # Keep the latest request verbatim and last. Historical references
+            # can be reopened through owner-checked reads; they grant no authority.
+            messages.insert(-1, workspace_message(workspace))
         requirements = self._inspect_evidence_requirements(state)
         if meeting_recap_request(state.evidence_goal):
             messages.append({"role": "system", "content": (
@@ -381,16 +381,10 @@ class AgentController:
     ) -> tuple[float, str]:
         """Initialize run-level logging and tracing shared by sync/stream paths."""
         total_start = perf_counter()
-        base_interface = self.conversational_agent
-        if base_interface is None:
-            raise RuntimeError("No conversational agent interface provided to AgentController")
-        self._agent_interface_context.set(base_interface)
         self._compaction_context.set(
             CompactionPolicy(current_request=question.strip(), recent_dialogue_messages=12,
                              target_input_tokens=12000)
         )
-        self.agent_profile = base_interface.profile
-        self.runtime_profile = base_interface.profile.runtime
         run_id = self.logger.start_run(question, user_id, session_id)
         self._active_llm_policy = None
         self._last_llm_policy = None
@@ -407,6 +401,9 @@ class AgentController:
         """Build the canonical AgentState shared by sync/stream paths."""
         state = AgentState(goal=question)
         state.request_context = self._normalize_client_context(client_context)
+        workspace = client_context.get("_thread_workspace") if isinstance(client_context, dict) else None
+        if isinstance(workspace, dict) and workspace.get("goal"):
+            state.thread_workspace = workspace
         normalized_submission = self._normalize_ui_submission(ui_submission)
         if normalized_submission:
             state.request_context["ui_submission"] = normalized_submission
@@ -1262,10 +1259,12 @@ class AgentController:
         question: str,
         conversation_history: Optional[list[dict[str, str]]],
         run_id: str,
+        *, workspace: dict[str, Any] | None = None,
     ) -> IntentClassification:
         """Run intent classification."""
         router_start = perf_counter()
-        classification = await self.intent_router.classify(question, conversation_history)
+        kwargs = {"workspace": workspace} if workspace else {}
+        classification = await self.intent_router.classify(question, conversation_history, **kwargs)
         router_duration = (perf_counter() - router_start) * 1000
 
         self.logger.log_intent(
@@ -1284,9 +1283,7 @@ class AgentController:
             {
                 "intent": classification.intent.value,
                 "allowed_tool_groups": classification.allowed_tool_groups,
-                "profile_selection": choose_profile_interface(
-                    classification, self._profile_registry
-                ).name,
+                "profile_selection": self._agent_interface().name,
             },
         )
 
@@ -1372,7 +1369,7 @@ class AgentController:
             if not call.success or contract is None or "read_only" not in contract.constraints:
                 continue
             payload = self.tool_executor.build_tool_message_payload(call.tool_name, call.result, args=call.arguments)
-            detailed = call.tool_name not in {"search_projects", "search_memories"} and (
+            detailed = call.tool_name not in {"search_projects", "search_memories", "search_current_chat"} and (
                 call.tool_name != "get_events" or call.arguments.get("action") == "by_ids"
             )
             sources.append((call.tool_name, payload, detailed))
@@ -1383,6 +1380,13 @@ class AgentController:
         )
         if messages is None:
             return None
+        if state.thread_workspace and state.workspace_relation == "continue":
+            # Carry the user's focus and corrections across a context overflow.
+            # Retrieved passages already supply the evidence IDs in this request.
+            messages[0]["content"] += (
+                " Use saved thread context only to interpret the current request and user constraints."
+            )
+            messages.insert(1, workspace_message(state.thread_workspace, include_references=False))
         policy = self._active_llm_policy
         model = policy.model if policy else (self.llm_model or None)
         trace.trace_llm_request(0)
@@ -1409,7 +1413,12 @@ class AgentController:
     async def _recover_read_answer(self, state, question):
         """Try once from bounded evidence without repeating the original tool calls."""
         if state.intent not in {"memory_search", "web_search", "data_query", "contact_lookup"}:
-            return None
+            if state.intent not in {"conversational", "unknown"} or not any(
+                call.success and call.tool_name == "read_current_chat_message"
+                and (call.result or {}).get("message", {}).get("content")
+                for call in state.tool_calls
+            ):
+                return None
         if not self._has_only_read_calls(state) or state.visual_attachments or state.pending_questions:
             return None
         logger.info("[agent] Recovering from context overflow with a bounded read answer")
@@ -2485,6 +2494,8 @@ class AgentController:
             "generated_files": self._build_generated_files(state),
             "ui_directives": state.ui_directives,
             "limit_hit": violation.limit_type.value,
+            "_workspace_update": checkpoint_update(state),
+            "_meta": {"workspace_relation": state.workspace_relation, "workspace_note_kind": state.workspace_note_kind},
             "profile": self.runtime_profile.name,
         }
 
@@ -2606,6 +2617,8 @@ class AgentController:
             "ui_directives": state.ui_directives,
             # Completion metadata (clawdbot-inspired)
             "_meta": {
+                "workspace_relation": state.workspace_relation,
+                "workspace_note_kind": state.workspace_note_kind,
                 "goal_achieved": state.goal_achieved,
                 "completion_evidence": state.completion_evidence,
                 "steps_taken": state.step_count,
@@ -2638,6 +2651,7 @@ class AgentController:
 
         if state.activated_skills:
             bundle["activated_skills"] = [s.get("name") for s in state.activated_skills]
+        bundle["_workspace_update"] = checkpoint_update(state)
 
         return bundle
 

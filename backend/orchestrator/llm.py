@@ -113,6 +113,78 @@ def _get_main_controller():
     return _main_controller
 
 
+def _load_chat_context(session_id, user_email, client_context):
+    context = dict(client_context or {})
+    context.pop("_thread_workspace", None)
+    if not session_id or not user_email:
+        return [], context, None
+    history, workspace, metadata = conversations.load_working_context(session_id, user_email)
+    context = _merge_client_context_with_recent_place(
+        client_context=context, latest_assistant_metadata=metadata,
+    )
+    context["_thread_workspace"] = workspace
+    return history, context, workspace
+
+
+def _finish_exchange(
+    result, *, session_id, user_email, question, workspace,
+    on_thread_title_needed, on_exchange_persisted,
+):
+    """Commit a completed turn and its checkpoint before either API exposes completion."""
+    update = result.pop("_workspace_update", {}) or {}
+    meta = result.get("_meta") or {}
+    relation = meta.pop("workspace_relation", None)
+    note_kind = meta.pop("workspace_note_kind", None)
+    if result.get("answer") and is_voice_request():
+        result["answer"] = speech_text(result["answer"])
+    if not session_id or not user_email or not result.get("answer"):
+        return
+    assistant_metadata = {
+        key: result[key]
+        for key in ("command_result", "ui_directives", "linked_items", "generated_files")
+        if result.get(key)
+    }
+    resolved_place = _extract_resolved_place_from_result(result)
+    if resolved_place:
+        assistant_metadata["resolved_place"] = resolved_place
+    user_metadata = {"learning_owner": result.get("learning_owner", "")}
+    if is_voice_request():
+        user_metadata["input_source"] = "glasses"
+        assistant_metadata["response_modality"] = "speech"
+
+    change = None
+    if workspace is not None and relation in {"continue", "replace", "side"} and not user_metadata["learning_owner"]:
+        change = {
+            "version": workspace["version"], "goal_message_id": workspace.get("goal_message_id"),
+            "started_at": workspace["started_at"], "relation": relation,
+            "note_kind": note_kind if note_kind in {"instruction", "correction"} else "follow_up",
+            "note_quote": update.get("note_quote"),
+            "references": update.get("references") or [],
+            "pending": update.get("pending") or [],
+            "resolved_pending": update.get("resolved_pending") or [],
+        }
+    stored = conversations.record_exchange(
+        thread_id=session_id, user_email=user_email, user_message=question,
+        assistant_message=result["answer"], user_metadata=user_metadata,
+        assistant_metadata=assistant_metadata, workspace_change=change, defer_title=True,
+    )
+    if conversations.is_default_title(stored["previous_title"]):
+        try:
+            _schedule_thread_title_generation(
+                session_id=session_id, user_email=user_email, callback=on_thread_title_needed,
+            )
+        except Exception as exc:
+            logger.warning("[session] Post-exchange title scheduling failed: %s", type(exc).__name__)
+    if on_exchange_persisted:
+        try:
+            on_exchange_persisted(
+                user_email=user_email, user_message=question, assistant_message=result["answer"],
+                thread_id=session_id, should_generate_facts=meta.get("should_generate_facts"),
+            )
+        except Exception as exc:
+            logger.warning("[session] Post-exchange callback failed: %s", type(exc).__name__)
+
+
 # ---------------------------------------------------------------------------
 # Main agent functions
 # ---------------------------------------------------------------------------
@@ -149,24 +221,9 @@ async def answer_question(
     Returns:
         Response bundle with answer and metadata
     """
-    # Load conversation history
-    conversation_history: list[dict[str, str]] = []
-    latest_assistant_metadata: dict[str, Any] | None = None
-    if session_id and user_email:
-        try:
-            conversation_history = conversations.get_conversation_history(session_id, user_email)
-            latest_assistant_metadata = conversations.get_latest_assistant_metadata(
-                session_id,
-                user_email,
-            )
-        except Exception as exc:
-            logger.warning("[session] Failed to load history: %s", exc, exc_info=exc)
-
-    effective_client_context = _merge_client_context_with_recent_place(
-        client_context=client_context,
-        latest_assistant_metadata=latest_assistant_metadata,
+    conversation_history, effective_client_context, workspace = _load_chat_context(
+        session_id, user_email, client_context,
     )
-
     controller = _get_main_controller()
     result = await controller.run(
         question=question,
@@ -180,64 +237,10 @@ async def answer_question(
         visual_attachments=visual_attachments,
     )
 
-    if is_voice_request() and result.get("answer"):
-        result["answer"] = speech_text(result["answer"])
-
-    # Persist conversation (bounded agent doesn't do this internally)
-    if session_id and user_email and result.get("answer"):
-        try:
-            assistant_metadata = {}
-            if is_voice_request():
-                assistant_metadata["response_modality"] = "speech"
-            if result.get("command_result"):
-                assistant_metadata["command_result"] = result["command_result"]
-            if result.get("ui_directives"):
-                assistant_metadata["ui_directives"] = result["ui_directives"]
-            linked_items = result.get("linked_items")
-            if isinstance(linked_items, list) and linked_items:
-                assistant_metadata["linked_items"] = linked_items
-            generated_files = result.get("generated_files")
-            if isinstance(generated_files, list) and generated_files:
-                assistant_metadata["generated_files"] = generated_files
-            resolved_place = _extract_resolved_place_from_result(result)
-            if resolved_place:
-                assistant_metadata["resolved_place"] = resolved_place
-
-            persist_result = conversations.record_exchange(
-                thread_id=session_id,
-                user_email=user_email,
-                user_message=question,
-                assistant_message=result["answer"],
-                defer_title=True,
-                user_metadata={"learning_owner": result.get("learning_owner", ""),
-                               **({"input_source": "glasses"} if is_voice_request() else {})},
-                assistant_metadata=assistant_metadata,
-            )
-
-            if conversations.is_default_title(persist_result["previous_title"]):
-                _schedule_thread_title_generation(
-                    session_id=session_id,
-                    user_email=user_email,
-                    callback=on_thread_title_needed,
-                )
-
-            # Trigger background fact extraction
-            if on_exchange_persisted:
-                route_metadata = (
-                    result.get("_meta") if isinstance(result.get("_meta"), dict) else {}
-                )
-                should_generate_facts = route_metadata.get("should_generate_facts")
-                if on_exchange_persisted:
-                    on_exchange_persisted(
-                        user_email=user_email,
-                        user_message=question,
-                        assistant_message=result["answer"],
-                        thread_id=session_id,
-                        should_generate_facts=should_generate_facts,
-                    )
-        except Exception as exc:
-            logger.warning("[session] Failed to persist exchange: %s", exc, exc_info=exc)
-
+    _finish_exchange(
+        result, question=question, session_id=session_id, user_email=user_email, workspace=workspace,
+        on_thread_title_needed=on_thread_title_needed, on_exchange_persisted=on_exchange_persisted,
+    )
     return result
 
 
@@ -275,26 +278,10 @@ async def answer_question_stream(
         client_context: Context from client (timezone/locale/location)
         ui_submission: Optional structured UI action or fallback text from client
     """
-    # Load conversation history
-    conversation_history: list[dict[str, str]] = []
-    latest_assistant_metadata: dict[str, Any] | None = None
-    if session_id and user_email:
-        try:
-            conversation_history = conversations.get_conversation_history(session_id, user_email)
-            latest_assistant_metadata = conversations.get_latest_assistant_metadata(
-                session_id,
-                user_email,
-            )
-        except Exception as exc:
-            logger.warning("[session] Failed to load history: %s", exc, exc_info=exc)
-
-    effective_client_context = _merge_client_context_with_recent_place(
-        client_context=client_context,
-        latest_assistant_metadata=latest_assistant_metadata,
+    conversation_history, effective_client_context, workspace = _load_chat_context(
+        session_id, user_email, client_context,
     )
-
     controller = _get_main_controller()
-    final_bundle = None
 
     async for event in controller.run_stream(
         question=question,
@@ -308,63 +295,12 @@ async def answer_question_stream(
         visual_attachments=visual_attachments,
     ):
         if event.get("type") == "done":
-            final_bundle = event.get("bundle", {})
-
-        yield event
-
-    # Persist conversation after streaming completes
-    if final_bundle and session_id and user_email and final_bundle.get("answer"):
-        try:
-            assistant_metadata = {}
-            if final_bundle.get("command_result"):
-                assistant_metadata["command_result"] = final_bundle["command_result"]
-            if final_bundle.get("ui_directives"):
-                assistant_metadata["ui_directives"] = final_bundle["ui_directives"]
-            linked_items = final_bundle.get("linked_items")
-            if isinstance(linked_items, list) and linked_items:
-                assistant_metadata["linked_items"] = linked_items
-            generated_files = final_bundle.get("generated_files")
-            if isinstance(generated_files, list) and generated_files:
-                assistant_metadata["generated_files"] = generated_files
-            resolved_place = _extract_resolved_place_from_result(final_bundle)
-            if resolved_place:
-                assistant_metadata["resolved_place"] = resolved_place
-
-            persist_result = conversations.record_exchange(
-                thread_id=session_id,
-                user_email=user_email,
-                user_message=question,
-                assistant_message=final_bundle["answer"],
-                defer_title=True,
-                user_metadata={"learning_owner": final_bundle.get("learning_owner", "")},
-                assistant_metadata=assistant_metadata,
+            _finish_exchange(
+                event["bundle"], question=question, session_id=session_id, user_email=user_email,
+                workspace=workspace, on_thread_title_needed=on_thread_title_needed,
+                on_exchange_persisted=on_exchange_persisted,
             )
-
-            if conversations.is_default_title(persist_result["previous_title"]):
-                _schedule_thread_title_generation(
-                    session_id=session_id,
-                    user_email=user_email,
-                    callback=on_thread_title_needed,
-                )
-
-            # Trigger background fact extraction
-            if on_exchange_persisted:
-                route_metadata = (
-                    final_bundle.get("_meta") if isinstance(final_bundle.get("_meta"), dict) else {}
-                )
-                should_generate_facts = route_metadata.get("should_generate_facts")
-                if on_exchange_persisted:
-                    on_exchange_persisted(
-                        user_email=user_email,
-                        user_message=question,
-                        assistant_message=final_bundle["answer"],
-                        thread_id=session_id,
-                        should_generate_facts=should_generate_facts,
-                    )
-        except Exception as exc:
-            logger.warning("[session] Failed to persist exchange: %s", exc, exc_info=exc)
-
-    return
+        yield event
 
 
 # ---------------------------------------------------------------------------

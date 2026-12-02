@@ -117,6 +117,65 @@ def test_structured_filters_do_not_become_unverified_chat_associations(monkeypat
     assert "no verified" in result["conversation_scope_note"]
 
 
+def test_current_chat_tools_bind_owner_and_thread_and_fail_closed(monkeypatch):
+    from tools.handlers import get_handler
+    from tools.registry import get_registry
+
+    registry = get_registry()
+    state = AgentState(goal="recall", current_thread_id="current")
+    owner = "user@example.com"
+    calls = []
+    monkeypatch.setattr(search, "search_messages", lambda *a, **k: calls.append((a, k)) or [])
+    monkeypatch.setattr(search, "read_message_page", lambda *a, **k: calls.append((a, k)))
+
+    for tool, args in (
+        ("search_current_chat", {"query": "opening", "role": "user"}),
+        ("read_current_chat_message", {"message_id": 15, "offset": 4, "length": 6}),
+    ):
+        assert tool in registry.get_tool_names_for_groups(["home"])
+        contract = registry.get_contract(tool)
+        assert contract.validate_params(args)[0]
+        assert not contract.validate_params({**args, "thread_id": "foreign"})[0]
+        assert not contract.validate_params({**args, "user_email": "foreign@example.com"})[0]
+        handler = get_handler(tool)
+        assert "error" in handler(args, state=state)
+        assert "error" in handler(args, state=AgentState(goal="new"), user_email=owner)
+        handler(args, state=state, user_email=owner)
+    assert calls == [
+        ((owner, "opening"), {"thread_id": "current", "role": "user", "limit": 6, "per_thread": None}),
+        ((owner, "current", 15), {"offset": 4, "length": 6}),
+    ]
+
+
+def test_context_overflow_synthesis_keeps_exact_chat_and_document_page_tails():
+    import json
+
+    from agent.read_synthesis import build_read_synthesis_messages
+
+    content = "Original  wording\n" * 140 + "Tail marker 🌻"
+    initial_offset = 200
+    fields = {
+        "offset": initial_offset, "content": content, "total_chars": initial_offset + len(content),
+        "created_at": "2026-10-12", "next_offset": None,
+    }
+    sources = [
+        ("read_current_chat_message", {"message": {**fields, "message_id": 8, "role": "user"}}, True),
+        ("get_document", {"document": {**fields, "document_id": "doc:9"}}, True),
+    ]
+    messages = build_read_synthesis_messages("quote the tail marker", "quote the tail marker", sources)
+    rows = [json.loads(line) for line in messages[-1]["content"].splitlines()[1:]]
+    for tool, *_ in sources:
+        pages = sorted(
+            (row["source"] for row in rows if row["tool"] == tool), key=lambda page: page["offset"]
+        )
+        assert "".join(page["content"] for page in pages) == content
+        assert pages[0]["offset"] == initial_offset
+        assert pages[1]["offset"] == pages[0]["next_offset"]
+        assert pages[-1]["total_chars"] == initial_offset + len(content)
+        if tool == "read_current_chat_message":
+            assert all(page["message_id"] == 8 and page["role"] == "user" for page in pages)
+
+
 def test_get_context_marks_only_inspected_message_and_uses_matching_passage(monkeypatch):
     state = AgentState(goal="recall", current_thread_id="current")
     state.remember_information_candidate("conversation", "42", metadata={"snippet": "late passage"})

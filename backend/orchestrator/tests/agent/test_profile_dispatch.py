@@ -15,7 +15,7 @@ def _classification(intent: IntentType) -> IntentClassification:
     )
 
 
-def test_choose_profile_interface_routes_memory_intents_to_memory_expert():
+def test_memory_capabilities_retain_main_conversation_owner():
     registry = build_conversational_profile_registry(
         max_steps=15,
         max_tool_calls=20,
@@ -23,15 +23,15 @@ def test_choose_profile_interface_routes_memory_intents_to_memory_expert():
     )
     assert (
         choose_profile_interface(_classification(IntentType.MEMORY_SEARCH), registry).name
-        == "memory_expert"
+        == "main"
     )
     assert (
         choose_profile_interface(_classification(IntentType.DATA_QUERY), registry).name
-        == "memory_expert"
+        == "main"
     )
     assert (
         choose_profile_interface(_classification(IntentType.CONTACT_LOOKUP), registry).name
-        == "memory_expert"
+        == "main"
     )
 
 

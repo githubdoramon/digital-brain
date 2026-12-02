@@ -188,7 +188,7 @@ class PreExecutionValidator:
                     obj[key] = normalized_values
 
         read_tools = {"search_projects", "get_project", "search_memories", "get_events", "get_document", "get_message",
-                      "get_conversation", "summarize_memories", "lookup_contact",
+                      "get_conversation", "search_current_chat", "read_current_chat_message", "summarize_memories", "lookup_contact",
                       "resolve_contacts", "query_graph", "lookup_places",
                       "lookup_contact_places", "lookup_place_contacts",
                       "web_search", "fetch_web_page"}
