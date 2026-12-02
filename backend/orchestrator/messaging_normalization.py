@@ -12,10 +12,11 @@ from typing import Any
 class Provider(str, Enum):
     WHATSAPP = "whatsapp"
     TELEGRAM = "telegram"
+    TEAMS = "teams"
 
 
 def group_identity(value: str) -> bool:
-    return value.endswith(("@g.us", "@telegram.group", "@telegram.channel"))
+    return value.endswith(("@g.us", "@telegram.group", "@telegram.channel", "@teams.chat", "@teams.channel"))
 
 
 class Origin(str, Enum):
@@ -69,6 +70,9 @@ def jid(value: Any) -> str:
             "telegram.user",
             "telegram.group",
             "telegram.channel",
+            "teams.user",
+            "teams.chat",
+            "teams.channel",
         }
     ):
         raise ValueError("unsupported_identity")

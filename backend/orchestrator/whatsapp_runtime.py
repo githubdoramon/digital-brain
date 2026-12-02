@@ -108,7 +108,7 @@ def _supervise():
                 lease.commit()
                 with get_conn() as conn, conn.cursor() as cur:
                     cur.execute(
-                        "SELECT account_id, generation, provider FROM messaging_accounts WHERE enabled AND user_email = ANY(%s)",
+                        "SELECT account_id, generation, provider FROM messaging_accounts WHERE enabled AND provider IN ('whatsapp', 'telegram') AND user_email = ANY(%s)",
                         (list(ALLOWED_USERS),),
                     )
                     rows = cur.fetchall()
