@@ -14,6 +14,7 @@ logger = get_runtime_logger(__name__)
 _MIGRATIONS_DIR = Path(__file__).resolve().parent / "db_migrations"
 _MIGRATION_FILENAME_RE = re.compile(r"^(\d+)_([a-z0-9_]+)\.sql$")
 _ADVISORY_LOCK_KEY = 732141910
+_WORKSPACE_CHECKSUM = "7c8691a97c944e3ca268704afb646cafe45ecbf4109b4d7d7badbef274e8dcb4"
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,22 @@ def run_pending_migrations() -> list[str]:
                 )
                 for row in applied_rows
             }
+
+            # A development branch applied this migration as 0099 before it
+            # collided with main's work-review migration. Move only that exact
+            # recorded migration, leaving unknown histories to checksum checks.
+            if applied.get("0099") == ("0099_thread_workspace.sql", _WORKSPACE_CHECKSUM):
+                target = next((item for item in migration_files if item.version == "0101"), None)
+                if (not target or target.filename != "0101_thread_workspace.sql"
+                        or target.checksum != _WORKSPACE_CHECKSUM or "0101" in applied):
+                    raise RuntimeError("Cannot reconcile the 0099 thread workspace migration")
+                cur.execute(
+                    "UPDATE schema_migrations SET version = %s, filename = %s WHERE version = %s",
+                    ("0101", target.filename, "0099"),
+                )
+                conn.commit()
+                applied["0101"] = (target.filename, _WORKSPACE_CHECKSUM)
+                del applied["0099"]
 
             for migration in migration_files:
                 applied_filename, existing_checksum = applied.get(

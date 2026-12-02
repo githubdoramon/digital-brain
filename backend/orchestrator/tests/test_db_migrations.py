@@ -22,7 +22,11 @@ class _FakeCursor:
         sql = str(query).strip()
         self.executed.append((sql, params))
         if sql.startswith("INSERT INTO schema_migrations") and params:
-            self._applied_rows.append({"version": params[0], "checksum": params[2]})
+            self._applied_rows.append({"version": params[0], "filename": params[1], "checksum": params[2]})
+        if sql.startswith("UPDATE schema_migrations") and params:
+            for row in self._applied_rows:
+                if row["version"] == params[2]:
+                    row.update(version=params[0], filename=params[1])
 
     def fetchall(self):
         return list(self._applied_rows)
@@ -55,6 +59,52 @@ def test_load_migration_files_rejects_duplicate_versions(tmp_path):
 
     with pytest.raises(RuntimeError, match="Duplicate migration version"):
         db_migrations._load_migration_files(tmp_path)
+
+
+def test_repository_migration_versions_are_unique():
+    db_migrations._load_migration_files(db_migrations._MIGRATIONS_DIR)
+
+
+def test_reconciles_workspace_migration_applied_on_branch(monkeypatch, tmp_path):
+    workspace = db_migrations._MIGRATIONS_DIR / "0101_thread_workspace.sql"
+    (tmp_path / workspace.name).write_bytes(workspace.read_bytes())
+    (tmp_path / "0099_work_review.sql").write_text("SELECT 99;", encoding="utf-8")
+    fake_conn = _FakeConn()
+    fake_conn.cursor_obj._applied_rows = [{
+        "version": "0099", "filename": "0099_thread_workspace.sql",
+        "checksum": db_migrations._WORKSPACE_CHECKSUM,
+    }]
+
+    @contextmanager
+    def _fake_get_conn():
+        yield fake_conn
+
+    monkeypatch.setattr(db_migrations, "_MIGRATIONS_DIR", tmp_path)
+    monkeypatch.setattr(db_migrations, "get_conn", _fake_get_conn)
+    monkeypatch.setenv("DB_AUTO_MIGRATE", "true")
+    assert db_migrations.run_pending_migrations() == ["0099_work_review.sql"]
+    assert db_migrations.run_pending_migrations() == []
+    assert {row["version"] for row in fake_conn.cursor_obj._applied_rows} == {"0099", "0101"}
+
+
+def test_reconciliation_rejects_occupied_destination(monkeypatch, tmp_path):
+    workspace = db_migrations._MIGRATIONS_DIR / "0101_thread_workspace.sql"
+    (tmp_path / workspace.name).write_bytes(workspace.read_bytes())
+    fake_conn = _FakeConn()
+    fake_conn.cursor_obj._applied_rows = [
+        {"version": "0099", "filename": "0099_thread_workspace.sql", "checksum": db_migrations._WORKSPACE_CHECKSUM},
+        {"version": "0101", "filename": "other.sql", "checksum": "other"},
+    ]
+
+    @contextmanager
+    def _fake_get_conn():
+        yield fake_conn
+
+    monkeypatch.setattr(db_migrations, "_MIGRATIONS_DIR", tmp_path)
+    monkeypatch.setattr(db_migrations, "get_conn", _fake_get_conn)
+    monkeypatch.setenv("DB_AUTO_MIGRATE", "true")
+    with pytest.raises(RuntimeError, match="Cannot reconcile"):
+        db_migrations.run_pending_migrations()
 
 
 def test_run_pending_migrations_applies_new_files(monkeypatch, tmp_path):

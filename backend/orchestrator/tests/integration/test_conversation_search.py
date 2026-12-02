@@ -403,7 +403,7 @@ def test_late_run_keeps_transcript_and_cannot_overwrite_newer_goal(database):
 
 
 def test_workspace_migration_and_late_message_excerpt(database):
-    migration = (Path(__file__).resolve().parents[2] / "db_migrations/0099_thread_workspace.sql").read_text()
+    migration = (Path(__file__).resolve().parents[2] / "db_migrations/0101_thread_workspace.sql").read_text()
     with database() as conn:
         conn.execute("ALTER TABLE conversation_threads DROP COLUMN active_workspace")
         conn.execute(migration)
