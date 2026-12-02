@@ -107,8 +107,9 @@ def create_messaging_router() -> APIRouter:
         if refresh:
             try:
                 sources, complete = teams_graph.discover(teams_connection.access_token(account["account_id"]))
-                messaging_sources.replace_discovery(owner, account["account_id"], sources, complete=complete)
-            except (teams_graph.TeamsGraphError, ValueError) as exc:
+                messaging_sources.replace_discovery(owner, account["account_id"], sources, complete=complete,
+                                                    generation=account["generation"])
+            except (teams_graph.TeamsGraphError, ValueError, LookupError) as exc:
                 raise HTTPException(502, "Could not refresh Teams conversations.") from exc
         rows = messaging_sources.list_sources(owner, account["account_id"])
         return {"complete": complete, "sources": [{k: row[k] for k in ("source_key", "kind", "title", "parent_title", "selected", "available")} for row in rows]}

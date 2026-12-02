@@ -52,6 +52,8 @@
   padding-bottom: 12px;
 }
 .page button,
+.tabs a,
+.actionLink,
 .page select,
 .page input {
   font: inherit;
@@ -62,22 +64,32 @@
   color: #17202c;
   max-width: 100%;
 }
-.page button {
+.page button,
+.tabs a {
   cursor: pointer;
 }
-.page button:hover {
+.tabs a,
+.actionLink {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
+.page button:hover,
+.tabs a:hover,
+.actionLink:hover {
   background: #eef5f2;
 }
 .page button:disabled {
   opacity: 0.5;
   cursor: default;
 }
-.page button[aria-current="page"] {
+.page button[aria-current="page"],
+.tabs a[aria-current="page"] {
   color: white;
   background: #235c4b;
   border-color: #235c4b;
 }
-.page :is(input, select, button):focus-visible {
+.page :is(input, select, button, .tabs a, .actionLink):focus-visible {
   outline: 3px solid #83b9a5;
   outline-offset: 2px;
 }

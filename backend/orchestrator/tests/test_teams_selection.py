@@ -190,3 +190,32 @@ def test_teams_connection_verifies_identity_and_rejects_rebinding(database, monk
     profile_response.json.return_value = {"id": "user-2", "mail": "other@example.com"}
     with pytest.raises(ValueError, match="account_mismatch"):
         teams_connection.store("owner@example.com", "tenant", "user-2", "other@example.com", "refresh")
+
+
+def test_chat_discovery_makes_people_linkable_without_selecting_messages(database, monkeypatch):
+    from messaging_normalization import stable_id
+
+    with database() as conn:
+        conn.execute("ALTER TABLE messaging_conversations ADD COLUMN analysis_excluded BOOLEAN NOT NULL DEFAULT FALSE")
+        migration = Path(__file__).resolve().parents[1] / "db_migrations/0100_messaging_source_selection.sql"
+        conn.execute(migration.read_text())
+    monkeypatch.setattr(messaging_sources, "get_conn", database)
+    owner = "owner@example.com"
+    account = archive.set_connection(owner, True, Provider.TEAMS)
+    with database() as conn:
+        conn.execute("""INSERT INTO teams_connections(account_id,tenant_id,microsoft_user_id,connected_email)
+                     VALUES (%s,'tenant','self','owner@example.com')""", (account["account_id"],))
+        conn.commit()
+    sources = [{"source_key": "chat:sample", "kind": "chat", "archive_chat": "abc@teams.chat",
+                "people": [{"user_id": "self", "tenant_id": "tenant", "display_name": "Owner"},
+                           {"user_id": "other", "tenant_id": "tenant", "display_name": "Colleague"}]}]
+    messaging_sources.replace_discovery(owner, account["account_id"], sources, generation=account["generation"])
+    identities = archive.identities(owner, provider=Provider.TEAMS)
+    assert len(identities) == 1
+    assert identities[0]["display_name"] == "Colleague"
+    assert identities[0]["external_id"] == stable_id("tenant", "other") + "@teams.user"
+    assert not messaging_sources.list_sources(owner, account["account_id"])[0]["selected"]
+    assert archive.search(owner) == []
+    archive.link_identity(owner, identities[0]["identity_id"], "sample-contact", provider=Provider.TEAMS)
+    messaging_sources.replace_discovery(owner, account["account_id"], sources, generation=account["generation"])
+    assert archive.identities(owner, provider=Provider.TEAMS)[0]["contact_id"] == "sample-contact"

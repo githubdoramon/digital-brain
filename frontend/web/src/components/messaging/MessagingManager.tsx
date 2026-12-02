@@ -238,12 +238,26 @@ export default function MessagingManager({
     setPeopleHasMore(false);
     setPeopleOffset(0);
     setSelected(null);
-    void Promise.all([
-      providerApi.get<{ identities: Identity[] }>(
-        `${base}/identities?limit=${peoplePageSize}&offset=0`,
-      ),
-      providerApi.get<{ contacts: Contact[] }>("/contacts"),
-    ])
+    const loadPeople = async () => {
+      if (provider === "teams") {
+        try {
+          const discovery = await providerApi.get<{ complete: boolean }>(
+            `${base}/teams/sources?refresh=true`,
+          );
+          if (active && !discovery.complete)
+            setError("Some teams could not be loaded. Existing people are still available.");
+        } catch {
+          if (active) setError("Could not refresh Teams people. Showing previously discovered people.");
+        }
+      }
+      return Promise.all([
+        providerApi.get<{ identities: Identity[] }>(
+          `${base}/identities?limit=${peoplePageSize}&offset=0`,
+        ),
+        providerApi.get<{ contacts: Contact[] }>("/contacts"),
+      ]);
+    };
+    void loadPeople()
       .then(([i, c]) => {
         if (active) {
           setIdentities(i.identities);
@@ -261,7 +275,7 @@ export default function MessagingManager({
       active = false;
       if (peopleVersion.current === currentVersion) peopleVersion.current += 1;
     };
-  }, [tab, providerApi]);
+  }, [tab, providerApi, provider]);
   const loadMorePeople = async () => {
     if (peopleRequestPending.current || !peopleHasMore) return;
     peopleRequestPending.current = true;
@@ -659,8 +673,8 @@ export default function MessagingManager({
           {visible.map((i) => (
             <article className={styles.person} key={i.identity_id}>
               <div>
-                <strong>{i.display_name || i.external_id}</strong>
-                {i.display_name && i.display_name !== i.external_id && (
+                <strong>{i.display_name || (provider === "teams" ? "Teams member" : i.external_id)}</strong>
+                {provider !== "teams" && i.display_name && i.display_name !== i.external_id && (
                   <p className={styles.muted}>{i.external_id}</p>
                 )}
                 {i.recent_message && (

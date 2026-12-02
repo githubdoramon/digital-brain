@@ -66,7 +66,7 @@ export default function TeamsManager() {
     <section className={styles.panel}>
       <div className={styles.row}><div><h2>Microsoft Teams</h2>
         <p className={styles.muted}>{connection?.enabled ? connection.connected_email : "Connect your work account to choose conversations."}</p></div>
-        {connection?.enabled ? <button disabled={busy} onClick={() => void disconnect()}>Disconnect</button> : <a href="/api/teams/connect">Connect Teams</a>}
+        {connection?.enabled ? <button disabled={busy} onClick={() => void disconnect()}>Disconnect</button> : <a className={styles.actionLink} href="/api/teams/connect">Connect Teams</a>}
       </div>
       {connection?.enabled && <><hr /><div className={styles.row}><div><h2>Conversations</h2>
         <p className={styles.muted}>Choose the chats and channels you want in your archive.</p></div>

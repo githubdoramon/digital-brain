@@ -80,3 +80,18 @@ def test_rate_limit_exposes_retry_delay(monkeypatch):
     with pytest.raises(teams_graph.TeamsRateLimited) as error:
         list(teams_graph.pages("secret", "/v1.0/me/chats"))
     assert error.value.retry_after == 900
+
+
+def test_discovery_retains_identifiable_chat_members(monkeypatch):
+    responses = iter([
+        response({"value": [{"id": "chat-1", "members": [
+            {"@odata.type": "#microsoft.graph.aadUserConversationMember", "id": "opaque-membership",
+             "userId": "member-1", "tenantId": "tenant-1", "displayName": "Colleague"},
+            {"@odata.type": "#microsoft.graph.anonymousGuestConversationMember", "id": "guest",
+             "displayName": "Guest"},
+        ]}]}),
+        response({"value": []}),
+    ])
+    monkeypatch.setattr(teams_graph.requests, "get", lambda *a, **k: next(responses))
+    sources, _ = teams_graph.discover("secret")
+    assert sources[0]["people"] == [{"user_id": "member-1", "tenant_id": "tenant-1", "display_name": "Colleague"}]

@@ -70,9 +70,23 @@ def discover(access_token: str) -> tuple[list[dict], bool]:
         if not isinstance(chat_id, str) or not chat_id:
             raise TeamsGraphError("invalid_chat")
         chat_type = chat.get("chatType")
-        names = [str(member.get("displayName")) for member in chat.get("members", [])
+        members = chat.get("members") or []
+        if not isinstance(members, list):
+            raise TeamsGraphError("invalid_chat_members")
+        member_next = chat.get("members@odata.nextLink")
+        if member_next:
+            if not isinstance(member_next, str):
+                raise TeamsGraphError("invalid_pagination")
+            members = [*members, *pages(access_token, member_next)]
+        names = [str(member.get("displayName")) for member in members
                  if isinstance(member, dict) and member.get("displayName")]
+        people = [{"user_id": member["userId"], "tenant_id": member.get("tenantId"),
+                   "display_name": str(member.get("displayName") or "")[:512]}
+                  for member in members if isinstance(member, dict)
+                  and member.get("@odata.type") == "#microsoft.graph.aadUserConversationMember"
+                  and isinstance(member.get("userId"), str) and member["userId"]]
         sources.append({"source_key": f"chat:{chat_id}", "archive_chat": stable_id("chat", chat_id) + "@teams.chat", "source_metadata": {"chat_id": chat_id, "chat_type": chat_type}, "kind": "chat",
+                        "people": people,
                         "title": chat.get("topic") or ", ".join(names) or ("Direct chat" if chat_type == "oneOnOne" else "Group chat")})
     incomplete = False
     for team in pages(access_token, "/v1.0/me/teamwork/associatedTeams"):

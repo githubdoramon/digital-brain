@@ -12,18 +12,40 @@ from psycopg.types.json import Jsonb
 from db import get_conn
 
 
-def replace_discovery(owner: str, account_id: str, sources: list[dict], *, complete: bool = True) -> None:
+def replace_discovery(owner: str, account_id: str, sources: list[dict], *, complete: bool = True,
+                      generation: int | None = None) -> None:
     """Publish discovery without changing saved selections."""
     keys = [source["source_key"] for source in sources]
     if len(keys) != len(set(keys)) or any(not key or len(key) > 1024 for key in keys):
         raise ValueError("invalid_source_keys")
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            "SELECT account_id FROM messaging_accounts WHERE account_id=%s AND user_email=%s FOR UPDATE",
+            "SELECT account_id, provider, enabled, generation FROM messaging_accounts WHERE account_id=%s AND user_email=%s FOR UPDATE",
             (account_id, owner),
         )
-        if not cur.fetchone():
+        account = cur.fetchone()
+        if not account:
             raise LookupError("account_not_found")
+        if generation is not None and (not account["enabled"] or account["generation"] != generation):
+            raise LookupError("connection_changed")
+        if account["provider"] == "teams" and generation is not None:
+            from messaging_normalization import stable_id
+
+            cur.execute("SELECT tenant_id, microsoft_user_id FROM teams_connections WHERE account_id=%s", (account_id,))
+            connection = cur.fetchone()
+            if not connection:
+                raise LookupError("connection_changed")
+            for source in sources:
+                for person in source.get("people", []):
+                    user_id = person["user_id"]
+                    tenant = person.get("tenant_id") or connection["tenant_id"]
+                    if user_id == connection["microsoft_user_id"] and tenant == connection["tenant_id"]:
+                        continue
+                    external_id = stable_id(tenant, user_id) + "@teams.user"
+                    cur.execute("""INSERT INTO messaging_identities(identity_id, account_id, external_id, display_name)
+                        VALUES (%s, %s, %s, %s) ON CONFLICT (account_id, external_id) DO UPDATE
+                        SET display_name=COALESCE(NULLIF(messaging_identities.display_name, ''), EXCLUDED.display_name)""",
+                        (stable_id(account_id, external_id), account_id, external_id, person["display_name"]))
         if complete:
             cur.execute("UPDATE messaging_sources SET available=FALSE WHERE account_id=%s", (account_id,))
         for source in sources:

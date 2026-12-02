@@ -81,7 +81,11 @@ asks the user to sign in again and verifies the tenant and user identity before
 binding the archive. Reconnecting a different Microsoft identity is rejected.
 
 Open System → Messengers → Teams, connect the account and select the chats and
-channels to archive. Refresh conversations to discover later additions. A full
+channels to archive. Refresh conversations to discover later additions. Chat
+participants returned by Graph discovery become linkable Teams identities even
+before a chat is selected; this stores identity metadata, not message content.
+Channel participants appear when their messages are imported. Listing channel
+members independently would require additional Microsoft Graph permission. A full
 scan of selected sources runs periodically; it stages source pages before saving
 a resumable checkpoint. Channel scans include replies to old root posts, so a
 large channel can take a long time and consume considerable Graph quota. Graph
