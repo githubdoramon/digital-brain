@@ -140,13 +140,15 @@ function Records({ base, archived }: { base: string; archived: boolean }) {
             ? 'WhatsApp'
             : record.provider === 'telegram'
               ? 'Telegram'
-              : {
-                  task: 'Task',
-                  event: 'Event',
-                  document: 'Document',
-                  thread: 'Brain chat',
-                  conversation: 'Conversation',
-                }[record.kind];
+              : record.provider === 'teams'
+                ? 'Teams'
+                : {
+                    task: 'Task',
+                    event: 'Event',
+                    document: 'Document',
+                    thread: 'Brain chat',
+                    conversation: 'Conversation',
+                  }[record.kind];
         const canOpen = record.kind !== 'conversation' || Boolean(record.source_link);
         return (
           <Card key={record.kind + ':' + record.record_id} style={styles.card}>

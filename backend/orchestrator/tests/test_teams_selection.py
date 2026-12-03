@@ -280,3 +280,45 @@ def test_background_sync_discovers_and_enables_new_direct_chats(database, monkey
     teams_sync.run_once()
     assert synced == ["new"]
     assert messaging_sources.list_sources(owner, account["account_id"])[0]["selected"]
+
+
+def test_mobile_teams_identity_search_link_and_unlink_are_owner_scoped(database, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from auth import get_current_user
+    from messaging_normalization import stable_id
+    from routes.messaging import create_messaging_router
+
+    with database() as conn:
+        conn.execute("ALTER TABLE messaging_conversations ADD COLUMN analysis_excluded BOOLEAN NOT NULL DEFAULT FALSE")
+        migration = Path(__file__).resolve().parents[1] / "db_migrations/0100_messaging_source_selection.sql"
+        conn.execute(migration.read_text())
+    monkeypatch.setattr(messaging_sources, "get_conn", database)
+    owner = "owner@example.com"
+    account = archive.set_connection(owner, True, Provider.TEAMS)
+    with database() as conn:
+        conn.execute("""INSERT INTO teams_connections(account_id,tenant_id,microsoft_user_id,connected_email)
+                     VALUES (%s,'tenant','self','owner@example.com')""", (account["account_id"],))
+        conn.commit()
+    sources = [{"source_key": "chat:sample", "kind": "chat", "archive_chat": "abc@teams.chat",
+                "people": [{"user_id": "other", "tenant_id": "tenant", "display_name": "Colleague"}]}]
+    messaging_sources.replace_discovery(owner, account["account_id"], sources, generation=account["generation"])
+    app = FastAPI()
+    app.include_router(create_messaging_router())
+    app.dependency_overrides[get_current_user] = lambda: {"email": owner}
+    client = TestClient(app)
+    url = "/mobile/messaging/identities"
+    result = client.get(url, params={"provider": "teams", "q": "colleague"})
+    assert result.status_code == 200
+    identity = result.json()["identities"][0]
+    assert identity["external_id"] == stable_id("tenant", "other") + "@teams.user"
+    path = f"{url}/{identity['identity_id']}/contact?provider=teams"
+    assert client.put(path, json={"contact_id": "sample-contact", "expected_contact_id": None}).status_code == 200
+    assert client.get(url, params={"provider": "teams", "contact_id": "sample-contact"}).json()["identities"][0]["identity_id"] == identity["identity_id"]
+    assert client.put(path, json={"contact_id": None, "expected_contact_id": None}).status_code == 409
+    app.dependency_overrides[get_current_user] = lambda: {"email": "other@example.com"}
+    assert client.get(url, params={"provider": "teams"}).json()["identities"] == []
+    assert client.put(path, json={"contact_id": None, "expected_contact_id": "sample-contact"}).status_code == 404
+    app.dependency_overrides[get_current_user] = lambda: {"email": owner}
+    assert client.put(path, json={"contact_id": None, "expected_contact_id": "sample-contact"}).status_code == 200

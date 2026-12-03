@@ -21,7 +21,7 @@ import { Card } from '@/components/Card';
 import { useAppNotice } from '@/hooks/useAppNotice';
 import { theme } from '@/theme';
 
-type Provider = 'whatsapp' | 'telegram';
+type Provider = 'whatsapp' | 'telegram' | 'teams';
 type Identity = {
   identity_id: string;
   external_id: string;
@@ -35,12 +35,15 @@ type Identity = {
   source_link?: { url: string; label: string; target: 'conversation' | 'message' } | null;
 };
 type LinkedIdentity = Identity & { provider: Provider };
-const providers: Provider[] = ['whatsapp', 'telegram'];
-const providerName = (provider: Provider) => (provider === 'whatsapp' ? 'WhatsApp' : 'Telegram');
-const identityDetails = (identity: Identity) =>
-  identity.source_username
-    ? `@${identity.source_username}`
-    : identity.source_phone || identity.external_id.replace(/@s\.whatsapp\.net$/, '');
+const providers: Provider[] = ['whatsapp', 'telegram', 'teams'];
+const providerName = (provider: Provider) =>
+  ({ whatsapp: 'WhatsApp', telegram: 'Telegram', teams: 'Teams' })[provider];
+const identityDetails = (identity: Identity, provider: Provider) =>
+  provider === 'teams'
+    ? ''
+    : identity.source_username
+      ? `@${identity.source_username}`
+      : identity.source_phone || identity.external_id.replace(/@s\.whatsapp\.net$/, '');
 const pageSize = 50;
 
 async function fetchIdentities(provider: Provider, params: Record<string, string>) {
@@ -180,7 +183,7 @@ export function MessengerLinksCard({
     if (identity.contact_id) {
       Alert.alert(
         'Move messenger link?',
-        `${identity.display_name || identityDetails(identity)} is linked to ${identity.contact_name || 'another contact'}. Move it to ${contactName}?`,
+        `${identity.display_name || identityDetails(identity, source) || `${providerName(source)} account`} is linked to ${identity.contact_name || 'another contact'}. Move it to ${contactName}?`,
         [
           { text: 'Cancel', style: 'cancel' },
           { text: 'Move link', onPress: () => void updateLink(identity, source, contactId) },
@@ -223,7 +226,13 @@ export function MessengerLinksCard({
               style={styles.accountLink}
             >
               <Ionicons
-                name={identity.provider === 'whatsapp' ? 'logo-whatsapp' : 'paper-plane-outline'}
+                name={
+                  identity.provider === 'whatsapp'
+                    ? 'logo-whatsapp'
+                    : identity.provider === 'telegram'
+                      ? 'paper-plane-outline'
+                      : 'people-outline'
+                }
                 size={20}
                 color={theme.colors.teal}
               />
@@ -232,7 +241,10 @@ export function MessengerLinksCard({
                   {identity.display_name || providerName(identity.provider)}
                 </Text>
                 <Text style={styles.muted}>
-                  {providerName(identity.provider)} · {identityDetails(identity)}
+                  {providerName(identity.provider)}
+                  {identityDetails(identity, identity.provider)
+                    ? ` · ${identityDetails(identity, identity.provider)}`
+                    : ''}
                 </Text>
               </View>
               {identity.source_link ? (
@@ -296,7 +308,7 @@ export function MessengerLinksCard({
           </Text>
           <TextInput
             accessibilityLabel="Search messenger accounts"
-            placeholder="Search name, username or phone"
+            placeholder={provider === 'teams' ? 'Search name' : 'Search name, username or phone'}
             value={query}
             maxLength={200}
             editable={!saving}
@@ -324,10 +336,14 @@ export function MessengerLinksCard({
               >
                 <View style={styles.copy}>
                   <Text style={styles.name}>
-                    {identity.display_name || identityDetails(identity)}
+                    {identity.display_name ||
+                      (provider && identityDetails(identity, provider)) ||
+                      (provider ? `${providerName(provider)} account` : 'Messenger account')}
                   </Text>
-                  {identity.display_name !== identityDetails(identity) ? (
-                    <Text style={styles.muted}>{identityDetails(identity)}</Text>
+                  {provider &&
+                  identityDetails(identity, provider) &&
+                  identity.display_name !== identityDetails(identity, provider) ? (
+                    <Text style={styles.muted}>{identityDetails(identity, provider)}</Text>
                   ) : null}
                   {identity.recent_message ? (
                     <>
@@ -375,7 +391,11 @@ export function MessengerLinksCard({
                 onPress={() => setRetry((value) => value + 1)}
               />
             ) : !results.length ? (
-              <Text style={styles.muted}>No accounts found. Try another name or number.</Text>
+              <Text style={styles.muted}>
+                {provider === 'teams'
+                  ? 'No accounts found. Try another name.'
+                  : 'No accounts found. Try another name or number.'}
+              </Text>
             ) : null}
             {hasMore && !searchError ? (
               <Button
