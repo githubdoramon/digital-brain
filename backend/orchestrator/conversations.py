@@ -357,7 +357,8 @@ def load_working_context(thread_id: str, user_email: str) -> tuple[list[dict], d
         cur.execute(
             """SELECT message_id, role, left(content, %s) AS content, length(content) AS content_length,
                       created_at, metadata->'request_time' AS clock, metadata->'resolved_place' AS place,
-                      metadata->>'learning_owner' AS learning_owner
+                      metadata->>'learning_owner' AS learning_owner,
+                      metadata->>'attachment_pdf_id' AS attachment_pdf_id
                FROM conversation_messages WHERE thread_id = %s AND role IN ('user','assistant')
                ORDER BY created_at DESC, message_id DESC LIMIT %s""",
             (workspace.MAX_MESSAGE_CHARS, thread_id, workspace.RECENT_MESSAGES),
@@ -381,7 +382,10 @@ def load_working_context(thread_id: str, user_email: str) -> tuple[list[dict], d
     state = workspace.hydrate(saved, sources, recent)
     state["started_at"] = thread["started_at"].astimezone(timezone.utc).isoformat(timespec="microseconds")
     latest = next((row for row in recent if row["role"] == "assistant"), {})
-    return workspace.recent_dialogue(recent), state, {"resolved_place": latest.get("place")}
+    return workspace.recent_dialogue(recent), state, {
+        "resolved_place": latest.get("place"),
+        "attachment_pdf_id": latest.get("attachment_pdf_id"),
+    }
 
 
 def get_latest_assistant_metadata(thread_id: str, user_email: str) -> dict[str, Any] | None:

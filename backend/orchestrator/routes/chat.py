@@ -111,6 +111,7 @@ def _send_reply_ready_notification(
             thread_id=thread_id,
             answer=str(bundle.get("answer") or ""),
             is_main_session=is_main_session,
+            outcome=bundle.get("outcome") or "completed",
         )
     except Exception as exc:
         logger.warning(
@@ -696,6 +697,20 @@ def create_chat_router() -> APIRouter:
             heartbeat_seconds = 5.0
             disconnect_event = asyncio.Event()
 
+            async def notify_if_requested(bundle: dict[str, Any]) -> None:
+                requested = _ask_run_wants_completion_notification(run_id)
+                disconnected = disconnect_event.is_set()
+                logger.info(
+                    "[ask/stream] completion notification check run=%s thread=%s disconnected=%s requested=%s notify=%s",
+                    run_id, ctx.session_id, disconnected, requested, disconnected or requested,
+                )
+                if disconnected or requested:
+                    await asyncio.to_thread(
+                        _send_reply_ready_notification,
+                        user_email=user_email, thread_id=ctx.session_id, bundle=bundle,
+                        is_main_session=is_main_session_request,
+                    )
+
             async def _stream_events(queue: asyncio.Queue[dict[str, Any] | None]) -> None:
                 try:
                     async for event in llm.answer_question_stream(
@@ -746,34 +761,18 @@ def create_chat_router() -> APIRouter:
                                 error=error_payload,
                             )
                             event = {"type": "error", **error_payload}
+                            await notify_if_requested({"outcome": "failed", "answer": error_payload["message"]})
                         elif event_type == "done":
+                            bundle = event.get("bundle") or {}
+                            outcome = bundle.get("outcome")
                             _touch_ask_run(
                                 run_id,
-                                status="completed",
+                                status=outcome if outcome in {"failed", "partial"} else "completed",
                                 status_message=None,
-                                result=event.get("bundle"),
+                                result=bundle,
                                 error=None,
                             )
-                            should_notify = (
-                                disconnect_event.is_set()
-                                or _ask_run_wants_completion_notification(run_id)
-                            )
-                            logger.info(
-                                "[ask/stream] completion notification check run=%s thread=%s disconnected=%s requested=%s notify=%s",
-                                run_id,
-                                ctx.session_id,
-                                disconnect_event.is_set(),
-                                _ask_run_wants_completion_notification(run_id),
-                                should_notify,
-                            )
-                            if should_notify:
-                                await asyncio.to_thread(
-                                    _send_reply_ready_notification,
-                                    user_email=user_email,
-                                    thread_id=ctx.session_id,
-                                    bundle=event.get("bundle") or {},
-                                    is_main_session=is_main_session_request,
-                                )
+                            await notify_if_requested(bundle)
 
                         if not disconnect_event.is_set():
                             await queue.put(event)
@@ -785,27 +784,22 @@ def create_chat_router() -> APIRouter:
                 except Exception as exc:
                     if isinstance(exc, LLMUnavailableError):
                         error_payload = _llm_unavailable_error_payload()
-                        _touch_ask_run(
-                            run_id,
-                            status="failed",
-                            status_message=None,
-                            error=error_payload,
-                        )
-                        if not disconnect_event.is_set():
-                            await queue.put({"type": "error", **error_payload})
-                        return
-                    logger.exception("[ask/stream] error session=%s", ctx.session_id)
-                    error_payload = _ask_run_error_payload({"message": str(exc)})
+                    else:
+                        logger.exception("[ask/stream] error session=%s", ctx.session_id)
+                        error_payload = _ask_run_error_payload({"message": str(exc)})
                     _touch_ask_run(
                         run_id, status="failed", status_message=None, result=None,
                         error=error_payload,
                     )
+                    await notify_if_requested({"outcome": "failed", "answer": error_payload["message"]})
                     if not disconnect_event.is_set():
                         await queue.put({"type": "error", **error_payload})
                 finally:
                     terminal_error = _fail_unfinished_ask_run(run_id)
                     try:
                         delete_staged_chat_media_attachments(staged_media_attachments)
+                        if terminal_error:
+                            await notify_if_requested({"outcome": "failed", "answer": terminal_error["message"]})
                     finally:
                         if not disconnect_event.is_set():
                             if terminal_error:

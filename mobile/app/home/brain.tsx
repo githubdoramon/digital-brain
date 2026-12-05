@@ -2038,6 +2038,9 @@ export function ChatConversationScreen({
 
         await clearPendingRun();
 
+        if (response.outcome === 'failed' && outboundMediaAttachments.length > 0) {
+          setComposerMediaAttachments(outboundMediaAttachments);
+        }
         setThreadId((prev) => response.thread_id ?? prev);
         const commandResult = response.command_result as CommandResult | undefined;
 

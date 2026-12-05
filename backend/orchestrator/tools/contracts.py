@@ -36,6 +36,7 @@ class ToolParameter:
     # The tuple form is preferred for structured payloads so the model gets
     # actionable repair feedback instead of a generic "failed validation".
     validator: Optional[Callable[[Any], Any]] = None
+    items_schema: Optional[dict[str, Any]] = None
 
     def to_json_schema(self) -> dict[str, Any]:
         """Convert to JSON Schema format."""
@@ -54,8 +55,11 @@ class ToolParameter:
             schema["minLength"] = self.min_length
         if self.max_length is not None:
             schema["maxLength"] = self.max_length
-        if self.type == "array" and self.items_type:
-            schema["items"] = {"type": self.items_type}
+        if self.type == "array":
+            if self.items_schema is not None:
+                schema["items"] = self.items_schema
+            elif self.items_type:
+                schema["items"] = {"type": self.items_type}
 
         return schema
 

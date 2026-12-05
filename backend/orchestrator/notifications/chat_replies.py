@@ -18,6 +18,7 @@ def send_chat_reply_notification(
     thread_id: str,
     answer: str | None,
     is_main_session: bool,
+    outcome: str = "completed",
 ) -> dict[str, Any]:
     if not user_email or not thread_id:
         return {
@@ -30,7 +31,9 @@ def send_chat_reply_notification(
     result = send_notification_to_user(
         notification_type=CHAT_REPLY_NOTIFICATION_TYPE,
         user_email=user_email,
-        title="Reply ready",
+        title={"failed": "Request couldn’t be completed", "partial": "Request partially completed"}.get(
+            outcome, "Reply ready"
+        ),
         message=message,
         data={
             "kind": "chat_reply",

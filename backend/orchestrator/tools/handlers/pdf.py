@@ -3,9 +3,44 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import generated_pdfs
+from chat_media import ChatMediaError, load_staged_chat_image
 
 if TYPE_CHECKING:
     from agent.state import AgentState
+
+
+def _resolve_blocks(
+    raw: Any, state: AgentState | None, user_email: str | None,
+) -> list[generated_pdfs.MarkdownBlock | generated_pdfs.ImageBlock]:
+    if not isinstance(raw, list) or not 1 <= len(raw) <= generated_pdfs.MAX_PDF_BLOCKS:
+        raise generated_pdfs.PdfGenerationError(
+            f"Provide between 1 and {generated_pdfs.MAX_PDF_BLOCKS} PDF blocks."
+        )
+    attachments = state.visual_attachments if state is not None else []
+    blocks = []
+    image_cache: dict[str, bytes] = {}
+    image_bytes = 0
+    for number, item in enumerate(raw, start=1):
+        if not isinstance(item, dict) or len(item) != 2:
+            raise generated_pdfs.PdfGenerationError(f"PDF block {number} must be Markdown or an attached image.")
+        text = item.get("text")
+        if item.get("type") == "markdown" and isinstance(text, str):
+            blocks.append(generated_pdfs.MarkdownBlock(text))
+            continue
+        attachment_id = item.get("attachment_id")
+        if item.get("type") != "image" or not isinstance(attachment_id, str):
+            raise generated_pdfs.PdfGenerationError(f"PDF block {number} must be Markdown or an attached image.")
+        if attachment_id not in image_cache:
+            matches = [attachment for attachment in attachments if attachment.get("attachment_id") == attachment_id]
+            if len(matches) != 1 or not user_email:
+                raise generated_pdfs.PdfGenerationError(f"Image in block {number} is unavailable.")
+            image_cache[attachment_id] = load_staged_chat_image(matches[0], user_email)
+        data = image_cache[attachment_id]
+        image_bytes += len(data)
+        if image_bytes > generated_pdfs.MAX_IMAGE_BYTES:
+            raise generated_pdfs.PdfGenerationError("There is too much image content for one PDF.")
+        blocks.append(generated_pdfs.ImageBlock(data))
+    return blocks
 
 
 def handle_create_pdf(
@@ -16,13 +51,16 @@ def handle_create_pdf(
 ) -> dict[str, Any]:
     _ = kwargs
     try:
+        blocks = _resolve_blocks(args["blocks"], state, user_email) if "blocks" in args else None
         artifact = generated_pdfs.create_generated_pdf(
             title=str(args.get("title") or ""),
-            body_markdown=str(args.get("body_markdown") or ""),
+            body_markdown=args.get("body_markdown"),
+            blocks=blocks,
             filename=args.get("filename") if isinstance(args.get("filename"), str) else None,
             user_email=user_email,
+            thread_id=state.current_thread_id if state is not None else None,
         )
-    except generated_pdfs.PdfGenerationError as exc:
+    except (generated_pdfs.PdfGenerationError, ChatMediaError) as exc:
         return {"success": False, "error": str(exc)}
     except Exception as exc:
         return {"success": False, "error": f"Failed to create PDF: {exc}"}
@@ -43,6 +81,8 @@ def handle_create_pdf(
 
     if state is not None:
         state.add_action(f"Created PDF: {artifact.title}")
+    if artifact.source_thread_id:
+        result["attachment_pdf_id"] = artifact.artifact_id
 
     if bool(args.get("ingest_as_document")):
         ingest_args = {
@@ -90,6 +130,8 @@ def _ingest_pdf_document(args: dict[str, Any], *, user_email: str | None) -> dic
     except Exception as exc:
         return {"success": False, "error": f"Failed to ingest generated PDF: {exc}"}
 
+    if not document.get("document_id"):
+        return {"success": False, "error": "The PDF could not be saved to Documents."}
     return {
         "success": True,
         "document": {

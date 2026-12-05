@@ -159,13 +159,14 @@ def ingest_document(
     document_date: datetime | None = None,
     user_email: str | None = None,
     app_generated: bool = False,
+    document_id: str | None = None,
 ) -> dict[str, Any]:
     """Persist a new document, extracting text, embeddings, and tags."""
     provided_title = (title or "").strip()
     if not upload:
         raise DocumentProcessingError("File upload is required")
 
-    document_id = f"doc:{uuid4().hex}"
+    document_id = document_id or f"doc:{uuid4().hex}"
     stored = _store_upload(upload, document_id)
     base_raw_metadata = {
         "original_filename": upload.filename,

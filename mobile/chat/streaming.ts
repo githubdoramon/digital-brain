@@ -13,6 +13,7 @@ type CommandResult = ThreadCommandResult;
 
 export type AskResponse = {
   answer?: string;
+  outcome?: 'completed' | 'partial' | 'failed';
   thread_id?: string | null;
   is_new_session?: boolean;
   pending_event_id?: string | null;
@@ -30,7 +31,7 @@ type StreamEvent =
   | { type: 'tool_result'; name?: string }
   | { type: 'session_info'; thread_id?: string; is_new_session?: boolean; run_id?: string }
   | { type: 'done'; bundle?: AskResponse }
-  | { type: 'error'; message?: string }
+  | { type: 'error'; message?: string; code?: string }
   | { type: string; [key: string]: unknown };
 
 export type StreamCallbacks = {
@@ -254,7 +255,7 @@ export async function waitForRunCompletion(
       callbacks?.onSessionInfo?.(run.thread_id);
     }
 
-    if (run.status === 'completed' && run.result) {
+    if (run.result && ['completed', 'partial', 'failed'].includes(run.status)) {
       return run.result;
     }
 
@@ -440,7 +441,10 @@ export async function askWithStreaming({
         typeof event.message === 'string' && event.message.trim()
           ? event.message.trim()
           : 'Stream ended with an error';
-      throw buildStreamRequestError(message, { isReconnectable: false });
+      throw buildStreamRequestError(message, {
+        isReconnectable: false,
+        errorCode: typeof event.code === 'string' ? event.code : undefined,
+      });
     }
 
     if (event.type === 'done') {

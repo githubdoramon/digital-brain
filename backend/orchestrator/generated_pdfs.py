@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
 import os
 import re
 from collections.abc import Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from io import BytesIO
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -28,10 +30,23 @@ MARGIN_Y = 54.0
 LINE_HEIGHT_FACTOR = 1.35
 MAX_BODY_CHARS = 60000
 TABLE_GAP_AFTER = 28.0
+MAX_IMAGE_PIXELS = 72_000_000
+MAX_IMAGE_BYTES = 30 * 1024 * 1024
+MAX_PDF_BLOCKS = 32
 
 
 class PdfGenerationError(Exception):
     """Raised when a generated PDF cannot be created or ingested."""
+
+
+@dataclass(frozen=True)
+class MarkdownBlock:
+    text: str
+
+
+@dataclass(frozen=True)
+class ImageBlock:
+    data: bytes
 
 
 @dataclass
@@ -47,42 +62,93 @@ class GeneratedPdfArtifact:
     mobile_download_url: str
     owner_email: str | None
     created_at: str
+    source_thread_id: str | None = None
 
 
 def create_generated_pdf(
     *,
     title: str,
-    body_markdown: str,
+    body_markdown: str | None = None,
+    blocks: Sequence[MarkdownBlock | ImageBlock] | None = None,
     filename: str | None = None,
     user_email: str | None = None,
+    thread_id: str | None = None,
 ) -> GeneratedPdfArtifact:
     clean_title = _clean_title(title)
-    clean_body = _clean_body(body_markdown)
+    owner = _normalize_email(user_email)
+    legacy_markdown = blocks is None
+    if blocks is None:
+        content = [MarkdownBlock(_clean_body(body_markdown or ""))]
+        final_filename = _normalize_pdf_filename(filename or clean_title)
+    else:
+        if body_markdown is not None:
+            raise PdfGenerationError("Provide either PDF blocks or a Markdown body.")
+        content = _clean_blocks(blocks)
+        final_filename = _normalize_block_pdf_filename(filename or clean_title)
+    source_thread_id = thread_id if owner and not legacy_markdown else None
     artifact_id = f"pdf:{uuid4().hex}"
-    final_filename = _normalize_pdf_filename(filename or clean_title)
-    path = _ensure_pdf_storage_dir() / f"{artifact_id.replace(':', '_')}.pdf"
+    if source_thread_id:
+        signature = [
+            ("markdown", block.text) if isinstance(block, MarkdownBlock)
+            else ("image", hashlib.sha256(block.data).hexdigest())
+            for block in content
+        ]
+        key = json.dumps([owner, source_thread_id, clean_title, final_filename, signature]).encode()
+        artifact_id = f"pdf:{hashlib.sha256(key).hexdigest()[:32]}"
+    with _artifact_lock(artifact_id) if source_thread_id else nullcontext():
+        if source_thread_id and (existing := _load_artifact(artifact_id)) and Path(existing.file_path).is_file():
+            return existing
+        return _store_pdf(
+            artifact_id, clean_title, final_filename,
+            _render_pdf_bytes(title=clean_title, blocks=content, title_heading=legacy_markdown),
+            user_email=owner, source_thread_id=source_thread_id,
+        )
 
-    pdf_bytes = _render_pdf_bytes(
-        title=clean_title,
-        body_markdown=clean_body,
-    )
-    path.write_bytes(pdf_bytes)
+
+def _store_pdf(
+    artifact_id: str,
+    title: str,
+    filename: str,
+    pdf_bytes: bytes,
+    *,
+    user_email: str | None,
+    source_thread_id: str | None = None,
+) -> GeneratedPdfArtifact:
+    path = _ensure_pdf_storage_dir() / f"{artifact_id.replace(':', '_')}.pdf"
 
     artifact = GeneratedPdfArtifact(
         artifact_id=artifact_id,
-        title=clean_title,
-        filename=final_filename,
+        title=title,
+        filename=filename,
         file_path=str(path),
         file_mime=PDF_MIME_TYPE,
-        file_size=path.stat().st_size,
+        file_size=len(pdf_bytes),
         download_url=f"/generated-pdfs/{artifact_id}/download",
         web_download_url=f"/api/orchestrator/generated-pdfs/{artifact_id}/download",
         mobile_download_url=f"/mobile/generated-pdfs/{artifact_id}/download",
         owner_email=_normalize_email(user_email),
         created_at=datetime.now(timezone.utc).isoformat(),
+        source_thread_id=source_thread_id,
     )
-    _metadata_path(path).write_text(json.dumps(asdict(artifact), indent=2), encoding="utf-8")
+    metadata = _metadata_path(path)
+    staged_metadata = metadata.with_suffix(".tmp")
+    try:
+        path.write_bytes(pdf_bytes)
+        staged_metadata.write_text(json.dumps(asdict(artifact), indent=2), encoding="utf-8")
+        staged_metadata.replace(metadata)
+    except OSError:
+        staged_metadata.unlink(missing_ok=True)
+        path.unlink(missing_ok=True)
+        raise
     return artifact
+
+
+@contextmanager
+def _artifact_lock(artifact_id: str):
+    lock_path = _ensure_pdf_storage_dir() / f"{artifact_id.replace(':', '_')}.lock"
+    with lock_path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def get_generated_pdf_file(
@@ -123,24 +189,31 @@ def ingest_generated_pdf(
     if not source_path.exists():
         raise PdfGenerationError("Generated PDF file is unavailable")
 
-    upload = UploadFile(
-        file=BytesIO(source_path.read_bytes()),
-        filename=artifact.filename,
-        headers=Headers({"content-type": PDF_MIME_TYPE}),
-    )
-
     import documents
 
-    return documents.ingest_document(
-        title=title or artifact.title,
-        tags=list(tags or []),
-        contact_ids=list(contact_ids or []),
-        description=description or f"Generated PDF: {artifact.title}",
-        upload=upload,
-        document_date=None,
-        user_email=requester or None,
-        app_generated=True,
-    )
+    document_id = artifact.artifact_id.replace("pdf:", "doc:", 1) if artifact.source_thread_id else None
+    with _artifact_lock(artifact.artifact_id) if document_id else nullcontext():
+        if document_id and (existing := documents.get_document(document_id)):
+            file_info = documents.get_document_file(document_id)
+            if not file_info or not Path(file_info["file_path"]).is_file():
+                raise PdfGenerationError("The saved document file is unavailable.")
+            return existing
+        with source_path.open("rb") as file:
+            upload = UploadFile(
+                file=file, filename=artifact.filename,
+                headers=Headers({"content-type": PDF_MIME_TYPE}),
+            )
+            return documents.ingest_document(
+                title=title or artifact.title,
+                tags=list(tags or []),
+                contact_ids=list(contact_ids or []),
+                description=description or f"Generated PDF: {artifact.title}",
+                upload=upload,
+                document_date=None,
+                user_email=requester or None,
+                app_generated=True,
+                **({"document_id": document_id} if document_id else {}),
+            )
 
 
 def _ensure_pdf_storage_dir() -> Path:
@@ -188,6 +261,26 @@ def _clean_body(body_markdown: str) -> str:
     return body
 
 
+def _clean_blocks(blocks: Sequence[MarkdownBlock | ImageBlock]) -> list[MarkdownBlock | ImageBlock]:
+    if not 1 <= len(blocks) <= MAX_PDF_BLOCKS:
+        raise PdfGenerationError(f"Provide between 1 and {MAX_PDF_BLOCKS} PDF blocks.")
+    content = []
+    image_bytes = markdown_chars = 0
+    for block in blocks:
+        if isinstance(block, MarkdownBlock):
+            text = _clean_body(block.text)
+            markdown_chars += len(text)
+            content.append(MarkdownBlock(text))
+        elif isinstance(block, ImageBlock) and block.data:
+            image_bytes += len(block.data)
+            content.append(block)
+        else:
+            raise PdfGenerationError("PDF blocks must contain Markdown or an image.")
+    if markdown_chars > MAX_BODY_CHARS or image_bytes > MAX_IMAGE_BYTES:
+        raise PdfGenerationError("There is too much content for one PDF.")
+    return content
+
+
 def _normalize_pdf_filename(filename: str) -> str:
     guessed = Path(filename).stem if filename else "generated-pdf"
     safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "-", guessed).strip(".-_")
@@ -196,10 +289,17 @@ def _normalize_pdf_filename(filename: str) -> str:
     return f"{safe_stem[:80]}.pdf"
 
 
+def _normalize_block_pdf_filename(title: str) -> str:
+    title = re.sub(r"\.pdf$", "", title, flags=re.I)
+    safe_title = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "-", title).strip(" .")
+    return f"{safe_title[:116].rstrip(' .') or 'Combined photos'}.pdf"
+
+
 def _render_pdf_bytes(
     *,
     title: str,
-    body_markdown: str,
+    blocks: Sequence[MarkdownBlock | ImageBlock],
+    title_heading: bool,
 ) -> bytes:
     try:
         import pymupdf  # type: ignore
@@ -209,22 +309,44 @@ def _render_pdf_bytes(
         except ImportError as exc:
             raise PdfGenerationError("PyMuPDF is required to generate PDFs") from exc
 
-    renderer = _PdfRenderer(pymupdf)
-    renderer.heading(title, level=1)
-    renderer.markdown(body_markdown)
-    return renderer.bytes()
+    with pymupdf.open() as pdf:
+        pdf.set_metadata({"title": title})
+        renderer = _PdfRenderer(pymupdf, pdf)
+        if title_heading:
+            renderer.heading(title, level=1)
+        for number, block in enumerate(blocks, start=1):
+            if isinstance(block, MarkdownBlock):
+                renderer.markdown(block.text)
+            else:
+                renderer.image(block.data, number=number)
+        return pdf.tobytes(garbage=4, deflate=True)
 
 
 class _PdfRenderer:
-    def __init__(self, pymupdf_module: Any):
+    def __init__(self, pymupdf_module: Any, document: Any):
         self.pymupdf = pymupdf_module
-        self.doc = pymupdf_module.open()
+        self.doc = document
         self.page = None
         self.y = MARGIN_Y
-        self._new_page()
 
-    def bytes(self) -> bytes:
-        return self.doc.tobytes(garbage=4, deflate=True)
+    def image(self, data: bytes, *, number: int) -> None:
+        try:
+            # The image document applies EXIF orientation and embeds the source pixels.
+            with self.pymupdf.open(stream=data) as image:
+                if image.metadata.get("format") != "Image" or image.page_count != 1:
+                    raise ValueError("Expected one image")
+                size = image[0].rect
+                if size.width * size.height > MAX_IMAGE_PIXELS:
+                    raise ValueError("Image too large")
+                page_bytes = image.convert_to_pdf()
+            with self.pymupdf.open(stream=page_bytes, filetype="pdf") as photo:
+                for _, _, width, height, *_ in photo[0].get_images():
+                    if width * height > MAX_IMAGE_PIXELS:
+                        raise ValueError("Image too large")
+                self.doc.insert_pdf(photo)
+            self.page = None
+        except (RuntimeError, ValueError) as exc:
+            raise PdfGenerationError(f"Image in block {number} could not be added. Check it and try again.") from exc
 
     def heading(self, text: str, *, level: int) -> None:
         size = 20 if level == 1 else 15 if level == 2 else 12
@@ -262,9 +384,8 @@ class _PdfRenderer:
         self.y = MARGIN_Y
 
     def _ensure_space(self, height: float) -> None:
-        if self.y + height <= PAGE_HEIGHT - MARGIN_Y:
-            return
-        self._new_page()
+        if self.page is None or self.y + height > PAGE_HEIGHT - MARGIN_Y:
+            self._new_page()
 
     def _write_lines(
         self,

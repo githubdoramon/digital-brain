@@ -1041,16 +1041,18 @@ def _register_all_tools(registry: ToolRegistry) -> None:
             description=(
                 "Create a downloadable PDF artifact from user-requested content. Use when the user asks "
                 "for a PDF, downloadable report, printable table, summary sheet, or similar generated document. "
-                "Provide body_markdown with clear headings, paragraphs, bullet lists, and/or markdown pipe tables. "
+                "Provide either body_markdown for a text document or ordered blocks for Markdown and images. "
+                "Use image blocks with IDs of images attached to the current request. Each image occupies one page. "
                 "Use markdown pipe tables for all tabular content. "
                 "Set ingest_as_document=true only when the user asks to save/index the generated PDF as a document "
-                "or when the generated PDF should become searchable personal memory."
+                "or when the generated PDF should become searchable personal memory. "
+                "Report a save only when the document result confirms success."
             ),
             parameters=[
                 ToolParameter(
                     name="title",
                     type="string",
-                    description="PDF title shown at the top of the document.",
+                    description="PDF title. Displayed as a heading when using body_markdown.",
                     required=True,
                     min_length=1,
                     max_length=160,
@@ -1062,9 +1064,27 @@ def _register_all_tools(registry: ToolRegistry) -> None:
                         "Main PDF content as markdown-like text. Supports headings, paragraphs, bullet lists, "
                         "and pipe tables for tabular information."
                     ),
-                    required=True,
                     min_length=1,
                     max_length=60000,
+                ),
+                ToolParameter(
+                    name="blocks",
+                    type="array",
+                    description="Ordered Markdown and image blocks. Use this field instead of body_markdown.",
+                    items_schema={"oneOf": [
+                        {
+                            "type": "object",
+                            "properties": {"type": {"type": "string", "enum": ["markdown"]}, "text": {"type": "string"}},
+                            "required": ["type", "text"],
+                            "additionalProperties": False,
+                        },
+                        {
+                            "type": "object",
+                            "properties": {"type": {"type": "string", "enum": ["image"]}, "attachment_id": {"type": "string"}},
+                            "required": ["type", "attachment_id"],
+                            "additionalProperties": False,
+                        },
+                    ]},
                 ),
                 ToolParameter(
                     name="filename",

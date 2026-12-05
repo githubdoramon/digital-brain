@@ -109,6 +109,14 @@ def load_staged_chat_media_attachment(
     return content, attachment
 
 
+def load_staged_chat_image(attachment: dict[str, Any], user_email: str) -> bytes:
+    if str(attachment.get("user_email") or "").casefold() != user_email.casefold():
+        raise ChatMediaError("The attachment is unavailable for this request.")
+    if not str(attachment.get("mime_type") or "").startswith("image/"):
+        raise ChatMediaError("The selected attachment must be an image.")
+    return load_staged_chat_media_attachment(attachment)[0]
+
+
 def delete_staged_chat_media_attachments(attachments: Sequence[dict[str, Any]] | None) -> None:
     for attachment in attachments or []:
         if not isinstance(attachment, dict):

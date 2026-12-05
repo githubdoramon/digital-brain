@@ -738,6 +738,7 @@ class AskIn(BaseModel):
 class AskOut(BaseModel):
     question: str
     answer: str
+    outcome: Literal["completed", "partial", "failed"] = "completed"
     resolution: dict[str, Any]
     search_results: list[dict[str, Any]]
     events_results: list[dict[str, Any]]

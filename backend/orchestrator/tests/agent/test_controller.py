@@ -10,11 +10,13 @@ from time import perf_counter
 import pytest
 
 from agent.controller import AgentController
+from agent.enums import LimitAction, ToolVisibilityMode
 from agent.guardrails import build_contact_scope_context
 from agent.limits import AgentConfig, LimitType
 from agent.state import AgentState, ToolCallRecord
+from agent.tool_executor import ToolExecutionCoordinator
 from agents.main.agent import build_main_conversational_agent
-from llm_helpers import LLMUnavailableError
+from llm_helpers import LLMStreamInterrupted, LLMUnavailableError
 
 
 def _build_controller(config: AgentConfig | None = None) -> AgentController:
@@ -25,6 +27,59 @@ def _build_controller(config: AgentConfig | None = None) -> AgentController:
         timeout_seconds=120,
     )
     return AgentController(config=cfg, conversational_agent=agent)
+
+
+def test_visual_calls_compare_private_fingerprints_and_give_widening_a_step():
+    controller = _build_controller()
+    state = AgentState(goal="Inspect the attached scans")
+    state.tool_visibility_mode = ToolVisibilityMode.RESTRICTED.value
+    for index in range(3):
+        args = {"source_type": "attachment", "source": f"image-{index}", "question": "What is shown?"}
+        state.record_tool_call(ToolCallRecord(
+            "visual_inspect", ToolExecutionCoordinator._safe_observability_args("visual_inspect", args),
+            {"pages_inspected": [1]}, 1, True,
+            repeat_fingerprint=ToolExecutionCoordinator._visual_fingerprint("visual_inspect", args),
+        ))
+    assert state.tool_calls[0].arguments == state.tool_calls[1].arguments
+    assert "repeat_fingerprint" not in state.tool_calls[0].to_dict()
+    assert controller.limit_checker.detect_no_progress(state) is None
+
+    state.tool_calls[:] = [state.tool_calls[0]] * 3
+    action, tools, _, _ = controller._check_limits_and_recovery(state=state, tools=[])
+    assert action is LimitAction.ESCALATED
+    action, _, _, _ = controller._check_limits_and_recovery(state=state, tools=tools)
+    assert action is LimitAction.OK
+    action, _, violation, _ = controller._check_limits_and_recovery(state=state, tools=tools)
+    assert action is LimitAction.VIOLATION
+    assert violation.limit_type is LimitType.NO_PROGRESS_REPEATED
+
+
+@pytest.mark.parametrize("output_started", [False, True])
+async def test_interrupted_provider_retries_only_before_model_output(monkeypatch, output_started):
+    attempts = 0
+
+    async def stream(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            if output_started:
+                yield {"message": {"content": "Visible output"}}
+            raise LLMStreamInterrupted("Synthetic stream interruption")
+        yield {"message": {"content": "Recovered"}, "done": True}
+
+    monkeypatch.setattr("agent.controller.stream_llm_with_tools", stream)
+    controller = _build_controller()
+    chunks = []
+    if output_started:
+        with pytest.raises(LLMStreamInterrupted):
+            async for chunk in controller._stream_llm([], []):
+                chunks.append(chunk)
+        assert attempts == 1
+        assert chunks[-1]["message"]["content"] == "Visible output"
+    else:
+        chunks = [chunk async for chunk in controller._stream_llm([], [])]
+        assert attempts == 2
+        assert chunks[-1]["message"]["content"] == "Recovered"
 
 
 @pytest.mark.parametrize("inspected,url,expected", [

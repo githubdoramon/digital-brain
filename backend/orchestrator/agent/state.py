@@ -33,6 +33,7 @@ class ToolCallRecord:
     error: Optional[str] = None
     validation_errors: Optional[list[str]] = None
     was_repaired: bool = False
+    repeat_fingerprint: bytes | None = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for serialization."""
@@ -113,6 +114,7 @@ class AgentState:
     addressed_pending: list[int] = field(default_factory=list)
     workspace_note_quote: str = field(default="", repr=False)
     tool_visibility_mode: str = "full"
+    allow_step_after_escalation: bool = False
     tool_visibility_escalated: bool = False
     tool_visibility_escalations_count: int = 0
     clarification_requests_count: int = 0
@@ -547,7 +549,13 @@ class AgentState:
         recent = self.tool_calls[-n:]
         first = recent[0]
         return all(
-            tc.tool_name == first.tool_name and tc.arguments == first.arguments for tc in recent
+            tc.tool_name == first.tool_name
+            and (
+                tc.repeat_fingerprint == first.repeat_fingerprint
+                if tc.repeat_fingerprint is not None or first.repeat_fingerprint is not None
+                else tc.arguments == first.arguments
+            )
+            for tc in recent
         )
 
     def has_empty_result_streak(self, n: int = 3) -> bool:

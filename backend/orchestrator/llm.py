@@ -116,6 +116,7 @@ def _get_main_controller():
 def _load_chat_context(session_id, user_email, client_context):
     context = dict(client_context or {})
     context.pop("_thread_workspace", None)
+    context.pop("_attachment_pdf_id", None)
     if not session_id or not user_email:
         return [], context, None
     history, workspace, metadata = conversations.load_working_context(session_id, user_email)
@@ -123,6 +124,7 @@ def _load_chat_context(session_id, user_email, client_context):
         client_context=context, latest_assistant_metadata=metadata,
     )
     context["_thread_workspace"] = workspace
+    context["_attachment_pdf_id"] = (metadata or {}).get("attachment_pdf_id")
     return history, context, workspace
 
 
@@ -141,7 +143,7 @@ def _finish_exchange(
         return
     assistant_metadata = {
         key: result[key]
-        for key in ("command_result", "ui_directives", "linked_items", "generated_files")
+        for key in ("command_result", "ui_directives", "linked_items", "generated_files", "attachment_pdf_id", "outcome")
         if result.get(key)
     }
     resolved_place = _extract_resolved_place_from_result(result)

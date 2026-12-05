@@ -218,6 +218,8 @@ class TestPreregisteredTools:
         param_names = contract.get_all_param_names()
         assert "body_markdown" in param_names
         assert "ingest_as_document" in param_names
+        block_types = contract.to_json_schema()["properties"]["blocks"]["items"]["oneOf"]
+        assert [block["properties"]["type"]["enum"][0] for block in block_types] == ["markdown", "image"]
 
     def test_ingest_generated_pdf_registered(self, populated_registry):
         """Test ingest_generated_pdf tool is registered."""

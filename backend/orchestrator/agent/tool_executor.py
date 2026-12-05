@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import secrets
 from time import perf_counter
 from typing import Any, cast
 
@@ -18,6 +19,7 @@ from .enums import ToolStatus
 from .state import AgentState, ToolCallRecord
 
 logger = get_runtime_logger(__name__)
+_VISUAL_FINGERPRINT_KEY = secrets.token_bytes(32)
 
 PARALLEL_SAFE_TOOLS = {
     "search_current_chat",
@@ -456,6 +458,7 @@ class ToolExecutionCoordinator:
             duration_ms=duration_ms,
             success=success,
             error=result.get("error"),
+            repeat_fingerprint=self._visual_fingerprint(tool_name, args),
         )
         state.record_tool_call(record)
         self.controller.logger.log_tool_call(
@@ -929,22 +932,25 @@ class ToolExecutionCoordinator:
         trace.trace_tool_execution_result(tool_name, duration_ms, success, result_summary)
         trace.trace_tool_lifecycle_end(tool_name, call_id, success, duration_ms, result_summary)
 
+        safe_args = self._safe_observability_args(tool_name, args)
+        safe_result = self._safe_visual_result_record(result) if tool_name == "visual_inspect" else result
         record = ToolCallRecord(
             tool_name=tool_name,
-            arguments=args,
-            result=result,
+            arguments=safe_args,
+            result=safe_result,
             duration_ms=duration_ms,
             success=success,
             error=result.get("error"),
+            repeat_fingerprint=self._visual_fingerprint(tool_name, args),
         )
         state.record_tool_call(record)
         self.controller.logger.log_tool_call(
             run_id,
             state.step_count,
             tool_name,
-            args,
+            safe_args,
             duration_ms=duration_ms,
-            result=result,
+            result=safe_result,
         )
         return result
 
@@ -964,6 +970,13 @@ class ToolExecutionCoordinator:
             results_summary = f"{len(result['results'])} results"
             return f"{results_summary}: {representative}" if representative else results_summary
         return "OK" if success else "Failed"
+
+    @staticmethod
+    def _visual_fingerprint(tool_name: str, args: dict[str, Any]) -> bytes | None:
+        if tool_name == "visual_inspect":
+            canonical_args = json.dumps(args, sort_keys=True, default=str).encode()
+            return hashlib.blake2b(canonical_args, key=_VISUAL_FINGERPRINT_KEY, digest_size=16).digest()
+        return None
 
     @staticmethod
     def _safe_observability_args(tool_name: str, args: Any) -> Any:

@@ -90,7 +90,7 @@ Negative examples:
 ## PDF Tool Guidance
 
 - Use `create_pdf` when the user asks for a generated, printable, or downloadable PDF.
-- PDF content is modeled as `body_markdown`; tabular content should be expressed as markdown pipe tables, not a separate structured table parameter.
+- Use `body_markdown` for text documents or an ordered `blocks` array with Markdown text and current-turn image attachment IDs. Markdown supports pipe tables. Each image gets its own page, and Markdown after an image starts on a new page.
 - `create_pdf` stores an authenticated generated artifact and returns web and mobile download URLs.
 - The controller derives `generated_files` metadata from successful `create_pdf` calls so web and mobile chat can render download chips without relying on model-authored UI markup.
 - Set `ingest_as_document=true` only when the user asks to save/index the generated PDF as a document.

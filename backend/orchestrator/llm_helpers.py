@@ -68,6 +68,10 @@ class LLMUnavailableError(RuntimeError):
     """Raised when the LLM service cannot be reached on a critical path."""
 
 
+class LLMStreamInterrupted(LLMUnavailableError):
+    """The provider failed after opening a streaming response."""
+
+
 class LLMOutputExhaustedError(RuntimeError):
     """The provider exhausted generation; partial JSON must never be salvaged."""
 
@@ -504,6 +508,19 @@ def _wrap_llm_unavailable(exc: BaseException, *, message: str | None = None) -> 
 def _is_retryable_status(status_code: int) -> bool:
     """Return True for HTTP status codes that warrant a retry."""
     return status_code >= 500 or status_code == 429
+
+
+def _stream_error_status(line: str) -> int | None:
+    if '"error"' not in line:
+        return None
+    try:
+        event = json.loads(line.removeprefix("data:").strip())
+        error = event.get("error") if isinstance(event, dict) else None
+        if isinstance(error, dict):
+            return int(error.get("status_code") or error.get("code") or 0)
+    except (ValueError, TypeError):
+        pass
+    return None
 
 
 @llm_admission.admitted(lambda: _get_required_setting("LLM_BASE_URL", LLM_BASE_URL))
@@ -1068,6 +1085,7 @@ async def stream_llm_chat(
 
         retry_limit = 1 if llm_admission.is_background() else LLM_MAX_RETRIES
         for attempt in range(1, retry_limit + 1):
+            started_stream = False
             try:
                 async with httpx.AsyncClient(timeout=timeout_config) as client:
                     async with client.stream(
@@ -1122,6 +1140,11 @@ async def stream_llm_chat(
                             )
                         response.raise_for_status()
                         async for line in response.aiter_lines():
+                            status = _stream_error_status(line)
+                            if status and _is_retryable_status(status):
+                                logger.warning("[llm_helpers] Provider interrupted stream status=%d", status)
+                                raise LLMStreamInterrupted("The model provider interrupted the response")
+                            started_stream |= bool(line.strip())
                             yield line
                         logger.info(
                             "[llm_helpers] LLM response (stream): completed status=%s attempt=%d/%d",
@@ -1131,7 +1154,9 @@ async def stream_llm_chat(
                         )
                         return  # success, stop retrying
 
-            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout) as exc:
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError) as exc:
+                if started_stream:
+                    raise LLMStreamInterrupted("The model provider interrupted the response") from exc
                 last_exception = exc
                 if attempt < retry_limit:
                     delay = LLM_RETRY_BASE_DELAY * (2 ** (attempt - 1))

@@ -31,6 +31,7 @@ from agent.agent_interfaces import ConversationalAgentInterface
 from agents.registry import build_conversational_profile_registry, choose_profile_interface
 from llm_config import get_smart_model
 from llm_context import CompactionPolicy
+from llm_helpers import LLMStreamInterrupted, LLMUnavailableError
 from llm_policy import LLMRequestRejected, request_timeout
 from location_inference import infer_current_place
 from observability import trace
@@ -43,7 +44,9 @@ from observability.logger import get_runtime_logger
 from search_normalization import normalize_search_text
 from time_context import with_request_time
 from tools.action_enums import GetEventsAction
+from voice_context import is_voice_request
 
+from .attachment_pdf import composition_relation, detect_photo_pdf_request, execute_photo_pdf
 from .contact_resolution import should_pre_resolve_contacts
 from .contact_scope import (
     apply_contact_resolution_result,
@@ -80,7 +83,7 @@ from .response_guardrails import (
     CONTINUATION_PROMPT_SYNC,
     looks_like_continuation,
 )
-from .router import IntentClassification, IntentRouter
+from .router import IntentClassification, IntentRouter, IntentType, RouteSource
 from .state import AgentState
 from .thread_focus import (
     checkpoint_update,
@@ -267,11 +270,23 @@ class AgentController:
 
         workspace = state.thread_workspace
         classification: Optional[IntentClassification] = None
+        pdf_composition = composition_relation(state, conversation_history)
         if self.config.enable_intent_routing:
-            kwargs = {"workspace": workspace} if workspace else {}
-            classification = await self._run_intent_router(
-                question, conversation_history, run_id, **kwargs
-            )
+            if pdf_composition:
+                classification = IntentClassification(
+                    intent=IntentType.UNKNOWN,
+                    confidence=0.93,
+                    allowed_tool_groups=["pdf", "visual"],
+                    pre_resolve_contacts=False,
+                    route_source=RouteSource.RULE,
+                    should_generate_facts=False,
+                    workspace_relation=pdf_composition,
+                )
+            else:
+                kwargs = {"workspace": workspace} if workspace else {}
+                classification = await self._run_intent_router(
+                    question, conversation_history, run_id, **kwargs
+                )
             self._apply_classification_to_state(state, classification)
             state.workspace_note_kind = classification.workspace_note_kind
             state.addressed_pending = classification.addressed_pending
@@ -338,6 +353,12 @@ class AgentController:
             search_limit,
             state.request_context,
         )
+        if pdf_composition:
+            messages.append({"role": "system", "content": (
+                "For a PDF that includes the attached images, use create_pdf with blocks in the requested order. "
+                "Use image blocks with current attachment IDs and Markdown blocks for requested text. "
+                "When Documents saving is requested, report a save only after a successful document result."
+            )})
         if workspace and state.workspace_relation == "continue":
             # Keep the latest request verbatim and last. Historical references
             # can be reopened through owner-checked reads; they grant no authority.
@@ -363,6 +384,9 @@ class AgentController:
         hard_violation = self.limit_checker.check(state)
         if hard_violation:
             return LimitAction.VIOLATION, tools, hard_violation, None
+        if state.allow_step_after_escalation:
+            state.allow_step_after_escalation = False
+            return LimitAction.OK, tools, None, None
 
         no_progress_violation = self.limit_checker.detect_no_progress(state)
         if no_progress_violation:
@@ -566,6 +590,10 @@ class AgentController:
         self._inject_inferred_location(state=state, user_email=user_email)
 
         try:
+            if photo_bundle := await self._run_attachment_pdf(
+                state, user_email, conversation_history, client_context, run_id, total_start,
+            ):
+                return photo_bundle
             _, clarification_prompt, messages, tools = await self._prepare_execution_context(
                 state=state,
                 question=question,
@@ -830,6 +858,9 @@ class AgentController:
                 )
 
         except Exception as e:
+            if isinstance(e, LLMUnavailableError):
+                if recovered := self._finish_pdf_after_model_failure(state, run_id, total_start):
+                    return recovered
             trace.trace_run_error(run_id, str(e))
             self.logger.complete_run(run_id, success=False, error=str(e))
             raise
@@ -864,6 +895,11 @@ class AgentController:
         self._inject_inferred_location(state=state, user_email=user_email)
 
         try:
+            if photo_bundle := await self._run_attachment_pdf(
+                state, user_email, conversation_history, client_context, run_id, total_start,
+            ):
+                yield {"type": "done", "bundle": photo_bundle}
+                return
             _, clarification_prompt, messages, tools = await self._prepare_execution_context(
                 state=state,
                 question=question,
@@ -1249,10 +1285,63 @@ class AgentController:
 
             yield {"type": "done", "bundle": bundle}
 
+        except LLMUnavailableError:
+            if recovered := self._finish_pdf_after_model_failure(state, run_id, total_start):
+                yield {"type": "done", "bundle": recovered}
+                return
+            trace.trace_run_error(run_id, "LLM service is unavailable")
+            self.logger.complete_run(run_id, success=False, error="LLM service is unavailable")
+            yield {"type": "error", "code": "llm_unavailable"}
         except Exception as e:
             trace.trace_run_error(run_id, str(e))
             self.logger.complete_run(run_id, success=False, error=str(e))
             yield {"type": "error", "message": str(e)}
+
+    async def _run_attachment_pdf(
+        self,
+        state: AgentState,
+        user_email: str | None,
+        history: list[dict[str, str]] | None,
+        client_context: dict[str, Any] | None,
+        run_id: str,
+        total_start: float,
+    ) -> dict[str, Any] | None:
+        if not user_email or not state.current_thread_id or is_voice_request() or state.request_context.get("ui_submission"):
+            return None
+        request = detect_photo_pdf_request(state, history, (client_context or {}).get("_attachment_pdf_id"))
+        if request is None:
+            return None
+        state.intent = "photo_pdf"
+        state.route_source = "rule"
+        state.should_generate_facts = False
+        state.workspace_relation = "continue" if request.continues_goal or request.artifact_id else "replace"
+        reply = await asyncio.to_thread(execute_photo_pdf, request, state, user_email)
+        bundle = self._finalize(
+            state.goal, reply.answer, state, run_id, state.current_thread_id, total_start,
+            outcome=reply.outcome,
+        )
+        if reply.artifact_id:
+            bundle["attachment_pdf_id"] = reply.artifact_id
+        if reply.document:
+            bundle["linked_items"].append({
+                "entity_type": "document",
+                "entity_id": reply.document["document_id"],
+                "title": reply.document.get("title") or request.title,
+                "role": "primary_answer_anchor",
+            })
+        return bundle
+
+    def _finish_pdf_after_model_failure(
+        self, state: AgentState, run_id: str, total_start: float,
+    ) -> dict[str, Any] | None:
+        files = self._build_generated_files(state)
+        if not files:
+            return None
+        filename = files[-1]["filename"]
+        return self._finalize(
+            state.goal, f"{filename} is ready to download. I couldn’t finish the rest of the response.",
+            state, run_id, state.current_thread_id, total_start, outcome="partial",
+        )
 
     async def _run_intent_router(
         self,
@@ -1503,6 +1592,7 @@ class AgentController:
         """Escalate visibility to full toolset and log decision."""
         state.tool_visibility_mode = ToolVisibilityMode.FULL.value
         state.tool_visibility_escalated = True
+        state.allow_step_after_escalation = True
         state.tool_visibility_escalations_count += 1
         state.allowed_tool_groups = list(self.tool_registry.list_groups())
         trace.trace_decision(
@@ -1736,15 +1826,26 @@ class AgentController:
         model = policy.model if policy else (self.llm_model or None)
         timeout = policy.timeout if policy else self.llm_timeout
         reasoning_effort = policy.reasoning_effort if policy else "low"
-        async for chunk in stream_llm_with_tools(
-            messages,
-            tools,
-            model=model,
-            timeout=timeout,
-            reasoning_effort=reasoning_effort,
-            context_policy=self._compaction_context.get(),
-        ):
-            yield chunk
+        for attempt in range(2):
+            output_started = False
+            try:
+                async with contextlib.aclosing(stream_llm_with_tools(
+                    messages,
+                    tools,
+                    model=model,
+                    timeout=timeout,
+                    reasoning_effort=reasoning_effort,
+                    context_policy=self._compaction_context.get(),
+                )) as stream:
+                    async for chunk in stream:
+                        message = chunk.get("message", {})
+                        output_started |= bool(message.get("content") or message.get("tool_calls"))
+                        yield chunk
+                return
+            except LLMStreamInterrupted:
+                if attempt or output_started:
+                    raise
+                logger.info("[agent] Retrying interrupted model step before output")
 
     async def _handle_tool_calls(
         self,
@@ -2485,6 +2586,7 @@ class AgentController:
         return {
             "question": state.goal,
             "answer": message,
+            "outcome": "partial" if self._build_generated_files(state) else "failed",
             "thread_id": session_id,
             "resolution": state.resolution,
             "search_results": self._latest_search_results(state),
@@ -2555,10 +2657,32 @@ class AgentController:
         run_id: str,
         session_id: Optional[str],
         total_start: float,
+        *,
+        outcome: str = "completed",
     ) -> dict[str, Any]:
         """Finalize the response."""
         # Removed: event_proposal extraction - use /event command instead
         answer = self._strip_tool_reference_artifacts(answer)
+        pdf_calls = [call for call in state.tool_calls if call.tool_name == "create_pdf"]
+        pdf_result = next((call.result for call in reversed(pdf_calls) if call.success), {})
+        resumable_pdf_id = pdf_result.get("attachment_pdf_id")
+        artifact = pdf_result.get("artifact") or {}
+        saved_pdf = pdf_result.get("document") or {}
+        if pdf_calls:
+            if saved_pdf.get("success") is False:
+                saved_pdf = next((
+                    call.result for call in reversed(state.tool_calls)
+                    if call.tool_name == "ingest_generated_pdf" and call.success
+                    and call.arguments.get("artifact_id") == artifact.get("artifact_id")
+                ), saved_pdf)
+                if saved_pdf.get("success") is False:
+                    outcome = "partial"
+                    filename = artifact.get("filename") or "Your PDF"
+                    answer = f"{filename} is ready to download. Saving to Documents failed."
+                    if resumable_pdf_id:
+                        answer += " Ask me to retry saving."
+            elif not pdf_result and outcome == "completed":
+                outcome = "failed"
 
         duration_ms = (perf_counter() - total_start) * 1000
 
@@ -2576,7 +2700,7 @@ class AgentController:
 
         record_agent_run_metrics(
             profile=state.conversational_profile,
-            outcome="completed" if has_content else "unable_to_complete",
+            outcome=outcome if has_content else "unable_to_complete",
             duration_seconds=duration_ms / 1000,
             rounds=state.step_count,
             tool_calls=state.tool_calls_count,
@@ -2585,12 +2709,12 @@ class AgentController:
         )
 
         # Log completion
-        self.logger.complete_run(run_id, success=True, final_answer=answer)
+        self.logger.complete_run(run_id, success=outcome == "completed", final_answer=answer)
 
         # Trace run completion with lifecycle checkpoint
         trace.trace_run_complete(
             run_id,
-            success=True,
+            success=outcome == "completed",
             duration_ms=duration_ms,
             steps=state.step_count,
             tool_calls=state.tool_calls_count,
@@ -2651,6 +2775,19 @@ class AgentController:
 
         if state.activated_skills:
             bundle["activated_skills"] = [s.get("name") for s in state.activated_skills]
+        if outcome != "completed":
+            bundle["outcome"] = outcome
+        if resumable_pdf_id:
+            bundle["attachment_pdf_id"] = resumable_pdf_id
+        if saved_pdf.get("success"):
+            document = saved_pdf.get("document") or {}
+            if document_id := document.get("document_id"):
+                if not any(item.get("entity_id") == document_id for item in bundle["linked_items"]):
+                    bundle["linked_items"].append({
+                        "entity_type": "document", "entity_id": document_id,
+                        "title": document.get("title") or artifact.get("title") or "Generated PDF",
+                        "role": "primary_answer_anchor",
+                    })
         bundle["_workspace_update"] = checkpoint_update(state)
 
         return bundle
