@@ -28,7 +28,12 @@ def test_mixed_pdf_ocr_targets_scanned_pages_and_produces_searchable_copy(tmp_pa
     )
     original = Path(artifact.file_path)
     searchable = tmp_path / "searchable.pdf"
-    monkeypatch.setattr(parsers, "_parse_pdf_layout", parsers._parse_pdf_pymupdf_blocks)
+    def parse_layout(path, *, use_ocr=True):
+        assert path != original
+        assert use_ocr is False
+        return parsers._parse_pdf_pymupdf_blocks(path)
+
+    monkeypatch.setattr(parsers, "_parse_pdf_layout", parse_layout)
     monkeypatch.setattr(parsers.shutil, "which", lambda binary: binary)
 
     def run_ocr(command, *, check, capture_output, timeout):
@@ -51,6 +56,51 @@ def test_mixed_pdf_ocr_targets_scanned_pages_and_produces_searchable_copy(tmp_pa
         assert before[0].get_text() == after[0].get_text()
         assert before[2].get_text() == after[2].get_text()
         assert before[1].get_pixmap().samples == after[1].get_pixmap().samples
+
+
+def test_native_markdown_keeps_empty_page_positions(tmp_path, monkeypatch):
+    source = tmp_path / "packet.pdf"
+    with pymupdf.open() as pdf:
+        pdf.new_page()
+        pdf.new_page().insert_text((24, 24), "Receipt")
+        pdf.save(source)
+
+    def to_markdown(doc, *, page_chunks, use_ocr, ocr_language):
+        assert page_chunks and use_ocr
+        assert ocr_language == parsers.PDF_OCR_LANGUAGES
+        return [{"text": page.get_text()} for page in doc]
+
+    monkeypatch.setattr(pymupdf.Document, "to_markdown", to_markdown, raising=False)
+    result = parsers.parse_document(source, "application/pdf")
+    assert result.parser_used == "pdf_layout_pymupdf_markdown"
+    assert result.pages == ["", "Receipt"]
+    assert result.metadata["page_count"] == 2
+    assert result.metadata["ocr_status"] == "not_needed"
+
+
+def test_pdf_uses_layout_ocr_when_searchable_copy_cannot_be_created(tmp_path, monkeypatch):
+    source = tmp_path / "scan.pdf"
+    searchable = tmp_path / "searchable.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=120, height=60)
+        page.insert_text((8, 24), "Receipt")
+        scan = page.get_pixmap().tobytes("png")
+        page = pdf.new_page(width=120, height=60)
+        page.insert_image(page.rect, stream=scan)
+        pdf.delete_page(0)
+        pdf.save(source)
+
+    def to_markdown(doc, *, use_ocr, **kwargs):
+        assert use_ocr
+        assert doc.page_count == 1
+        return [{"text": "Recovered receipt"}]
+
+    monkeypatch.setattr(pymupdf.Document, "to_markdown", to_markdown, raising=False)
+    monkeypatch.setattr(parsers, "_run_pdf_ocr", lambda *args: False)
+    result = parsers.parse_document(source, "application/pdf", searchable_pdf=searchable)
+    assert result.metadata["ocr_status"] == "complete"
+    assert result.pages == ["Recovered receipt"]
+    assert not searchable.exists()
 
 
 @pytest.mark.parametrize("has_text", [False, True])

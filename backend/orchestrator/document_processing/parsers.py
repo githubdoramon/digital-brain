@@ -32,7 +32,6 @@ MARKDOWN_EXTRACTION_KWARGS: dict[str, object] = {
     "page_chunks": True,
     "header": False,
     "footer": False,
-    "use_ocr": True,
     "force_ocr": False,
     "table_strategy": "lines_strict",
 }
@@ -125,29 +124,37 @@ def _extract_text_from_image_with_tesseract(path: Path) -> str | None:
 
 
 def _parse_pdf(path: Path, *, searchable_pdf: Path | None = None) -> DocumentParseResult:
-    primary = _parse_pdf_layout(path)
     scan_pages = _find_scan_pages(path)
     if scan_pages is None:
-        # If native page inspection failed, preserve the parser's best result.
-        primary.metadata["ocr_status"] = "page_check_failed"
-        primary.warnings.append("pdf_page_check_failed")
-        return primary
+        result = _parse_pdf_layout(path)
+        result.metadata["ocr_status"] = "page_check_failed"
+        result.warnings.append("pdf_page_check_failed")
+        return result
     if not scan_pages:
-        primary.metadata["ocr_status"] = "not_needed"
-        return primary
+        result = _parse_pdf_layout(path)
+        result.metadata["ocr_status"] = "not_needed"
+        return result
 
-    result = primary
-    with tempfile.TemporaryDirectory(prefix="doc_ocr_") as temp_dir:
-        output = Path(temp_dir) / "searchable.pdf"
-        if ENABLE_OCR_FALLBACK and _run_pdf_ocr(path, output, scan_pages):
-            output_coverage = _find_scan_pages(output)
-            ocr_result = _parse_pdf_layout(output)
-            # Select OCR by scanned-page coverage so a long text page cannot mask a scan.
-            if _read_pages(ocr_result, scan_pages) - _read_pages(primary, scan_pages):
-                result = ocr_result
+    result = None
+    if ENABLE_OCR_FALLBACK:
+        with tempfile.TemporaryDirectory(prefix="doc_ocr_") as temp_dir:
+            output = Path(temp_dir) / "searchable.pdf"
+            if _run_pdf_ocr(path, output, scan_pages):
+                result = _parse_pdf_layout(output, use_ocr=False)
+                read_pages = _read_pages(result, scan_pages)
+                if len(read_pages) < len(scan_pages):
+                    # The Markdown layout may omit text that exists in the OCR layer.
+                    blocks = _parse_pdf_pymupdf_blocks(output)
+                    if len(_read_pages(blocks, scan_pages)) > len(read_pages):
+                        result = blocks
+                if searchable_pdf is not None and _find_scan_pages(output) == []:
+                    shutil.copyfile(output, searchable_pdf)
                 result.parser_used = "pdf_ocr_fallback"
-            if output_coverage == [] and searchable_pdf is not None:
-                shutil.copyfile(output, searchable_pdf)
+
+    if result is None or len(_read_pages(result, scan_pages)) < len(scan_pages):
+        primary = _parse_pdf_layout(path)
+        if result is None or len(_read_pages(primary, scan_pages)) > len(_read_pages(result, scan_pages)):
+            result = primary
 
     read_pages = _read_pages(result, scan_pages)
     result.ocr_applied = bool(read_pages)
@@ -187,84 +194,51 @@ def _read_pages(result: DocumentParseResult, pages: list[int]) -> set[int]:
     }
 
 
-def _parse_pdf_layout(path: Path) -> DocumentParseResult:
+def _parse_pdf_layout(path: Path, *, use_ocr: bool = True) -> DocumentParseResult:
     layout_enabled = _try_enable_pymupdf_layout()
-    markdown_result = _parse_pdf_pymupdf4llm(path, layout_enabled=layout_enabled)
+    markdown_result = _parse_pdf_markdown(path, layout_enabled=layout_enabled, use_ocr=use_ocr)
     if markdown_result is not None and markdown_result.text.strip():
         return markdown_result
-
-    if markdown_result is not None:
-        logger.info(
-            "[documents] pymupdf4llm produced empty text for %s; trying PyMuPDF markdown",
-            path,
-        )
-    pymupdf_markdown_result = _parse_pdf_pymupdf_markdown(path, layout_enabled=layout_enabled)
-    if pymupdf_markdown_result is not None and pymupdf_markdown_result.text.strip():
-        if markdown_result is not None:
-            pymupdf_markdown_result.warnings.extend(markdown_result.warnings)
-            pymupdf_markdown_result.warnings.append(
-                "pymupdf4llm_empty_fallback_to_pymupdf_markdown"
-            )
-        return pymupdf_markdown_result
-
-    if pymupdf_markdown_result is not None:
-        logger.info(
-            "[documents] pymupdf markdown produced empty text for %s; falling back to PyMuPDF blocks",
-            path,
-        )
 
     block_result = _parse_pdf_pymupdf_blocks(path)
     if markdown_result is not None:
         block_result.warnings.extend(markdown_result.warnings)
-    if pymupdf_markdown_result is not None:
-        block_result.warnings.extend(pymupdf_markdown_result.warnings)
-    if markdown_result is not None or pymupdf_markdown_result is not None:
         block_result.warnings.append("markdown_fallback_to_blocks")
     return block_result
 
 
-def _parse_pdf_pymupdf_markdown(
+def _parse_pdf_markdown(
     path: Path,
     *,
     layout_enabled: bool,
+    use_ocr: bool,
 ) -> DocumentParseResult | None:
     try:
-        import pymupdf  # type: ignore
+        from pymupdf import Document  # type: ignore
     except Exception:
         logger.info("[documents] PyMuPDF not available; skipping PyMuPDF markdown parser")
         return None
 
-    to_markdown = getattr(pymupdf, "to_markdown", None)
-    if not callable(to_markdown):
-        logger.info("[documents] pymupdf.to_markdown not available; skipping PyMuPDF markdown")
-        return None
+    extractor = getattr(Document, "to_markdown", None)
+    parser_name = "pdf_layout_pymupdf_markdown"
+    empty_warning = "pymupdf_markdown_no_text"
+    if not callable(extractor):
+        try:
+            import pymupdf4llm  # type: ignore
+        except Exception:
+            logger.info("[documents] pymupdf4llm not available; falling back to PyMuPDF blocks")
+            return None
+        extractor = pymupdf4llm.to_markdown
+        parser_name = "pdf_layout_pymupdf4llm"
+        empty_warning = "pymupdf4llm_no_text"
 
     return _parse_pdf_with_markdown_extractor(
         path,
-        extractor=to_markdown,
-        parser_name="pdf_layout_pymupdf_markdown",
-        empty_warning="pymupdf_markdown_no_text",
+        extractor=extractor,
+        parser_name=parser_name,
+        empty_warning=empty_warning,
         layout_enabled=layout_enabled,
-    )
-
-
-def _parse_pdf_pymupdf4llm(
-    path: Path,
-    *,
-    layout_enabled: bool,
-) -> DocumentParseResult | None:
-    try:
-        import pymupdf4llm  # type: ignore
-    except Exception:
-        logger.info("[documents] pymupdf4llm not available; falling back to PyMuPDF blocks")
-        return None
-
-    return _parse_pdf_with_markdown_extractor(
-        path,
-        extractor=pymupdf4llm.to_markdown,
-        parser_name="pdf_layout_pymupdf4llm",
-        empty_warning="pymupdf4llm_no_text",
-        layout_enabled=layout_enabled,
+        use_ocr=use_ocr,
     )
 
 
@@ -275,6 +249,7 @@ def _parse_pdf_with_markdown_extractor(
     parser_name: str,
     empty_warning: str,
     layout_enabled: bool,
+    use_ocr: bool,
 ) -> DocumentParseResult | None:
     if not callable(extractor):
         return None
@@ -298,7 +273,7 @@ def _parse_pdf_with_markdown_extractor(
 
     markdown_kwargs: dict[str, object] = {}
     try:
-        markdown_kwargs = _supported_markdown_kwargs(extractor)
+        markdown_kwargs = _supported_markdown_kwargs(extractor, use_ocr=use_ocr)
         markdown_output = extractor(doc, **markdown_kwargs)
     except ValueError as exc:
         if not _is_empty_table_sequence_error(exc):
@@ -364,7 +339,7 @@ def _parse_pdf_with_markdown_extractor(
     )
 
 
-def _supported_markdown_kwargs(extractor: object) -> dict[str, object]:
+def _supported_markdown_kwargs(extractor: object, *, use_ocr: bool) -> dict[str, object]:
     if not callable(extractor):
         return {}
 
@@ -377,7 +352,10 @@ def _supported_markdown_kwargs(extractor: object) -> dict[str, object]:
     accepts_var_kwargs = any(
         param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters.values()
     )
-    for key, value in MARKDOWN_EXTRACTION_KWARGS.items():
+    options = {**MARKDOWN_EXTRACTION_KWARGS, "use_ocr": use_ocr}
+    if use_ocr:
+        options["ocr_language"] = PDF_OCR_LANGUAGES
+    for key, value in options.items():
         if accepts_var_kwargs or key in parameters:
             supported[key] = value
     return supported
@@ -701,10 +679,8 @@ def _extract_markdown_pages(markdown_output: object) -> list[str]:
                     ),
                     "",
                 )
-                if page_text:
-                    pages.append(page_text)
-                continue
-            if isinstance(item, str) and item.strip():
+                pages.append(page_text)
+            elif isinstance(item, str):
                 pages.append(item.strip())
         return pages
     return []
