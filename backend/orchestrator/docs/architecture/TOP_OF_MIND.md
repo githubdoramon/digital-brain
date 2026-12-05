@@ -10,6 +10,10 @@ The calendar window runs through 15 days from today in the selected timezone. Bi
 
 ## What belongs
 
+For knowledge and proposals, the snapshot ranks by the original dates of their supporting evidence. The page shows that date, and the saved snapshot keeps it separately from the time Brain recorded the finding. An explicit knowledge edit by the owner also counts. Import time, archive edit metadata and automated re-review do not establish renewed interest.
+
+The initial freshness window for time-sensitive findings is 30 days. Older or undated findings need a current reason to surface, such as an upcoming linked event, an applicable validity period, or a proposed task with a future due date. Standing interests, preferences and dependencies can remain relevant indefinitely. Accepted tasks follow their actual status. Closure of the only linked project or event removes that context. A completed or cancelled task suppresses a duplicate learned request when the owner, description and original cited passage match and the closure is at least as recent as the evidence. All of these checks affect the snapshot only. A later reply with no extracted outcome or matching record may still need review.
+
 | What Brain keeps track of | Evidence that admits it | What changes its relevance |
 | --- | --- | --- |
 | Work and decisions underway | An ongoing project, a planned project with a concrete next step, or a decision the owner is actively considering. Comparing two premises can qualify before there is a project or task. | A milestone, choice, pause or closure. Group tasks under their project when viewing the situation. |

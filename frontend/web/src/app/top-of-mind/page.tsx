@@ -9,7 +9,8 @@ import styles from "./page.module.css";
 type Citation = { source_id: number; part: number | null; kind: string; quote: string; sent_at: string | null };
 type Item = {
   id: string; kind: string; title: string; state: string; detail: string | null;
-  day: string | null; recorded_at: string | null; inferred: boolean; citations: Citation[];
+  day: string | null; recorded_at: string | null; evidence_at: string | null;
+  confirmed_at: string | null; inferred: boolean; citations: Citation[];
 };
 type Situation = { item: Item; related: Item[] };
 type Lane = {
@@ -83,6 +84,8 @@ function Record({ item, child = false }: { item: Item; child?: boolean }) {
   return <div className={child ? styles.child : styles.record}>
     <div className={styles.meta}>{recordNames[item.kind]} · {item.state}{item.inferred && " · Inferred"}
       {item.day && <time dateTime={item.day}>{dateLabel(item.day)}</time>}
+      {item.evidence_at && <time dateTime={item.evidence_at}>Evidence from {dateLabel(item.evidence_at)}</time>}
+      {item.confirmed_at && <time dateTime={item.confirmed_at}>Updated by you {dateLabel(item.confirmed_at)}</time>}
     </div>
     <Title>{item.title}</Title>
     {item.detail && <p className={styles.detail}>{item.detail}</p>}

@@ -9,6 +9,7 @@ from db import get_conn
 from todos import LEGACY_COMPLETED_STATUSES, TODO_STATUS_COMPLETED
 
 WINDOW_DAYS = 15
+RECENT_EVIDENCE_DAYS = 30
 PER_KIND = 60
 
 # Each reader returns a canonical id, title and state. Optional parents are explicit
@@ -82,6 +83,8 @@ BIRTHDAYS = """
     ORDER BY days.day, c.contact_id
 """
 
+# Only original supporting citations establish freshness. Review quotes may add
+# context, and re-running extraction does not advance the underlying situation.
 PROPOSALS = """
     SELECT proposal_id AS id, payload->>'statement' AS title,
         CASE payload->>'work_basis' WHEN 'tracked_dependency' THEN 'Possible dependency'
@@ -89,11 +92,21 @@ PROPOSALS = """
         reason AS detail, created_at AS recorded_at,
         (SELECT project_id FROM intelligence_projects p
           WHERE p.project_id=payload->>'project_id' AND p.user_email=%(owner)s) AS project_id,
-        evidence || coalesce(payload->'review_evidence','[]') AS evidence
-    FROM intelligence_proposals WHERE user_email=%(owner)s AND status='pending'
+        evidence AS primary_evidence, evidence || coalesce(payload->'review_evidence','[]') AS evidence,
+        dates.day, dates.day >= %(today)s AS current_anchor,
+        false AS standing, NULL::timestamptz AS confirmed_at, 0 AS importance
+    FROM intelligence_proposals
+    CROSS JOIN LATERAL (SELECT CASE WHEN kind='event' THEN payload->>'event_date'
+        ELSE payload->>'due_date' END AS target) timing
+    CROSS JOIN LATERAL (SELECT CASE WHEN pg_input_is_valid(timing.target,'date')
+        THEN timing.target::date END AS day) dates
+    WHERE user_email=%(owner)s AND status='pending'
         AND kind IN ('task','event') AND work_reviewed_at IS NOT NULL
         AND payload->>'work_basis' IN ('tracked_dependency','owner_task','event')
-    ORDER BY work_reviewed_at DESC, proposal_id
+        AND (kind<>'event' OR dates.day IS NULL OR dates.day >= %(today)s)
+        AND NOT EXISTS (SELECT 1 FROM intelligence_projects p
+            WHERE p.project_id=payload->>'project_id' AND p.user_email=%(owner)s
+            AND (p.archived OR p.status IN ('done','cancelled')))
 """
 
 KNOWLEDGE = """
@@ -101,24 +114,78 @@ KNOWLEDGE = """
         WHEN k.predicate ~ '(^|[_.-])open_question([_.-]|$)' THEN 'open question'
         WHEN k.predicate ~ '(^|[_.-])waiting_for([_.-]|$)' THEN 'waiting for a reply'
         ELSE k.category END AS state, k.inferred,
-        k.manual, k.revision, k.updated_at AS recorded_at, k.evidence,
-        subjects.refs, subjects.projects AS project_ids, subjects.events AS event_ids
+        k.manual, k.revision, k.updated_at AS recorded_at, k.evidence, k.evidence AS primary_evidence,
+        subjects.refs, subjects.projects AS project_ids, subjects.events AS event_ids,
+        CASE WHEN k.manual THEN k.updated_at END AS confirmed_at, k.importance,
+        (cardinality(subjects.events)>0 OR k.valid_until>NOW() OR k.valid_from >= %(recent_since)s) AS current_anchor,
+        (k.predicate !~ '(^|[_.-])(open_question|waiting_for)([_.-]|$)' AND
+         (k.category IN ('constraint','preference','compatibility') OR
+          k.predicate ~ '(^|[_.-])(interest|uses|dependency)([_.-]|$)')) AS standing
     FROM intelligence_knowledge k
     CROSS JOIN LATERAL (SELECT array_agg(s.subject_ref ORDER BY s.subject_ref) AS refs,
-          array_remove(array_agg(p.project_id ORDER BY p.project_id),NULL) AS projects,
-          array_remove(array_agg(e.id ORDER BY e.id),NULL) AS events,
+          array_agg(p.project_id ORDER BY p.project_id) FILTER (WHERE NOT p.archived AND p.status IN ('ongoing','planned')) AS projects,
+          array_agg(e.id ORDER BY e.id) FILTER (WHERE e.id=ANY(%(event_ids)s)) AS events,
+          bool_or(p.archived OR p.status IN ('done','cancelled') OR e.is_cancelled OR
+              coalesce((e.raw->>'calendarEndDay')::date <= %(today)s,
+                       coalesce(e.end_date,e.start_date) < NOW())) AS closed_context,
+          bool_or((NOT p.archived AND p.status IN ('ongoing','planned')) OR
+              (NOT e.is_cancelled AND coalesce((e.raw->>'calendarEndDay')::date > %(today)s,
+                                               coalesce(e.end_date,e.start_date) >= NOW()))) AS open_context,
           bool_or(s.subject_ref IN ('self','general') OR s.subject_ref=ANY(%(self_refs)s)) AS owner_subject
         FROM knowledge_subjects s LEFT JOIN intelligence_projects p ON s.subject_ref='project:'||p.project_id
-          AND p.user_email=k.user_email AND NOT p.archived AND p.status IN ('ongoing','planned')
-        LEFT JOIN events e ON s.subject_ref='event:'||e.id AND e.id=ANY(%(event_ids)s)
+          AND p.user_email=k.user_email
+        LEFT JOIN events e ON s.subject_ref='event:'||e.id
         WHERE s.knowledge_id=k.knowledge_id) subjects
     WHERE k.user_email=%(owner)s AND k.deleted_at IS NULL AND k.status='current'
       AND (k.valid_until IS NULL OR k.valid_until>NOW()) AND (k.valid_from IS NULL OR k.valid_from<=NOW())
+      AND (subjects.closed_context IS NOT TRUE OR subjects.open_context IS TRUE)
       AND (cardinality(subjects.projects)>0 OR cardinality(subjects.events)>0 OR (subjects.owner_subject AND
         (k.category IN ('goal','decision','constraint','preference','compatibility')
          OR k.predicate ~ '(^|[_.-])(interest|uses|dependency|open_question|waiting_for)([_.-]|$)')))
-    ORDER BY k.manual DESC, k.importance DESC, k.updated_at DESC, k.knowledge_id
 """
+
+
+def _dated_candidates(query):
+    # Older saved citations can lack sent_at. Resolve those by primary key only.
+    # A missing original date stays unknown. The archive observation date would
+    # incorrectly turn a historical import into current evidence.
+    return f"""
+        WITH candidates AS ({query}), closed_requests AS MATERIALIZED (
+            SELECT lower(trim(t.description)) AS title, t.updated_at AS closed_at, request
+            FROM intelligence_task_evidence proof JOIN todos t USING(todo_id)
+            JOIN project_record_catalog r ON r.kind='task' AND r.record_id=t.todo_id
+            CROSS JOIN LATERAL jsonb_array_elements(proof.evidence) request
+            WHERE proof.user_email=%(owner)s AND proof.action='created'
+              AND (r.owner_email IS NULL OR r.owner_email=%(owner)s)
+              AND lower(trim(t.status))=ANY(%(closed)s)
+        )
+        SELECT c.*, clock.evidence_at, clock.latest_sources
+        FROM candidates c CROSS JOIN LATERAL (
+            SELECT max(stamp) AS evidence_at, array_agg(source_id) AS latest_sources
+            FROM (SELECT ref.source_id, parsed.stamp
+                FROM jsonb_to_recordset(c.primary_evidence) ref(source_id bigint, sent_at text)
+                CROSS JOIN LATERAL (SELECT coalesce(nullif(ref.sent_at,''),
+                    (SELECT s.payload->>'sent_at' FROM intelligence_sources s WHERE s.source_id=ref.source_id
+                     AND (s.owner_email IS NULL OR s.owner_email=%(owner)s))) AS original_date) dates
+                CROSS JOIN LATERAL (SELECT CASE WHEN pg_input_is_valid(original_date,'timestamptz')
+                    THEN original_date::timestamptz END AS stamp) parsed
+                WHERE parsed.stamp<=NOW()
+                ORDER BY parsed.stamp DESC FETCH FIRST 1 ROW WITH TIES) newest
+        ) clock
+        WHERE (c.standing OR c.current_anchor OR
+               greatest(c.confirmed_at,clock.evidence_at) >= %(recent_since)s)
+          AND (c.standing OR NOT EXISTS (
+              SELECT 1 FROM closed_requests closed
+              WHERE closed.title=lower(trim(c.title)) AND closed.closed_at >=
+                  coalesce(greatest(c.confirmed_at,clock.evidence_at),'-infinity'::timestamptz)
+                AND EXISTS (SELECT 1 FROM jsonb_array_elements(c.primary_evidence) original
+                    WHERE original->>'source_id'=closed.request->>'source_id'
+                      AND (clock.latest_sources IS NULL OR (original->>'source_id')::bigint=ANY(clock.latest_sources))
+                      AND original->>'quote'=closed.request->>'quote' AND original->>'quote'<>''
+                      AND coalesce(original->>'part','0')=coalesce(closed.request->>'part','0'))))
+        ORDER BY greatest(c.confirmed_at,clock.evidence_at) DESC NULLS LAST, c.importance DESC, c.id
+    """
+
 
 TOPICS = """
     SELECT topic_id AS id, label AS title, 'Tracked news topic' AS state, updated_at AS recorded_at
@@ -154,17 +221,46 @@ def _current_citations(cur, owner, records):
     }
 
 
+def _read_dated(conn, cur, kind, query, params, sources):
+    """Apply the per-kind limit to eligible findings, including after a source edit."""
+    eligible = []
+    with conn.cursor(name=f"mind_{kind}") as scan:
+        scan.execute(_dated_candidates(query), params)
+        while batch := scan.fetchmany(PER_KIND + 1):
+            current = _current_citations(cur, params["owner"], batch)
+            sources.update(current)
+            for row in batch:
+                citations = {e.get("source_id") for e in row["evidence"]}
+                manual = row.get("manual", False)
+                if not manual and not (citations & current):
+                    continue
+                if kind == "proposal" and not citations <= current:
+                    continue
+                # An edited/deleted latest source cannot give a claim a fresh date.
+                if row["latest_sources"] and current.isdisjoint(row["latest_sources"]):
+                    if not manual or not (
+                        row["standing"]
+                        or row["current_anchor"]
+                        or row["confirmed_at"] >= params["recent_since"]
+                    ):
+                        continue
+                    row["evidence_at"] = None
+                eligible.append(row)
+                if len(eligible) > PER_KIND:
+                    return eligible
+    return eligible
+
+
 def _assemble(records, current_sources, today):
     items = {}
+    standing = set()
     for row in records:
         kind = row["kind"]
         evidence = row.get("evidence") or []
         citations = [e for e in evidence if e.get("source_id") in current_sources]
-        if kind == "proposal" and (not citations or len(citations) != len(evidence)):
-            continue
-        if kind == "knowledge" and not row["manual"] and not citations:
-            continue
         key = f"{kind}:{row['id']}"
+        if row.get("standing"):
+            standing.add(key)
         subjects = list(row.get("refs") or [])
         if row.get("assignee"):
             subjects.append(row["assignee"])
@@ -183,6 +279,8 @@ def _assemble(records, current_sources, today):
             "detail": row.get("detail"),
             "day": row.get("day"),
             "recorded_at": row.get("recorded_at"),
+            "evidence_at": row.get("evidence_at"),
+            "confirmed_at": row.get("confirmed_at"),
             "revision": row.get("revision"),
             "inferred": bool(row.get("inferred")),
             "subjects": list(dict.fromkeys(subjects)),
@@ -225,8 +323,11 @@ def _assemble(records, current_sources, today):
             rank = 0 if today <= day <= today + timedelta(days=WINDOW_DAYS) else 1
             return (rank, abs((day - today).days), item["id"])
         rank = {"task": 1, "project": 2, "proposal": 4}.get(item["kind"], 3)
-        stamp = item["recorded_at"]
-        return (rank + 2, -stamp.timestamp() if stamp else 0, item["id"])
+        if item["kind"] in {"knowledge", "proposal"}:
+            stamp = max(filter(None, (item["evidence_at"], item["confirmed_at"])), default=None)
+        else:
+            stamp = item["recorded_at"]
+        return (rank + 2, -stamp.timestamp() if stamp else float("inf"), item["id"])
 
     def group_rank(group):
         return min(attention(item) for item in [group["item"], *group["related"]])
@@ -237,9 +338,14 @@ def _assemble(records, current_sources, today):
         group["related"].sort(key=attention)
         if item["kind"] == "proposal":
             section = "unconfirmed"
-        elif item["kind"] == "topic" or (
-            item["kind"] == "knowledge"
-            and item["state"] not in {"goal", "decision", "open question", "waiting for a reply"}
+        elif (
+            item["kind"] == "topic"
+            or item["id"] in standing
+            or (
+                item["kind"] == "knowledge"
+                and item["state"]
+                not in {"goal", "decision", "open question", "waiting for a reply"}
+            )
         ):
             section = "following"
         else:
@@ -256,6 +362,7 @@ def snapshot(owner, zone: ZoneInfo):
         today = captured_at.astimezone(zone).date()
         params = {
             "owner": owner,
+            "recent_since": captured_at - timedelta(days=RECENT_EVIDENCE_DAYS),
             "today": today,
             "through": today + timedelta(days=WINDOW_DAYS),
             "zone": zone.key,
@@ -294,15 +401,20 @@ def snapshot(owner, zone: ZoneInfo):
         )
         params["self_refs"] = [r["ref"] for r in cur.fetchall()]
         records, limited = [], []
+        current_sources = set()
         for kind, query in READERS.items():
             if kind == "knowledge":
                 params["event_ids"] = [r["id"] for r in records if r["kind"] == "event"]
-            cur.execute(query + " LIMIT %(limit)s", params)
-            rows = cur.fetchall()
+            if kind in {"proposal", "knowledge"}:
+                rows = _read_dated(conn, cur, kind, query, params, current_sources)
+            else:
+                cur.execute(query + " LIMIT %(limit)s", params)
+                rows = cur.fetchall()
+                current_sources.update(_current_citations(cur, owner, rows[:PER_KIND]))
             if len(rows) > PER_KIND:
                 limited.append(kind)
             records.extend({**r, "kind": kind} for r in rows[:PER_KIND])
-        groups = _assemble(records, _current_citations(cur, owner, records), today)
+        groups = _assemble(records, current_sources, today)
         coverage = learning_progress.capture_coverage(cur, owner)
     return {
         "captured_at": captured_at,
