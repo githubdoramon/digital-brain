@@ -220,6 +220,40 @@ def _intelligence(cur, owner, cutoff):
     return lanes
 
 
+def capture_coverage(cur, owner):
+    """Report already recorded work in the caller's snapshot without opening archive bodies."""
+    cur.execute(
+        """SELECT EXISTS(SELECT 1 FROM intelligence_state WHERE user_email=%(owner)s AND seeded)
+            AND EXISTS(SELECT 1 FROM knowledge_backfills WHERE user_email=%(owner)s AND version>=1) AS initialized,
+            max(cutoff) FILTER (WHERE status='succeeded') AS last_review_cutoff,
+            count(*) FILTER (WHERE status<>'succeeded') AS open_runs
+        FROM intelligence_runs WHERE user_email=%(owner)s AND NOT knowledge_only""",
+        {"owner": owner},
+    )
+    work = dict(cur.fetchone())
+    initialized = work.pop("initialized")
+    cur.execute(
+        """SELECT count(*) FILTER (WHERE next_attempt_at IS NOT NULL) AS retrying,
+            count(*) FILTER (WHERE next_attempt_at IS NULL) AS paused
+        FROM intelligence_failures WHERE user_email=%s AND NOT knowledge_only""",
+        (owner,),
+    )
+    work.update(cur.fetchone())
+    cur.execute(
+        """SELECT historical, count(*) FILTER (WHERE status='done') AS processed,
+            count(*) FILTER (WHERE status<>'done') AS remaining,
+            count(*) FILTER (WHERE status='failed' AND attempts<3) AS retrying,
+            count(*) FILTER (WHERE status='failed' AND attempts>=3) AS paused,
+            count(*) FILTER (WHERE status='deferred') AS deferred
+        FROM knowledge_learning WHERE user_email=%s GROUP BY historical""",
+        (owner,),
+    )
+    empty = dict.fromkeys(("processed", "remaining", "retrying", "paused", "deferred"), 0)
+    lanes = {r["historical"]: {k: r[k] for k in empty} for r in cur.fetchall()}
+    return {"initialized": initialized, "work": work,
+            "ongoing": lanes.get(False, empty), "history": lanes.get(True, empty)}
+
+
 def snapshot(owner):
     import intelligence_jobs
     import knowledge_jobs

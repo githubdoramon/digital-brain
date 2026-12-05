@@ -297,7 +297,7 @@ def summary_for(owner, subject):
         return dict(row) if row else {"summary": None, "version": 0, "rendered_version": 0}
 
 
-def source_is_current(cur, row, owner):
+def source_is_current(cur, row, owner, *, lock=True):
     """Return None for existing archive kinds, otherwise validate the new source revision."""
     if row.get("payload", {}).get("learning_owner") or row.get("payload", {}).get("origin") == "confirmed_contact_command":
         return False
@@ -307,12 +307,13 @@ def source_is_current(cur, row, owner):
     if kind == "chat":
         cur.execute(
             """SELECT m.content AS text FROM conversation_messages m JOIN conversation_threads t
-            ON t.id=m.thread_id WHERE m.message_id::text=%s AND t.user_email=%s AND m.role='user' FOR SHARE OF m""",
+            ON t.id=m.thread_id WHERE m.message_id::text=%s AND t.user_email=%s AND m.role='user'"""
+            + (" FOR SHARE OF m" if lock else ""),
             (row["entity_id"], owner),
         )
     elif kind == "contact_note":
         cur.execute(
-            "SELECT comments AS text FROM contacts WHERE contact_id=%s FOR SHARE",
+            "SELECT comments AS text FROM contacts WHERE contact_id=%s" + (" FOR SHARE" if lock else ""),
             (row["entity_id"],),
         )
     else:

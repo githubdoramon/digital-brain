@@ -466,11 +466,11 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
     }
 
 
-def _current(cur, row, owner):
+def _current(cur, row, owner, *, lock=True):
     """Reject stale evidence and source deletions/monitoring changes during inference."""
     import knowledge
 
-    current = knowledge.source_is_current(cur, row, owner)
+    current = knowledge.source_is_current(cur, row, owner, lock=lock)
     if current is not None:
         return current
     if row["kind"] == "message":
@@ -480,7 +480,7 @@ def _current(cur, row, owner):
                 c.analysis_excluded OR (c.kind = 'channel' AND a.provider <> 'teams') AS excluded
             FROM messaging_messages m JOIN messaging_accounts a USING(account_id)
             JOIN messaging_conversations c USING(conversation_id, account_id)
-            WHERE m.message_id = %s AND a.user_email = %s FOR SHARE OF m, c""",
+            WHERE m.message_id = %s AND a.user_email = %s""" + (" FOR SHARE OF m, c" if lock else ""),
             (row["entity_id"], owner),
         )
     else:
@@ -489,7 +489,8 @@ def _current(cur, row, owner):
             "document": ("documents", "document_id", "intelligence_document_payload"),
         }[row["kind"]]
         cur.execute(
-            f"SELECT md5({function}(s)::text) AS fingerprint, FALSE AS excluded FROM {table} s WHERE {ident} = %s FOR SHARE",
+            f"SELECT md5({function}(s)::text) AS fingerprint, FALSE AS excluded FROM {table} s WHERE {ident} = %s"
+            + (" FOR SHARE" if lock else ""),
             (row["entity_id"],),
         )
     current = cur.fetchone()

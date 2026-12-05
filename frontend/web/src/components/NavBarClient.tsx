@@ -21,6 +21,7 @@ type NavBarClientProps = {
 
 const primaryItems: NavItem[] = [
   { href: "/", label: "Home" },
+  { href: "/top-of-mind", label: "Top of mind" },
   { href: "/contacts", label: "Contacts" },
   { href: "/documents", label: "Documents" },
   { href: "/todos", label: "Todos" },

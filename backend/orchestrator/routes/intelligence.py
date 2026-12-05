@@ -1,9 +1,12 @@
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 import intelligence
 import intelligence_jobs
 import learning_progress
 import messaging_archive
+import top_of_mind
 from auth import get_current_user
 from db import get_conn
 from routes.projects import create_projects_router
@@ -20,6 +23,17 @@ def create_intelligence_router():
     )
 
     router.include_router(create_projects_router())
+
+    @router.post("/top-of-mind")
+    def run_top_of_mind(
+        timezone: str = Query(default="Europe/Lisbon", max_length=100),
+        user=Depends(get_current_user),
+    ):
+        try:
+            zone = ZoneInfo(timezone)
+        except (ValueError, ZoneInfoNotFoundError):
+            raise HTTPException(422, "Unknown timezone")
+        return top_of_mind.snapshot(user["email"], zone)
 
     @router.get("/sources/{source_id}")
     def source(
