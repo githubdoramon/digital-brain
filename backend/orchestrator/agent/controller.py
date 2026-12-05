@@ -46,7 +46,12 @@ from time_context import with_request_time
 from tools.action_enums import GetEventsAction
 from voice_context import is_voice_request
 
-from .attachment_pdf import composition_relation, detect_photo_pdf_request, execute_photo_pdf
+from .attachment_pdf import (
+    composition_relation,
+    detect_photo_pdf_request,
+    execute_photo_pdf,
+    respond_to_saved_pdf_metadata,
+)
 from .contact_resolution import should_pre_resolve_contacts
 from .contact_scope import (
     apply_contact_resolution_result,
@@ -1308,14 +1313,26 @@ class AgentController:
     ) -> dict[str, Any] | None:
         if not user_email or not state.current_thread_id or is_voice_request() or state.request_context.get("ui_submission"):
             return None
-        request = detect_photo_pdf_request(state, history, (client_context or {}).get("_attachment_pdf_id"))
-        if request is None:
+        previous_artifact = (client_context or {}).get("_attachment_pdf_id")
+        request = detect_photo_pdf_request(state, history, previous_artifact)
+        if request:
+            reply = await asyncio.to_thread(execute_photo_pdf, request, state, user_email)
+            continuing = bool(request.continues_goal or request.artifact_id)
+        elif not state.visual_attachments and previous_artifact:
+            reply = await asyncio.to_thread(
+                respond_to_saved_pdf_metadata, state.goal, artifact_id=previous_artifact,
+                user_email=user_email, thread_id=state.current_thread_id,
+            )
+            if reply is None:
+                return None
+            continuing = True
+            state.goal_achieved = reply.outcome == "completed"
+        else:
             return None
         state.intent = "photo_pdf"
         state.route_source = "rule"
         state.should_generate_facts = False
-        state.workspace_relation = "continue" if request.continues_goal or request.artifact_id else "replace"
-        reply = await asyncio.to_thread(execute_photo_pdf, request, state, user_email)
+        state.workspace_relation = "continue" if continuing else "replace"
         bundle = self._finalize(
             state.goal, reply.answer, state, run_id, state.current_thread_id, total_start,
             outcome=reply.outcome,
@@ -1326,7 +1343,7 @@ class AgentController:
             bundle["linked_items"].append({
                 "entity_type": "document",
                 "entity_id": reply.document["document_id"],
-                "title": reply.document.get("title") or request.title,
+                "title": reply.document.get("title") or "PDF",
                 "role": "primary_answer_anchor",
             })
         return bundle

@@ -91,11 +91,23 @@ def process_due_once() -> bool:
             document_id,
             documents_service.DocumentEnhancementStatus.PROCESSING,
         )
-        documents_service.enhance_document(document_id, user_email=user_email)
+        result = documents_service.enhance_document(document_id, user_email=user_email) or {}
+        ocr = (result.get("raw_metadata") or {}).get("normalization_metadata") or {}
+        status = documents_service.DocumentEnhancementStatus.COMPLETE
+        message = None
+        if ocr.get("ocr_status") in {"failed", "partial", "page_check_failed"}:
+            status = documents_service.DocumentEnhancementStatus.FAILED
+            message = "The file is available. Text couldn’t be read from some pages."
         documents_service._set_enhancement_status(
             document_id,
-            documents_service.DocumentEnhancementStatus.COMPLETE,
+            status,
+            **({"error": message} if message else {}),
         )
+    except (documents_service.DocumentUnavailableError, async_jobs.JobSuperseded):
+        async_jobs.mark_succeeded(
+            job_id, result={"document_id": document_id}, status_message="No changes", revision=revision,
+        )
+        return True
     except Exception as exc:
         logger.exception(
             "[document_enhancement_jobs] processing failed job_id=%s revision=%s document_id=%s; retrying in %ss",
@@ -123,8 +135,8 @@ def process_due_once() -> bool:
 
     async_jobs.mark_succeeded(
         job_id,
-        result={"document_id": document_id, "enhancement_status": "complete"},
-        status_message="Completed",
+        result={"document_id": document_id, "enhancement_status": status.value},
+        status_message="Text extraction incomplete" if message else "Completed",
         revision=revision,
     )
     return True

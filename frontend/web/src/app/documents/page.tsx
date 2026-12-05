@@ -835,7 +835,9 @@ function DocumentCard({ document, onEdit, onDelete, isDeleting, onRetryEnhanceme
           </span>
         </div>
         <div style={{ display: "flex", gap: "8px" }}>
-          {document.enhancement_status !== "complete" && (
+          {(document.enhancement_status === "failed" || (
+            document.enhancement_status === "complete" && document.file_mime === "application/pdf"
+          )) && (
             <button
               type="button"
               onClick={() => void onRetryEnhancement(document)}
@@ -850,7 +852,7 @@ function DocumentCard({ document, onEdit, onDelete, isDeleting, onRetryEnhanceme
                 cursor: isRetrying ? "progress" : "pointer",
               }}
             >
-              {isRetrying ? "Queueing…" : "Retry enhancement"}
+              {isRetrying ? "Queueing…" : "Read text again"}
             </button>
           )}
           <a

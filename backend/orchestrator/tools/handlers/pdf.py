@@ -52,13 +52,25 @@ def handle_create_pdf(
     _ = kwargs
     try:
         blocks = _resolve_blocks(args["blocks"], state, user_email) if "blocks" in args else None
+        title = str(args.get("title") or "")
+        title_provided = True
+        source_context = None
+        if blocks is not None and state is not None:
+            from agent.attachment_pdf import requested_pdf_title
+
+            explicit_title = requested_pdf_title(state.goal)
+            title = explicit_title or title
+            title_provided = bool(explicit_title)
+            source_context = state.goal
         artifact = generated_pdfs.create_generated_pdf(
-            title=str(args.get("title") or ""),
+            title=title,
             body_markdown=args.get("body_markdown"),
             blocks=blocks,
             filename=args.get("filename") if isinstance(args.get("filename"), str) else None,
             user_email=user_email,
             thread_id=state.current_thread_id if state is not None else None,
+            title_provided=title_provided,
+            source_context=source_context,
         )
     except (generated_pdfs.PdfGenerationError, ChatMediaError) as exc:
         return {"success": False, "error": str(exc)}

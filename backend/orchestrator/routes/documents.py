@@ -146,6 +146,7 @@ def create_documents_router(
         return DocumentDetailOut(**document)
 
     @router.post("/documents/{document_id}/enhance", response_model=DocumentDetailOut)
+    @router.post("/mobile/documents/{document_id}/enhance", response_model=DocumentDetailOut)
     def retry_document_enhancement(document_id: str, user: dict = Depends(get_current_user)):
         existing = documents.get_document(document_id)
         if not existing:
@@ -154,7 +155,7 @@ def create_documents_router(
         documents._enqueue_document_enhancement(
             document_id,
             user_email=user_email,
-            source="web_retry",
+            source="document_retry",
         )
         refreshed = documents.get_document(document_id)
         if not refreshed:
@@ -187,7 +188,7 @@ def create_documents_router(
     @router.get("/documents/{document_id}/download")
     @router.get("/mobile/documents/{document_id}/download")
     def download_document(document_id: str, user: dict = Depends(get_current_user)):
-        info = documents.get_document_file(document_id)
+        info = documents.get_document_file(document_id, prefer_searchable=True)
         if not info:
             raise HTTPException(status_code=404, detail="Document not found")
         file_path = info.get("file_path")

@@ -18,6 +18,7 @@ def create_generated_pdfs_router() -> APIRouter:
         info = generated_pdfs.get_generated_pdf_file(
             artifact_id,
             user_email=str(user.get("email") or "").strip() or None,
+            prefer_searchable=True,
         )
         if not info:
             raise HTTPException(status_code=404, detail="Generated PDF not found")

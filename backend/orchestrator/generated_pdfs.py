@@ -63,6 +63,8 @@ class GeneratedPdfArtifact:
     owner_email: str | None
     created_at: str
     source_thread_id: str | None = None
+    title_provided: bool = True
+    source_context: str | None = None
 
 
 def create_generated_pdf(
@@ -73,6 +75,8 @@ def create_generated_pdf(
     filename: str | None = None,
     user_email: str | None = None,
     thread_id: str | None = None,
+    title_provided: bool = True,
+    source_context: str | None = None,
 ) -> GeneratedPdfArtifact:
     clean_title = _clean_title(title)
     owner = _normalize_email(user_email)
@@ -84,7 +88,7 @@ def create_generated_pdf(
         if body_markdown is not None:
             raise PdfGenerationError("Provide either PDF blocks or a Markdown body.")
         content = _clean_blocks(blocks)
-        final_filename = _normalize_block_pdf_filename(filename or clean_title)
+        final_filename = normalize_block_pdf_filename(filename or clean_title)
     source_thread_id = thread_id if owner and not legacy_markdown else None
     artifact_id = f"pdf:{uuid4().hex}"
     if source_thread_id:
@@ -102,6 +106,7 @@ def create_generated_pdf(
             artifact_id, clean_title, final_filename,
             _render_pdf_bytes(title=clean_title, blocks=content, title_heading=legacy_markdown),
             user_email=owner, source_thread_id=source_thread_id,
+            title_provided=title_provided, source_context=source_context,
         )
 
 
@@ -113,6 +118,8 @@ def _store_pdf(
     *,
     user_email: str | None,
     source_thread_id: str | None = None,
+    title_provided: bool = True,
+    source_context: str | None = None,
 ) -> GeneratedPdfArtifact:
     path = _ensure_pdf_storage_dir() / f"{artifact_id.replace(':', '_')}.pdf"
 
@@ -129,6 +136,8 @@ def _store_pdf(
         owner_email=_normalize_email(user_email),
         created_at=datetime.now(timezone.utc).isoformat(),
         source_thread_id=source_thread_id,
+        title_provided=title_provided,
+        source_context=source_context[:1000] if source_context else None,
     )
     metadata = _metadata_path(path)
     staged_metadata = metadata.with_suffix(".tmp")
@@ -155,6 +164,7 @@ def get_generated_pdf_file(
     artifact_id: str,
     *,
     user_email: str | None,
+    prefer_searchable: bool = False,
 ) -> dict[str, Any] | None:
     artifact = _load_artifact(artifact_id)
     if artifact is None:
@@ -165,7 +175,20 @@ def get_generated_pdf_file(
         return None
     if not Path(artifact.file_path).exists():
         return None
-    return asdict(artifact)
+    result = asdict(artifact)
+    if prefer_searchable and artifact.source_thread_id:
+        import documents
+
+        try:
+            saved = documents.get_document_file(
+                artifact.artifact_id.replace("pdf:", "doc:", 1), prefer_searchable=True,
+            )
+        except Exception as exc:
+            logger.warning("[generated_pdfs] Saved copy lookup failed error_type=%s", type(exc).__name__)
+            saved = None
+        if saved and saved.get("file_path") and Path(saved["file_path"]).is_file():
+            result.update(file_path=saved["file_path"], filename=saved.get("file_name") or artifact.filename)
+    return result
 
 
 def ingest_generated_pdf(
@@ -204,15 +227,20 @@ def ingest_generated_pdf(
                 headers=Headers({"content-type": PDF_MIME_TYPE}),
             )
             return documents.ingest_document(
-                title=title or artifact.title,
+                title=title or (artifact.title if artifact.title_provided else None),
                 tags=list(tags or []),
                 contact_ids=list(contact_ids or []),
-                description=description or f"Generated PDF: {artifact.title}",
+                description=description or (None if artifact.source_thread_id else f"Generated PDF: {artifact.title}"),
                 upload=upload,
                 document_date=None,
                 user_email=requester or None,
                 app_generated=True,
-                **({"document_id": document_id} if document_id else {}),
+                **({
+                    "document_id": document_id,
+                    "provisional_title": artifact.title if not artifact.title_provided else None,
+                    "source_context": artifact.source_context,
+                    "generated_pdf": True,
+                } if document_id else {}),
             )
 
 
@@ -289,7 +317,7 @@ def _normalize_pdf_filename(filename: str) -> str:
     return f"{safe_stem[:80]}.pdf"
 
 
-def _normalize_block_pdf_filename(title: str) -> str:
+def normalize_block_pdf_filename(title: str) -> str:
     title = re.sub(r"\.pdf$", "", title, flags=re.I)
     safe_title = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "-", title).strip(" .")
     return f"{safe_title[:116].rstrip(' .') or 'Combined photos'}.pdf"

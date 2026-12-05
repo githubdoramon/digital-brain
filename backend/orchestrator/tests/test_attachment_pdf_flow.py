@@ -106,7 +106,7 @@ async def test_two_turn_photo_pdf_is_downloadable_and_saved_once(
     monkeypatch.setattr(chat.llm.conversations, "load_working_context", working_context)
     monkeypatch.setattr(chat.llm.conversations, "record_exchange", record_exchange)
     monkeypatch.setattr(documents, "get_document", rows.get)
-    monkeypatch.setattr(documents, "get_document_file", rows.get)
+    monkeypatch.setattr(documents, "get_document_file", lambda document_id, **_: rows.get(document_id))
     monkeypatch.setattr(documents, "_create_document_placeholder", create_document_placeholder)
     monkeypatch.setattr(documents, "_enqueue_document_enhancement", lambda *args, **kwargs: None)
     controller = chat.llm._get_main_controller()
@@ -176,6 +176,25 @@ async def test_two_turn_photo_pdf_is_downloadable_and_saved_once(
         assert len(rows) == 1
         assert len(save_attempts) == (2 if fail_first_save else 1)
         assert len(list((tmp_path / "pdfs").glob("*.pdf"))) == 1
+
+        updates = []
+
+        def update_metadata(selected_id, **fields):
+            assert selected_id == document_id
+            updates.append(fields)
+            row = rows[selected_id]
+            if "title" in fields:
+                row["title"] = fields["title"]
+                row["file_name"] = f"{fields['title']}.pdf"
+            if "add_tags" in fields:
+                row["tags"] = fields["add_tags"]
+            return row
+
+        monkeypatch.setattr(documents, "update_document_metadata", update_metadata)
+        renamed, _ = await send('Rename it to "December receipt and warranty".')
+        tagged, _ = await send("Tag the PDF with Receipt, Warranty.")
+        assert renamed["linked_items"][0]["entity_id"] == tagged["linked_items"][0]["entity_id"] == document_id
+        assert updates == [{"title": "December receipt and warranty"}, {"add_tags": ["Receipt", "Warranty"]}]
         unused_router.assert_not_awaited()
 
 
@@ -192,3 +211,12 @@ def test_unrelated_or_negated_requests_stay_in_normal_chat(question):
     state = AgentState(goal=question, thread_workspace={"goal": FIRST_QUESTION})
     state.visual_attachments = [{}]
     assert detect_photo_pdf_request(state, [], None) is None
+
+
+def test_contextual_pdf_title_is_provisional():
+    state = AgentState(goal="Combine these photos into a PDF for the glasses receipt and warranty.")
+    state.visual_attachments = [{}]
+    request = detect_photo_pdf_request(state, [], None)
+    assert request and request.title == "Glasses receipt and warranty"
+    assert not request.title_provided
+    assert "warranty" in request.source_context

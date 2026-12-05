@@ -93,7 +93,8 @@ def test_upload_creates_placeholder_and_queues_before_enhancement(monkeypatch, t
     assert metadata.get("evidence_origin") == ("app_generated" if app_generated else None)
 
 
-def test_process_due_once_marks_document_complete(monkeypatch):
+@pytest.mark.parametrize("ocr_status", ["complete", "partial"])
+def test_process_due_once_records_document_ocr_outcome(monkeypatch, ocr_status):
     marked: list[tuple[str, dict]] = []
     states: list[tuple[str, str, dict]] = []
 
@@ -114,7 +115,10 @@ def test_process_due_once_marks_document_complete(monkeypatch):
     monkeypatch.setattr(
         document_enhancement_jobs.documents_service,
         "enhance_document",
-        lambda document_id, user_email: {"document_id": document_id},
+        lambda document_id, user_email: {
+            "document_id": document_id,
+            "raw_metadata": {"normalization_metadata": {"ocr_status": ocr_status}},
+        },
     )
     monkeypatch.setattr(
         document_enhancement_jobs.async_jobs,
@@ -123,10 +127,11 @@ def test_process_due_once_marks_document_complete(monkeypatch):
     )
 
     assert document_enhancement_jobs.process_due_once() is True
-    assert states == [
-        ("doc:123", "processing", {}),
-        ("doc:123", "complete", {}),
-    ]
+    assert states[0] == ("doc:123", "processing", {})
+    assert states[1][1] == ("complete" if ocr_status == "complete" else "failed")
+    if ocr_status == "partial":
+        assert states[1][2]["error"]
+        assert marked[0][1]["result"]["enhancement_status"] == "failed"
     assert marked[0][1]["args"] == ("job-1",)
 
 

@@ -51,6 +51,21 @@ _COMPOSITION = re.compile(
     r"annotat\w*|text (?:from|of|in)|page numbers?|paragraphs?)\b",
     re.I,
 )
+_SUBJECT = re.compile(
+    r"\b(?:pdf\s+(?:for|about|with|containing)|(?:photos?|images?|pictures?|scans?)\s+of)\s+"
+    r"(.+?)(?=\s+into\s|\s+and\s+(?:save|store|file|add|name|call)\b|[.,;?!]|$)",
+    re.I,
+)
+_PDF_REFERENCE = r'(?:it|(?:this|that|the)\s+(?:pdf|document|file)|["“]Combined photos(?:\.pdf)?["”])'
+_RENAME_SAVED = re.compile(
+    rf"\s*(?:please\s+)?(?:rename {_PDF_REFERENCE}\s+to|(?:name|call) {_PDF_REFERENCE})\s+(.+?)\s*[.!?]*",
+    re.I,
+)
+_TAG_SAVED = re.compile(
+    rf"\s*(?:please\s+)?(?:tag {_PDF_REFERENCE}\s+(?:with|as)\s+(.+?)|"
+    rf"add (?:the )?tags?\s+(.+?)\s+to {_PDF_REFERENCE})\s*[.!?]*",
+    re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -59,6 +74,8 @@ class PhotoPdfRequest:
     save: bool
     continues_goal: bool = False
     artifact_id: str | None = None
+    title_provided: bool = False
+    source_context: str | None = None
 
 
 @dataclass
@@ -67,6 +84,72 @@ class PhotoPdfReply:
     outcome: str = "completed"
     artifact_id: str | None = None
     document: dict[str, Any] | None = None
+
+
+def respond_to_saved_pdf_metadata(
+    question: str, *, artifact_id: str | None, user_email: str, thread_id: str,
+) -> PhotoPdfReply | None:
+    if not artifact_id or artifact_id != artifact_id.strip():
+        return None
+    rename = _RENAME_SAVED.fullmatch(question)
+    tag = _TAG_SAVED.fullmatch(question)
+    inspect = (
+        (
+            re.search(r"\b(?:what|why|which|show|terrible|bad)\b.*\b(?:name|filename|title|tags?)\b", question, re.I)
+            and re.search(rf"\b{_PDF_REFERENCE}\b|\bCombined photos(?:\.pdf)?\b", question, re.I)
+        )
+        or re.fullmatch(r"\s*(?:that(?:'s| is) a )?(?:terrible|bad) name[.!?\s]*", question, re.I)
+    )
+    if not rename and not tag and not inspect:
+        return None
+    if explicit_relation(question) in {"side", "replace"}:
+        return None
+
+    artifact = generated_pdfs.get_generated_pdf_file(artifact_id, user_email=user_email)
+    if not artifact or artifact.get("source_thread_id") != thread_id:
+        return None
+    import documents
+
+    document_id = artifact_id.replace("pdf:", "doc:", 1)
+    document = documents.get_document(document_id)
+    if not document:
+        return None
+    if rename or tag:
+        proposed = rename[1] if rename else next(value for value in tag.groups() if value)
+        if re.search(r"\b(?:and|then)\s+(?:delete|send|email|replace|upload|rename|tag|add)\b", _QUOTED.sub(" ", proposed), re.I):
+            return None
+        try:
+            if rename:
+                title = re.sub(r"\.pdf$", "", proposed.strip().strip('\"“”'), flags=re.I).strip()
+                if not 1 <= len(title) <= 160:
+                    return PhotoPdfReply("Choose a shorter name for the PDF.", "failed", artifact_id, document)
+                updated = documents.update_document_metadata(document_id, title=title)
+                if updated:
+                    return PhotoPdfReply(f"Renamed the PDF to {updated['title']}.", artifact_id=artifact_id, document=updated)
+            else:
+                additions = [value.strip(' \"“”') for value in re.split(r"\s*,\s*|\s+and\s+", proposed)]
+                if not additions or any(not 1 <= len(value) <= 60 for value in additions):
+                    return PhotoPdfReply("Give me the tags to add, separated by commas.", "failed", artifact_id, document)
+                updated = documents.update_document_metadata(document_id, add_tags=additions)
+                if updated:
+                    return PhotoPdfReply(
+                        f"Tags for {updated['title']}: {', '.join(updated['tags'])}.",
+                        artifact_id=artifact_id, document=updated,
+                    )
+        except documents.DocumentProcessingError:
+            pass
+        return PhotoPdfReply("I couldn’t update the document. Please try again.", "failed", artifact_id, document)
+
+    answer = f"The PDF is saved as {document['title']}."
+    if document.get("tags"):
+        answer += f" Its tags are {', '.join(document['tags'])}."
+    else:
+        answer += " It has no tags yet."
+    if document.get("enhancement_status") in {"pending", "processing"}:
+        answer += " I’m still reading its pages."
+    elif document.get("enhancement_status") == "failed":
+        answer += " Some pages couldn’t be read. You can try reading them again from Documents."
+    return PhotoPdfReply(answer, artifact_id=artifact_id, document=document)
 
 
 def _is_assembly(text: str, *, has_attachments: bool = False) -> bool:
@@ -84,6 +167,9 @@ def _is_followup(text: str) -> bool:
     opener = _CONTINUATION.match(remainder)
     if opener:
         remainder = remainder[opener.end() :]
+        subject = _SUBJECT.search(text)
+        if subject and re.fullmatch(r"\s+of\s+[^.!?;]+[.!?\s]*", remainder):
+            return True
     return bool(
         (opener or had_instructions)
         and re.fullmatch(r"(?:[\s.,;!?-]|\b(?:and|a d|please|thanks)\b)*", remainder, re.I)
@@ -104,6 +190,28 @@ def _previous_assembly(state: AgentState, history: list[dict[str, str]] | None) 
         (text for text in (workspace_goal, last_request) if _is_assembly(_QUOTED.sub(" ", text))),
         "",
     )
+
+
+def requested_pdf_title(text: str) -> str:
+    match = _TITLE.search(text)
+    if not match:
+        return ""
+    title = next((part.strip() for part in match.groups() if part), "")
+    return re.sub(r"\.pdf$", "", title, flags=re.I).strip()
+
+
+def _contextual_title(current: str, prior: str) -> str:
+    for text in (current, prior):
+        if match := _SUBJECT.search(text):
+            candidate = re.sub(r"^(?:an?|the)\s+", "", match[1].strip(), flags=re.I)
+            if re.fullmatch(r"[\w'’&/\- ]{4,110}", candidate) and not re.fullmatch(
+                r"(?:these|those|all|some|my|the|four|the attached|attached|two|three|all the)"
+                r"(?:\s+(?:photos?|images?|pictures?|scans?|files?))*|photos?|images?|scans?",
+                candidate,
+                re.I,
+            ):
+                return candidate[0].upper() + candidate[1:]
+    return "Combined photos"
 
 
 def composition_relation(state: AgentState, history: list[dict[str, str]] | None) -> str | None:
@@ -155,14 +263,15 @@ def detect_photo_pdf_request(
     if not explicit and not continuation:
         return None
 
-    title_match = _TITLE.search(current) or (_TITLE.search(prior) if continuation else None)
-    title = next((part.strip() for part in title_match.groups() if part), "") if title_match else ""
-    title = re.sub(r"\.pdf$", "", title, flags=re.I).strip()
+    title = requested_pdf_title(current) or (requested_pdf_title(prior) if continuation else "")
+    source_context = "\n".join(dict.fromkeys(text.strip() for text in (prior, current) if text.strip()))
     return PhotoPdfRequest(
-        title or "Combined photos",
+        title or _contextual_title(current, prior),
         save=wants_save or bool(continuation and _SAVE.search(_QUOTED.sub(" ", prior))),
         continues_goal=continuation
         or bool(prior and state.visual_attachments and _THIS_UPLOAD.search(instructions)),
+        title_provided=bool(title),
+        source_context=source_context,
     )
 
 
@@ -200,6 +309,8 @@ def execute_photo_pdf(
                     blocks=blocks,
                     user_email=user_email,
                     thread_id=state.current_thread_id,
+                    title_provided=request.title_provided,
+                    source_context=request.source_context,
                 )
             )
     except generated_pdfs.PdfGenerationError as exc:

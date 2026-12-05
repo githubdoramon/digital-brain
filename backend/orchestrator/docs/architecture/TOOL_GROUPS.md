@@ -94,6 +94,7 @@ Negative examples:
 - `create_pdf` stores an authenticated generated artifact and returns web and mobile download URLs.
 - The controller derives `generated_files` metadata from successful `create_pdf` calls so web and mobile chat can render download chips without relying on model-authored UI markup.
 - Set `ingest_as_document=true` only when the user asks to save/index the generated PDF as a document.
+- Documents enhancement reads scanned pages with OCR and serves a verified searchable copy when available. It keeps the original PDF and derives names and tags from extracted content and the user's document context. A supplied title and manually edited tags take precedence.
 - Use `ingest_generated_pdf` for a previously generated artifact when the user later asks to add it through the regular document ingest flow.
 - Generated PDF ingestion must go through `documents.ingest_document` so parsing, metadata, embeddings, contact inference, and document download behavior remain consistent with uploaded files.
 

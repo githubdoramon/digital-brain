@@ -26,7 +26,8 @@ ENABLE_OCR_FALLBACK = os.getenv("DOCUMENT_ENABLE_OCR_FALLBACK", "true").lower() 
     "true",
     "yes",
 }
-LOW_TEXT_DENSITY_CHARS_PER_PAGE = int(os.getenv("DOCUMENT_LOW_TEXT_DENSITY_CHARS_PER_PAGE", "160"))
+PDF_OCR_LANGUAGES = os.getenv("DOCUMENT_OCR_LANGUAGES", "eng+por")
+PDF_OCR_TIMEOUT_SECONDS = int(os.getenv("DOCUMENT_OCR_TIMEOUT_SECONDS", "240"))
 MARKDOWN_EXTRACTION_KWARGS: dict[str, object] = {
     "page_chunks": True,
     "header": False,
@@ -47,10 +48,12 @@ SUPPORTED_IMAGE_EXTENSIONS = {
 }
 
 
-def parse_document(path: Path, mime_type: str | None) -> DocumentParseResult:
+def parse_document(
+    path: Path, mime_type: str | None, *, searchable_pdf: Path | None = None,
+) -> DocumentParseResult:
     suffix = path.suffix.lower()
     if suffix == ".pdf" or mime_type == "application/pdf":
-        return _parse_pdf(path)
+        return _parse_pdf(path, searchable_pdf=searchable_pdf)
     if suffix == ".docx" or mime_type in {
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     }:
@@ -121,23 +124,67 @@ def _extract_text_from_image_with_tesseract(path: Path) -> str | None:
     return result.stdout or ""
 
 
-def _parse_pdf(path: Path) -> DocumentParseResult:
+def _parse_pdf(path: Path, *, searchable_pdf: Path | None = None) -> DocumentParseResult:
     primary = _parse_pdf_layout(path)
-    if not _is_low_text_density(primary):
+    scan_pages = _find_scan_pages(path)
+    if scan_pages is None:
+        # If native page inspection failed, preserve the parser's best result.
+        primary.metadata["ocr_status"] = "page_check_failed"
+        primary.warnings.append("pdf_page_check_failed")
+        return primary
+    if not scan_pages:
+        primary.metadata["ocr_status"] = "not_needed"
         return primary
 
-    if not ENABLE_OCR_FALLBACK:
-        primary.warnings.append("low_text_density_pdf_and_ocr_disabled")
-        return primary
+    result = primary
+    with tempfile.TemporaryDirectory(prefix="doc_ocr_") as temp_dir:
+        output = Path(temp_dir) / "searchable.pdf"
+        if ENABLE_OCR_FALLBACK and _run_pdf_ocr(path, output, scan_pages):
+            output_coverage = _find_scan_pages(output)
+            ocr_result = _parse_pdf_layout(output)
+            # Select OCR by scanned-page coverage so a long text page cannot mask a scan.
+            if _read_pages(ocr_result, scan_pages) - _read_pages(primary, scan_pages):
+                result = ocr_result
+                result.parser_used = "pdf_ocr_fallback"
+            if output_coverage == [] and searchable_pdf is not None:
+                shutil.copyfile(output, searchable_pdf)
 
-    ocr_result = _parse_pdf_with_ocr_fallback(path)
-    if ocr_result is None:
-        primary.warnings.append("low_text_density_pdf_and_ocr_unavailable")
-        return primary
-    if len(ocr_result.text.strip()) <= len(primary.text.strip()):
-        ocr_result.warnings.append("ocr_result_not_better_than_layout")
-        return primary
-    return ocr_result
+    read_pages = _read_pages(result, scan_pages)
+    result.ocr_applied = bool(read_pages)
+    result.metadata.update(
+        scan_pages=scan_pages,
+        ocr_pages_with_text=sorted(read_pages),
+        ocr_status="complete" if len(read_pages) == len(scan_pages) else "partial" if read_pages else "failed",
+    )
+    if len(read_pages) != len(scan_pages):
+        result.warnings.append("pdf_scan_pages_without_text")
+    logger.info(
+        "[documents.ocr] status=%s scanned_pages=%d pages_with_text=%d searchable_copy=%s",
+        result.metadata["ocr_status"], len(scan_pages), len(read_pages),
+        bool(searchable_pdf and searchable_pdf.is_file()),
+    )
+    return result
+
+
+def _find_scan_pages(path: Path) -> list[int] | None:
+    try:
+        import pymupdf
+
+        with pymupdf.open(path) as pdf:
+            return [
+                page.number + 1 for page in pdf
+                if not any(char.isalnum() for char in page.get_text()) and page.get_image_info()
+            ]
+    except Exception as exc:
+        logger.warning("[documents.ocr] Could not inspect PDF pages error_type=%s", type(exc).__name__)
+        return None
+
+
+def _read_pages(result: DocumentParseResult, pages: list[int]) -> set[int]:
+    return {
+        page for page in pages
+        if page <= len(result.pages) and any(char.isalnum() for char in result.pages[page - 1])
+    }
 
 
 def _parse_pdf_layout(path: Path) -> DocumentParseResult:
@@ -456,35 +503,25 @@ def _parse_pdf_pdfminer(path: Path, *, parser_name: str) -> DocumentParseResult:
     )
 
 
-def _parse_pdf_with_ocr_fallback(path: Path) -> DocumentParseResult | None:
+def _run_pdf_ocr(path: Path, output_path: Path, scan_pages: list[int]) -> bool:
     ocr_binary = shutil.which("ocrmypdf")
     if not ocr_binary:
-        return None
-
-    with tempfile.TemporaryDirectory(prefix="doc_ocr_") as temp_dir:
-        output_path = Path(temp_dir) / "ocr_output.pdf"
-        command = [
-            ocr_binary,
-            "--skip-text",
-            "--force-ocr",
-            "--output-type",
-            "pdf",
-            str(path),
-            str(output_path),
-        ]
-        try:
-            subprocess.run(command, check=True, capture_output=True)
-        except Exception as exc:
-            logger.warning("[documents] OCR fallback failed for %s: %s", path, exc, exc_info=exc)
-            return None
-
-        parsed = _parse_pdf_layout(output_path)
-        parsed.parser_used = "pdf_ocr_fallback"
-        parsed.ocr_applied = True
-        if not parsed.warnings:
-            parsed.warnings = []
-        parsed.warnings.append("ocr_applied")
-        return parsed
+        logger.info("[documents.ocr] OCRmyPDF unavailable")
+        return False
+    command = [
+        ocr_binary, "--skip-text", "--pages", ",".join(map(str, scan_pages)),
+        "--output-type", "pdf", "--optimize", "0", "-l", PDF_OCR_LANGUAGES,
+        str(path), str(output_path),
+    ]
+    try:
+        subprocess.run(command, check=True, capture_output=True, timeout=PDF_OCR_TIMEOUT_SECONDS)
+        return output_path.is_file()
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning(
+            "[documents.ocr] OCRmyPDF failed error_type=%s exit_code=%s",
+            type(exc).__name__, getattr(exc, "returncode", None),
+        )
+        return False
 
 
 def _parse_docx(path: Path) -> DocumentParseResult:
@@ -704,11 +741,3 @@ def _flush_section(
         )
     )
     section_lines.clear()
-
-
-def _is_low_text_density(result: DocumentParseResult) -> bool:
-    pages = [page for page in result.pages if page.strip()]
-    if not pages:
-        return len(result.text.strip()) < LOW_TEXT_DENSITY_CHARS_PER_PAGE
-    average_chars = len(result.text.strip()) / max(1, len(pages))
-    return average_chars < LOW_TEXT_DENSITY_CHARS_PER_PAGE

@@ -30,7 +30,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential gcc libpq-dev git \
     wget jq \
     libglib2.0-0 \
-    ocrmypdf tesseract-ocr tesseract-ocr-eng ghostscript \
+    ocrmypdf tesseract-ocr tesseract-ocr-eng tesseract-ocr-por ghostscript \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

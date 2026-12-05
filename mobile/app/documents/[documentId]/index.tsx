@@ -44,6 +44,7 @@ type DocumentDetail = {
   file_mime?: string | null;
   file_size?: number | null;
   content_preview?: string | null;
+  enhancement_status?: 'pending' | 'processing' | 'complete' | 'failed';
   created_at?: string;
   updated_at?: string;
   linked_contacts?: {
@@ -84,6 +85,8 @@ export default function DocumentDetailScreen() {
   const [error, setError] = React.useState<string | null>(null);
   const [isDownloading, setIsDownloading] = React.useState(false);
   const [isDeleting, setIsDeleting] = React.useState(false);
+  const [isRetrying, setIsRetrying] = React.useState(false);
+  const isReading = document?.enhancement_status === 'pending' || document?.enhancement_status === 'processing';
 
   const ensureNotificationPermission = React.useCallback(async (): Promise<boolean> => {
     const current = await Notifications.getPermissionsAsync();
@@ -216,6 +219,46 @@ export default function DocumentDetailScreen() {
       return undefined;
     }, [loadDocument]),
   );
+
+  useFocusEffect(
+    React.useCallback(() => {
+      if (!documentId || !isReading) return;
+      let active = true;
+      const request = new AbortController();
+      let timeout: ReturnType<typeof setTimeout>;
+      const poll = () => {
+        void apiFetch(`/mobile/documents/${encodeURIComponent(documentId)}`, { signal: request.signal })
+          .then((result) => {
+            if (active) setDocument(result as DocumentDetail);
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            if (active) timeout = setTimeout(poll, 4000);
+          });
+      };
+      timeout = setTimeout(poll, 4000);
+      return () => {
+        active = false;
+        request.abort();
+        clearTimeout(timeout);
+      };
+    }, [documentId, isReading]),
+  );
+
+  const retryReading = React.useCallback(async () => {
+    if (!documentId || isRetrying) return;
+    setIsRetrying(true);
+    try {
+      const result = await apiFetch(`/mobile/documents/${encodeURIComponent(documentId)}/enhance`, {
+        method: 'POST',
+      });
+      setDocument(result as DocumentDetail);
+    } catch {
+      showError('Couldn’t start reading this document again.');
+    } finally {
+      setIsRetrying(false);
+    }
+  }, [documentId, isRetrying, showError]);
 
   const headerOverlayOpacity = React.useMemo(
     () =>
@@ -404,6 +447,13 @@ export default function DocumentDetailScreen() {
                 </Text>
               ) : null}
               {document.description ? <Text style={styles.bodyText}>{document.description}</Text> : null}
+              {isReading ? <Text style={styles.bodyText}>Reading document…</Text> : null}
+              {document.enhancement_status === 'failed' ? (
+                <Text style={styles.bodyText}>Some text couldn’t be read. You can try again.</Text>
+              ) : null}
+              {!isReading && (document.file_mime === 'application/pdf' || document.enhancement_status === 'failed') ? (
+                <Button label="Read text again" onPress={() => void retryReading()} disabled={isRetrying} variant="secondary" />
+              ) : null}
             </Card>
 
             {document.content_preview ? (
