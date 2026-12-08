@@ -449,7 +449,7 @@ def _ask_validated(payload, *, phase):
     context_rejected = False
     for attempt in range(2):
         fitted = _fit_payload(payload, budget, system, response_format)
-        logger.info(
+        logger.debug(
             "[intelligence] request_prepared stage=%s source_parts=%d input_estimate=%d input_budget=%d output_budget=%d",
             "extraction" if phase.startswith("Extract") else "reconciliation",
             len(fitted.get("sources", [])),
@@ -457,6 +457,7 @@ def _ask_validated(payload, *, phase):
             budget,
             output,
         )
+        started = time.monotonic()
         try:
             with diagnostic_scope(
                 stage="extraction" if phase.startswith("Extract") else "reconciliation"
@@ -471,7 +472,7 @@ def _ask_validated(payload, *, phase):
                     _json(fitted),
                     system_prompt=system,
                     use_fast_model=False,
-                    temperature=0,
+                    temperature=0.1,
                     stream=True,
                     reasoning_effort="medium",
                     timeout=300,
@@ -505,14 +506,16 @@ def _ask_validated(payload, *, phase):
         except LLMOutputExhaustedError as exc:
             stage = "extraction" if phase.startswith("Extract") else "reconciliation"
             exc.stage = stage
-            diagnostic(
-                "intelligence_output_exhausted",
+            exc.details.update(
                 stage=stage,
                 attempt=attempt + 1,
                 source_parts=len(fitted.get("sources", [])),
                 candidates=len(fitted.get("candidates", [])),
+                input_budget=budget,
                 output_budget=output,
+                elapsed_seconds=round(time.monotonic() - started, 1),
             )
+            diagnostic("intelligence_output_exhausted", **exc.details)
             if attempt:
                 raise
             logger.info(

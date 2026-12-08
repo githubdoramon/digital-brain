@@ -508,6 +508,26 @@ def test_leases_recover_and_serialize_runs_per_owner(database):
         store.apply_batch(OWNER, claimed, [], {}, [])
 
 
+def test_blocked_admission_yields_before_model_work(database, monkeypatch):
+    setup_owner(database)
+    ingest(database)
+    admission = jobs.llm_admission
+    endpoint = "https://models.example.test/v1"
+    monkeypatch.setattr(admission, "_STATES", {})
+    monkeypatch.setenv("LLM_BASE_URL", endpoint)
+    admission._state(endpoint).background = True
+
+    def unexpected_model(*args, **kwargs):
+        pytest.fail("A busy model lane must yield before preparing a request")
+
+    monkeypatch.setattr(model, "analyze", unexpected_model)
+    assert jobs.process_once({OWNER}) is True
+
+    with database() as conn:
+        run = conn.execute("SELECT status, lease_token, error_code FROM intelligence_runs").fetchone()
+        assert dict(run) == {"status": "pending", "lease_token": None, "error_code": "background_busy"}
+        assert conn.execute("SELECT COUNT(*) AS n FROM intelligence_processed").fetchone()["n"] == 0
+
 def test_failed_inference_keeps_receipts_unadvanced_and_uses_safe_error(database, monkeypatch):
     setup_owner(database)
     ingest(database)

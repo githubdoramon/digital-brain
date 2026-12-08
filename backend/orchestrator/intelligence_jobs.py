@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from datetime import datetime, time, timedelta
+from time import monotonic
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -145,13 +146,15 @@ def finish_run(run, *, more=False, failed=False):
             )
         conn.commit()
     if changed:
+        if more:
+            return
         try:
             counts = intelligence.progress(
                 run["user_email"], run["cutoff"], knowledge_only=run["knowledge_only"]
             )
             logger.info(
                 "[intelligence] run_%s mode=%s %s",
-                "failed" if failed else "yielded" if more else "drained",
+                "failed" if failed else "drained",
                 "history" if run["knowledge_only"] else "scheduled",
                 " ".join(f"{name}={value}" for name, value in counts.items()),
             )
@@ -177,7 +180,7 @@ def process_once(owners):
                 (exc.reason, exc.delay, run["run_id"], run["lease_token"]),
             )
             conn.commit()
-        logger.info("[intelligence] run_deferred reason=%s delay_s=%d", exc.reason, exc.delay)
+        logger.debug("[intelligence] run_deferred reason=%s delay_s=%d", exc.reason, exc.delay)
         return True
     except Exception as exc:
         finish_run(run, failed=True)
@@ -203,7 +206,7 @@ def _heartbeat(run):
 
 @traced_intelligence_run()
 def _process_run(run):
-    logger.info(
+    logger.debug(
         "[intelligence] run_started mode=%s owner=%s run_id=%s cutoff=%s",
         "history" if run["knowledge_only"] else "scheduled",
         run["user_email"],
@@ -231,6 +234,8 @@ def _process_run(run):
                         run["user_email"], run["cutoff"], review=True, after_source=run.get("review_cursor",0)
                     )
             if review_batch or (not run["knowledge_only"] and not run["reviewed"]):
+                if intelligence_model.eligible_sources(review_batch):
+                    llm_admission.background_ready(raise_if_blocked=True)
                 try:
                     context, findings = (
                         intelligence_model.analyze(run["user_email"], review_batch, durable_splits=True)
@@ -263,6 +268,7 @@ def _process_run(run):
         needs_model = bool(intelligence_model.eligible_sources(batch))
         try:
             if needs_model:
+                llm_admission.background_ready(raise_if_blocked=True)
                 model_batches += 1
                 context, findings = intelligence_model.analyze(
                     run["user_email"], batch, knowledge_only=run["knowledge_only"], durable_splits=True
@@ -316,11 +322,14 @@ def _owners():
 
 
 def _loop():
+    next_schedule_check = 0.0
     while not _STOP.is_set():
         try:
             owners = _owners()
-            for owner in owners:
-                enqueue_due(owner)
+            if monotonic() >= next_schedule_check:
+                for owner in owners:
+                    enqueue_due(owner)
+                next_schedule_check = monotonic() + POLL_SECONDS
             processed = process_once(owners)
         except Exception:
             logger.warning("[intelligence] worker tick failed")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from contextvars import ContextVar
 from datetime import datetime
 from enum import Enum
@@ -127,6 +128,7 @@ def enqueue_job(
     delay_seconds: int = 0,
     replace_existing: bool = False,
     input_fingerprint: str | None = None,
+    merge_active_payload: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Create a pending job.
 
@@ -135,16 +137,16 @@ def enqueue_job(
     restarts. Revision-aware completion calls then ignore superseded in-flight work.
     Opt-in fingerprints preserve identical work, including successful results and
     failed-job backoff. A result may return its post-enrichment input_fingerprint
-    so derived output does not trigger its own replacement job.
+    so derived output does not trigger its own replacement job. A merge can carry
+    request options from an unfinished job into its replacement under the row lock.
     """
     job_payload = dict(payload or {})
     if input_fingerprint is not None:
         job_payload["input_fingerprint"] = input_fingerprint
-    payload_json = _to_json(job_payload)
     with get_conn() as conn, conn.cursor() as cur:
-        if input_fingerprint is not None:
+        if input_fingerprint is not None or merge_active_payload is not None:
             # Serialize first insertion too: SELECT FOR UPDATE cannot lock a
-            # missing row. This is scoped to jobs opting into input deduplication.
+            # missing row. This is scoped to jobs that merge or deduplicate input.
             cur.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                 (json.dumps([job_type, user_email, dedupe_key]),),
@@ -208,6 +210,13 @@ def enqueue_job(
                 "created": False,
             }
 
+        if merge_active_payload is not None and existing and existing["status"] in {
+            AsyncJobStatus.PENDING.value,
+            AsyncJobStatus.RUNNING.value,
+            AsyncJobStatus.FAILED.value,
+        }:
+            job_payload = merge_active_payload(existing.get("payload") or {}, job_payload)
+        payload_json = _to_json(job_payload)
         job_id = f"async_job:{uuid4().hex}"
         if existing:
             cur.execute(

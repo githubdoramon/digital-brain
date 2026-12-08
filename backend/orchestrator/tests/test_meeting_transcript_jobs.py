@@ -2,11 +2,14 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+import llm_admission
 import meeting_transcript_jobs
 from auth import get_current_user
+from llm_helpers import LLMUnavailableError
 from routes.events import create_events_router
 from schemas import MeetingTranscriptPayload
 
@@ -78,7 +81,7 @@ def test_process_due_once_retries_failed_job(monkeypatch):
     monkeypatch.setattr(meeting_transcript_jobs, "_find_existing_transcript_event", lambda payload: None)
 
     def fail_ingest(*_args, **_kwargs):
-        raise RuntimeError("temporary LLM outage")
+        raise LLMUnavailableError("temporary LLM outage")
 
     monkeypatch.setattr(meeting_transcript_jobs.events_service, "ingest_meeting_transcript", fail_ingest)
     monkeypatch.setattr(
@@ -91,7 +94,7 @@ def test_process_due_once_retries_failed_job(monkeypatch):
     assert marked[0][0] == ("async_job:test",)
     assert marked[0][1]["revision"] == 2
     assert marked[0][1]["retry_delay_seconds"] == meeting_transcript_jobs.RETRY_SECONDS
-    assert "temporary LLM outage" in marked[0][1]["error"]
+    assert marked[0][1]["error"] == "model_unavailable"
 
 
 def test_process_due_once_marks_success(monkeypatch):
@@ -146,7 +149,7 @@ def test_process_due_once_skips_unchanged_transcript_hash(monkeypatch):
     monkeypatch.setattr(
         meeting_transcript_jobs,
         "_find_existing_transcript_event",
-        lambda payload: {"id": "event:test", "raw": {"transcript_hash": "hash-1"}},
+        lambda payload: {"id": "event:test", "summary": "Existing summary", "raw": {"transcript_hash": "hash-1"}},
     )
     monkeypatch.setattr(
         meeting_transcript_jobs.events_service,
@@ -170,6 +173,68 @@ def test_process_due_once_skips_unchanged_transcript_hash(monkeypatch):
         "reason": "unchanged_transcript_hash",
         "transcript_hash": "hash-1",
     }
+
+
+def test_legacy_excerpt_does_not_skip_same_hash(monkeypatch):
+    monkeypatch.setattr(
+        meeting_transcript_jobs,
+        "_find_existing_transcript_event",
+        lambda payload: {
+            "id": "event:test",
+            "summary": "Transcript excerpt: Original transcript.",
+            "raw": {"transcript_hash": "hash-1"},
+        },
+    )
+
+    assert meeting_transcript_jobs._unchanged_transcript_result(_payload()) is None
+
+
+def test_summary_generation_propagates_provider_failure(monkeypatch):
+    def fail_summary(*_args, **_kwargs):
+        raise LLMUnavailableError("Test provider outage")
+
+    monkeypatch.setattr("llm_helpers.call_llm_json_agentic", fail_summary)
+
+    with pytest.raises(LLMUnavailableError):
+        meeting_transcript_jobs.events_service._generate_meeting_transcript_summary(
+            _payload(),
+            "We agreed to write up the release plan.",
+            current_user={"email": "user@example.test"},
+            people_context={},
+        )
+
+
+def test_meeting_model_deferral_is_not_recorded_as_a_summary_failure(monkeypatch):
+    def defer_summary(*_args, **_kwargs):
+        raise llm_admission.BackgroundDeferred("background_turn")
+
+    def unexpected_failure(*_args, **_kwargs):
+        raise AssertionError("Deferral must release the claim without failing the job")
+
+    def claim(job_type):
+        job = {
+            "job_id": "async_job:test",
+            "revision": 2,
+            "payload": {
+                "transcript": _payload().model_dump(by_alias=True, mode="json"),
+                "current_user": {"email": "user@example.test"},
+                "force_regenerate": True,
+            },
+        }
+        meeting_transcript_jobs.async_jobs._ACTIVE_WORKER.get()["job"] = job
+        return job
+
+    monkeypatch.setattr(meeting_transcript_jobs.async_jobs, "claim_due_job", claim)
+    monkeypatch.setattr(meeting_transcript_jobs.events_service, "ingest_meeting_transcript", defer_summary)
+    release = []
+    monkeypatch.setattr(
+        meeting_transcript_jobs.async_jobs,
+        "defer_job",
+        lambda job_id, **kwargs: release.append((job_id, kwargs)),
+    )
+    monkeypatch.setattr(meeting_transcript_jobs.async_jobs, "mark_failed", unexpected_failure)
+    assert meeting_transcript_jobs.process_due_once() is True
+    assert release == [("async_job:test", {"revision": 2, "delay": 5})]
 
 
 def test_process_due_once_regenerates_when_transcript_hash_differs(monkeypatch):
@@ -230,7 +295,7 @@ def test_process_due_once_force_regenerate_bypasses_same_hash_skip(monkeypatch):
     monkeypatch.setattr(
         meeting_transcript_jobs,
         "_find_existing_transcript_event",
-        lambda payload: {"id": "event:test", "raw": {"transcript_hash": "hash-1"}},
+        lambda payload: {"id": "event:test", "summary": "Existing summary", "raw": {"transcript_hash": "hash-1"}},
     )
     monkeypatch.setattr(
         meeting_transcript_jobs.events_service,

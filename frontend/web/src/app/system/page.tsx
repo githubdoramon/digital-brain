@@ -35,6 +35,7 @@ type ServiceVersionResponse = {
 type LogRow = LogEntry & { rowKey: string };
 
 const LOG_LEVELS: LogLevel[] = ["debug", "info", "decision", "warning", "error"];
+const DEFAULT_LOG_LEVELS = LOG_LEVELS.filter((level) => level !== "debug");
 const LOG_SERVICES: { id: LogService; label: string }[] = [
   { id: "orchestrator", label: "Orchestrator" },
   { id: "robot_gateway", label: "Robot Gateway" },
@@ -547,7 +548,7 @@ export default function SystemStatusPage() {
   const [isBuildExpanded, setIsBuildExpanded] = useState(false);
   const [logEntries, setLogEntries] = useState<LogRow[]>([]);
   const [logErrors, setLogErrors] = useState<Partial<Record<LogService, string>>>({});
-  const [selectedLevels, setSelectedLevels] = useState<LogLevel[]>(LOG_LEVELS);
+  const [selectedLevels, setSelectedLevels] = useState<LogLevel[]>(DEFAULT_LOG_LEVELS);
   const [selectedServices, setSelectedServices] = useState<LogService[]>(
     LOG_SERVICES.map((service) => service.id)
   );

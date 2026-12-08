@@ -152,7 +152,7 @@ def _blocked(state, now, lane):
     return None
 
 
-def background_ready():
+def background_ready(*, raise_if_blocked=False):
     session = _SESSION.get()
     if session is None:
         return True
@@ -160,9 +160,12 @@ def background_ready():
         state = _state(session["endpoint"])
         now = time.monotonic()
         _register(state, session["lane"], now)
-        session["ready"] = _blocked(state, now, session["lane"]) is None
-        if not session["ready"]:
+        blocked = _blocked(state, now, session["lane"])
+        session["ready"] = blocked is None
+        if blocked:
             state.deferred += 1
+            if raise_if_blocked:
+                raise _record_deferral(blocked)
         return session["ready"]
 
 

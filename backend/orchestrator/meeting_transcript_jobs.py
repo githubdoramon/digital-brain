@@ -7,7 +7,10 @@ from typing import Any, Callable
 import async_jobs
 import contacts as contacts_service
 import events as events_service
+import llm_admission
 import todos as todos_service
+from job_leases import lease_heartbeat
+from llm_policy import failure_code
 from observability.logger import get_runtime_logger
 from scheduled_jobs import MEETING_TRANSCRIPT
 from schemas import MeetingTranscriptPayload, TodoIn
@@ -22,6 +25,12 @@ POLL_SECONDS = MEETING_TRANSCRIPT.poll_seconds
 
 _WORKER_THREAD: threading.Thread | None = None
 _STOP_EVENT = threading.Event()
+
+
+def _preserve_regeneration(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    if existing.get("force_regenerate"):
+        return {**incoming, "force_regenerate": True}
+    return incoming
 
 
 def enqueue_transcript(
@@ -48,17 +57,13 @@ def enqueue_transcript(
         status_message="Queued",
         delay_seconds=debounce_seconds,
         replace_existing=True,
+        merge_active_payload=_preserve_regeneration,
     )
     logger.info(
-        "[meeting_transcript_jobs] queued job_id=%s revision=%s user=%s meeting_key=%s "
-        "upload_id=%s session_id=%s transcript_hash=%s",
+        "[meeting_transcript_jobs] queued job_id=%s revision=%s requested_regeneration=%s",
         job.get("job_id"),
         job.get("revision"),
-        user_email,
-        meeting_key,
-        payload.upload_id,
-        payload.session_id,
-        payload.transcript_hash,
+        force_regenerate,
     )
     return {
         "job_id": job.get("job_id"),
@@ -114,7 +119,7 @@ def get_worker_status() -> dict[str, Any]:
     }
 
 
-@async_jobs.background_worker("meeting_transcript_jobs", poll_seconds=POLL_SECONDS)
+@async_jobs.background_worker("meeting_transcript_jobs", poll_seconds=POLL_SECONDS, check_claim=True)
 def process_due_once(
     *,
     todo_writer: Callable[[TodoIn], None] | None = None,
@@ -149,24 +154,32 @@ def process_due_once(
             )
             return True
 
-        result = events_service.ingest_meeting_transcript(
-            transcript,
-            current_user=dict(payload.get("current_user") or {}),
-            todo_writer=todo_writer or todos_service.ingest_todo,
-        )
+        with lease_heartbeat(lambda: async_jobs.heartbeat_job(job_id, revision)):
+            result = events_service.ingest_meeting_transcript(
+                transcript,
+                current_user=dict(payload.get("current_user") or {}),
+                todo_writer=todo_writer or todos_service.ingest_todo,
+            )
+    except llm_admission.BackgroundDeferred:
+        raise
+    except async_jobs.JobSuperseded:
+        return True
     except Exception as exc:
-        logger.exception(
-            "[meeting_transcript_jobs] processing failed job_id=%s revision=%s; retrying in %ss",
+        reason = failure_code(exc)
+        retry_delay = RETRY_SECONDS * 2 ** min(int(job.get("attempts") or 0), 4)
+        logger.warning(
+            "[meeting_transcript_jobs] retry_scheduled job_id=%s revision=%s reason=%s delay_s=%s",
             job_id,
             revision,
-            RETRY_SECONDS,
+            reason,
+            retry_delay,
         )
         async_jobs.mark_failed(
             job_id,
-            error=str(exc),
+            error=reason,
             status_message="Retry scheduled",
             revision=revision,
-            retry_delay_seconds=RETRY_SECONDS,
+            retry_delay_seconds=retry_delay,
         )
         return True
 
@@ -186,8 +199,12 @@ def process_due_once(
 
 
 def _worker_loop() -> None:
+    next_recovery = 0.0
     while not _STOP_EVENT.is_set():
         try:
+            if time.monotonic() >= next_recovery:
+                async_jobs.recover_stale_jobs(job_type=JOB_TYPE)
+                next_recovery = time.monotonic() + 30
             processed = process_due_once()
         except Exception:
             logger.exception("[meeting_transcript_jobs] worker tick failed")
@@ -216,6 +233,10 @@ def _unchanged_transcript_result(
 
     raw = event.get("raw") if isinstance(event, dict) else None
     if not isinstance(raw, dict):
+        return None
+
+    summary = str(event.get("summary") or "").strip()
+    if not summary or summary.startswith(events_service.LEGACY_TRANSCRIPT_EXCERPT_PREFIX):
         return None
 
     stored_hash = str(raw.get("transcript_hash") or "").strip()

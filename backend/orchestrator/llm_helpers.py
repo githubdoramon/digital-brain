@@ -77,6 +77,10 @@ class LLMOutputExhaustedError(RuntimeError):
 
     code = "output_exhausted"
 
+    def __init__(self, message="output_exhausted", *, details=None):
+        super().__init__(message)
+        self.details = details or {}
+
 
 class LLMDegenerateOutputError(LLMOutputExhaustedError):
     """Structured generation was cancelled before it exhausted the full allowance."""
@@ -84,8 +88,7 @@ class LLMDegenerateOutputError(LLMOutputExhaustedError):
     code = "output_degenerate"
 
     def __init__(self, reason):
-        super().__init__(reason)
-        self.details = {"reason": reason}
+        super().__init__(reason, details={"reason": reason})
 
 
 class LLMEmptyContentError(ValueError):
@@ -864,6 +867,7 @@ def _post_chat_completion_stream(
             diagnostic(
                 "llm_response",
                 model=payload.get("model"),
+                max_tokens=payload.get("max_tokens"),
                 choices=[{"finish_reason": finish_reason, "content": accumulated_content}],
                 usage=accumulated_usage,
             )
@@ -1241,15 +1245,28 @@ def call_llm(
         sensitive_payload=sensitive_payload,
     )
     choice = data.get("choices", [{}])[0]
+    message = choice.get("message") or {}
+    content = message.get("content", "")
     if reject_truncated and choice.get("finish_reason") == "length":
-        usage = data.get("usage") or {}
-        logger.warning(
-            "[llm_helpers] output_exhausted completion_tokens=%s prompt_tokens=%s",
-            usage.get("completion_tokens"),
-            usage.get("prompt_tokens"),
-        )
-        raise LLMOutputExhaustedError("output_exhausted")
-    content = choice.get("message", {}).get("content", "")
+        usage = data.get("usage")
+        usage = usage if isinstance(usage, dict) else {}
+        completion_details = usage.get("completion_tokens_details")
+        completion_details = completion_details if isinstance(completion_details, dict) else {}
+        reasoning = message.get("reasoning") or message.get("reasoning_content")
+        stats = {
+            "finish_reason": "length",
+            "visible_chars": len(content) if isinstance(content, str) else 0,
+            "reasoning_chars": len(reasoning) if isinstance(reasoning, str) else None,
+        }
+        for name, count in (
+            ("prompt_tokens", usage.get("prompt_tokens")),
+            ("completion_tokens", usage.get("completion_tokens")),
+            ("reasoning_tokens", completion_details.get("reasoning_tokens")),
+        ):
+            if type(count) is int and count >= 0:
+                stats[name] = count
+        logger.debug("[llm_helpers] output_exhausted %s", stats)
+        raise LLMOutputExhaustedError(details=stats)
 
     if not content:
         raise LLMEmptyContentError("LLM returned empty content")

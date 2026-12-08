@@ -89,6 +89,7 @@ def test_exhaustion_retry_changes_only_failed_request_and_is_bounded(monkeypatch
     assert len(calls) == 2
     assert calls[0][0]["sources"] == calls[1][0]["sources"]
     assert "exactly ONE compact JSON object" in calls[1][1]["system_prompt"]
+    assert calls[0][1]["temperature"] == calls[1][1]["temperature"] == 0.1
     assert calls[0][1]["reasoning_effort"] == calls[1][1]["reasoning_effort"] == "medium"
     calls.clear()
 
@@ -97,9 +98,13 @@ def test_exhaustion_retry_changes_only_failed_request_and_is_bounded(monkeypatch
         raise llm_helpers.LLMOutputExhaustedError()
 
     monkeypatch.setattr(model, "call_llm_json", always_exhaust)
-    with pytest.raises(llm_helpers.LLMOutputExhaustedError):
+    with pytest.raises(llm_helpers.LLMOutputExhaustedError) as raised:
         model._ask(payload, phase="Extract supported candidates")
     assert len(calls) == 2
+    assert raised.value.details["stage"] == "extraction"
+    assert raised.value.details["attempt"] == 2
+    assert raised.value.details["source_parts"] == 1
+    assert raised.value.details["elapsed_seconds"] >= 0
 
 
 def test_reconciliation_exhaustion_splits_without_reextracting(database, monkeypatch):

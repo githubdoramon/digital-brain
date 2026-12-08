@@ -13,6 +13,7 @@ import intelligence_model as model
 import knowledge_jobs
 import llm_admission as gate
 import llm_helpers
+import meeting_transcript_jobs
 import tag_generation_cache as cache
 import tags_manager
 from llm_output_guard import JSONOutputGuard
@@ -159,6 +160,35 @@ def jobs_db(database, monkeypatch):
         conn.execute((root / "0091_cancelled_async_jobs.sql").read_text())
     monkeypatch.setattr(async_jobs, "get_conn", database)
     return database
+
+
+def test_same_meeting_upload_preserves_pending_rerun(jobs_db):
+    from tests.test_meeting_transcript_jobs import _payload
+
+    user = {"email": OWNER}
+    first = meeting_transcript_jobs.enqueue_transcript(
+        _payload(), current_user=user, force_regenerate=True,
+    )
+    second = meeting_transcript_jobs.enqueue_transcript(
+        _payload(upload_id="repeat-upload"), current_user=user,
+    )
+    row = async_jobs.get_job(
+        job_type=meeting_transcript_jobs.JOB_TYPE,
+        user_email=OWNER,
+        dedupe_key=first["meeting_key"],
+    )
+    assert second["revision"] == first["revision"] + 1
+    assert row["payload"]["transcript"]["upload_id"] == "repeat-upload"
+    assert row["payload"]["force_regenerate"] is True
+
+    async_jobs.mark_succeeded(second["job_id"], revision=second["revision"])
+    meeting_transcript_jobs.enqueue_transcript(_payload(), current_user=user)
+    row = async_jobs.get_job(
+        job_type=meeting_transcript_jobs.JOB_TYPE,
+        user_email=OWNER,
+        dedupe_key=first["meeting_key"],
+    )
+    assert row["payload"]["force_regenerate"] is False
 
 
 def test_background_worker_503_defers_claim_without_retries_and_blocks_other_lanes(
@@ -364,6 +394,47 @@ def test_structured_stream_preserves_utf8_bytes_and_accepts_data_without_space(m
         )["label"]
         == "Observação"
     )
+    response.close.assert_called_once()
+
+
+@pytest.mark.parametrize("with_usage", [False, True])
+def test_truncated_stream_reports_generation_counts_without_model_text(monkeypatch, with_usage):
+    response = MagicMock(status_code=200)
+    visible = '{"findings":'
+    reasoning = "Synthetic private reasoning."
+    response.iter_lines.return_value = [
+        "data:" + json.dumps({
+            "choices": [{
+                "delta": {"content": visible, "reasoning_content": reasoning},
+                "finish_reason": "length",
+            }],
+        }),
+    ]
+    if with_usage:
+        response.iter_lines.return_value.append("data:" + json.dumps({
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 550,
+                "completion_tokens": 100,
+                "completion_tokens_details": {"reasoning_tokens": 95},
+            },
+        }))
+    response.iter_lines.return_value.append("data:[DONE]")
+    monkeypatch.setattr(llm_helpers.requests, "post", lambda *a, **k: response)
+
+    with pytest.raises(llm_helpers.LLMOutputExhaustedError) as raised:
+        llm_helpers.call_llm_json(
+            "Synthetic evidence", stream=True, response_format={"type": "json_object"}
+        )
+
+    expected = {
+        "finish_reason": "length",
+        "visible_chars": len(visible),
+        "reasoning_chars": len(reasoning),
+    }
+    if with_usage:
+        expected.update(prompt_tokens=550, completion_tokens=100, reasoning_tokens=95)
+    assert raised.value.details == expected
     response.close.assert_called_once()
 
 

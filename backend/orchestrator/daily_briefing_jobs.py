@@ -279,7 +279,8 @@ def log_queue_health():
             (JOB_TYPE,),
         )
         rows = [dict(row) for row in cur.fetchall()]
-    logger.info("[briefing.job] queue_health states=%s", rows)
+    if rows:
+        logger.info("[briefing.job] queue_health states=%s", rows)
 
 
 def _execute_daily_briefing_job(

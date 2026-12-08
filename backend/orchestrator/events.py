@@ -37,8 +37,7 @@ MAX_EVENT_EMBED_CHARS = 6000
 # that leaves room for instructions, participant context, and structured JSON output.
 MAX_TRANSCRIPT_SUMMARY_INPUT_CHARS = 300_000
 MEETING_TRANSCRIPT_SUMMARY_TIMEOUT_SECONDS = 600
-SUMMARY_LOG_PREVIEW_CHARS = 3000
-ACTION_ITEMS_LOG_PREVIEW_CHARS = 5000
+LEGACY_TRANSCRIPT_EXCERPT_PREFIX = "Transcript excerpt:"
 
 EVENT_TYPE_CHOICES = {
     "generic",
@@ -550,12 +549,6 @@ def ingest_meeting_transcript(
         current_user=current_user,
     )
     _create_coworker_relationships(attendee_contacts_by_domain)
-    logger.info(
-        "[meeting_transcript] Contacts resolved upload_id=%s participant_count=%d contact_ids=%s",
-        payload.upload_id,
-        len(participants),
-        unique_contacts,
-    )
     people_context = _build_meeting_transcript_people_context(
         participants,
         contact_ids=unique_contacts,
@@ -575,16 +568,6 @@ def ingest_meeting_transcript(
         current_user_identifiers=people_context.get("current_user_identifiers") or [],
     )
     summary_result = {**summary_result, "action_items": action_items}
-    logger.info(
-        "[meeting_transcript] Summary generated upload_id=%s session_id=%s transcript_hash=%s "
-        "summary_preview=%s action_items=%s",
-        payload.upload_id,
-        payload.session_id,
-        payload.transcript_hash,
-        _truncate_log_text(summary, SUMMARY_LOG_PREVIEW_CHARS),
-        _truncate_log_text(json.dumps(action_items, ensure_ascii=False), ACTION_ITEMS_LOG_PREVIEW_CHARS),
-    )
-
     raw_payload = {
         "source": "meeting_transcript_ingest",
         "upload_id": payload.upload_id,
@@ -644,12 +627,6 @@ def ingest_meeting_transcript(
         current_user_contact_id=(contact_cache.get(current_email) or (None, False))[0],
         todo_writer=todo_writer,
     )
-    logger.info(
-        "[meeting_transcript] Ingestion complete upload_id=%s event_id=%s created_todo_ids=%s",
-        payload.upload_id,
-        event_id,
-        created_todo_ids,
-    )
     return {
         "event_id": event_id,
         "summary": summary,
@@ -657,13 +634,6 @@ def ingest_meeting_transcript(
         "created_todo_ids": created_todo_ids,
         "contact_ids": unique_contacts,
     }
-
-
-def _truncate_log_text(value: str | None, limit: int) -> str:
-    text = str(value or "").strip()
-    if len(text) <= limit:
-        return text
-    return f"{text[:limit].rstrip()}..."
 
 
 def _get_transcript_external_identifier(payload: MeetingTranscriptPayload) -> str | None:
@@ -989,10 +959,9 @@ def _generate_meeting_transcript_summary(
     people_context: dict[str, Any],
 ) -> dict[str, Any]:
     if not transcript_text:
-        return _fallback_meeting_transcript_summary(payload, transcript_text)
+        return _empty_meeting_transcript_summary(payload)
 
     from llm_helpers import (
-        LLMUnavailableError,
         build_json_schema_response_format,
         call_llm_json_agentic,
     )
@@ -1043,38 +1012,29 @@ Action item rules:
         schema=MEETING_TRANSCRIPT_SUMMARY_RESPONSE_SCHEMA,
     )
 
-    try:
-        generated = call_llm_json_agentic(
-            prompt,
-            system_prompt=(
-                "You write accurate meeting summaries and extract only grounded action items. "
-                "Return schema-valid JSON. Use your reasoning as needed, then emit the final "
-                "JSON object. Do not stop after reasoning without producing the object."
-            ),
-            use_fast_model=False,
-            timeout=MEETING_TRANSCRIPT_SUMMARY_TIMEOUT_SECONDS,
-            max_tokens=16_384,
-            temperature=0.2,
-            reasoning_effort="xhigh",
-            response_format=response_format,
-            max_turns=3,
-            result_validator=_is_satisfactory_meeting_summary,
-        )
-    except (LLMUnavailableError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
-        logger.warning("[meeting_transcript] LLM summary unavailable after agentic continuation: %s", exc)
-        return _fallback_meeting_transcript_summary(payload, transcript_text)
-
-    return _normalize_meeting_summary_result(generated, payload, transcript_text)
+    generated = call_llm_json_agentic(
+        prompt,
+        system_prompt=(
+            "You write accurate meeting summaries and extract only grounded action items. "
+            "Return schema-valid JSON. Use your reasoning as needed, then emit the final "
+            "JSON object. Do not stop after reasoning without producing the object."
+        ),
+        use_fast_model=False,
+        timeout=MEETING_TRANSCRIPT_SUMMARY_TIMEOUT_SECONDS,
+        max_tokens=16_384,
+        temperature=0.2,
+        reasoning_effort="xhigh",
+        response_format=response_format,
+        max_turns=3,
+        result_validator=_is_satisfactory_meeting_summary,
+    )
+    return _normalize_meeting_summary_result(generated)
 
 
-def _normalize_meeting_summary_result(
-    result: dict[str, Any],
-    payload: MeetingTranscriptPayload,
-    transcript_text: str,
-) -> dict[str, Any]:
+def _normalize_meeting_summary_result(result: dict[str, Any]) -> dict[str, Any]:
     summary = " ".join(str(result.get("summary") or "").split()).strip()
-    if not summary:
-        return _fallback_meeting_transcript_summary(payload, transcript_text)
+    if not summary or summary.startswith(LEGACY_TRANSCRIPT_EXCERPT_PREFIX):
+        raise ValueError("No meeting summary was generated")
 
     action_items: list[dict[str, str | None]] = []
     raw_action_items = result.get("action_items")
@@ -1101,7 +1061,7 @@ def _normalize_meeting_summary_result(
 def _is_satisfactory_meeting_summary(result: dict[str, Any]) -> bool:
     summary = " ".join(str(result.get("summary") or "").split()).strip()
     action_items = result.get("action_items")
-    if not summary or not isinstance(action_items, list):
+    if not summary or summary.startswith(LEGACY_TRANSCRIPT_EXCERPT_PREFIX) or not isinstance(action_items, list):
         return False
     return all(
         isinstance(item, dict) and " ".join(str(item.get("task") or "").split()).strip()
@@ -1249,19 +1209,12 @@ def _clean_optional_text(value: Any) -> str | None:
     return cleaned or None
 
 
-def _fallback_meeting_transcript_summary(
-    payload: MeetingTranscriptPayload,
-    transcript_text: str,
-) -> dict[str, Any]:
+def _empty_meeting_transcript_summary(payload: MeetingTranscriptPayload) -> dict[str, Any]:
     description = " ".join(str(payload.meeting.description or "").split()).strip()
-    excerpt = " ".join(str(transcript_text or "").split()).strip()
-    if excerpt:
-        if len(excerpt) > 1200:
-            excerpt = f"{excerpt[:1197].rstrip()}..."
-        return {"summary": f"Transcript excerpt: {excerpt}", "action_items": []}
-    if description:
-        return {"summary": description, "action_items": []}
-    return {"summary": payload.meeting.title or "Meeting transcript received.", "action_items": []}
+    return {
+        "summary": description or payload.meeting.title or "Meeting transcript received.",
+        "action_items": [],
+    }
 
 
 def get_meeting(meeting_id: str) -> dict[str, Any] | None:
@@ -1401,6 +1354,10 @@ def ingest_event(event: EventIn) -> None:
     emb = _generate_event_embedding(embedding_payload)
     people_ids = list(dict.fromkeys(event.people or []))
     with get_conn() as conn, conn.cursor() as cur:
+        if (event.raw or {}).get("source") == "meeting_transcript_ingest":
+            from async_jobs import require_current_job
+
+            require_current_job(cur)
         cur.execute(
             """
             INSERT INTO events (
