@@ -28,7 +28,7 @@ def store(owner: str, tenant: str, user_id: str, email: str, refresh_token: str)
         tokens = result.json()
         id_parts = tokens["id_token"].split(".")
         claims = json.loads(base64.urlsafe_b64decode(id_parts[1] + "=" * (-len(id_parts[1]) % 4)))
-        profile = requests.get("https://graph.microsoft.com/v1.0/me?$select=id,mail,userPrincipalName",
+        profile = requests.get("https://graph.microsoft.com/v1.0/me?$select=id,mail,userPrincipalName,displayName",
             headers={"Authorization": f"Bearer {tokens['access_token']}"}, timeout=30)
         profile.raise_for_status()
         actual = profile.json()
@@ -56,6 +56,9 @@ def store(owner: str, tenant: str, user_id: str, email: str, refresh_token: str)
             VALUES (%s,%s,%s,%s,%s) ON CONFLICT (account_id) DO UPDATE SET
             connected_email=EXCLUDED.connected_email, refresh_token_encrypted=EXCLUDED.refresh_token_encrypted,
             updated_at=NOW(), last_error=NULL""", (account_id, tenant, user_id, email, encrypted))
+        from teams_identity import retain_self
+
+        retain_self(cur, account_id, tenant, user_id, email, str(actual.get("displayName") or ""))
         cur.execute("UPDATE messaging_accounts SET enabled=TRUE, state='connected', generation=generation+1 WHERE account_id=%s", (account_id,))
         conn.commit()
 

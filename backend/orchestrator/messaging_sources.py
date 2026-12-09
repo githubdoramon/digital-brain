@@ -31,7 +31,7 @@ def replace_discovery(owner: str, account_id: str, sources: list[dict], *, compl
         if account["provider"] == "teams" and generation is not None:
             from messaging_normalization import stable_id
 
-            cur.execute("SELECT tenant_id, microsoft_user_id FROM teams_connections WHERE account_id=%s", (account_id,))
+            cur.execute("SELECT tenant_id, microsoft_user_id, connected_email FROM teams_connections WHERE account_id=%s", (account_id,))
             connection = cur.fetchone()
             if not connection:
                 raise LookupError("connection_changed")
@@ -40,6 +40,9 @@ def replace_discovery(owner: str, account_id: str, sources: list[dict], *, compl
                     user_id = person["user_id"]
                     tenant = person.get("tenant_id") or connection["tenant_id"]
                     if user_id == connection["microsoft_user_id"] and tenant == connection["tenant_id"]:
+                        from teams_identity import retain_self
+
+                        retain_self(cur, account_id, tenant, user_id, connection["connected_email"], person["display_name"])
                         continue
                     external_id = stable_id(tenant, user_id) + "@teams.user"
                     cur.execute("""INSERT INTO messaging_identities(identity_id, account_id, external_id, display_name)

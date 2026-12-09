@@ -445,6 +445,10 @@ def identities(
 ) -> list[dict]:
     from messaging_links import source_link
 
+    if provider == Provider.TEAMS:
+        from teams_identity import ensure_existing
+
+        ensure_existing(owner, connection_factory=get_conn)
     with get_conn() as conn, conn.cursor() as cur:
         # Collapse only a provider-verified pair with compatible contact links.
         # Filtering/pagination happen after grouping; message identities stay intact.
@@ -458,7 +462,6 @@ def identities(
                     AND m.lid=i.external_id AND NOT m.conflicted
                 LEFT JOIN messaging_identities p ON p.account_id=i.account_id AND p.external_id=m.phone
                 WHERE a.user_email=%s AND a.provider=%s
-                    AND (a.provider <> 'teams' OR NOT i.is_self)
                     AND (%s::text IS NULL OR i.contact_id=%s)
             ) SELECT r.*, c.display_name AS contact_name,
                 COALESCE(NULLIF(r.display_name,''),

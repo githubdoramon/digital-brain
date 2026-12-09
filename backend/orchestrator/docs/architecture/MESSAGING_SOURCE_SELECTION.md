@@ -87,6 +87,10 @@ automatically, and can be individually disabled. Discovery also runs in the
 background so new direct and group chats do not require a manual refresh. Chat
 participants returned by Graph discovery become linkable Teams identities even
 before a chat is selected; this stores identity metadata, not message content.
+The verified connected Teams account is also a linkable self identity, even when
+it has no imported messages. Existing connections are backfilled when identities
+are listed. The connected email is used as a fallback until a display name is
+available; linking the identity to a contact remains a manual action.
 Channel participants appear when their messages are imported. Listing channel
 members independently would require additional Microsoft Graph permission. A full
 scan of selected sources runs periodically; it stages source pages before saving

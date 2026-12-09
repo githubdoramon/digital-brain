@@ -211,14 +211,16 @@ def test_chat_discovery_makes_people_linkable_without_selecting_messages(databas
                            {"user_id": "other", "tenant_id": "tenant", "display_name": "Colleague"}]}]
     messaging_sources.replace_discovery(owner, account["account_id"], sources, generation=account["generation"])
     identities = archive.identities(owner, provider=Provider.TEAMS)
-    assert len(identities) == 1
-    assert identities[0]["display_name"] == "Colleague"
-    assert identities[0]["external_id"] == stable_id("tenant", "other") + "@teams.user"
+    by_name = {identity["display_name"]: identity for identity in identities}
+    assert set(by_name) == {"Owner", "Colleague"}
+    assert by_name["Owner"]["is_self"] is True
+    assert by_name["Colleague"]["external_id"] == stable_id("tenant", "other") + "@teams.user"
     assert not messaging_sources.list_sources(owner, account["account_id"])[0]["selected"]
     assert archive.search(owner) == []
-    archive.link_identity(owner, identities[0]["identity_id"], "sample-contact", provider=Provider.TEAMS)
+    archive.link_identity(owner, by_name["Colleague"]["identity_id"], "sample-contact", provider=Provider.TEAMS)
     messaging_sources.replace_discovery(owner, account["account_id"], sources, generation=account["generation"])
-    assert archive.identities(owner, provider=Provider.TEAMS)[0]["contact_id"] == "sample-contact"
+    linked = {identity["display_name"]: identity for identity in archive.identities(owner, provider=Provider.TEAMS)}
+    assert linked["Colleague"]["contact_id"] == "sample-contact"
 
 
 def test_direct_and_group_chats_are_auto_selected_but_explicit_opt_out_sticks(database, monkeypatch):
@@ -322,3 +324,59 @@ def test_mobile_teams_identity_search_link_and_unlink_are_owner_scoped(database,
     assert client.put(path, json={"contact_id": None, "expected_contact_id": "sample-contact"}).status_code == 404
     app.dependency_overrides[get_current_user] = lambda: {"email": owner}
     assert client.put(path, json={"contact_id": None, "expected_contact_id": "sample-contact"}).status_code == 200
+
+
+def test_existing_connected_teams_self_is_linkable_before_chat_discovery(database, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from auth import get_current_user
+    from messaging_normalization import stable_id
+    from routes.messaging import create_messaging_router
+
+    with database() as conn:
+        conn.execute("ALTER TABLE messaging_conversations ADD COLUMN analysis_excluded BOOLEAN NOT NULL DEFAULT FALSE")
+        migration = Path(__file__).resolve().parents[1] / "db_migrations/0100_messaging_source_selection.sql"
+        conn.execute(migration.read_text())
+    monkeypatch.setattr(messaging_sources, "get_conn", database)
+    owner = "owner@example.com"
+    account = archive.set_connection(owner, True, Provider.TEAMS)
+    with database() as conn:
+        conn.execute("""INSERT INTO teams_connections(account_id,tenant_id,microsoft_user_id,connected_email,refresh_token_encrypted)
+            VALUES (%s,'tenant','self','owner@work.example','encrypted')""", (account["account_id"],))
+        conn.commit()
+    identities = archive.identities(owner, provider=Provider.TEAMS)
+    assert len(identities) == 1
+    identity = identities[0]
+    assert identity["external_id"] == stable_id("tenant", "self") + "@teams.user"
+    assert identity["display_name"] == "owner@work.example"
+    assert identity["is_self"] is True
+    assert not identity["contact_id"]
+    assert archive.identities("other@example.com", provider=Provider.TEAMS) == []
+    app = FastAPI()
+    app.include_router(create_messaging_router())
+    app.dependency_overrides[get_current_user] = lambda: {"email": owner}
+    client = TestClient(app)
+    path = f"/mobile/messaging/identities/{identity['identity_id']}/contact?provider=teams"
+    found = client.get("/mobile/messaging/identities", params={"provider": "teams", "q": "owner"})
+    assert found.status_code == 200 and found.json()["identities"][0]["is_self"] is True
+    assert client.put(path, json={"contact_id": "sample-contact", "expected_contact_id": None}).status_code == 200
+    sources = [{"source_key": "chat:sample", "kind": "chat", "archive_chat": "abc@teams.chat",
+                "people": [{"user_id": "self", "tenant_id": "tenant", "display_name": "Owner Name"}]}]
+    messaging_sources.replace_discovery(owner, account["account_id"], sources, generation=account["generation"])
+    refreshed = archive.identities(owner, provider=Provider.TEAMS)
+    assert len(refreshed) == 1
+    assert refreshed[0]["display_name"] == "Owner Name"
+    assert refreshed[0]["contact_id"] == "sample-contact"
+    assert refreshed[0]["is_self"] is True
+    version = messaging_sources.set_selected(owner, account["account_id"], "chat:sample", True)
+    now = datetime.now(timezone.utc).isoformat()
+    record = {"kind": "message", "origin": "history", "chat": "abc@teams.chat", "sender": identity["external_id"],
+              "id": "own-message", "sent_at": now, "effective_at": now, "outgoing": True, "name": "Owner Name",
+              "title": "Chat", "self_jid": identity["external_id"], "body": "sent by owner", "attachments": [],
+              "reply_id": None}
+    archive.stage_records(account["account_id"], account["generation"], [record], selection_version=version)
+    archive.drain_once()
+    with database() as conn:
+        sent = conn.execute("SELECT sender_identity_id, outgoing FROM messaging_messages WHERE external_id='own-message'").fetchone()
+    assert sent["sender_identity_id"] == identity["identity_id"] and sent["outgoing"] is True
