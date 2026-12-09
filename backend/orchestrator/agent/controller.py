@@ -92,8 +92,10 @@ from .router import IntentClassification, IntentRouter, IntentType, RouteSource
 from .state import AgentState
 from .thread_focus import (
     checkpoint_update,
+    collect_workspace_passage,
     resolve_relation,
     workspace_message,
+    workspace_passage_tools,
     workspace_user_history,
 )
 from .tool_visibility_policy import (
@@ -295,7 +297,6 @@ class AgentController:
             self._apply_classification_to_state(state, classification)
             state.workspace_note_kind = classification.workspace_note_kind
             state.addressed_pending = classification.addressed_pending
-            state.workspace_note_quote = classification.workspace_note_quote
         state.workspace_relation = resolve_relation(
             workspace, question, classification.workspace_relation if classification else None
         )
@@ -337,11 +338,14 @@ class AgentController:
         if not meeting_recap_request(state.evidence_goal or question) and should_pre_resolve_contacts(
             state.intent, pre_resolve_hint
         ):
+            contact_history = conversation_history
+            if workspace and state.workspace_relation == "continue":
+                contact_history = [*workspace_user_history(workspace), *(conversation_history or [])]
             clarification_prompt = self._prime_contact_scope_for_question(
                 state=state,
                 question=question,
                 user_email=user_email,
-                conversation_history=conversation_history,
+                conversation_history=contact_history,
             )
         if clarification_prompt:
             state.add_question(clarification_prompt)
@@ -629,6 +633,7 @@ class AgentController:
                 )
 
             # Phase 2: Agent loop
+            response_tools = workspace_passage_tools(state)
             while True:
                 limit_action, tools, violation, _ = self._begin_step(
                     state=state,
@@ -651,7 +656,7 @@ class AgentController:
                 llm_start = perf_counter()
                 self._set_active_llm_policy(state=state, question=question, tools_count=len(tools))
                 try:
-                    response = await asyncio.to_thread(self._call_llm, messages, tools)
+                    response = await asyncio.to_thread(self._call_llm, messages, [*tools, *response_tools])
                 except LLMRequestRejected as exc:
                     if exc.code != "context_length_exceeded":
                         raise
@@ -663,8 +668,11 @@ class AgentController:
 
                 message = response.get("message", {})
                 content = (message.get("content") or "").strip()
+                tool_calls = collect_workspace_passage(
+                    state, content, message.get("tool_calls") or [],
+                    enabled=bool(response_tools),
+                )
                 reasoning = str(message.get("reasoning") or "").strip()
-                tool_calls = message.get("tool_calls") or []
 
                 # Trace LLM response
                 trace.trace_llm_response(
@@ -939,6 +947,7 @@ class AgentController:
                 return
 
             accumulated_content = ""
+            response_tools = workspace_passage_tools(state)
 
             while True:
                 limit_action, tools, violation, escalation_reason = self._begin_step(
@@ -983,7 +992,7 @@ class AgentController:
                 llm_start = perf_counter()
 
                 try:
-                    async for chunk in self._stream_llm(messages, tools):
+                    async for chunk in self._stream_llm(messages, [*tools, *response_tools]):
                         message = chunk.get("message", {})
                         delta = message.get("content", "")
 
@@ -1013,6 +1022,10 @@ class AgentController:
                     accumulated_content = answer
                     yield {"type": "token", "content": answer}
                     break
+
+                tool_calls = collect_workspace_passage(
+                    state, current_content, tool_calls, enabled=bool(response_tools),
+                )
 
                 llm_duration = (perf_counter() - llm_start) * 1000
                 final_content_preview = current_content.strip() if not tool_calls else None
@@ -1497,20 +1510,25 @@ class AgentController:
         model = policy.model if policy else (self.llm_model or None)
         trace.trace_llm_request(0)
         started = perf_counter()
+        response_tools = workspace_passage_tools(state)
         response = await asyncio.to_thread(
-            call_llm_with_tools, messages, [], model=model, timeout=90,
+            call_llm_with_tools, messages, response_tools, model=model, timeout=90,
             reasoning_effort="low", max_tokens=2000,
         )
         message = response.get("message", {})
         answer = str(message.get("content") or "").strip()
+        tool_calls = collect_workspace_passage(
+            state, answer, message.get("tool_calls") or [],
+            enabled=bool(response_tools),
+        )
         trace.trace_llm_response(
             (perf_counter() - started) * 1000,
-            has_tool_calls=bool(message.get("tool_calls")),
-            tool_count=len(message.get("tool_calls") or []),
+            has_tool_calls=bool(tool_calls),
+            tool_count=len(tool_calls),
             content_preview=answer or None,
             reasoning_preview=str(message.get("reasoning") or "").strip() or None,
         )
-        if message.get("tool_calls"):
+        if tool_calls:
             return None
         if answer:
             self._check_goal_completion(state, answer)

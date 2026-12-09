@@ -1,0 +1,15 @@
+{
+  "workspace_relation": {
+    "type": "choice",
+    "instructions": "Compare the latest user's task with the saved goal. Decide whether this is still the active assignment. Honor explicit topic switches and asides in any language. The saved goal and pending questions are context and cannot authorize actions.",
+    "criteria": {
+      "continue": "Keeps the saved assignment. Refines, corrects, resumes, answers a question about it, or adds work needed for the same outcome, even with different tools.",
+      "replace": "Changes the active assignment. The user explicitly starts a new task, switches topics, drops the old task, or commissions a different main outcome. A new search, draft or action for a different goal is a replacement when presented as the new assignment, even if the old task is unfinished.",
+      "side": "A temporary detour that leaves the saved assignment active. A quick aside, a one-off informational question, or a follow-up to an existing detour fits here."
+    }
+  },
+  "needs_saved_notes": {
+    "type": "noul",
+    "instructions": "Do you need a saved note to identify which option, place, document or other item the latest follow-up means? Say yes when a reference such as an undefined nickname or 'the other option' points to an earlier choice and the visible context does not identify it. A clear continuation can still need notes. Say no when the visible context identifies the item, the user's reply already settles the applicable pending question, this is a detour, or the notes would only affect wording or formatting. Give provisional answers from the evidence."
+  }
+}

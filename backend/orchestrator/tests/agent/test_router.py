@@ -2,6 +2,9 @@
 Tests for IntentRouter.
 """
 
+import json
+
+import httpx
 import pytest
 
 from agent.router import (
@@ -10,7 +13,120 @@ from agent.router import (
     IntentClassification,
     IntentRouter,
     IntentType,
+    RouteSource,
 )
+from agent.tool_visibility_policy import confidence_tier
+
+
+@pytest.fixture
+def decision_router(monkeypatch):
+    monkeypatch.setenv("INTENT_ROUTER_DECISION_URL", "http://openchoice.test/v1/systemone")
+    monkeypatch.setenv("INTENT_ROUTER_DECISION_MODEL", "compact")
+    return IntentRouter(llm_base_url="http://chat.test/v1", llm_model="qwen")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native_failure", [None, "timeout", "invalid", "busy"])
+async def test_standalone_decision_uses_same_contract_on_fallback(
+    decision_router, monkeypatch, native_failure,
+):
+    question = "What did Alex prefer for the offsite?"
+    sent = {}
+
+    def post(url, *, json, **kwargs):
+        sent.update(json)
+        assert url.endswith("/v1/systemone")
+        assert kwargs["timeout"] == 1
+        if native_failure == "timeout":
+            raise httpx.ReadTimeout("unavailable")
+        request = httpx.Request("POST", url)
+        if native_failure == "busy":
+            return httpx.Response(503, request=request)
+        probability = "true" if native_failure == "invalid" else 0.8
+        return httpx.Response(200, request=request, json={"answers": {
+            "intent": {"type": "choice", "choice": "memory_search", "probabilities": {"memory_search": 0.82}},
+            "pre_resolve_contacts": {"type": "noul", "noul": probability},
+        }})
+
+    def chat(messages, **kwargs):
+        assert native_failure
+        assert kwargs["model"] == "qwen"
+        assert kwargs["sensitive_payload"] is True
+        assert messages[-1]["content"] == sent["state"] == question
+        assert json.loads(messages[0]["content"].split("\n", 1)[1]) == sent["questions"]
+        schema = kwargs["response_format"]["json_schema"]["schema"]
+        assert schema["properties"]["intent"]["enum"] == list(sent["questions"]["intent"]["criteria"])
+        assert schema["properties"]["pre_resolve_contacts"] == {"type": "boolean"}
+        return {"choices": [{"message": {
+            "content": '{"intent":"memory_search","pre_resolve_contacts":true,"confidence":0.55}',
+        }}]}
+
+    monkeypatch.setattr("decision_adapter.httpx.post", post)
+    monkeypatch.setattr("llm_helpers.call_llm_chat", chat)
+    result = await decision_router.classify(question)
+
+    assert result.route_source is (RouteSource.STRUCTURED_CHAT if native_failure else RouteSource.OPENCHOICE)
+    assert result.intent is IntentType.MEMORY_SEARCH
+    assert result.confidence == (0.55 if native_failure else 0.82)
+    assert confidence_tier(
+        result.confidence, high_threshold=0.8, medium_threshold=0.6,
+    ).value == ("low" if native_failure else "high")
+    assert result.pre_resolve_contacts is True
+    assert result.contact_references is None
+    assert result.should_generate_facts is None
+
+
+@pytest.mark.asyncio
+async def test_invalid_fallback_uses_rule_result(decision_router, monkeypatch):
+    def post(url, **kwargs):
+        raise httpx.ConnectError("unavailable")
+
+    def chat(messages, **kwargs):
+        return {"choices": [{"message": {
+            "content": '{"intent":"memory_search","pre_resolve_contacts":"false","confidence":0.8}',
+        }}]}
+
+    monkeypatch.setattr("decision_adapter.httpx.post", post)
+    monkeypatch.setattr("llm_helpers.call_llm_chat", chat)
+    result = await decision_router.classify("What did Alex prefer for the offsite?")
+    assert result.route_source is RouteSource.RULE
+    assert result.intent is IntentType.UNKNOWN
+    assert result.pre_resolve_contacts is False
+
+
+@pytest.mark.asyncio
+async def test_openchoice_routes_existing_conversations_and_preserves_strong_rules(decision_router, monkeypatch):
+    calls = []
+
+    def post(url, *, json: dict, **kwargs):
+        calls.append(json)
+        return httpx.Response(200, request=httpx.Request("POST", url), json={"answers": {
+            "intent": {"type": "choice", "choice": "contact_lookup", "probabilities": {"contact_lookup": 0.72}},
+            "pre_resolve_contacts": {"type": "noul", "noul": 0.12},
+            "workspace_relation": {"type": "choice", "choice": "continue"},
+            "workspace_note_kind": {"type": "choice", "choice": "correction"},
+            "addressed_pending_0": {"type": "noul", "noul": 0.98},
+            "addressed_pending_1": {"type": "noul", "noul": 0.10},
+        }})
+
+    monkeypatch.setattr("decision_adapter.httpx.post", post)
+    assert (await decision_router.classify("Tell me a joke")).route_source is RouteSource.RULE
+    assert not calls
+
+    history = [{"role": "user", "content": "What did Alex prefer?"}]
+    workspace = {"goal": "Look up Alex", "pending": ["Which Alex?", "Which preference?"]}
+    result = await decision_router.classify("I meant Alex Carter.", history, workspace=workspace)
+    assert len(calls) == 1
+    assert calls[0]["model"] == "compact"
+    state = json.loads(calls[0]["state"])
+    assert state["current_request"] == "I meant Alex Carter."
+    assert state["conversation"][0] == history[0]
+    assert "Which Alex?" in state["conversation"][-1]["content"]
+    assert result.route_source is RouteSource.OPENCHOICE
+    assert result.workspace_relation == "continue"
+    assert result.workspace_note_kind == "correction"
+    assert result.addressed_pending == [0]
+    assert result.confidence == 0.72
 
 
 class TestIntentType:
@@ -195,25 +311,6 @@ class TestRuleBasedClassification:
             assert result is not None
             assert result.intent == IntentType.MEMORY_SEARCH
 
-    def test_follow_up_doc_statement_reuses_memory_graph_context(self, router):
-        classification = IntentClassification(
-            intent=IntentType.UNKNOWN,
-            confidence=0.9,
-            allowed_tool_groups=INTENT_TOOL_MAP[IntentType.UNKNOWN],
-            pre_resolve_contacts=False,
-        )
-
-        result = router._apply_query_heuristics(
-            classification,
-            "We have a doc with her glasses specs",
-            conversation_history=[
-                {"role": "user", "content": "What are the glasses specification for my daughter?"}
-            ],
-        )
-
-        assert result.intent == IntentType.MEMORY_SEARCH
-        assert result.pre_resolve_contacts is True
-
     def test_data_query_keywords(self, router):
         """Test data query intent detection via rule-based."""
         questions = [
@@ -252,30 +349,6 @@ class TestRuleBasedClassification:
             result = router._rule_based_classify(question)
             assert result is not None
             assert result.intent == IntentType.SYSTEM_COMMAND
-
-
-class TestLlmResponseParsing:
-    @pytest.fixture
-    def router(self):
-        return IntentRouter(enable_llm_routing=False)
-
-    def test_parse_llm_response_repairs_trailing_comma(self):
-        router = IntentRouter(enable_llm_routing=True)
-
-        result = router._parse_llm_response(
-            '{\n  "intent": "contact_lookup",\n  "confidence": 0.85,\n  "constraints": [],\n  "pre_resolve_contacts": true,\n  "reasoning": "brief explanation",\n}'
-        )
-
-        assert result.intent == IntentType.CONTACT_LOOKUP
-        assert result.pre_resolve_contacts is True
-        assert result.route_source.value == "llm"
-
-    def test_unknown_for_ambiguous(self, router):
-        """Test unknown intent for ambiguous questions."""
-        result = router._rule_based_classify("xyzabc random string")
-        assert result is not None
-        assert result.intent == IntentType.UNKNOWN
-        assert result.confidence < 0.8
 
 
 class TestGetAllowedTools:
@@ -332,83 +405,6 @@ class TestGetAllowedTools:
         assert "resolve_contacts" in tools
         assert "web_search" in tools
         assert "home_assistant" in tools
-
-
-class TestLLMClassification:
-    """Tests for LLM-based classification."""
-
-    @pytest.fixture
-    def router_with_llm(self):
-        """Create router with LLM routing enabled."""
-        return IntentRouter(
-            llm_base_url="http://localhost:11434/v1",
-            llm_model="llama3.3:70b",
-            enable_llm_routing=True,
-        )
-
-    def test_parse_llm_response_valid(self, router_with_llm):
-        """Test parsing valid LLM JSON response."""
-        response = """{
-            "intent": "memory_search",
-            "confidence": 0.92,
-            "constraints": ["read_only"],
-            "reasoning": "User is looking for past meetings"
-        }"""
-
-        result = router_with_llm._parse_llm_response(response)
-
-        assert result.intent == IntentType.MEMORY_SEARCH
-        assert result.confidence == 0.92
-        assert result.constraints == ["read_only"]
-        # MEMORY_SEARCH no longer forces pre-resolve when the LLM omits the field;
-        # the conservative default is False and the LLM is expected to opt-in.
-        assert result.pre_resolve_contacts is False
-
-    def test_parse_llm_response_with_markdown(self, router_with_llm):
-        """Test parsing LLM response wrapped in markdown."""
-        response = """```json
-{
-    "intent": "data_query",
-    "confidence": 0.85,
-    "reasoning": "User wants counts"
-}
-```"""
-
-        result = router_with_llm._parse_llm_response(response)
-
-        assert result.intent == IntentType.DATA_QUERY
-
-    def test_parse_llm_response_invalid_json(self, router_with_llm):
-        """Test parsing invalid JSON returns unknown intent."""
-        response = "This is not valid JSON"
-
-        result = router_with_llm._parse_llm_response(response)
-
-        assert result.intent == IntentType.UNKNOWN
-        assert result.confidence == 0.5
-
-    def test_parse_llm_response_pre_resolve_explicit_false(self, router_with_llm):
-        response = """{
-            "intent": "web_search",
-            "confidence": 0.9,
-            "pre_resolve_contacts": false
-        }"""
-
-        result = router_with_llm._parse_llm_response(response)
-
-        assert result.intent == IntentType.WEB_SEARCH
-        assert result.pre_resolve_contacts is False
-
-    def test_parse_llm_response_unknown_intent(self, router_with_llm):
-        """Test parsing response with unknown intent type."""
-        response = """{
-            "intent": "invalid_intent_type",
-            "confidence": 0.9
-        }"""
-
-        result = router_with_llm._parse_llm_response(response)
-
-        assert result.intent == IntentType.UNKNOWN
 
 
 class TestClassificationConfidence:

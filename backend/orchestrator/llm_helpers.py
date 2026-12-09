@@ -306,7 +306,6 @@ def build_chat_payload(
     )
     if normalized_reasoning_effort:
         payload["reasoning_effort"] = normalized_reasoning_effort
-        payload["reasoning"] = {"effort": normalized_reasoning_effort}
 
     if response_format:
         payload["response_format"] = response_format
@@ -381,7 +380,6 @@ def _chat_warmup_requests(payload):
                 "stream": False,
                 "max_tokens": 1,
                 "reasoning_effort": "none",
-                "reasoning": {"effort": "none"},
             },
         ),
     )

@@ -458,7 +458,6 @@ def prepare_request(
         "stream": False,
         "max_tokens": 512,
         "reasoning_effort": "none",
-        "reasoning": {"effort": "none"},
     }
     try:
         compact_input_limit = request_budget(payload["model"], output=512).input_limit

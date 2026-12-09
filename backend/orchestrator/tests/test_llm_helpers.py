@@ -29,7 +29,7 @@ def test_warmup_falls_back_to_configured_chat_api(monkeypatch, native_status):
     assert calls[1][0] == "https://models.example/v1/chat/completions"
     assert calls[1][1]["json"]["max_tokens"] == 1
     assert calls[1][1]["json"]["reasoning_effort"] == "none"
-    assert calls[1][1]["json"]["reasoning"] == {"effort": "none"}
+    assert "reasoning" not in calls[1][1]["json"]
     assert "keep_alive" not in calls[1][1]["json"]
 
 
@@ -135,19 +135,19 @@ def test_build_chat_payload_uses_keep_alive_override_for_any_model(monkeypatch):
     assert payload["keep_alive"] == "180s"
 
 
-def test_build_chat_payload_maps_legacy_high_reasoning_to_x_high(monkeypatch):
-    # Removed mapping from high to xhigh as we are not using qwen for now
+@pytest.mark.parametrize("effort", ["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+def test_build_chat_payload_uses_flat_reasoning_effort(monkeypatch, effort):
     monkeypatch.setenv("LLM_BASE_URL", "http://localhost:11434/v1")
     monkeypatch.setenv("LLM_CHAT_MODEL_SMART", "smart-model")
 
     payload = llm_helpers.build_chat_payload(
         [{"role": "user", "content": "hi"}],
         use_fast_model=False,
-        reasoning_effort="high",
+        reasoning_effort=effort,
     )
 
-    assert payload["reasoning_effort"] == "high"
-    assert payload["reasoning"] == {"effort": "high"}
+    assert payload["reasoning_effort"] == effort
+    assert "reasoning" not in payload
 
 
 def test_warm_fast_model_uses_ollama_chat_endpoint(monkeypatch):

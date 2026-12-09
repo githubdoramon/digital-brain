@@ -8,7 +8,7 @@ from agent.controller import AgentController
 from agent.limits import AgentConfig
 from agent.planning_policy import build_execution_plan, verify_final_response
 from agent.response_guardrails import looks_like_continuation
-from agent.router import IntentRouter, IntentType
+from agent.router import IntentClassification, IntentRouter, IntentType
 from agent.state import AgentState, ToolCallRecord
 from agent.tool_visibility_policy import resolve_tool_visibility
 from agents.main import message_builder
@@ -109,9 +109,7 @@ def test_actual_unfulfilled_tool_promise_is_still_detected():
 
 
 def conversation_route():
-    return IntentRouter(enable_llm_routing=False)._parse_llm_response(
-        '{"intent":"conversational","confidence":0.95,"pre_resolve_contacts":false}'
-    )
+    return IntentClassification(IntentType.CONVERSATIONAL, 0.95, [], pre_resolve_contacts=False)
 
 
 def test_conversation_route_can_recover_from_misclassification():

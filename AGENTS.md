@@ -65,6 +65,12 @@ normalization never guesses unknown contacts or bypasses ambiguity checks.
 
 ## Architecture Documentation
 
+**AI evaluations**: Use LangWatch for manual prompt and model comparisons. Follow
+[AI evaluation standards](evaluations/README.md)
+before changing a benchmark. Use the production request, one complete output schema
+per structured response, synthetic evidence and case-specific grading. Keep expected
+answers and schemas out of model inputs. Keep controller behavior in application tests.
+
 **Observability**: Provider-neutral instrumentation hooks are inactive. Do not
 export prompts, outputs, tool arguments or results, user or conversation
 identifiers, or credentials. See `backend/orchestrator/docs/architecture/OBSERVABILITY.md`.

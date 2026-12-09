@@ -1,14 +1,14 @@
 """Cross-turn focus, retrieval capability routing and checkpoint provenance."""
 
 import json
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from agent.controller import AgentController
 from agent.router import IntentClassification, IntentRouter, IntentType
 from agent.state import AgentState, ToolCallRecord
-from agent.thread_focus import checkpoint_update, resolve_relation
+from agent.thread_focus import WORKSPACE_PASSAGE_TOOL, checkpoint_update, resolve_relation
 
 WORKSPACE = {
     "goal": "Prepare a report on the Lantern meeting.",
@@ -68,42 +68,45 @@ async def test_main_owns_every_turn_and_only_continuations_load_checkpoint(
         assert {"get_document", "web_search"} <= {t["function"]["name"] for t in tools}
 
 
-def test_router_classifies_relation_and_verifies_contact_refs_against_user_text(monkeypatch):
-    captured = {}
+@pytest.mark.asyncio
+@pytest.mark.parametrize("needs_notes", [False, True])
+async def test_default_router_only_reads_notes_on_request(monkeypatch, needs_notes):
+    monkeypatch.delenv("INTENT_ROUTER_DECISION_URL", raising=False)
+    captured = []
 
     def provider(messages, **kwargs):
-        captured.update(
-            messages=messages, schema=kwargs["response_format"]["json_schema"]["schema"]
-        )
-        return {
-            "choices": [
-                {
-                    "message": {
-                        "content": json.dumps(
-                            {
-                                "intent": "contact_lookup",
-                                "confidence": 0.95,
-                                "workspace_relation": "continue",
-                                "workspace_note_kind": "correction",
-                                "pre_resolve_contacts": True,
-                                "contact_references": ["Lantern", "Scorecard"],
-                            }
-                        )
-                    }
-                }
-            ]
+        schema = kwargs["response_format"]["json_schema"]["schema"]
+        captured.append((messages, schema))
+        response = {
+            "intent": "contact_lookup",
+            "confidence": 0.95,
+            "workspace_relation": "continue",
+            "workspace_note_kind": "correction",
+            "pre_resolve_contacts": True,
         }
+        if len(captured) == 1:
+            assert "needs_saved_notes" in schema["required"]
+            response["needs_saved_notes"] = needs_notes
+        else:
+            assert "needs_saved_notes" not in schema["required"]
+            response["workspace_note_kind"] = "instruction"
+        return {"choices": [{"message": {"content": json.dumps(response)}}]}
 
     monkeypatch.setattr("llm_helpers.call_llm_chat", provider)
-    result = IntentRouter()._llm_classify("Use the earlier contact.", [], workspace=WORKSPACE)
+    router = IntentRouter(llm_base_url="http://chat.test/v1", llm_model="qwen")
+    result = await router.classify("Use the earlier contact.", [], workspace=WORKSPACE)
+    assert result.route_source.value == "structured_chat"
     assert result.workspace_relation == "continue"
-    assert result.workspace_note_kind == "correction"
-    assert result.contact_references == [
-        "Lantern"
-    ]  # Tool-returned labels cannot validate identity.
-    assert "workspace_relation" in captured["schema"]["required"]
-    assert captured["messages"][-2]["role"] == "assistant"
-    assert "doc:lantern" not in captured["messages"][-2]["content"]
+    assert result.workspace_note_kind == ("instruction" if needs_notes else "correction")
+    assert result.contact_references is None
+    assert result.pre_resolve_contacts is True
+    assert len(captured) == (2 if needs_notes else 1)
+    for index, (messages, schema) in enumerate(captured):
+        assert "workspace_relation" in schema["required"]
+        assert messages[-2]["role"] == "assistant"
+        assert WORKSPACE["goal"] in messages[-2]["content"]
+        assert "doc:lantern" not in messages[-2]["content"]
+        assert ("Use the revised numbers." in messages[-2]["content"]) == (index == 1)
 
 
 def test_unavailable_router_preserves_active_focus_without_applying_it_to_unrelated_request():
@@ -166,6 +169,8 @@ def test_only_verified_answers_to_specific_pending_items_close_them(achieved, re
     assert checkpoint_update(state)["resolved_pending"] == expected
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize(
     "generated,expected",
     [
@@ -173,24 +178,46 @@ def test_only_verified_answers_to_specific_pending_items_close_them(achieved, re
         ("Use the blue version.", ""),
     ],
 )
-def test_long_user_message_note_requires_an_exact_quote(monkeypatch, generated, expected):
+async def test_main_answer_preserves_only_exact_workspace_quotes(monkeypatch, generated, expected, streaming):
     question = "Appendix. " * 80 + "Use the amber version."
+    answer = "I’ll use the amber version for the report."
+    controller = AgentController()
+    route = IntentClassification(
+        IntentType.CONVERSATIONAL, 0.9, [],
+        workspace_relation="continue", workspace_note_kind="correction",
+    )
+    monkeypatch.setattr(controller, "_run_intent_router", AsyncMock(return_value=route))
+    call = {"index": 0, "id": "passage-1", "function": {
+        "name": WORKSPACE_PASSAGE_TOOL,
+        "arguments": json.dumps({"quote": generated}),
+    }}
+    model = Mock(return_value={"message": {"content": answer, "tool_calls": [call]}})
+    monkeypatch.setattr(controller, "_call_llm", model)
+    observed = []
 
-    def provider(messages, **kwargs):
-        assert (
-            "workspace_note_quote" in kwargs["response_format"]["json_schema"]["schema"]["required"]
-        )
-        response = {
-            "intent": "memory_search",
-            "workspace_relation": "continue",
-            "workspace_note_kind": "correction",
-            "workspace_note_quote": generated,
-        }
-        return {"choices": [{"message": {"content": json.dumps(response)}}]}
+    async def stream(messages, *, tools, **kwargs):
+        model(messages, tools)
+        for part in (answer[:10], answer[10:]):
+            yield json.dumps({"choices": [{"delta": {"content": part}}]})
+        assert observed == [answer[:10], answer[10:]]
+        yield json.dumps({"choices": [{"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]})
 
-    monkeypatch.setattr("llm_helpers.call_llm_chat", provider)
-    route = IntentRouter()._llm_classify(question, [], workspace=WORKSPACE)
-    assert route.workspace_note_quote == expected
+    monkeypatch.setattr("agent.llm_transport.stream_llm_chat", stream)
+    context = {"_thread_workspace": WORKSPACE}
+    if streaming:
+        async for event in controller.run_stream(question, client_context=context):
+            assert event["type"] not in {"clear_content", "tool_call"}
+            if event["type"] == "token":
+                observed.append(event["content"])
+            if event["type"] == "done":
+                result = event["bundle"]
+    else:
+        result = await controller.run(question, client_context=context)
+    model.assert_called_once()
+    assert any(tool["function"]["name"] == WORKSPACE_PASSAGE_TOOL for tool in model.call_args.args[1])
+    assert result["answer"] == answer
+    assert result["_workspace_update"]["note_quote"] == expected
+    assert result["_meta"]["tool_calls_made"] == 0
 
 
 def test_page_handles_record_returned_ids_and_offsets_without_copying_passages():

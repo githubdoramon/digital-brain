@@ -65,3 +65,6 @@ backend/orchestrator/storage/telegram/
 # Local decision benchmark configuration and generated reports
 backend/orchestrator/decision_benchmark/models.local.json
 backend/orchestrator/storage/decision-benchmarks/
+
+# Local evaluation exports and run results
+/outputs/

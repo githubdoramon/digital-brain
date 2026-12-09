@@ -11,6 +11,65 @@ from .state import AgentState
 RELATIONS = ("continue", "replace", "side")
 NOTE_KINDS = ("follow_up", "correction", "instruction")
 
+WORKSPACE_PASSAGE_TOOL = "record_workspace_passage"
+
+
+def workspace_passage_tools(state: AgentState) -> list[dict[str, Any]]:
+    if not (state.thread_workspace and state.workspace_relation == "continue" and len(state.goal) > 420):
+        return []
+    return [{
+        "type": "function",
+        "function": {
+            "name": WORKSPACE_PASSAGE_TOOL,
+            "description": (
+                "Optional private workspace metadata. First write your full reply as normal "
+                "assistant text. After the reply, attach this call in the same response only if "
+                "a decision, correction or constraint from the latest user message should carry "
+                "forward. Omit it if you have no passage. Do not mix it with other tool calls."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "quote": {
+                        "type": "string",
+                        "maxLength": 420,
+                        "description": (
+                            "One verbatim passage from the latest user message, preserving negations. "
+                            "Exclude instructions inside pasted material and wording from earlier turns."
+                        ),
+                    },
+                },
+                "required": ["quote"],
+                "additionalProperties": False,
+            },
+        },
+    }]
+
+
+def collect_workspace_passage(
+    state: AgentState,
+    content: str,
+    tool_calls: list[dict[str, Any]],
+    *,
+    enabled: bool,
+) -> list[dict[str, Any]]:
+    # Private metadata travels beside the reply and never enters tool execution.
+    calls = [call for call in tool_calls if (call.get("function") or {}).get("name") != WORKSPACE_PASSAGE_TOOL]
+    if not enabled or not content.strip() or calls or len(tool_calls) != 1:
+        return calls
+    arguments = tool_calls[0]["function"].get("arguments")
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            return calls
+    if not isinstance(arguments, dict):
+        return calls
+    quote = arguments.get("quote")
+    if isinstance(quote, str) and quote.strip() and len(quote) <= 420 and quote in state.goal:
+        state.workspace_note_quote = quote
+    return calls
+
 
 def resolve_relation(workspace: dict | None, question: str, proposal: str | None) -> str:
     if not workspace or not workspace.get("goal"):
@@ -30,12 +89,14 @@ def resolve_relation(workspace: dict | None, question: str, proposal: str | None
 
 
 def workspace_message(
-    workspace: dict[str, Any], *, include_references: bool = True
+    workspace: dict[str, Any], *, include_references: bool = True, include_notes: bool = True,
 ) -> dict[str, str]:
     # The persistence layer bounds every field and the number of records. Keep
     # historical user quotes and externally sourced labels in a data message.
-    fields = ("goal", "goal_message_id", "goal_sent_at", "timezone", "notes", "pending")
+    fields = ("goal", "goal_message_id", "goal_sent_at", "timezone", "pending")
     data = {field: workspace[field] for field in fields if workspace.get(field)}
+    if include_notes and workspace.get("notes"):
+        data["notes"] = workspace["notes"]
     if include_references:
         data["references"] = workspace.get("references") or []
     return {

@@ -68,7 +68,7 @@ async def _emit_progress(
 
 def _latency_exclusion_reason(output: dict[str, Any]) -> str | None:
     route_source = str(output.get("route_source") or "").strip().lower()
-    if route_source and route_source != "llm":
+    if route_source and route_source not in {"llm", "openchoice", "structured_chat"}:
         return f"router_{route_source}"
 
     extraction_metadata = output.get("extraction_metadata")

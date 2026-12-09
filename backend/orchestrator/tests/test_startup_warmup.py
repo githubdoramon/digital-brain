@@ -125,7 +125,6 @@ async def test_async_warmup_uses_bounded_compatible_fallback(async_transport, na
             "stream": False,
             "max_tokens": 1,
             "reasoning_effort": "none",
-            "reasoning": {"effort": "none"},
         },
     )
     assert all(client.is_closed for client in clients)

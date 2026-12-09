@@ -27,7 +27,7 @@ def history():
 def route(
     monkeypatch,
     history,
-    references,
+    pre_resolve,
     question="Stop searching for Dana Lewis. Answer my original question.",
 ):
     observed = {}
@@ -42,11 +42,7 @@ def route(
                             {
                                 "intent": "memory_search",
                                 "confidence": 0.95,
-                                "constraints": [],
-                                "pre_resolve_contacts": True,
-                                "contact_references": references,
-                                "should_generate_facts": False,
-                                "reasoning": "Continue the requested recap.",
+                                "pre_resolve_contacts": pre_resolve,
                             }
                         )
                     }
@@ -55,41 +51,24 @@ def route(
         }
 
     monkeypatch.setattr("llm_helpers.call_llm_chat", classify)
+    monkeypatch.delenv("INTENT_ROUTER_DECISION_URL", raising=False)
     result = IntentRouter()._llm_classify(question, history)
     return result, observed
 
 
 def test_router_receives_original_request_and_untruncated_messages(monkeypatch, history):
     history[0]["content"] += " Additional context." * 60
-    result, observed = route(monkeypatch, history, ["Alex Carter"])
+    result, observed = route(monkeypatch, history, True)
     assert observed["messages"][1:-1] == history
     assert observed["context_policy"].recent_dialogue_messages == 12
     assert result.intent is IntentType.MEMORY_SEARCH
-    assert result.contact_references == ["Alex Carter"]
+    assert result.contact_references is None
     assert result.pre_resolve_contacts
 
 
-@pytest.mark.parametrize(
-    "references,expected",
-    [
-        (["Dana Lakes", "Fabricated Person"], []),
-        (["Which Dana Lewis do you mean?"], []),  # Assistant wording is not user evidence.
-        (["Alex Carter", "Alex Carter"], ["Alex Carter"]),
-        (["Alex"], ["Alex"]),
-        (["Car"], []),  # A substring inside a name is not a reference.
-    ],
-)
-def test_controller_bound_references_must_exist_in_user_text(
-    monkeypatch, history, references, expected
-):
-    result, _ = route(monkeypatch, history, references)
-    assert result.contact_references == expected
-    assert result.pre_resolve_contacts is bool(expected)
-
-
-def test_empty_references_do_not_get_reenabled_by_person_memory_heuristics(monkeypatch, history):
-    result, _ = route(monkeypatch, history, [], "Ignore Dana Lewis and find my document.")
-    assert result.contact_references == []
+def test_false_contact_hint_survives_person_memory_heuristics(monkeypatch, history):
+    result, _ = route(monkeypatch, history, False, "Ignore Dana Lewis and find my document.")
+    assert result.contact_references is None
     assert result.pre_resolve_contacts is False
 
 
@@ -160,15 +139,15 @@ def test_needed_identity_ambiguity_still_blocks(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("references", [["Alex Carter"], []])
+@pytest.mark.parametrize("pre_resolve", [True, False])
 async def test_preparation_reaches_answering_context_after_correction(
-    monkeypatch, history, references
+    monkeypatch, history, pre_resolve
 ):
     from agent.controller import AgentController
     from agent.limits import AgentConfig
     from agents.main.agent import build_main_conversational_agent
 
-    result, _ = route(monkeypatch, history, references)
+    result, _ = route(monkeypatch, history, pre_resolve)
     controller = AgentController(
         config=AgentConfig(),
         conversational_agent=build_main_conversational_agent(
@@ -182,7 +161,8 @@ async def test_preparation_reaches_answering_context_after_correction(
         return result
 
     def resolve(**kwargs):
-        assert kwargs["text"] == "Alex Carter"
+        assert kwargs["text"] == state.goal
+        assert kwargs["conversation_history"] == history
         return {"status": "no_people", "people_mentioned": ["Alex Carter"]}
 
     lookup = Mock(side_effect=resolve)
@@ -204,8 +184,8 @@ async def test_preparation_reaches_answering_context_after_correction(
     )
     assert clarification is None
     assert messages[-1]["content"] == state.goal
-    assert state.resolution["request_contact_text"] == "\n".join(references)
-    assert lookup.call_count == bool(references)
+    assert "request_contact_text" not in state.resolution
+    assert lookup.call_count == pre_resolve
 
 
 def test_selected_names_keep_original_request_constraints_in_resolver_context(monkeypatch):

@@ -21,8 +21,10 @@ IMPORTANT CONTEXT USAGE:
   searching/resolving. A mention in an instruction to ignore someone is not a target.
 - For retrieval, include only identities needed for the requested evidence. A separate
   future meeting or motivation does not add participants to the topic being recalled.
-- Use Conversation messages only to resolve references inside this Text.
-- Do NOT include people that appear only in conversation history.
+- Use Conversation messages to resolve references inside this Text. If the latest user
+  explicitly resumes or corrects a prior request, recover only the still-needed
+  identities from that earlier user request. Honor the latest exclusions.
+- Exclude identities found only in unrelated history or suggested by the assistant.
 - First decide whether the request asks to discover an unknown person. If it does and supplies no target identity, return {{"people":[]}} immediately. The speaker supplies the search scope in this type of question.
 
 Extract ONLY people references including:

@@ -206,6 +206,7 @@ def test_older_dialogue_compacts_in_bounded_calls_and_reuses_run_cache():
         )
         assert "tools" not in request
         assert request["reasoning_effort"] == "none"
+        assert "reasoning" not in request
         return "User chose a Slate laptop; its warranty remains unconfirmed."
 
     fitted = context.prepare_request(original, summarize=summarize, policy=policy)
