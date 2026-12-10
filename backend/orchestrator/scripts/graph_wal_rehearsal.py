@@ -97,6 +97,7 @@ SQL
             stdin=export.stdout,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            check=False,
         )
         export.stdout.close()
         if restore.returncode or export.wait():

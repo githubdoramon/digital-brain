@@ -7,12 +7,11 @@ Filter parameters are shared across entities; each entity interprets the
 filters that make sense for its schema and ignores the rest.
 """
 
-import graph_associations as graph_assoc
-
-import graph_task_link_reads as task_links
-import graph_projects
-
 from typing import TYPE_CHECKING, Any, Callable, Optional
+
+import graph_associations as graph_assoc
+import graph_projects
+import graph_task_link_reads as task_links
 
 if TYPE_CHECKING:
     from agent.state import AgentState

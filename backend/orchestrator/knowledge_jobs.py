@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import graph_archive_links as graph_archive
-
 import json
 import threading
 import time
 from collections import Counter
 from uuid import uuid4
 
+import graph_archive_links as graph_archive
 import intelligence
 import intelligence_model
 import knowledge

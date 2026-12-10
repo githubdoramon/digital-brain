@@ -1,4 +1,3 @@
-import graph_associations as graph_assoc
 """Owner-reviewed attendance drafts. Acceptance and the event write share a transaction."""
 
 from datetime import datetime
@@ -7,6 +6,7 @@ from zoneinfo import ZoneInfo
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field, model_validator
 
+import graph_associations as graph_assoc
 from events import normalize_event_types
 
 ZONE = ZoneInfo("Europe/Lisbon")

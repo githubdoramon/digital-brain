@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import graph_associations as graph_assoc
-
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 import contacts as contacts_service
+import graph_associations as graph_assoc
 import graph_projects
 import places as places_service
 from auth import get_current_user

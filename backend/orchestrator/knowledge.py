@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import graph_knowledge
-import graph_archive_links as graph_archive
-
 import math
 import re
 from datetime import datetime
 from functools import lru_cache
 
+import graph_archive_links as graph_archive
+import graph_knowledge
 from db import CHAT_MESSAGES, get_conn
 from knowledge_references import contact_ref, normalize_finding
 from learning_validation import reject

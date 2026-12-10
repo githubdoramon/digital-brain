@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import graph_archive_links as graph_archive
-
 import json
 from datetime import datetime
 from enum import Enum
@@ -11,6 +9,7 @@ from enum import Enum
 from psycopg.types.json import Jsonb
 
 import db
+import graph_archive_links as graph_archive
 import messenger_reads
 from db import get_conn
 from messaging_history import history_cutoff, within_history_window

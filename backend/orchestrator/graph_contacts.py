@@ -1,6 +1,7 @@
 """Reciprocal contact relationship commands share the graph episode classifier."""
 
 from psycopg.types.json import Jsonb
+
 import db
 
 RELATIONSHIPS = "graph_contact_relationships" if db.GRAPH_TASK_SCHEMA else "contact_relationships"

@@ -1,12 +1,11 @@
 """Provider-observed profiles and verified aliases, independent of message keys."""
 from __future__ import annotations
 
-import graph_archive_links as graph_archive
-
 import asyncio
 import re
 from datetime import datetime, timezone
 
+import graph_archive_links as graph_archive
 from messaging_links import phone, username
 from messaging_normalization import Provider, jid, stable_id
 from observability.logger import get_runtime_logger

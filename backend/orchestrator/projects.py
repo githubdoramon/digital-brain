@@ -1,9 +1,5 @@
 """Owner-scoped project memberships and their record catalog."""
 
-import graph_associations as graph_assoc
-
-import graph_task_link_reads as task_links
-
 from typing import Literal
 
 from fastapi import HTTPException
@@ -11,7 +7,9 @@ from psycopg.errors import ForeignKeyViolation
 from psycopg.types.json import Jsonb
 
 import db
+import graph_associations as graph_assoc
 import graph_projects
+import graph_task_link_reads as task_links
 from messaging_links import source_link
 
 ProjectStatus = Literal["planned", "ongoing", "done", "cancelled"]

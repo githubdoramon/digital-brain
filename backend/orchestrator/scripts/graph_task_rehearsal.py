@@ -76,7 +76,6 @@ def exercise(counts):
         for actor in (A, B):
             graph_tasks.bind(cur, actor)
             cur.execute("SELECT graph_task_actor() AS id")
-            scope = cur.fetchone()["id"]
             cur.execute(
                 "INSERT INTO messaging_accounts(account_id,user_email,provider) VALUES(%s,%s,'whatsapp')",
                 (actor, actor),

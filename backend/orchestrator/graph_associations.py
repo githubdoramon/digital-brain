@@ -1,7 +1,8 @@
 """Domain commands and projections for ordinary, qualified pairs of native records."""
 
-from graph_task_link_reads import GRAPH as ENABLED
 from psycopg.types.json import Jsonb
+
+from graph_task_link_reads import GRAPH as ENABLED
 
 PHOTOS = "graph_event_photos" if ENABLED else "event_photos"
 PHOTO_CONTACTS = "graph_event_photo_contacts" if ENABLED else "event_photo_contacts"

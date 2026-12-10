@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import graph_associations as graph_assoc
-
 from typing import Any
 from uuid import uuid4
 
 import contacts
+import graph_associations as graph_assoc
 from db import get_conn
 from embeddings import embed_text
 from search_normalization import normalize_search_text

@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import graph_associations as graph_assoc
-
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 import contact_groups as contact_groups_service
 import contacts as contacts_service
+import graph_associations as graph_assoc
 import graph_projects
 import immich_client
 import places as places_service

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import graph_associations as graph_assoc
-
 from collections.abc import Sequence
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
@@ -10,6 +8,7 @@ from dateparser.search import search_dates
 from rapidfuzz import fuzz, process
 
 import events as events_service
+import graph_associations as graph_assoc
 from db import fetch_events, get_conn
 from documents import _vector_search_documents as vector_search_documents
 from embeddings import embed_text

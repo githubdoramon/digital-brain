@@ -5,8 +5,8 @@ import json
 from psycopg.types.json import Jsonb
 from pydantic import ValidationError
 
-import intelligence
 import graph_projects
+import intelligence
 import intelligence_work
 from intelligence_context import json_for
 from llm_helpers import LLMEmptyContentError, LLMOutputExhaustedError

@@ -39,7 +39,7 @@ def is_project_memory_search(args: dict[str, Any]) -> bool:
 TOOL_GROUPS = {
     "memory": ["get_project", "search_memories", "get_events", "get_document", "get_conversation",
                "search_current_chat", "read_current_chat_message", "get_message", "summarize_memories"],
-    "graph": ["query_graph", "search_graph"],
+    "graph": ["query_graph", *(["search_graph"] if db.GRAPH_TASK_SCHEMA == "brain_graph" else [])],
     "resolution": [
         "resolve_contacts",
         "lookup_contact",

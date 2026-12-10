@@ -7,13 +7,6 @@ using a high-water sequence that could skip a concurrently committed record.
 
 from __future__ import annotations
 
-import graph_knowledge
-import graph_archive_links as graph_archive
-
-import graph_contacts
-
-import graph_task_link_reads as task_links
-
 import hashlib
 import json
 import os
@@ -22,7 +15,11 @@ from datetime import datetime, timezone
 
 from psycopg.types.json import Jsonb
 
+import graph_archive_links as graph_archive
+import graph_contacts
+import graph_knowledge
 import graph_projects
+import graph_task_link_reads as task_links
 import graph_tasks
 import intelligence_events
 import intelligence_graph

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import graph_associations as graph_assoc
-
 import json
 import mimetypes
 import os
@@ -18,6 +16,7 @@ from uuid import uuid4
 
 from fastapi import UploadFile
 
+import graph_associations as graph_assoc
 import graph_projects
 from db import get_conn
 from document_processing import (

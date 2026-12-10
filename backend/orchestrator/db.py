@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import graph_associations as graph_assoc
-
 import os
 from contextlib import contextmanager
 from typing import Any, cast
@@ -10,6 +8,7 @@ import psycopg
 from psycopg import sql
 from psycopg.rows import dict_row
 
+import graph_associations as graph_assoc
 from graph_request_context import request_viewer
 from observability.logger import get_runtime_logger
 

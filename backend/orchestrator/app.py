@@ -12,7 +12,6 @@ from fastapi.middleware.cors import CORSMiddleware
 import contact_enrichment_jobs
 import contact_tag_jobs
 import conversation_index_jobs
-import graph_search_jobs
 import conversations
 import daily_briefing_jobs
 import database_backup_jobs
@@ -21,6 +20,7 @@ import document_tag_jobs
 import emergency_stock_jobs
 import event_tag_jobs
 import google_calendar_sync_jobs
+import graph_search_jobs
 import intelligence_jobs
 import knowledge_jobs
 import meeting_transcript_jobs
@@ -28,8 +28,8 @@ import microsoft_calendar_sync_jobs
 import proposed_event_jobs
 import teams_sync
 import whatsapp_runtime
-from db import get_conn
 from db_migrations import run_pending_migrations
+from graph_request_context import GraphRequestContext
 from llm_helpers import warm_configured_chat_models
 from observability.log_stream import configure_logging, install_stdout_logger
 from observability.logger import get_runtime_logger
@@ -51,7 +51,6 @@ from routes.knowledge import create_knowledge_router
 from routes.llm_proxy import create_llm_proxy_router
 from routes.messaging import create_messaging_router
 from routes.microsoft_calendar import create_microsoft_calendar_router
-from graph_request_context import GraphRequestContext
 from routes.my_day import router as my_day_router
 from routes.news import create_news_router
 from routes.places import create_places_router

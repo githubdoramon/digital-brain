@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-import graph_contacts
-
 from typing import Any
 from uuid import uuid4
 
+import graph_contacts
 from db import get_conn
 
 

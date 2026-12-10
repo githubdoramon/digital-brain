@@ -9,8 +9,8 @@ from fastapi import Header, HTTPException, Request, status
 from google.oauth2 import id_token
 from starlette.concurrency import run_in_threadpool
 
-from graph_request_context import request_viewer
 from google_token_transport import certificate_request
+from graph_request_context import request_viewer
 from observability.logger import get_runtime_logger
 
 logger = get_runtime_logger(__name__)

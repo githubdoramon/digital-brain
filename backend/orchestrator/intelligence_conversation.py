@@ -1,12 +1,11 @@
 """Bounded owner-scoped conversation context and controller completion checks."""
 
-import graph_archive_links as graph_archive
-
 from datetime import datetime
 
 from psycopg.types.json import Jsonb
 
 import db
+import graph_archive_links as graph_archive
 import messenger_reads
 from evidence_quotes import source_quote
 

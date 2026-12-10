@@ -1,11 +1,5 @@
 from __future__ import annotations
 
-import graph_associations as graph_assoc
-
-import graph_contacts
-
-import graph_task_link_reads as task_links
-
 import re
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
@@ -14,6 +8,9 @@ from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
 
+import graph_associations as graph_assoc
+import graph_contacts
+import graph_task_link_reads as task_links
 from birthdays import birthday_parts, birthday_value
 from db import get_conn
 from embeddings import embed_text

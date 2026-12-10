@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import graph_associations as graph_assoc
-
 import re
 from typing import Any
 
 from rapidfuzz import fuzz
 
+import graph_associations as graph_assoc
 from db import get_conn
 from geo_utils import haversine_meters
 from search_normalization import normalize_search_text

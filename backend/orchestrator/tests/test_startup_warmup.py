@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
-from contextlib import nullcontext
 from unittest.mock import MagicMock
 
 import httpx
@@ -24,7 +23,7 @@ def app_module(monkeypatch):
         "run_pending_migrations",
     ):
         monkeypatch.setattr(module, name, MagicMock())
-    monkeypatch.setattr(module, "get_conn", nullcontext)
+    monkeypatch.setattr("db.verify_graph_release", MagicMock())
     for worker in vars(module).values():
         if hasattr(worker, "start_worker") and hasattr(worker, "stop_worker"):
             monkeypatch.setattr(worker, "start_worker", MagicMock())

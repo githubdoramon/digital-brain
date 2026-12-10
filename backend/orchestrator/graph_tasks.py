@@ -1,7 +1,5 @@
 """Authenticated task commands. The native write, graph version and receipt share a transaction."""
 
-import graph_task_link_reads as task_links
-
 import hashlib
 import json
 from datetime import datetime
@@ -11,6 +9,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 import db
+import graph_task_link_reads as task_links
 
 
 class TaskConflict(Exception):

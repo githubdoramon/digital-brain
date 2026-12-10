@@ -47,6 +47,7 @@ def _related(cur, ident):
 
 def save(cur, owner, finding):
     from datetime import datetime, timezone
+
     import intelligence
     from knowledge import permits_relearning
 

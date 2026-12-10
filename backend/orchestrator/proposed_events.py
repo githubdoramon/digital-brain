@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import graph_associations as graph_assoc
-
 import json
 import os
 import re
@@ -19,6 +17,7 @@ import event_photos as event_photos_service
 import events as events_service
 import google_place_cache
 import google_places
+import graph_associations as graph_assoc
 import places as places_service
 import web_tools
 from db import get_conn

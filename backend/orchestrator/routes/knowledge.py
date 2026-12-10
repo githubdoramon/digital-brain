@@ -3,8 +3,8 @@
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from pydantic import BaseModel, Field
 from psycopg.errors import InsufficientPrivilege
+from pydantic import BaseModel, Field
 
 import db
 import graph_saved_waits

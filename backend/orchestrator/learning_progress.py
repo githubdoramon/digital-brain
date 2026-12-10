@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import graph_knowledge
-
 import json
 
+import graph_knowledge
 import intelligence
 import learning_fairness
 import learning_ownership

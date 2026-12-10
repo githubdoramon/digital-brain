@@ -1,18 +1,15 @@
 """Build an on-demand working snapshot from records and accepted extraction outputs."""
 
-import graph_knowledge
-import graph_associations as graph_assoc
-
-import graph_contacts
-
-import graph_task_link_reads as task_links
-
 from datetime import timedelta
 from zoneinfo import ZoneInfo
 
 import db
+import graph_associations as graph_assoc
+import graph_contacts
+import graph_knowledge
 import graph_projects
 import graph_saved_waits
+import graph_task_link_reads as task_links
 import intelligence
 import learning_progress
 from db import get_conn

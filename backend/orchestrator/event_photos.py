@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import graph_associations as graph_assoc
-
 import hashlib
 import os
 from collections.abc import Sequence
@@ -12,6 +10,7 @@ from uuid import uuid4
 from psycopg.types.json import Jsonb
 
 import contacts as contacts_service
+import graph_associations as graph_assoc
 import immich_client
 from db import get_conn
 from observability.logger import get_runtime_logger

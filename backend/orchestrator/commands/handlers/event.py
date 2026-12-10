@@ -5,8 +5,6 @@ The /event command allows users to add new memories/events to the database.
 It extracts entities, checks for existing ones, and asks for confirmation.
 """
 
-import graph_associations as graph_assoc
-
 import re
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
@@ -17,6 +15,7 @@ from uuid import uuid4
 import contacts as contacts_service
 import event_media_suggestions
 import events as events_service
+import graph_associations as graph_assoc
 import places as places_service
 import retrieval
 from chat_media import merge_staged_chat_media_attachments, summarize_staged_chat_media_attachments

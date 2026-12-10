@@ -1,7 +1,5 @@
 """Review a proposed commitment against original evidence before it reaches the queue."""
 
-import graph_associations as graph_assoc
-
 from datetime import date, datetime, timezone
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -9,6 +7,7 @@ from zoneinfo import ZoneInfo
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field
 
+import graph_associations as graph_assoc
 import graph_projects
 from evidence_quotes import source_quote
 from intelligence_context import fit_payload, json_for, request_limits

@@ -1,11 +1,5 @@
 from __future__ import annotations
 
-import graph_associations as graph_assoc
-
-import graph_contacts
-
-import graph_task_link_reads as task_links
-
 import hashlib
 import json
 import os
@@ -19,6 +13,9 @@ from uuid import uuid4
 
 import contacts as contacts_service
 import event_photos as event_photos_service
+import graph_associations as graph_assoc
+import graph_contacts
+import graph_task_link_reads as task_links
 from db import enrich_people, fetch_events, get_conn
 from embeddings import embed_text
 from observability.logger import get_runtime_logger

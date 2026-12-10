@@ -335,11 +335,12 @@ def exercise_native_records():
 
 
 def exercise_claims():
+    from psycopg.errors import CheckViolation
+
     import db
     import graph_knowledge as claims
     import graph_projects
     import intelligence
-    from psycopg.errors import CheckViolation
 
     with db.get_conn() as conn, conn.cursor() as cur:
         graph_projects.bind(cur, OWNER)
@@ -513,13 +514,14 @@ def exercise_private_challenge():
 
 
 def exercise_erasure_and_embedded_references():
+    from fastapi import HTTPException
+    from psycopg.types.json import Jsonb
+
     import db
     import graph_projects
     import intelligence
-    from routes.knowledge import create_knowledge_router
     from daily_briefings import get_daily_briefing
-    from fastapi import HTTPException
-    from psycopg.types.json import Jsonb
+    from routes.knowledge import create_knowledge_router
 
     erase = next(
         route.endpoint for route in create_knowledge_router().routes if route.name == "erase"
@@ -673,12 +675,13 @@ def exercise_erasure_and_embedded_references():
 
 
 def exercise_single_owner_contact_erasure():
+    from psycopg.errors import InsufficientPrivilege, ObjectNotInPrerequisiteState
+    from psycopg.types.json import Jsonb
+
     import db
     import graph_contacts
     import graph_projects
     import intelligence
-    from psycopg.errors import InsufficientPrivilege, ObjectNotInPrerequisiteState
-    from psycopg.types.json import Jsonb
 
     marker = "synthetic erased contact"
     with db.get_conn() as conn, conn.cursor() as cur:
@@ -799,6 +802,7 @@ def exercise_single_owner_contact_erasure():
 def exercise_delivery_recovery():
     """An abandoned lease and an obsolete acknowledgment cannot lose an effect."""
     from uuid import uuid4
+
     import db
 
     with db.get_conn() as conn:
@@ -844,8 +848,8 @@ def exercise_delivery_recovery():
 
 def exercise_merge_history():
     import db
-    import graph_projects
     import graph_contacts
+    import graph_projects
 
     with db.get_conn() as conn, conn.cursor() as cur:
         graph_projects.bind(cur, OWNER)
@@ -893,11 +897,13 @@ def exercise_merge_history():
 
 def exercise_read_role():
     """Run the actual entrypoints as an internal role without raw table or writer rights."""
-    import db
-    import graph_projects
+    from uuid import uuid4
+
     from psycopg import sql
     from psycopg.errors import InsufficientPrivilege
-    from uuid import uuid4
+
+    import db
+    import graph_projects
 
     role = sql.Identifier("fixture_graph_reader_" + uuid4().hex)
     namespace = sql.Identifier(db.GRAPH_TASK_SCHEMA)

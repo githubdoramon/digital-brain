@@ -1,10 +1,9 @@
 """Human-readable learned prose; stable references remain in structured fields."""
 
-import graph_knowledge
-import graph_archive_links as graph_archive
-
 import re
 
+import graph_archive_links as graph_archive
+import graph_knowledge
 from knowledge_references import contact_ref
 
 PROSE_INSTRUCTIONS = """Write statements as concise, self-contained human prose, usually one or two

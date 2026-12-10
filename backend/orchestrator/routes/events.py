@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import graph_associations as graph_assoc
-
 import json
 from datetime import datetime
 from typing import Any
@@ -20,6 +18,7 @@ from fastapi import (
 import contacts as contacts_service
 import event_photos as event_photos_service
 import events as events_service
+import graph_associations as graph_assoc
 import graph_projects
 import meeting_transcript_jobs
 import voice_profiles as voice_profiles_service

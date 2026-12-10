@@ -1,14 +1,13 @@
 """Follow visible project memberships and recover original, citable source revisions."""
 
-from db import CHAT_MESSAGES
-import graph_knowledge
-import graph_associations as graph_assoc
-
 from psycopg.types.json import Jsonb
 
 import db
+import graph_associations as graph_assoc
+import graph_knowledge
 import graph_projects
 import messenger_reads
+from db import CHAT_MESSAGES
 from evidence_provenance import is_app_generated
 
 

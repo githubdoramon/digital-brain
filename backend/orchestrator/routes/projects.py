@@ -3,10 +3,10 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-import projects
 import graph_knowledge
 import graph_projects
 import graph_search
+import projects
 from auth import get_current_user
 from db import get_conn
 

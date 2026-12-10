@@ -6,15 +6,13 @@ replay receipts, automatic application and the review path, in one transaction.
 
 from __future__ import annotations
 
-import graph_projects
-
-import graph_contacts
-
 import re
 
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+import graph_contacts
+import graph_projects
 from birthdays import birthday_label, birthday_parts, birthday_value, parse_birthday
 from knowledge_references import contact_ref, normalize_finding
 from learning_validation import reject

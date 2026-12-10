@@ -4,8 +4,8 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-import graph_tasks
 import graph_search
+import graph_tasks
 import todos as todos_service
 from auth import get_current_user
 from db import get_conn
