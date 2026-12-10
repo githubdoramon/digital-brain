@@ -331,14 +331,17 @@ def generate_and_persist_contact_tags(contact_id: str) -> dict[str, Any]:
     }
 
 
-def list_contacts(*, include_voice_profile: bool = False) -> list[dict[str, Any]]:
-    return _load_contacts(include_voice_profile=include_voice_profile)
+def list_contacts(*, include_voice_profile: bool = False, include_relationships: bool = True) -> list[dict[str, Any]]:
+    return _load_contacts(
+        include_voice_profile=include_voice_profile, include_relationships=include_relationships,
+    )
 
 
 def _load_contacts(
     contact_ids: Sequence[str] | None = None,
     *,
     include_voice_profile: bool = False,
+    include_relationships: bool = True,
 ) -> list[dict[str, Any]]:
     filters = [
         """
@@ -369,7 +372,7 @@ def _load_contacts(
         rows = [dict(row) for row in cur.fetchall()]
         selected_contact_ids = [row["contact_id"] for row in rows]
         relationships_map = (
-            _collect_contact_relationships(selected_contact_ids) if selected_contact_ids else {}
+            _collect_contact_relationships(selected_contact_ids) if include_relationships and selected_contact_ids else {}
         )
         voice_profiles_map = (
             _collect_contact_voice_profiles(selected_contact_ids)
@@ -2181,33 +2184,46 @@ def _get_search_suggestions(query: str) -> list[str]:
 def _collect_contact_relationships(
     contact_ids: Iterable[str] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    conditions = []
-    params: list[Any] = []
-    if contact_ids:
-        contact_list = list(contact_ids)
-        if contact_list:
-            conditions.append("from_contact_id = ANY(%s)")
-            conditions.append("to_contact_id = ANY(%s)")
-            params.extend([contact_list, contact_list])
-        else:
-            return {}
-
+    contact_list = list(contact_ids) if contact_ids is not None else None
+    if contact_list == []:
+        return {}
+    source = f"{graph_contacts.RELATIONSHIPS} r"
     where_clause = ""
-    if conditions:
-        where_clause = "WHERE " + " OR ".join(conditions)
+    params: list[Any] = [f"{EXTERNAL_CONTACT_PREFIX}%"] * 2
+    if contact_list is not None:
+        if graph_contacts.enabled():
+            source = f"""
+                (
+                    SELECT edge.id FROM unnest(%s::text[]) requested(id)
+                    JOIN graph_node_origins o ON o.relation='contacts' AND o.row_key=jsonb_build_array(requested.id)
+                    CROSS JOIN LATERAL (
+                        SELECT e.assertion_id AS id FROM graph_binary_heads e
+                        WHERE e.subject_id=o.node_id AND e.qualifiers ? 'relationship_id'
+                        UNION ALL
+                        SELECT e.assertion_id FROM graph_binary_heads e
+                        WHERE e.object_id=o.node_id AND e.qualifiers ? 'relationship_id'
+                    ) edge
+                    GROUP BY edge.id
+                ) picked CROSS JOIN LATERAL (
+                    SELECT * FROM {graph_contacts.RELATIONSHIPS} WHERE basis_id=picked.id OFFSET 0
+                ) r
+            """
+            params.append(contact_list)
+        else:
+            where_clause = "WHERE r.from_contact_id=ANY(%s) OR r.to_contact_id=ANY(%s)"
+            params.extend([contact_list,contact_list])
 
     query = f"""
         SELECT
-          relationship_id,
-          from_contact_id,
-          to_contact_id,
-          relationship_type,
-          reciprocal_type,
-          created_at,
-          updated_at
-        FROM {graph_contacts.RELATIONSHIPS}
+          r.relationship_id,r.from_contact_id,r.to_contact_id,r.relationship_type,r.reciprocal_type,
+          r.created_at,r.updated_at,
+          CASE WHEN lower(a.display_name) NOT LIKE %s THEN a.display_name END AS from_name,
+          CASE WHEN lower(b.display_name) NOT LIKE %s THEN b.display_name END AS to_name
+        FROM {source}
+        LEFT JOIN contacts a ON a.contact_id=r.from_contact_id
+        LEFT JOIN contacts b ON b.contact_id=r.to_contact_id
         {where_clause}
-        ORDER BY created_at ASC
+        ORDER BY r.created_at ASC,r.relationship_id
     """
 
     with get_conn() as conn, conn.cursor() as cur:
@@ -2223,6 +2239,7 @@ def _collect_contact_relationships(
             {
                 "relationship_id": row["relationship_id"],
                 "contact_id": row["to_contact_id"],
+                "contact_name": row["to_name"],
                 "type": row["relationship_type"],
                 "other_type": row["reciprocal_type"],
                 "direction": "outgoing",
@@ -2236,6 +2253,7 @@ def _collect_contact_relationships(
             {
                 "relationship_id": row["relationship_id"],
                 "contact_id": row["from_contact_id"],
+                "contact_name": row["from_name"],
                 "type": inverse_type,
                 "other_type": row["relationship_type"],
                 "direction": "incoming",

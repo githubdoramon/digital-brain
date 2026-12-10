@@ -474,7 +474,36 @@ def _collect_todo_links(conn, todo_ids: Sequence[str]) -> dict[str, dict[str, An
         todo_id: {"contacts": [], "events": [], "places": []} for todo_id in todo_ids
     }
 
+    def event_link(event_id, title, start_date):
+        link = {"id": event_id, "title": title or event_id}
+        if start_date:
+            link["start_date"] = start_date.isoformat()
+        return link
+
     with conn.cursor() as cur:
+        if graph_tasks.enabled():
+            cur.execute(
+                """SELECT task.todo_id,l.predicate,l.record_id,e.title,e.start_date
+                FROM (SELECT DISTINCT unnest(%s::text[]) AS todo_id) task
+                JOIN graph_node_origins o ON o.relation='todos' AND o.row_key=jsonb_build_array(task.todo_id)
+                CROSS JOIN LATERAL (
+                    SELECT predicate,record_id FROM graph_task_links WHERE subject_id=o.node_id OFFSET 0
+                ) l
+                LEFT JOIN events e ON l.predicate='TASK_EVENT' AND e.id=l.record_id
+                ORDER BY e.start_date NULLS LAST,l.record_id""",
+                (list(todo_ids),),
+            )
+            for row in cur.fetchall():
+                links = link_map[row["todo_id"]]
+                predicate, record_id = row["predicate"], row["record_id"]
+                if predicate == "TASK_EVENT":
+                    links["events"].append(event_link(record_id, row["title"], row["start_date"]))
+                elif predicate == "TASK_CONTACT":
+                    links["contacts"].append(record_id)
+                else:
+                    links["places"].append(record_id)
+            return link_map
+
         cur.execute(
             f"""
             SELECT todo_id, contact_id
@@ -506,14 +535,7 @@ def _collect_todo_links(conn, todo_ids: Sequence[str]) -> dict[str, dict[str, An
             events = link_map.setdefault(
                 row["todo_id"], {"contacts": [], "events": [], "places": []}
             )["events"]
-            event_id = row["event_id"]
-            event_detail: dict[str, Any] = {"id": event_id}
-            title = row.get("title") or None
-            event_detail["title"] = title or event_id
-            start_date = row.get("start_date")
-            if start_date:
-                event_detail["start_date"] = start_date.isoformat()
-            events.append(event_detail)
+            events.append(event_link(row["event_id"], row.get("title"), row.get("start_date")))
 
         cur.execute(
             f"""

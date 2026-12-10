@@ -252,13 +252,15 @@ def list_items(
                 ) similarity
                 WHERE k.user_email=%(owner)s AND (%(include_deleted)s OR k.deleted_at IS NULL)
                 AND (NOT %(profile)s OR k.category NOT IN ('experience','observation','compatibility','decision'))
-                AND (%(subject)s::text IS NULL OR EXISTS(
-                    SELECT FROM {candidate_subjects} s WHERE s.knowledge_id=k.knowledge_id AND
-                    (s.subject_ref=%(subject)s OR s.subject_ref IN (SELECT 'identity:'||i.identity_id
+                AND (%(subject)s::text IS NULL OR k.knowledge_id IN (
+                    SELECT s.knowledge_id FROM {candidate_subjects} s
+                    WHERE s.subject_ref=%(subject)s OR s.subject_ref IN (SELECT 'identity:'||i.identity_id
                         FROM {graph_archive.IDENTITIES} i JOIN messaging_accounts a USING(account_id)
-                        WHERE a.user_email=%(owner)s AND 'contact:'||i.contact_id=%(subject)s)
+                        WHERE %(subject)s LIKE 'contact:%%' AND a.user_email=%(owner)s
+                          AND i.contact_id=substr(%(subject)s,9))
                     OR (s.subject_ref='self' AND EXISTS(SELECT FROM contacts c,unnest(c.emails) address
-                        WHERE 'contact:'||c.contact_id=%(subject)s AND lower(address)=lower(%(owner)s))))))
+                        WHERE %(subject)s LIKE 'contact:%%' AND c.contact_id=substr(%(subject)s,9)
+                          AND lower(address)=lower(%(owner)s)))))
                 AND (%(query)s::text IS NULL OR k.search_text @@ to_tsquery('simple',%(words)s)
                     OR similarity.score >= 0.65
                     OR k.knowledge_id IN (
@@ -266,13 +268,18 @@ def list_items(
                         ON e.entity_ref=s.subject_ref WHERE e.user_email=%(owner)s
                         AND to_tsvector('simple',e.label) @@ to_tsquery('simple',%(words)s)))
             ), page AS MATERIALIZED (
-                SELECT * FROM matched {visibility}
+                SELECT * FROM (
+                    SELECT * FROM matched
+                    ORDER BY score DESC,manual DESC,importance DESC,updated_at DESC,knowledge_id
+                    OFFSET 0
+                ) ranked {visibility}
                 ORDER BY score DESC,manual DESC,importance DESC,updated_at DESC,knowledge_id
                 LIMIT %(limit)s OFFSET %(offset)s
             )
             SELECT k.*, CASE WHEN k.status='current' AND k.valid_until < NOW()
             THEN 'historical' ELSE k.status END AS status,
-            ARRAY(SELECT subject_ref FROM {graph_knowledge.SUBJECTS} WHERE knowledge_id=k.knowledge_id) AS subjects{manifest}
+            ARRAY(SELECT subject_ref FROM {candidate_subjects}
+                  WHERE knowledge_id=k.knowledge_id AND subject_ref IS NOT NULL) AS subjects{manifest}
             FROM page p CROSS JOIN LATERAL (
                 SELECT * FROM {candidates} WHERE knowledge_id=p.knowledge_id AND user_email=%(owner)s OFFSET 0
             ) k
@@ -302,19 +309,49 @@ def entities_for(owner, query=None, limit=100):
 
     with get_conn() as conn, conn.cursor() as cur:
         graph_knowledge.bind(cur, owner)
+        graph = bool(graph_knowledge.db.GRAPH_TASK_SCHEMA)
+        subjects = "graph_claim_subject_rows" if graph else graph_knowledge.SUBJECTS
+        items = "graph_claim_rows" if graph else graph_knowledge.ITEMS
+        identities = f"({graph_archive.IDENTITY_LOOKUP})" if graph else graph_archive.IDENTITIES
+        version = ",k.assertion_id,k.graph_version" if graph else ""
+        readable = """
+            WHERE EXISTS (
+                SELECT FROM owned o WHERE o.subject_ref=l.subject_ref
+                  AND graph_can_read_nodes(ARRAY[o.assertion_id])
+                  AND graph_premises_current(o.assertion_id,o.graph_version)
+                OFFSET 0
+            )
+        """ if graph else ""
         cur.execute(
-            f"""SELECT DISTINCT CASE WHEN i.contact_id IS NOT NULL THEN 'contact:'||i.contact_id ELSE s.subject_ref END AS entity_ref,
-            CASE WHEN s.subject_ref='self' THEN 'Me' ELSE COALESCE(c.display_name,linked.display_name,i.display_name,e.label,'Topic') END AS label,
-            COALESCE(e.kind,CASE WHEN s.subject_ref LIKE 'contact:%%' OR s.subject_ref LIKE 'identity:%%' OR s.subject_ref='self' THEN 'person' ELSE 'topic' END) AS kind
-            FROM {graph_knowledge.SUBJECTS} s JOIN {graph_knowledge.ITEMS} k USING(knowledge_id)
-            LEFT JOIN {graph_knowledge.ENTITIES} e ON e.user_email=k.user_email AND e.entity_ref=s.subject_ref
-            LEFT JOIN contacts c ON 'contact:'||c.contact_id=s.subject_ref
-            LEFT JOIN {graph_archive.IDENTITIES} i ON 'identity:'||i.identity_id=s.subject_ref AND i.account_id IN (SELECT account_id FROM messaging_accounts WHERE user_email=k.user_email)
-            LEFT JOIN contacts linked ON linked.contact_id=i.contact_id
-            WHERE k.user_email=%s AND k.deleted_at IS NULL
-            AND (%s::text IS NULL OR to_tsvector('simple',COALESCE(c.display_name,linked.display_name,i.display_name,e.label,'Me')) @@ to_tsquery('simple',%s))
-            ORDER BY label LIMIT %s""",
-            (owner, query, intelligence._query(query or ""), limit),
+            f"""WITH owned AS MATERIALIZED (
+                SELECT s.subject_ref{version} FROM {subjects} s JOIN {items} k USING(knowledge_id)
+                WHERE k.user_email=%(owner)s AND k.deleted_at IS NULL AND s.subject_ref IS NOT NULL
+            ), refs AS MATERIALIZED (
+                SELECT DISTINCT subject_ref FROM owned
+            ), labels AS MATERIALIZED (
+                SELECT s.subject_ref,
+                    CASE WHEN i.contact_id IS NOT NULL THEN 'contact:'||i.contact_id ELSE s.subject_ref END AS entity_ref,
+                    CASE WHEN s.subject_ref='self' THEN 'Me'
+                      ELSE coalesce(c.display_name,linked.display_name,i.display_name,e.label,'Topic') END AS label,
+                    coalesce(e.kind,CASE WHEN s.subject_ref LIKE 'contact:%%' OR s.subject_ref LIKE 'identity:%%'
+                      OR s.subject_ref='self' THEN 'person' ELSE 'topic' END) AS kind
+                FROM refs s
+                LEFT JOIN {graph_knowledge.ENTITIES} e ON e.user_email=%(owner)s AND e.entity_ref=s.subject_ref
+                LEFT JOIN contacts c ON c.contact_id=CASE WHEN s.subject_ref LIKE 'contact:%%' THEN substr(s.subject_ref,9) END
+                LEFT JOIN LATERAL (
+                    SELECT i.contact_id,i.display_name FROM {identities} i
+                    JOIN messaging_accounts a USING(account_id)
+                    WHERE i.identity_id=CASE WHEN s.subject_ref LIKE 'identity:%%' THEN substr(s.subject_ref,10) END
+                      AND a.user_email=%(owner)s OFFSET 0
+                ) i ON true
+                LEFT JOIN contacts linked ON linked.contact_id=i.contact_id
+                WHERE (%(query)s::text IS NULL OR to_tsvector('simple',
+                    coalesce(c.display_name,linked.display_name,i.display_name,e.label,'Me'))
+                        @@ to_tsquery('simple',%(words)s))
+            )
+            SELECT DISTINCT l.entity_ref,l.label,l.kind FROM labels l {readable}
+            ORDER BY l.label LIMIT %(limit)s""",
+            {"owner": owner, "query": query, "words": intelligence._query(query or ""), "limit": limit},
         )
         return [dict(r) for r in cur.fetchall()]
 

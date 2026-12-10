@@ -274,13 +274,19 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
                 person = matches[0]
                 if person['contact_id'] or person['is_self']:
                     mentioned.setdefault(person['identity_id'], set()).add('@' + token)
+        identities_from = f"({graph_archive.IDENTITY_LOOKUP})" if graph_tasks.enabled() else graph_archive.IDENTITIES
         cur.execute(
-            f"""SELECT i.identity_id, i.contact_id, i.display_name, i.is_self
-            FROM {graph_archive.IDENTITIES} i JOIN messaging_accounts a USING(account_id)
-            WHERE a.user_email = %s AND (i.identity_id = ANY(%s) OR i.identity_id IN (
-                SELECT sender_identity_id FROM messaging_messages WHERE conversation_id = ANY(%s)))
-            ORDER BY (i.identity_id = ANY(%s)) DESC LIMIT 150""",
-            (owner, identities, conversations, identities),
+            f"""WITH wanted AS (
+                SELECT unnest(%s::text[]) AS id
+                UNION SELECT sender_identity_id FROM messaging_messages WHERE conversation_id=ANY(%s)
+            )
+            SELECT person.* FROM wanted w CROSS JOIN LATERAL (
+                SELECT i.identity_id,i.contact_id,i.display_name,i.is_self
+                FROM {identities_from} i JOIN messaging_accounts a USING(account_id)
+                WHERE i.identity_id=w.id AND a.user_email=%s OFFSET 0
+            ) person
+            ORDER BY (person.identity_id=ANY(%s)) DESC LIMIT 150""",
+            (identities, conversations, owner, identities),
         )
         people = [dict(r) for r in cur.fetchall()]
         # Mention targets need not have sent a message in the conversation.
@@ -329,41 +335,91 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
             contacts = list(
                 {c["contact_id"]: c for c in contacts + [dict(r) for r in cur.fetchall()]}.values()
             )
-        cur.execute(
-            f"""SELECT k.* FROM {graph_knowledge.ITEMS} k
-            WHERE user_email = %s AND (subject_ref = ANY(%s)
-                OR to_tsvector('simple', statement) @@ to_tsquery('simple', %s))
-            ORDER BY updated_at DESC LIMIT 60""",
-            (
-                owner,
-                ["identity:" + i for i in identities]
-                + [contact_ref(c) for c in contact_ids]
-                + ["self"],
-                query,
-            ),
-        )
+        subjects = ["identity:" + i for i in identities] + [contact_ref(c) for c in contact_ids] + ["self"]
+        if graph_tasks.enabled():
+            cur.execute(
+                """WITH matched AS MATERIALIZED (
+                    SELECT knowledge_id,assertion_id,graph_version,updated_at FROM graph_claim_rows
+                    WHERE user_email=%s AND (subject_ref=ANY(%s) OR search_text @@ to_tsquery('simple',%s))
+                ), page AS MATERIALIZED (
+                    SELECT * FROM (SELECT * FROM matched ORDER BY updated_at DESC OFFSET 0) ranked
+                    WHERE graph_can_read_nodes(ARRAY[assertion_id])
+                      AND graph_premises_current(assertion_id,graph_version)
+                    ORDER BY updated_at DESC LIMIT 60
+                )
+                SELECT k.* FROM page p CROSS JOIN LATERAL (
+                    SELECT * FROM graph_claim_rows WHERE knowledge_id=p.knowledge_id OFFSET 0
+                ) k ORDER BY p.updated_at DESC""",
+                (owner, subjects, query),
+            )
+        else:
+            cur.execute(
+                f"""SELECT k.* FROM {graph_knowledge.ITEMS} k
+                WHERE user_email=%s AND (subject_ref=ANY(%s)
+                    OR to_tsvector('simple',statement) @@ to_tsquery('simple',%s))
+                ORDER BY updated_at DESC LIMIT 60""",
+                (owner, subjects, query),
+            )
         knowledge = [dict(r) for r in cur.fetchall()]
-        cur.execute(
-            f"""SELECT t.* FROM {graph_projects.TASKS} t WHERE (analysis_owner IS NULL OR analysis_owner = %s)
-            AND EXISTS (SELECT 1 FROM {graph_projects.RECORDS} r WHERE r.kind='task' AND r.record_id=t.todo_id AND (r.owner_email IS NULL OR r.owner_email=%s))
-            AND (to_tsvector('simple', description) @@ to_tsquery('simple', %s)
-                OR (status='pending' AND due_date <= CURRENT_DATE + 14)
-                OR todo_id IN (SELECT todo_id FROM {task_links.CONTACTS} WHERE contact_id = ANY(%s)))
-            ORDER BY updated_at DESC LIMIT 80""",
-            (owner, owner, query, contact_ids),
-        )
-        tasks = [dict(r) for r in cur.fetchall()]
-        cur.execute(
-            f"""SELECT p.* FROM {graph_projects.PROPOSALS} p WHERE user_email = %s
-            AND (to_tsvector('simple', payload::text) @@ to_tsquery('simple', %s)
+        if graph_tasks.enabled():
+            cur.execute(
+                f"""WITH linked AS MATERIALIZED (
+                    SELECT e.subject_id FROM unnest(%s::text[]) contact(id)
+                    JOIN graph_node_origins o ON o.relation='contacts' AND o.row_key=jsonb_build_array(contact.id)
+                    CROSS JOIN LATERAL (
+                        SELECT subject_id FROM graph_readable_binary
+                        WHERE object_id=o.node_id AND predicate='TASK_CONTACT' OFFSET 0
+                    ) e
+                )
+                SELECT {intelligence_graph.TASK_FIELDS} FROM todos t
+                JOIN graph_node_origins o ON o.relation='todos' AND o.row_key=jsonb_build_array(t.todo_id)
+                JOIN graph_nodes n USING(node_id) JOIN graph_scopes s USING(scope_id)
+                WHERE (t.analysis_owner IS NULL OR t.analysis_owner=%s)
+                  AND (s.owner_email IS NULL OR s.owner_email=%s)
+                  AND (to_tsvector('simple',t.description) @@ to_tsquery('simple',%s)
+                    OR (t.status='pending' AND t.due_date<=CURRENT_DATE+14)
+                    OR o.node_id IN (SELECT subject_id FROM linked))
+                  AND graph_can_read_nodes(ARRAY[o.node_id])
+                ORDER BY t.updated_at DESC LIMIT 80""",
+                (contact_ids, owner, owner, query),
+            )
+            tasks = intelligence_graph.task_assignments(cur, owner, cur.fetchall())
+        else:
+            cur.execute(
+                f"""SELECT t.* FROM {graph_projects.TASKS} t WHERE (analysis_owner IS NULL OR analysis_owner=%s)
+                AND EXISTS (SELECT FROM {graph_projects.RECORDS} r
+                    WHERE r.kind='task' AND r.record_id=t.todo_id AND (r.owner_email IS NULL OR r.owner_email=%s))
+                AND (to_tsvector('simple',description) @@ to_tsquery('simple',%s)
+                    OR (status='pending' AND due_date<=CURRENT_DATE+14)
+                    OR todo_id IN (SELECT todo_id FROM {task_links.CONTACTS} WHERE contact_id=ANY(%s)))
+                ORDER BY updated_at DESC LIMIT 80""",
+                (owner, owner, query, contact_ids),
+            )
+            tasks = [dict(r) for r in cur.fetchall()]
+        proposal_matches = """
+            (to_tsvector('simple', p.payload::text) @@ to_tsquery('simple', %s)
                 OR (p.kind IN ('task','project') AND p.status='pending' AND EXISTS (
                     SELECT 1 FROM jsonb_array_elements(p.evidence) e
                     JOIN intelligence_sources s ON s.source_id=(e->>'source_id')::bigint
                     WHERE s.payload->>'conversation_id'=ANY(%s)
                     AND (s.owner_email IS NULL OR s.owner_email=p.user_email))))
-            ORDER BY created_at DESC LIMIT 60""",
-            (owner, query, conversations),
-        )
+        """
+        if graph_tasks.enabled():
+            proposal_query = f"""
+                SELECT p.* FROM (
+                    SELECT proposal_id,created_at FROM intelligence_proposals WHERE user_email=%s
+                    ORDER BY created_at DESC OFFSET 0
+                ) recent CROSS JOIN LATERAL (
+                    SELECT p.* FROM {graph_projects.PROPOSALS} p
+                    WHERE p.proposal_id=recent.proposal_id AND {proposal_matches} OFFSET 0
+                ) p ORDER BY recent.created_at DESC LIMIT 60
+            """
+        else:
+            proposal_query = f"""
+                SELECT p.* FROM {graph_projects.PROPOSALS} p WHERE p.user_email=%s AND {proposal_matches}
+                ORDER BY p.created_at DESC LIMIT 60
+            """
+        cur.execute(proposal_query, (owner, query, conversations))
         proposals = [dict(r) for r in cur.fetchall()]
         proposal_sources = list({e["source_id"] for p in proposals for e in p["evidence"]})
         cur.execute("SELECT source_id,payload FROM intelligence_sources WHERE source_id=ANY(%s) AND (owner_email IS NULL OR owner_email=%s)",

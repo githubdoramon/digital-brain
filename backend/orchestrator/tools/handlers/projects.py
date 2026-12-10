@@ -34,7 +34,8 @@ def handle_get_project(args, state=None, *, user_email=None, **kwargs):
                 role_hints=["subject_entity"],
             )
         result = {"project": project, "section": section, "offset": offset}
-        if section == "connections" and graph_projects.enabled():
+        graph = graph_projects.enabled()
+        if section == "connections" and graph:
             from graph_traversal import walk
 
             cur.execute(
@@ -55,21 +56,44 @@ def handle_get_project(args, state=None, *, user_email=None, **kwargs):
                     else {"paths": [], "truncated": False}
                 ),
             }
+        if graph:
+            members = graph_projects.SCOPED_MEMBERS
+            member_arg = [project_id]
+            claim_source = f"""
+                ({graph_projects.SCOPED_CLAIMS}) s
+                CROSS JOIN LATERAL (
+                    SELECT * FROM {graph_knowledge.ITEMS} WHERE knowledge_id=s.knowledge_id OFFSET 0
+                ) k
+            """
+            claim_arg = [project_id]
+            claim_filter = ""
+        else:
+            members = f"SELECT * FROM {graph_projects.MEMBERS} WHERE project_id=%s"
+            member_arg = project_id
+            claim_source = f"{graph_knowledge.SUBJECTS} s JOIN {graph_knowledge.ITEMS} k USING(knowledge_id)"
+            claim_arg = "project:" + project_id
+            claim_filter = "AND s.subject_ref=%s"
         if section == "overview":
+            if graph:
+                member_source = f"({members}) m"
+                record_scope = """m.kind IN ('task','event','document','contact','thread','conversation')
+                    AND (m.owner_email IS NULL OR m.owner_email=%s)"""
+            else:
+                member_source = f"({members}) m JOIN {graph_projects.RECORDS} r USING(kind,record_id)"
+                record_scope = "(r.owner_email IS NULL OR r.owner_email=%s)"
             cur.execute(
-                f"""SELECT m.kind,count(*) AS count FROM {graph_projects.MEMBERS} m
-                JOIN {graph_projects.RECORDS} r USING(kind,record_id) WHERE m.project_id=%s
-                AND (r.owner_email IS NULL OR r.owner_email=%s) GROUP BY m.kind""",
-                (project_id, user_email),
+                f"""SELECT m.kind,count(*) AS count FROM {member_source}
+                WHERE {record_scope} GROUP BY m.kind""",
+                (member_arg, user_email),
             )
             result["member_counts"] = {r["kind"]: r["count"] for r in cur.fetchall()}
             cur.execute(
                 f"""SELECT k.statement,k.status,k.inferred,k.evidence->0 AS citation
-                FROM {graph_knowledge.SUBJECTS} s JOIN {graph_knowledge.ITEMS} k USING(knowledge_id)
-                WHERE s.subject_ref=%s AND k.user_email=%s AND k.deleted_at IS NULL
+                FROM {claim_source}
+                WHERE k.user_email=%s AND k.deleted_at IS NULL {claim_filter}
                   AND k.status='current' AND (k.valid_until IS NULL OR k.valid_until>=now())
                 ORDER BY k.updated_at DESC,k.knowledge_id LIMIT 5""",
-                ("project:" + project_id, user_email),
+                (claim_arg, user_email) if graph else (user_email, claim_arg),
             )
             result["recent_knowledge"] = cur.fetchall()
             return result
@@ -77,48 +101,58 @@ def handle_get_project(args, state=None, *, user_email=None, **kwargs):
             cur.execute(
                 f"""WITH linked AS (
                 SELECT todo_id,description,due_date,{_status_sql_expression("status")} AS status
-                FROM todos WHERE todo_id IN (SELECT record_id FROM {graph_projects.MEMBERS} WHERE kind='task' AND project_id=%s) AND (analysis_owner IS NULL OR analysis_owner=%s))
+                FROM todos WHERE todo_id IN (SELECT record_id FROM ({members}) m WHERE kind='task') AND (analysis_owner IS NULL OR analysis_owner=%s))
                 SELECT * FROM linked WHERE (%s OR status='pending')
                 ORDER BY due_date NULLS LAST,todo_id LIMIT 11 OFFSET %s""",
-                (*_status_sql_params(), project_id, user_email, section == "tasks", offset),
+                (*_status_sql_params(), member_arg, user_email, section == "tasks", offset),
             )
         elif section in {"decisions", "knowledge"}:
             cur.execute(
                 f"""SELECT k.knowledge_id,k.statement,k.category,
                 CASE WHEN k.status='current' AND k.valid_until < NOW() THEN 'historical' ELSE k.status END AS status,k.inferred,
                 k.applicable_at,k.valid_from,k.valid_until,k.evidence->0 AS citation
-                FROM {graph_knowledge.ITEMS} k JOIN {graph_knowledge.SUBJECTS} s USING(knowledge_id)
-                WHERE k.user_email=%s AND s.subject_ref=%s AND k.deleted_at IS NULL
+                FROM {claim_source}
+                WHERE k.user_email=%s AND k.deleted_at IS NULL {claim_filter}
                 AND (%s OR k.category='decision') ORDER BY k.updated_at DESC,k.knowledge_id LIMIT 11 OFFSET %s""",
-                (user_email, "project:" + project_id, section == "knowledge", offset),
+                ((claim_arg, user_email) if graph else (user_email, claim_arg)) + (section == "knowledge", offset),
             )
         elif section == "messages":
             # Message hits provide anchors for the original evidence inspectors.
             query = (args.get("query") or "").strip()
+            message_access = (
+                f"AND EXISTS (SELECT FROM {graph_projects.MESSAGES} visible WHERE visible.message_id=r.message_id OFFSET 0)"
+                if graph else ""
+            )
+            # A single linked history can contribute at most one page plus the skipped rows.
             cur.execute(
-                f"""SELECT * FROM (
-                SELECT 'thread' AS kind,t.id AS thread_id,NULL::text AS conversation_id,m.message_id::text AS message_id,
-                    m.created_at AS source_time,left(m.content,400) AS excerpt
-                FROM {graph_projects.LINKS} l JOIN conversation_threads t ON l.thread_id=t.id
-                JOIN {CHAT_MESSAGES} m ON m.thread_id=t.id
-                WHERE l.project_id=%s AND t.user_email=%s AND m.role='user'
-                AND t.id IS DISTINCT FROM %s AND (%s='' OR strpos(lower(m.content),lower(%s))>0)
-                UNION ALL SELECT 'conversation',NULL,m.conversation_id,m.message_id,m.sent_at,left(m.body,400)
-                FROM {graph_projects.LINKS} l JOIN {graph_projects.MESSAGES} m ON m.conversation_id=l.conversation_id
-                JOIN messaging_accounts a ON a.account_id=m.account_id
-                WHERE l.project_id=%s AND a.user_email=%s AND NOT m.deleted
-                AND (%s='' OR strpos(lower(m.body),lower(%s))>0)
+                f"""WITH members AS MATERIALIZED ({members})
+                SELECT * FROM (
+                SELECT 'thread' AS kind,t.id AS thread_id,NULL::text AS conversation_id,m.message_id,
+                    m.created_at AS source_time,m.excerpt
+                FROM members l JOIN conversation_threads t ON l.kind='thread' AND l.record_id=t.id
+                CROSS JOIN LATERAL (
+                    SELECT r.message_id::text,r.created_at,left(r.content,400) AS excerpt FROM {CHAT_MESSAGES} r
+                    WHERE r.thread_id=t.id AND r.role='user' AND (%s='' OR strpos(lower(r.content),lower(%s))>0)
+                    ORDER BY r.created_at DESC,r.message_id::text LIMIT %s
+                ) m
+                WHERE t.user_email=%s AND t.id IS DISTINCT FROM %s
+                UNION ALL SELECT 'conversation',NULL,l.record_id,m.message_id,m.sent_at,m.excerpt
+                FROM members l CROSS JOIN LATERAL (
+                    SELECT r.message_id,r.sent_at,left(r.body,400) AS excerpt FROM messaging_messages r
+                    JOIN messaging_accounts a USING(account_id)
+                    WHERE r.conversation_id=l.record_id AND a.user_email=%s AND NOT r.deleted
+                      AND (%s='' OR strpos(lower(r.body),lower(%s))>0)
+                      {message_access}
+                    ORDER BY r.sent_at DESC,r.message_id LIMIT %s
+                ) m WHERE l.kind='conversation'
                 ) hits ORDER BY source_time DESC,kind,message_id LIMIT 11 OFFSET %s""",
                 (
-                    project_id,
+                    member_arg,
+                    query, query, offset + 11,
                     user_email,
                     getattr(state, "current_thread_id", None),
-                    query,
-                    query,
-                    project_id,
                     user_email,
-                    query,
-                    query,
+                    query, query, offset + 11,
                     offset,
                 ),
             )

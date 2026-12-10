@@ -45,6 +45,7 @@ def _search_mobile_contacts(
     event_ids: list[str] | None,
     project_ids: list[str] | None = None,
     include_voice_profile: bool = False,
+    include_relationships: bool = True,
     include_knowledge: bool = True,
     user_email: str | None = None,
 ) -> list[dict[str, Any]]:
@@ -154,6 +155,7 @@ def _search_mobile_contacts(
     contacts = contacts_service._load_contacts(
         contact_ids=matched_contact_ids,
         include_voice_profile=include_voice_profile,
+        include_relationships=include_relationships,
     )
     order = {contact_id: index for index, contact_id in enumerate(matched_contact_ids)}
     contacts.sort(key=lambda item: order.get(str(item.get("contact_id")), len(order)))
@@ -200,6 +202,7 @@ def create_contacts_router() -> APIRouter:
         place_ids: list[str] | None = Query(default=None),
         event_ids: list[str] | None = Query(default=None),
         project_ids: list[str] | None = Query(default=None),
+        include_relationships: bool = True,
     ):
         include_voice_profile = not _is_mobile_request(request)
         clean_contact_ids = _clean_id_list(contact_ids)
@@ -220,12 +223,15 @@ def create_contacts_router() -> APIRouter:
                     event_ids=clean_event_ids,
                     project_ids=project_ids,
                     include_voice_profile=include_voice_profile,
+                    include_relationships=include_relationships,
                     include_knowledge=include_knowledge,
                     user_email=user["email"],
                 )
             }
         return {
-            "contacts": contacts_service.list_contacts(include_voice_profile=include_voice_profile)
+            "contacts": contacts_service.list_contacts(
+                include_voice_profile=include_voice_profile, include_relationships=include_relationships,
+            )
         }
 
     @router.get("/contact-groups")

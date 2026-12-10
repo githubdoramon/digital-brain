@@ -59,9 +59,44 @@ def my_day(
             params,
         )
         pending = cur.fetchone()["pending"]
-        # project_record_catalog gives legacy shared tasks and private tasks their canonical owner.
+        if graph_projects.enabled():
+            task_origin = """
+                JOIN LATERAL (
+                    SELECT o.node_id,s.owner_email FROM graph_node_origins o
+                    JOIN graph_nodes n USING(node_id) JOIN graph_scopes s USING(scope_id)
+                    WHERE o.relation='todos' AND o.row_key=jsonb_build_array(t.todo_id)
+                      AND graph_can_read_nodes(ARRAY[o.node_id])
+                    OFFSET 0
+                ) r ON true
+            """
+            task_node = ",r.node_id"
+            event_node = ",o.node_id"
+            event_origin = """
+                LEFT JOIN graph_node_origins o ON o.relation='events' AND o.row_key=jsonb_build_array(e.id)
+            """
+            memberships = """
+                LEFT JOIN LATERAL (
+                    SELECT p.project_id,p.title FROM graph_readable_binary edge
+                    JOIN graph_node_origins project_origin
+                      ON project_origin.node_id=edge.object_id AND project_origin.relation='intelligence_projects'
+                    JOIN intelligence_projects p ON p.project_id=project_origin.row_key->>0
+                    WHERE edge.subject_id=i.node_id AND edge.predicate='IN_PROJECT'
+                      AND p.user_email=%(owner)s AND NOT p.archived
+                    OFFSET 0
+                ) m ON true
+            """
+        else:
+            task_origin = f"JOIN {graph_projects.RECORDS} r ON r.kind='task' AND r.record_id=t.todo_id"
+            task_node = event_node = event_origin = ""
+            memberships = f"""
+                LEFT JOIN (
+                    SELECT m.kind,m.record_id,p.project_id,p.title
+                    FROM {graph_projects.MEMBERS} m JOIN intelligence_projects p USING(project_id)
+                    WHERE p.user_email=%(owner)s AND NOT p.archived
+                ) m ON m.kind=i.kind AND m.record_id=i.id
+            """
         open_tasks = f"""
-            FROM todos t JOIN {graph_projects.RECORDS} r ON r.kind='task' AND r.record_id=t.todo_id
+            FROM todos t {task_origin}
             WHERE (r.owner_email IS NULL OR r.owner_email=%(owner)s)
               AND lower(coalesce(t.status, '')) <> ALL(%(closed)s)
         """
@@ -69,10 +104,10 @@ def my_day(
         cur.execute("SELECT count(*) AS total " + open_tasks + " AND t.due_date<%(today)s", params)
         overdue_count = cur.fetchone()["total"]
         cur.execute(
-            """
+            f"""
             WITH items AS (
                 SELECT 'task' AS kind,t.todo_id AS id,t.description AS title,t.due_date,
-                       NULL::timestamptz AS starts,false AS all_day
+                       NULL::timestamptz AS starts,false AS all_day{task_node}
             """
             + open_tasks
             + f"""
@@ -80,21 +115,18 @@ def my_day(
                     ELSE (%(include_other_tasks)s OR t.due_date=%(day)s) END
                 UNION ALL
                 SELECT 'event',e.id,coalesce(nullif(e.title,''),'Untitled event'),NULL,e.start_date,
-                       coalesce(e.raw->>'all_day',e.raw->>'is_all_day',e.raw->>'allDay','false')='true'
-                FROM events e WHERE NOT %(overdue)s AND NOT e.is_cancelled
+                       coalesce(e.raw->>'all_day',e.raw->>'is_all_day',e.raw->>'allDay','false')='true'{event_node}
+                FROM events e {event_origin}
+                WHERE NOT %(overdue)s AND NOT e.is_cancelled
                 AND CASE WHEN e.raw->>'calendarStartDay' IS NOT NULL THEN
                     (e.raw->>'calendarStartDay') <= %(civil_day)s AND
                     ((e.raw->>'calendarStartDay') = %(civil_day)s OR
                      (e.raw->>'calendarEndDay') > %(civil_day)s)
                 ELSE e.start_date < %(end)s AND (e.start_date >= %(start)s OR e.end_date > %(start)s) END
-            ), memberships AS (
-                SELECT m.kind,m.record_id,p.project_id,p.title
-                FROM {graph_projects.MEMBERS} m JOIN intelligence_projects p USING(project_id)
-                WHERE p.user_email=%(owner)s AND NOT p.archived
             )
             SELECT i.kind,i.id,left(i.title,240) AS title,i.due_date,i.starts,i.all_day,
                    m.project_id,left(m.title,120) AS project
-            FROM items i LEFT JOIN memberships m ON m.kind=i.kind AND m.record_id=i.id
+            FROM items i {memberships}
             ORDER BY CASE WHEN %(overdue)s OR i.kind='event' OR i.due_date=%(day)s THEN 0 ELSE 1 END,
                      lower(m.title) NULLS LAST,m.project_id,i.kind,i.all_day DESC,i.starts,
                      i.due_date,lower(i.title),i.id

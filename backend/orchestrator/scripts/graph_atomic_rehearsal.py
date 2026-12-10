@@ -282,7 +282,11 @@ def run(empty, restore, followups=False, wal=False, providers=False):
                     raise AssertionError("unadmitted writer")
         db.verify_graph_release()
         applied = db_migrations.run_pending_migrations()
-        if applied != ["0103_graph_search.sql", "0104_graph_read_dependencies.sql"]:
+        if applied != [
+            "0103_graph_search.sql",
+            "0104_graph_read_dependencies.sql",
+            "0105_graph_packet_manifest_reads.sql",
+        ]:
             raise AssertionError("Unexpected post-cutover migration")
         if db_migrations.run_pending_migrations():
             raise AssertionError("Migration was reapplied on startup")

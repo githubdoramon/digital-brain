@@ -24,35 +24,62 @@ def surrounding_messages(cur, owner, batch, now):
         cur.execute("SELECT set_config('brain.graph_viewer',%s,true)",(owner,))
         table, key, reply = "graph_context_messages", "message_id", "resolved_reply"
         cross_peer = "OR m.message_id=a.resolved_reply OR m.resolved_reply=a.message_id"
+        origin_column = ",o.node_id"
+        origin_join = """JOIN graph_node_origins o
+            ON o.relation='messaging_messages' AND o.row_key=jsonb_build_array(m.message_id)"""
+        # Find IDs in the indexed date window and follow exact reply edges first.
+        # Apply the same current message and reply visibility checks once per candidate.
+        candidates = """
+            candidate_ids AS MATERIALIZED (
+                SELECT DISTINCT candidate.message_id FROM anchors a CROSS JOIN LATERAL (
+                    SELECT m.message_id FROM messaging_messages m
+                    WHERE m.conversation_id=a.conversation_id AND NOT m.deleted
+                      AND m.sent_at BETWEEN a.sent_at-INTERVAL '2 days' AND a.sent_at+INTERVAL '7 days'
+                      AND m.sent_at<=%(now)s
+                    UNION ALL SELECT a.resolved_reply WHERE a.resolved_reply IS NOT NULL
+                    UNION ALL SELECT o.row_key->>0 FROM graph_structure e
+                    JOIN graph_node_origins o ON o.node_id=e.basis_id AND o.relation='messaging_messages'
+                    WHERE e.object_id=a.node_id AND e.predicate='REPLY_TO'
+                ) candidate
+            ), nearby AS MATERIALIZED (
+                SELECT m.* FROM candidate_ids i CROSS JOIN LATERAL (
+                    SELECT * FROM graph_context_messages m WHERE m.message_id=i.message_id OFFSET 0
+                ) m
+            ),
+        """
+        pool = "nearby"
     else:
         table, key, reply, cross_peer = "messaging_messages", "external_id", "reply_id", ""
+        origin_column = origin_join = candidates = ""
+        pool = table
     cur.execute(
-        f"""WITH anchors AS (
-        SELECT m.*,x.ref FROM jsonb_to_recordset(%s) x(message_id TEXT,ref TEXT)
-        JOIN {table} m USING(message_id)
+        f"""WITH anchors AS MATERIALIZED (
+        SELECT m.*,x.ref{origin_column} FROM jsonb_to_recordset(%(anchors)s) x(message_id TEXT,ref TEXT)
+        CROSS JOIN LATERAL (SELECT * FROM {table} r WHERE r.message_id=x.message_id OFFSET 0) m
         JOIN messaging_accounts a USING(account_id)
         JOIN messaging_conversations c USING(account_id,conversation_id)
-        WHERE a.user_email=%s AND NOT m.deleted AND NOT c.analysis_excluded AND (c.kind<>'channel' OR a.provider='teams')
-    ), neighbors AS (
+        {origin_join}
+        WHERE a.user_email=%(owner)s AND NOT m.deleted AND NOT c.analysis_excluded AND (c.kind<>'channel' OR a.provider='teams')
+    ), {candidates} neighbors AS (
         SELECT a.ref AS anchor_ref,n.* FROM anchors a CROSS JOIN LATERAL (
             (SELECT m.*, 'before' AS direction,
                 row_number() OVER (ORDER BY (m.{key}=a.{reply}) DESC NULLS LAST,m.sent_at DESC,m.message_id) AS rank
-             FROM {table} m WHERE m.account_id=a.account_id AND (m.conversation_id=a.conversation_id {cross_peer})
+             FROM {pool} m WHERE m.account_id=a.account_id AND (m.conversation_id=a.conversation_id {cross_peer})
                 AND NOT m.deleted AND (m.sent_at,m.message_id)<(a.sent_at,a.message_id)
                 AND (m.sent_at>=a.sent_at-INTERVAL '2 days' OR m.{key}=a.{reply})
-                AND m.sent_at<=%s ORDER BY (m.{key}=a.{reply}) DESC NULLS LAST,m.sent_at DESC,m.message_id LIMIT 6)
+                AND m.sent_at<=%(now)s ORDER BY (m.{key}=a.{reply}) DESC NULLS LAST,m.sent_at DESC,m.message_id LIMIT 6)
             UNION ALL
             (SELECT m.*, 'after' AS direction,
                 row_number() OVER (ORDER BY (m.{reply}=a.{key}) DESC NULLS LAST,m.sent_at,m.message_id) AS rank
-             FROM {table} m WHERE m.account_id=a.account_id AND (m.conversation_id=a.conversation_id {cross_peer})
+             FROM {pool} m WHERE m.account_id=a.account_id AND (m.conversation_id=a.conversation_id {cross_peer})
                 AND NOT m.deleted AND (m.sent_at,m.message_id)>(a.sent_at,a.message_id)
                 AND (m.sent_at<=a.sent_at+INTERVAL '7 days' OR m.{reply}=a.{key})
-                AND m.sent_at<=%s ORDER BY (m.{reply}=a.{key}) DESC NULLS LAST,m.sent_at,m.message_id LIMIT 12)
+                AND m.sent_at<=%(now)s ORDER BY (m.{reply}=a.{key}) DESC NULLS LAST,m.sent_at,m.message_id LIMIT 12)
         ) n
     ) SELECT message_id,left(body,1200) AS body,md5(body) AS body_hash,sent_at,sender_identity_id,outgoing,
         conversation_id,{reply} AS reply_id,forwarded,anchor_ref,direction,{key} AS external_id
     FROM neighbors ORDER BY rank,anchor_ref,direction,message_id LIMIT 60""",
-        (Jsonb(anchors), owner, now, now),
+        {"anchors": Jsonb(anchors), "owner": owner, "now": now},
     )
     return [dict(row) for row in cur.fetchall()]
 

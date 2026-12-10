@@ -30,11 +30,13 @@ def exercise():
 
     import db
     import graph_projects
+    import intelligence_graph
     import projects
     import todos
     from routes.my_day import my_day
     from routes.todos import create_todos_router
     from schemas import TodoIn
+    from tools.handlers.projects import handle_get_project
 
     todo = "release-project-task"
     first, second = "release-project-first", "release-project-second"
@@ -91,6 +93,13 @@ def exercise():
     check("multi_project_read_checks", len(todos.get_todo(todo, user_email=OWNER)["projects"]) == 2)
     items = my_day(Response(), day, "UTC", False, False, 0, {"email": OWNER})["items"]
     check("agenda_checks", {r["project_id"] for r in items if r["id"] == todo} == {first, second})
+    summary = handle_get_project({"project_id": first, "section": "overview"}, user_email=OWNER)
+    check("project_context_checks", summary["member_counts"] == {"task": 1})
+    with db.get_conn() as conn, conn.cursor() as cur:
+        tasks, _, _ = intelligence_graph.project_context(
+            cur, OWNER, [{"project_id": first}, {"project_id": second}], "synthetic",
+        )
+    check("project_context_checks", [row["todo_id"] for row in tasks] == [todo])
     check("permission_checks", denied(lambda: change(first, True, "alien", actor=OTHER), 404))
     from graph_traversal import walk
 
@@ -143,12 +152,14 @@ def exercise():
 
 
 def exercise_associations():
+    import contacts
     import db
     import graph_associations as associations
     import graph_contacts
     import graph_projects
     import graph_tasks
     import todos
+    from graph_request_context import as_viewer
 
     parent, child = "release-parent", "release-child"
     group, event, place, task = (
@@ -222,6 +233,12 @@ def exercise_associations():
         )
         check("group_scope_checks", cur.fetchone()["contact_id"] == child)
         conn.commit()
+    with as_viewer(OWNER):
+        parents = contacts.get_contact(child)["relationships"]
+        children = contacts.get_contact(parent)["relationships"]
+        check("contact_detail_checks", [row["contact_name"] for row in parents] == ["Parent"])
+        check("contact_detail_checks", [row["contact_name"] for row in children] == ["Child"])
+        check("contact_detail_checks", not any(row["relationships"] for row in contacts.list_contacts(include_relationships=False)))
     detail = todos.get_todo(task, user_email=OWNER)
     check(
         "association_checks",

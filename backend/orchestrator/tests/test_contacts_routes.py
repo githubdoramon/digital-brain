@@ -85,3 +85,17 @@ def test_contact_detail_can_skip_knowledge_without_changing_default(monkeypatch)
     standard = client.get("/mobile/contacts/alex")
     assert standard.json()["knowledge"] == [{"statement": "A fact"}]
     assert calls == [("user@example.test", {"contact_id": "alex"})]
+
+
+def test_contact_picker_can_skip_relationships(monkeypatch):
+    seen = []
+
+    def list_contacts(*, include_voice_profile, include_relationships):
+        seen.append((include_voice_profile, include_relationships))
+        return []
+
+    monkeypatch.setattr("routes.contacts.contacts_service.list_contacts", list_contacts)
+    client = _client()
+    assert client.get("/mobile/contacts?include_relationships=false").json() == {"contacts": []}
+    assert client.get("/mobile/contacts").json() == {"contacts": []}
+    assert seen == [(False, False), (False, True)]

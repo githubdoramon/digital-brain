@@ -501,15 +501,34 @@ def identities(
         # Collapse only a provider-verified pair with compatible contact links.
         # Filtering/pagination happen after grouping; message identities stay intact.
         graph_archive.bind_owner(cur,owner)
+        identities_from = f"{graph_archive.IDENTITIES} i"
+        identity_args = ()
+        if graph_archive.ENABLED and contact_id is not None:
+            identities_from = """(
+                SELECT n.*,contact.row_key->>0 AS contact_id,link.qualifiers->>'link_origin' AS link_origin
+                FROM graph_node_origins contact
+                CROSS JOIN LATERAL (
+                    SELECT subject_id,qualifiers FROM graph_readable_binary
+                    WHERE object_id=contact.node_id AND predicate='RESOLVES_TO' OFFSET 0
+                ) link
+                JOIN graph_node_origins source
+                  ON source.node_id=link.subject_id AND source.relation='messaging_identities'
+                JOIN messaging_identities n ON n.identity_id=source.row_key->>0
+                WHERE contact.relation='contacts' AND contact.row_key=jsonb_build_array(%s::text)
+            ) i"""
+            identity_args = (contact_id,)
         cur.execute(
             f"""WITH resolved AS (
                 SELECT i.*, CASE WHEN p.identity_id IS NOT NULL
                     AND p.contact_id IS NOT DISTINCT FROM i.contact_id
                     THEN p.identity_id ELSE i.identity_id END AS canonical_id
-                FROM {graph_archive.IDENTITIES} i JOIN messaging_accounts a USING(account_id)
+                FROM {identities_from} JOIN messaging_accounts a USING(account_id)
                 LEFT JOIN messaging_identity_mappings m ON m.account_id=i.account_id
                     AND m.lid=i.external_id AND NOT m.conflicted
-                LEFT JOIN {graph_archive.IDENTITIES} p ON p.account_id=i.account_id AND p.external_id=m.phone
+                LEFT JOIN LATERAL (
+                    SELECT p.identity_id,p.contact_id FROM {graph_archive.IDENTITIES} p
+                    WHERE p.account_id=i.account_id AND p.external_id=m.phone OFFSET 0
+                ) p ON true
                 WHERE a.user_email=%s AND a.provider=%s
                     AND (%s::text IS NULL OR i.contact_id=%s)
             ) SELECT r.*, c.display_name AS contact_name,
@@ -532,8 +551,8 @@ def identities(
                 WHERE alias.canonical_id=r.identity_id AND strpos(lower(concat_ws(' ',
                   alias.display_name,alias.external_id,alias.source_username,alias.source_phone,c.display_name)),lower(%s))>0))
             ORDER BY resolved_display_name,r.external_id,r.identity_id LIMIT %s OFFSET %s""",
-            (owner, provider.value, contact_id, contact_id, contact_id, contact_id, query.strip(), query.strip(),
-             min(max(limit, 1), 500), max(offset, 0)),
+            (*identity_args, owner, provider.value, contact_id, contact_id, contact_id, contact_id,
+             query.strip(), query.strip(), min(max(limit, 1), 500), max(offset, 0)),
         )
         rows = cur.fetchall()
         # Show a recent message as evidence for identifying otherwise opaque IDs.

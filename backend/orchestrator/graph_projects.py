@@ -18,6 +18,39 @@ TASKS = "graph_visible_tasks" if db.GRAPH_TASK_SCHEMA else "todos"
 PROPOSALS = "graph_proposals" if db.GRAPH_TASK_SCHEMA else "intelligence_proposals"
 MESSAGES = "graph_reader_messages" if db.GRAPH_TASK_SCHEMA else "messaging_messages"
 
+# Resolve exact project endpoints before reading memberships or claim participants.
+SCOPED_MEMBERS = """
+    SELECT p.project_id,n.kind,r.row_key->>0 AS record_id,s.owner_email
+    FROM unnest(%s::text[]) p(project_id)
+    JOIN graph_node_origins project_origin
+      ON project_origin.relation='intelligence_projects' AND project_origin.row_key=jsonb_build_array(p.project_id)
+    CROSS JOIN LATERAL (
+        SELECT e.subject_id FROM graph_readable_binary e
+        WHERE e.object_id=project_origin.node_id AND e.predicate IN ('IN_PROJECT','WORKS_ON')
+        OFFSET 0
+    ) member
+    JOIN graph_nodes n ON n.node_id=member.subject_id JOIN graph_scopes s USING(scope_id)
+    JOIN graph_node_origins r ON r.node_id=n.node_id AND r.relation=CASE n.kind
+        WHEN 'task' THEN 'todos' WHEN 'event' THEN 'events' WHEN 'document' THEN 'documents'
+        WHEN 'contact' THEN 'contacts' WHEN 'thread' THEN 'conversation_threads'
+        WHEN 'conversation' THEN 'messaging_conversations' WHEN 'identity' THEN 'messaging_identities' END
+"""
+
+SCOPED_CLAIMS = """
+    SELECT c.knowledge_id
+    FROM unnest(%s::text[]) p(project_id)
+    JOIN graph_node_origins project_origin
+      ON project_origin.relation='intelligence_projects' AND project_origin.row_key=jsonb_build_array(p.project_id)
+    CROSS JOIN LATERAL (
+        SELECT v.assertion_id FROM graph_participants a
+        JOIN graph_assertion_versions v USING(assertion_id,version)
+        WHERE a.node_id=project_origin.node_id AND NOT v.archived_snapshot AND v.replaced_at IS NULL
+          AND (a.role<>'primary' OR v.qualifiers->>'subject_ref'='project:'||p.project_id)
+        OFFSET 0
+    ) v
+    JOIN graph_claim_keys c USING(assertion_id)
+"""
+
 
 def enabled():
     return bool(db.GRAPH_TASK_SCHEMA)

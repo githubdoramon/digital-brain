@@ -309,7 +309,10 @@ def assignment_reads(cur, owner, ids):
       SELECT t.todo_id,e.basis_id AS assignment_id,e.basis_version AS assignment_version,
         CASE WHEN n.kind='principal' THEN 'user' ELSE n.kind END AS assignee_kind,
         origin.row_key->>0 AS assignee_ref,c.display_name AS assignee_name
-      FROM visible t LEFT JOIN graph_edges e ON e.subject_id=t.node_id AND e.predicate='ASSIGNED_TO'
+      FROM visible t LEFT JOIN LATERAL (
+        SELECT e.basis_id,e.basis_version,e.object_id FROM graph_readable_binary e
+        WHERE e.subject_id=t.node_id AND e.predicate='ASSIGNED_TO' OFFSET 0
+      ) e ON true
       LEFT JOIN graph_nodes n ON n.node_id=e.object_id
       LEFT JOIN graph_node_origins origin ON origin.node_id=n.node_id AND origin.relation IN ('contacts','messaging_identities')
       LEFT JOIN contacts c ON n.kind='contact' AND c.contact_id=origin.row_key->>0""",

@@ -56,20 +56,33 @@ TASK_ORDER = """
 
 TASK_CANDIDATES = f"""
     WITH candidates AS MATERIALIZED (
-        SELECT t.todo_id,o.node_id FROM todos t
-        JOIN graph_node_origins o ON o.relation='todos' AND o.row_key=jsonb_build_array(t.todo_id)
-        JOIN graph_nodes n USING(node_id) JOIN graph_scopes s USING(scope_id)
+        SELECT t.todo_id,s.node_id FROM todos t
+        JOIN LATERAL (
+            SELECT o.node_id,scope.owner_email FROM graph_node_origins o
+            JOIN graph_nodes n USING(node_id) JOIN graph_scopes scope USING(scope_id)
+            WHERE o.relation='todos' AND o.row_key=jsonb_build_array(t.todo_id)
+              AND graph_can_read_nodes(ARRAY[o.node_id]) OFFSET 0
+        ) s ON true
         WHERE (s.owner_email IS NULL OR s.owner_email=%(owner)s)
           AND lower(trim(coalesce(t.status,''))) <> ALL(%(closed)s)
-          AND graph_can_read_nodes(ARRAY[o.node_id])
         ORDER BY {TASK_ORDER}
         LIMIT %(limit)s
     )
 """
 
 TASK_SOURCE = (
-    "candidates cnd CROSS JOIN LATERAL (SELECT * FROM graph_visible_tasks"
-    " WHERE todo_id=cnd.todo_id OFFSET 0) t"
+    """candidates cnd CROSS JOIN LATERAL (
+        SELECT native.todo_id,native.description,native.due_date,native.updated_at,
+            CASE n.kind WHEN 'principal' THEN 'user' ELSE n.kind END AS assignee_kind,
+            origin.row_key->>0 AS assignee_ref
+        FROM todos native
+        LEFT JOIN LATERAL (SELECT object_id FROM graph_readable_binary
+            WHERE subject_id=cnd.node_id AND predicate='ASSIGNED_TO' OFFSET 0) assignment ON true
+        LEFT JOIN graph_nodes n ON n.node_id=assignment.object_id
+        LEFT JOIN graph_node_origins origin ON origin.node_id=n.node_id AND origin.relation=CASE n.kind
+            WHEN 'contact' THEN 'contacts' WHEN 'identity' THEN 'messaging_identities' END
+        WHERE native.todo_id=cnd.todo_id OFFSET 0
+    ) t"""
     if db.GRAPH_TASK_SCHEMA
     else f"{graph_projects.TASKS} t JOIN {graph_projects.RECORDS} r ON r.kind='task' AND r.record_id=t.todo_id"
 )
@@ -93,12 +106,25 @@ if db.GRAPH_TASK_SCHEMA:
         WHERE p.user_email=%(owner)s ORDER BY p.project_id
     """
     TASK_EVENTS = _graph_targets("cnd.node_id", "TASK_EVENT", "events") + " ORDER BY record_id"
+    TASK_PROOF = """
+        SELECT coalesce((SELECT jsonb_agg(c.passage ORDER BY c.ordinal) FROM graph_record_citations c
+            WHERE c.record_id=action.action_id AND c.path='evidence.source_id'),'[]'::jsonb) AS evidence
+        FROM (
+            SELECT a.action_id FROM graph_structure e JOIN graph_task_actions a ON a.action_id=e.basis_id
+            JOIN graph_nodes n ON n.node_id=a.action_id JOIN graph_scopes s USING(scope_id)
+            WHERE e.object_id=cnd.node_id AND e.predicate='ACTION_ON' AND s.owner_email=%(owner)s
+              AND graph_can_read_nodes(ARRAY[a.action_id])
+            ORDER BY a.recorded_at DESC LIMIT 1
+        ) action
+    """
 else:
     TASK_PROJECTS = f"""
         SELECT pm.project_id FROM {graph_projects.MEMBERS} pm JOIN intelligence_projects proj USING(project_id)
         WHERE pm.kind='task' AND pm.record_id=t.todo_id AND proj.user_email=%(owner)s ORDER BY pm.project_id
     """
     TASK_EVENTS = f"SELECT event_id FROM {task_links.EVENTS} WHERE todo_id=t.todo_id ORDER BY event_id"
+    TASK_PROOF = f"""SELECT evidence FROM {graph_projects.TASK_EVIDENCE}
+        WHERE todo_id=t.todo_id AND user_email=%(owner)s ORDER BY recorded_at DESC LIMIT 1"""
 
 TASKS = (TASK_CANDIDATES if db.GRAPH_TASK_SCHEMA else "") + f"""
     SELECT t.todo_id AS id, t.description AS title, t.due_date AS day,
@@ -114,8 +140,7 @@ TASKS = (TASK_CANDIDATES if db.GRAPH_TASK_SCHEMA else "") + f"""
     LEFT JOIN contacts c ON t.assignee_kind='contact' AND c.contact_id=t.assignee_ref
     LEFT JOIN (messaging_identities i JOIN messaging_accounts a USING(account_id))
       ON t.assignee_kind='identity' AND i.identity_id=t.assignee_ref AND a.user_email=%(owner)s
-    LEFT JOIN LATERAL (SELECT evidence FROM {graph_projects.TASK_EVIDENCE}
-        WHERE todo_id=t.todo_id AND user_email=%(owner)s ORDER BY recorded_at DESC LIMIT 1) proof ON TRUE
+    LEFT JOIN LATERAL ({TASK_PROOF}) proof ON TRUE
     {TASK_FILTER}
     ORDER BY {TASK_ORDER}
 """
