@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import graph_associations as graph_assoc
+
 from collections.abc import Sequence
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
@@ -802,7 +804,7 @@ def structured_candidates(
             params.append(end)
     if people_ids:
         clauses.append(
-            "EXISTS (SELECT 1 FROM event_contacts ec WHERE ec.event_id = id AND ec.contact_id = ANY(%s))"
+            f"EXISTS (SELECT 1 FROM {graph_assoc.EVENT_CONTACTS} ec WHERE ec.event_id = id AND ec.contact_id = ANY(%s))"
         )
         params.append(people_ids)
     if place_ids:
@@ -857,7 +859,7 @@ def structured_document_candidates(
         params.append(end)
     if normalized_contact_ids:
         clauses.append(
-            "EXISTS (SELECT 1 FROM document_contacts dc WHERE dc.document_id = documents.document_id AND dc.contact_id = ANY(%s))"
+            f"EXISTS (SELECT 1 FROM {graph_assoc.DOCUMENT_CONTACTS} dc WHERE dc.document_id = documents.document_id AND dc.contact_id = ANY(%s))"
         )
         params.append(normalized_contact_ids)
     if tags:
@@ -912,7 +914,7 @@ def fetch_document_summaries(document_ids: Sequence[str]) -> dict[str, dict[str,
         )
         rows = cur.fetchall()
         cur.execute(
-            """
+            f"""
             SELECT
                 dc.document_id,
                 dc.contact_id,
@@ -920,7 +922,7 @@ def fetch_document_summaries(document_ids: Sequence[str]) -> dict[str, dict[str,
                 dc.source,
                 dc.confidence,
                 c.display_name
-            FROM document_contacts dc
+            FROM {graph_assoc.DOCUMENT_CONTACTS} dc
             LEFT JOIN contacts c ON c.contact_id = dc.contact_id
             WHERE dc.document_id = ANY(%s)
             ORDER BY dc.document_id ASC, c.display_name ASC NULLS LAST, dc.contact_id ASC

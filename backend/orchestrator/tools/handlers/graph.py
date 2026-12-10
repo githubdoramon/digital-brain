@@ -7,6 +7,11 @@ Filter parameters are shared across entities; each entity interprets the
 filters that make sense for its schema and ignores the rest.
 """
 
+import graph_associations as graph_assoc
+
+import graph_task_link_reads as task_links
+import graph_projects
+
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 if TYPE_CHECKING:
@@ -78,7 +83,7 @@ def _build_event_filters(args: dict[str, Any]) -> tuple[list[str], list[Any], di
         applied["time_end"] = time_end
     if contact_ids:
         filters.append(
-            "EXISTS (SELECT 1 FROM event_contacts ec WHERE ec.event_id = e.id AND ec.contact_id = ANY(%s))"
+            f"EXISTS (SELECT 1 FROM {graph_assoc.EVENT_CONTACTS} ec WHERE ec.event_id = e.id AND ec.contact_id = ANY(%s))"
         )
         params.append(contact_ids)
         applied["contact_ids"] = contact_ids
@@ -117,7 +122,7 @@ def _build_contact_filters(args: dict[str, Any]) -> tuple[list[str], list[Any], 
         applied["contact_ids"] = contact_ids
     if place_ids:
         filters.append(
-            "EXISTS (SELECT 1 FROM contact_places cp WHERE cp.contact_id = c.contact_id AND cp.place_id = ANY(%s))"
+            f"EXISTS (SELECT 1 FROM {graph_assoc.CONTACT_PLACES} cp WHERE cp.contact_id = c.contact_id AND cp.place_id = ANY(%s))"
         )
         params.append(place_ids)
         applied["place_ids"] = place_ids
@@ -145,7 +150,7 @@ def _build_place_filters(args: dict[str, Any]) -> tuple[list[str], list[Any], di
         applied["place_ids"] = place_ids
     if contact_ids:
         filters.append(
-            "EXISTS (SELECT 1 FROM contact_places cp WHERE cp.place_id = p.place_id AND cp.contact_id = ANY(%s))"
+            f"EXISTS (SELECT 1 FROM {graph_assoc.CONTACT_PLACES} cp WHERE cp.place_id = p.place_id AND cp.contact_id = ANY(%s))"
         )
         params.append(contact_ids)
         applied["contact_ids"] = contact_ids
@@ -173,7 +178,7 @@ def _build_document_filters(args: dict[str, Any]) -> tuple[list[str], list[Any],
         applied["time_end"] = time_end
     if contact_ids:
         filters.append(
-            "EXISTS (SELECT 1 FROM document_contacts dc WHERE dc.document_id = d.document_id AND dc.contact_id = ANY(%s))"
+            f"EXISTS (SELECT 1 FROM {graph_assoc.DOCUMENT_CONTACTS} dc WHERE dc.document_id = d.document_id AND dc.contact_id = ANY(%s))"
         )
         params.append(contact_ids)
         applied["contact_ids"] = contact_ids
@@ -227,19 +232,19 @@ def _build_todo_filters(args: dict[str, Any]) -> tuple[list[str], list[Any], dic
 
     if contact_ids:
         filters.append(
-            "EXISTS (SELECT 1 FROM todo_contacts tc WHERE tc.todo_id = t.todo_id AND tc.contact_id = ANY(%s))"
+            f"EXISTS (SELECT 1 FROM {task_links.CONTACTS} tc WHERE tc.todo_id = t.todo_id AND tc.contact_id = ANY(%s))"
         )
         params.append(contact_ids)
         applied["contact_ids"] = contact_ids
     if event_ids:
         filters.append(
-            "EXISTS (SELECT 1 FROM todo_events tev WHERE tev.todo_id = t.todo_id AND tev.event_id = ANY(%s))"
+            f"EXISTS (SELECT 1 FROM {task_links.EVENTS} tev WHERE tev.todo_id = t.todo_id AND tev.event_id = ANY(%s))"
         )
         params.append(event_ids)
         applied["event_ids"] = event_ids
     if place_ids:
         filters.append(
-            "EXISTS (SELECT 1 FROM todo_places tp WHERE tp.todo_id = t.todo_id AND tp.place_id = ANY(%s))"
+            f"EXISTS (SELECT 1 FROM {task_links.PLACES} tp WHERE tp.todo_id = t.todo_id AND tp.place_id = ANY(%s))"
         )
         params.append(place_ids)
         applied["place_ids"] = place_ids
@@ -280,17 +285,17 @@ _FILTER_BUILDERS: dict[str, Callable[[dict[str, Any]], tuple[list[str], list[Any
 
 def _count_query_events(filters: list[str], distinct: str) -> tuple[str, list[str]]:
     if distinct == "events":
-        return f"SELECT COUNT(DISTINCT e.id) AS total FROM events e {_where_clause(filters)}", filters
+        return f"SELECT COUNT(DISTINCT e.id) AS total FROM {graph_assoc.EVENTS} e {_where_clause(filters)}", filters
     if distinct == "contacts":
         return (
             "SELECT COUNT(DISTINCT ec.contact_id) AS total "
-            "FROM events e JOIN event_contacts ec ON ec.event_id = e.id "
+            f"FROM {graph_assoc.EVENTS} e JOIN {graph_assoc.EVENT_CONTACTS} ec ON ec.event_id = e.id "
             f"{_where_clause(filters)}"
         ), filters
     # places
     place_filters = [*filters, "e.place_id IS NOT NULL"]
     return (
-        f"SELECT COUNT(DISTINCT e.place_id) AS total FROM events e {_where_clause(place_filters)}"
+        f"SELECT COUNT(DISTINCT e.place_id) AS total FROM {graph_assoc.EVENTS} e {_where_clause(place_filters)}"
     ), place_filters
 
 
@@ -303,7 +308,7 @@ def _count_query_contacts(filters: list[str], distinct: str) -> tuple[str, list[
     # places
     return (
         "SELECT COUNT(DISTINCT cp.place_id) AS total "
-        "FROM contacts c JOIN contact_places cp ON cp.contact_id = c.contact_id "
+        f"FROM contacts c JOIN {graph_assoc.CONTACT_PLACES} cp ON cp.contact_id = c.contact_id "
         f"{_where_clause(filters)}"
     ), filters
 
@@ -317,13 +322,13 @@ def _count_query_places(filters: list[str], distinct: str) -> tuple[str, list[st
     if distinct == "contacts":
         return (
             "SELECT COUNT(DISTINCT cp.contact_id) AS total "
-            "FROM places p JOIN contact_places cp ON cp.place_id = p.place_id "
+            f"FROM places p JOIN {graph_assoc.CONTACT_PLACES} cp ON cp.place_id = p.place_id "
             f"{_where_clause(filters)}"
         ), filters
     # events
     return (
         "SELECT COUNT(DISTINCT e.id) AS total "
-        "FROM places p JOIN events e ON e.place_id = p.place_id "
+        f"FROM places p JOIN {graph_assoc.EVENTS} e ON e.place_id = p.place_id "
         f"{_where_clause(filters)}"
     ), filters
 
@@ -332,7 +337,7 @@ def _count_query_documents(filters: list[str], _distinct: str) -> tuple[str, lis
     if _distinct == "contacts":
         return (
             "SELECT COUNT(DISTINCT dc.contact_id) AS total "
-            "FROM documents d JOIN document_contacts dc ON dc.document_id = d.document_id "
+            f"FROM documents d JOIN {graph_assoc.DOCUMENT_CONTACTS} dc ON dc.document_id = d.document_id "
             f"{_where_clause(filters)}",
             filters,
         )
@@ -344,7 +349,7 @@ def _count_query_documents(filters: list[str], _distinct: str) -> tuple[str, lis
 
 def _count_query_todos(filters: list[str], _distinct: str) -> tuple[str, list[str]]:
     return (
-        f"SELECT COUNT(DISTINCT t.todo_id) AS total FROM todos t {_where_clause(filters)}",
+        f"SELECT COUNT(DISTINCT t.todo_id) AS total FROM {graph_projects.TASKS} t {_where_clause(filters)}",
         filters,
     )
 
@@ -378,6 +383,7 @@ def _run_count(entity: str, args: dict[str, Any]) -> dict[str, Any]:
     query, _ = _COUNT_QUERY_BUILDERS[entity](filters, distinct)
 
     with get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur,args.get("_viewer"))
         cur.execute(query, tuple(params))
         row = cur.fetchone()
         count = int(row["total"]) if row and row.get("total") is not None else 0
@@ -403,28 +409,28 @@ _GROUP_BY_SQL: dict[str, dict[str, tuple[str, str, str, Optional[str]]]] = {
     },
     "events": {
         "type": (
-            "FROM events e, unnest(COALESCE(e.types, ARRAY[]::text[])) AS type_value",
+            f"FROM {graph_assoc.EVENTS} e, unnest(COALESCE(e.types, ARRAY[]::text[])) AS type_value",
             "type_value",
             "e.id",
             None,
         ),
         "tag": (
-            "FROM events e, unnest(COALESCE(e.tags, ARRAY[]::text[])) AS tag_value",
+            f"FROM {graph_assoc.EVENTS} e, unnest(COALESCE(e.tags, ARRAY[]::text[])) AS tag_value",
             "tag_value",
             "e.id",
             None,
         ),
-        "month": ("FROM events e", "to_char(e.start_date, 'YYYY-MM')", "e.id", None),
+        "month": (f"FROM {graph_assoc.EVENTS} e", "to_char(e.start_date, 'YYYY-MM')", "e.id", None),
         "week": (
-            "FROM events e",
+            f"FROM {graph_assoc.EVENTS} e",
             "to_char(date_trunc('week', e.start_date), 'IYYY-\"W\"IW')",
             "e.id",
             None,
         ),
-        "day": ("FROM events e", "to_char(e.start_date, 'YYYY-MM-DD')", "e.id", None),
-        "place": ("FROM events e", "e.place_id", "e.id", "e.place_id IS NOT NULL"),
+        "day": (f"FROM {graph_assoc.EVENTS} e", "to_char(e.start_date, 'YYYY-MM-DD')", "e.id", None),
+        "place": (f"FROM {graph_assoc.EVENTS} e", "e.place_id", "e.id", "e.place_id IS NOT NULL"),
         "contact": (
-            "FROM events e JOIN event_contacts ec ON ec.event_id = e.id",
+            f"FROM {graph_assoc.EVENTS} e JOIN {graph_assoc.EVENT_CONTACTS} ec ON ec.event_id = e.id",
             "ec.contact_id",
             "e.id",
             None,
@@ -438,7 +444,7 @@ _GROUP_BY_SQL: dict[str, dict[str, tuple[str, str, str, Optional[str]]]] = {
             None,
         ),
         "place": (
-            "FROM contacts c JOIN contact_places cp ON cp.contact_id = c.contact_id",
+            f"FROM contacts c JOIN {graph_assoc.CONTACT_PLACES} cp ON cp.contact_id = c.contact_id",
             "cp.place_id",
             "c.contact_id",
             None,
@@ -470,7 +476,7 @@ _GROUP_BY_SQL: dict[str, dict[str, tuple[str, str, str, Optional[str]]]] = {
         ),
         "file_mime": ("FROM documents d", "d.file_mime", "d.document_id", None),
         "contact": (
-            "FROM documents d JOIN document_contacts dc ON dc.document_id = d.document_id",
+            f"FROM documents d JOIN {graph_assoc.DOCUMENT_CONTACTS} dc ON dc.document_id = d.document_id",
             "dc.contact_id",
             "d.document_id",
             None,
@@ -547,6 +553,7 @@ def _run_group_by(entity: str, args: dict[str, Any]) -> dict[str, Any]:
     )
 
     with get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur,args.get("_viewer"))
         cur.execute(query, (*params, limit))
         rows = [
             (row["bucket_key"], int(row["bucket_count"]))
@@ -569,7 +576,7 @@ def _run_group_by_todos(args: dict[str, Any], group_by: str, limit: int) -> dict
 
     filters, params, applied = _build_todo_filters(args)
     select_params: tuple = ()
-    from_clause = "FROM todos t"
+    from_clause = f"FROM {graph_projects.TASKS} t"
 
     if group_by == "status":
         key_expr = f"({_status_sql_expression('t.status')})"
@@ -586,7 +593,7 @@ def _run_group_by_todos(args: dict[str, Any], group_by: str, limit: int) -> dict
             key_expr = f"to_char({time_col}, 'YYYY-MM-DD')"
     else:  # contact
         key_expr = "tc.contact_id"
-        from_clause = "FROM todos t JOIN todo_contacts tc ON tc.todo_id = t.todo_id"
+        from_clause = f"FROM {graph_projects.TASKS} t JOIN {task_links.CONTACTS} tc ON tc.todo_id = t.todo_id"
 
     query = (
         f"SELECT {key_expr} AS bucket_key, COUNT(DISTINCT t.todo_id) AS bucket_count "
@@ -598,6 +605,7 @@ def _run_group_by_todos(args: dict[str, Any], group_by: str, limit: int) -> dict
     )
 
     with get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur,args.get("_viewer"))
         cur.execute(query, (*select_params, *params, limit))
         rows = [
             (row["bucket_key"], int(row["bucket_count"]))
@@ -625,6 +633,7 @@ def handle_query_graph(
     **kwargs,
 ) -> dict[str, Any]:
     """Execute structured count/group_by queries over the memory graph."""
+    args = {**args,"_viewer":kwargs.get("user_email")}
     entity = str(args.get("entity") or "events").strip().lower()
     if entity not in _SUPPORTED_ENTITIES:
         return {

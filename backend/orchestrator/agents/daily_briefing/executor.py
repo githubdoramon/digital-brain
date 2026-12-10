@@ -12,6 +12,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import daily_briefings
+import graph_associations as graph_assoc
 import news_feeds
 import news_personalization
 import retrieval
@@ -175,6 +176,7 @@ def build_daily_briefing(
         tz,
         start_utc,
         self_contact_id=self_contact_id,
+        user_email=user_email,
     )
     logger.info(
         "[briefing] Events: %d found, %d with similar history (%.0fms)",
@@ -213,7 +215,7 @@ def build_daily_briefing(
         )
         news_future = submit_with_current_context(pool, _fetch_news_safely)
         todos_future = submit_with_current_context(
-            pool, todos_service.list_unlinked_relevant_todos, pending_only=True
+            pool, todos_service.list_unlinked_relevant_todos, pending_only=True, user_email=user_email
         )
 
         upcoming_birthdays = birthdays_future.result()
@@ -312,6 +314,7 @@ def build_daily_briefing(
         event_count=len(events),
         todo_count=todo_count,
     )
+    markdown = stored.get("markdown", markdown)
     news_items = _build_briefing_news_items(selected_news)
     persisted_news_items = daily_briefings.replace_daily_briefing_news_items(
         briefing_id=str(stored.get("briefing_id") or ""),
@@ -364,6 +367,7 @@ def build_daily_briefing_event_summary_debug(
         tz,
         start_utc,
         self_contact_id,
+        user_email=user_email,
     )
     debug_bundle = _build_event_summary_debug_bundle(
         event_context,
@@ -406,7 +410,7 @@ def _fetch_events_for_span(start: datetime, end: datetime) -> list[dict[str, Any
 
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """
+            f"""
             SELECT
               e.id,
               e.start_date,
@@ -423,7 +427,7 @@ def _fetch_events_for_span(start: datetime, end: datetime) -> list[dict[str, Any
               p.country,
               p.lat,
               p.lon
-            FROM events AS e
+            FROM {graph_assoc.EVENTS} AS e
             LEFT JOIN places AS p ON p.place_id = e.place_id
             WHERE e.start_date >= %s AND e.start_date < %s
               AND e.is_cancelled = FALSE
@@ -491,6 +495,7 @@ def _build_event_contexts_parallel(
     start_utc: datetime,
     *,
     self_contact_id: str | None = None,
+    user_email: str | None = None,
 ) -> list[dict[str, Any]]:
     if not events:
         return []
@@ -500,7 +505,7 @@ def _build_event_contexts_parallel(
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         future_map = {
             submit_with_current_context(
-                pool, _build_single_event_context, event, tz, start_utc, self_contact_id
+                pool, _build_single_event_context, event, tz, start_utc, self_contact_id, user_email=user_email
             ): idx
             for idx, event in enumerate(events)
         }
@@ -530,6 +535,8 @@ def _build_single_event_context(
     tz: ZoneInfo,
     start_utc: datetime,
     self_contact_id: str | None,
+    *,
+    user_email: str | None = None,
 ) -> dict[str, Any]:
     similar_events = [
         _apply_timezone(similar, tz)
@@ -540,8 +547,8 @@ def _build_single_event_context(
             self_contact_id=self_contact_id,
         )
     ]
-    event_todos = todos_service.list_event_todos(event["id"], pending_only=True)
-    related_todos = _collect_related_event_todos(similar_events)
+    event_todos = todos_service.list_event_todos(event["id"], pending_only=True, user_email=user_email)
+    related_todos = _collect_related_event_todos(similar_events, user_email=user_email)
     contacts = _fetch_contact_summaries(event.get("people") or [])
     return {
         **event,
@@ -698,7 +705,7 @@ def _fetch_similar_by_attendee_overlap(
 
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """
+            f"""
             SELECT
               e.id,
               e.start_date,
@@ -716,9 +723,9 @@ def _fetch_similar_by_attendee_overlap(
               p.lat,
               p.lon,
               COUNT(DISTINCT CASE WHEN ec.contact_id = ANY(%s) THEN ec.contact_id END) AS overlap_count
-            FROM events AS e
+            FROM {graph_assoc.EVENTS} AS e
             LEFT JOIN places AS p ON p.place_id = e.place_id
-            LEFT JOIN event_contacts ec ON ec.event_id = e.id
+            LEFT JOIN {graph_assoc.EVENT_CONTACTS} ec ON ec.event_id = e.id
             WHERE e.id <> %s
               AND e.is_cancelled = FALSE
               AND e.start_date < %s
@@ -805,7 +812,7 @@ def _fetch_similar_by_title(
 
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """
+            f"""
             SELECT
               e.id,
               e.start_date,
@@ -822,7 +829,7 @@ def _fetch_similar_by_title(
               p.country,
               p.lat,
               p.lon
-            FROM events AS e
+            FROM {graph_assoc.EVENTS} AS e
             LEFT JOIN places AS p ON p.place_id = e.place_id
             WHERE e.id <> %s
               AND e.is_cancelled = FALSE
@@ -854,7 +861,7 @@ def _fetch_similar_by_recurrence(
 
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """
+            f"""
             SELECT
               e.id,
               e.start_date,
@@ -871,7 +878,7 @@ def _fetch_similar_by_recurrence(
               p.country,
               p.lat,
               p.lon
-            FROM events AS e
+            FROM {graph_assoc.EVENTS} AS e
             LEFT JOIN places AS p ON p.place_id = e.place_id
             WHERE e.id <> %s
               AND e.is_cancelled = FALSE
@@ -3004,7 +3011,9 @@ def _format_contacts(contacts: list[dict[str, Any]]) -> str:
     return ", ".join(names) if names else "None"
 
 
-def _collect_related_event_todos(similar_events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _collect_related_event_todos(
+    similar_events: list[dict[str, Any]], *, user_email: str | None = None
+) -> list[dict[str, Any]]:
     if not similar_events:
         return []
     related: list[dict[str, Any]] = []
@@ -3013,7 +3022,7 @@ def _collect_related_event_todos(similar_events: list[dict[str, Any]]) -> list[d
         event_id = similar.get("id")
         if not event_id:
             continue
-        todos = todos_service.list_event_todos(event_id, pending_only=True)
+        todos = todos_service.list_event_todos(event_id, pending_only=True, user_email=user_email)
         source_label = similar.get("title") or event_id
         for todo in todos:
             todo_id = todo.get("todo_id") or ""

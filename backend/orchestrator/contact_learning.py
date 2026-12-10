@@ -6,6 +6,10 @@ replay receipts, automatic application and the review path, in one transaction.
 
 from __future__ import annotations
 
+import graph_projects
+
+import graph_contacts
+
 import re
 
 from psycopg.types.json import Jsonb
@@ -152,10 +156,13 @@ def _dedupe(finding):
 
 
 def _edges(cur, ids):
+    if graph_contacts.enabled():
+        cur.execute("SELECT contact_id FROM contacts WHERE contact_id=ANY(%s) ORDER BY contact_id FOR UPDATE",(ids,))
+    row_lock="" if graph_contacts.enabled() else " FOR UPDATE"
     cur.execute(
-        """SELECT relationship_id,from_contact_id,to_contact_id,relationship_type,reciprocal_type
-        FROM contact_relationships WHERE from_contact_id=ANY(%s) AND to_contact_id=ANY(%s)
-        ORDER BY relationship_id FOR UPDATE""",
+        f"""SELECT relationship_id,from_contact_id,to_contact_id,relationship_type,reciprocal_type
+        FROM {graph_contacts.RELATIONSHIPS} WHERE from_contact_id=ANY(%s) AND to_contact_id=ANY(%s)
+        ORDER BY relationship_id{row_lock}""",
         (ids, ids),
     )
     return [dict(r) for r in cur.fetchall()]
@@ -170,6 +177,8 @@ def _pair(edge, source, target):
 
 
 def _plan(cur, owner, finding, resolutions=None):
+    if graph_contacts.enabled():
+        cur.execute("SELECT set_config('brain.graph_viewer',%s,true)",(owner,))
     import intelligence
 
     graph = finding["contact_changes"]
@@ -388,7 +397,7 @@ def _apply(cur, owner, finding, plan, *, wake_deferred=True):
         rel_id = (
             existing["relationship_id"]
             if existing
-            else "rel_learned_" + intelligence.key(*sorted([source, target]))[:32]
+            else "rel_learned_" + intelligence.key(*( ([owner] if graph_contacts.enabled() else []) + sorted([source,target])))[:32]
         )
         contacts._upsert_contact_relationships(
             cur,
@@ -402,6 +411,7 @@ def _apply(cur, owner, finding, plan, *, wake_deferred=True):
                     reciprocal_type=rel["reciprocal_type"],
                 )
             ],
+            proof=finding.get("evidence",()),
         )
         names = {p["ref"]: p["display_name"] for p in graph["people"]}
         intelligence._save_knowledge(
@@ -438,7 +448,7 @@ def save(cur, owner, finding):
     cur.execute("SELECT pg_advisory_xact_lock(732141980)")
     dedupe = _dedupe(finding)
     cur.execute(
-        "SELECT 1 FROM intelligence_proposals WHERE user_email=%s AND dedupe_key=%s",
+        f"SELECT 1 FROM {graph_projects.PROPOSALS} WHERE user_email=%s AND dedupe_key=%s",
         (owner, dedupe),
     )
     if cur.fetchone():
@@ -450,7 +460,7 @@ def save(cur, owner, finding):
         _apply(cur, owner, finding, plan, wake_deferred=plan["has_changes"]) if automatic else None
     )
     cur.execute(
-        """INSERT INTO intelligence_proposals(proposal_id,user_email,kind,dedupe_key,payload,evidence,reason,
+        f"""INSERT INTO {graph_projects.PROPOSALS}(proposal_id,user_email,kind,dedupe_key,payload,evidence,reason,
             status,accepted_id,resolved_at,resolution_evidence)
         VALUES(%s,%s,'contact_change',%s,%s,%s,%s,%s,%s,CASE WHEN %s THEN NOW() END,%s)""",
         (
@@ -510,7 +520,7 @@ def accept(cur, owner, row, resolutions=None):
         return {"accepted": False, "reason": "contact_changed"}
     result = _apply(cur, owner, finding, plan)
     cur.execute(
-        "UPDATE intelligence_proposals SET status='accepted',accepted_id=%s,resolved_at=NOW(),resolution_evidence=%s WHERE proposal_id=%s",
+        f"UPDATE {graph_projects.PROPOSALS} SET status='accepted',accepted_id=%s,resolved_at=NOW(),resolution_evidence=%s WHERE proposal_id=%s",
         (
             next(iter(result.values())),
             Jsonb({"automatic": False, "contacts": result}),

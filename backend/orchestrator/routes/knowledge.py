@@ -1,8 +1,13 @@
 """Shared knowledge API, through the existing authenticated mobile proxy."""
 
+from datetime import datetime
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
+from psycopg.errors import InsufficientPrivilege
 
+import db
+import graph_saved_waits
 import knowledge
 import knowledge_jobs
 import learning_progress
@@ -58,6 +63,33 @@ def create_knowledge_router():
     @router.post("/retry")
     def retry(user=Depends(get_current_user)):
         return knowledge_jobs.retry_failed(user["email"])
+
+    @router.post("/erasure")
+    def erase(node_id: int = Query(gt=0), user=Depends(get_current_user)):
+        if not db.GRAPH_TASK_SCHEMA:
+            raise HTTPException(404, "Erasure target not found")
+        try:
+            with db.get_conn() as conn, conn.cursor() as cur:
+                graph_saved_waits.viewer(cur, user["email"])
+                cur.execute("SELECT graph_explicit_erase(%s) AS result", (node_id,))
+                result = cur.fetchone()["result"]
+                conn.commit()
+        except InsufficientPrivilege:
+            raise HTTPException(404, "Erasure target not found") from None
+        return result
+
+    @router.get("/{knowledge_id}/wait-history")
+    def wait_history(knowledge_id: str, as_of: datetime, user=Depends(get_current_user)):
+        if as_of.tzinfo is None:
+            raise HTTPException(422, "Include a timezone")
+        result = (
+            graph_saved_waits.history(user["email"], knowledge_id, as_of)
+            if db.GRAPH_TASK_SCHEMA
+            else None
+        )
+        if not result:
+            raise HTTPException(404, "Wait history not found")
+        return result
 
     @router.patch("/{knowledge_id}")
     def correct(knowledge_id: str, payload: Correction, user=Depends(get_current_user)):

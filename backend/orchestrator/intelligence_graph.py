@@ -1,34 +1,42 @@
 """Follow visible project memberships and recover original, citable source revisions."""
 
+from db import CHAT_MESSAGES
+import graph_knowledge
+import graph_associations as graph_assoc
+
 from psycopg.types.json import Jsonb
 
+import db
+import graph_projects
+import messenger_reads
 from evidence_provenance import is_app_generated
 
 
 def project_context(cur, owner, projects, query):
+    graph_projects.bind(cur, owner)
     ids = [p["project_id"] for p in projects[:4]]
     if not ids:
         return [], [], []
     cur.execute(
-        """SELECT t.*, TRUE AS graph_link FROM todos t WHERE project_id=ANY(%s)
+        f"""SELECT t.*, TRUE AS graph_link FROM {graph_projects.TASKS} t WHERE EXISTS(SELECT FROM {graph_projects.MEMBERS} m WHERE m.kind='task' AND m.record_id=t.todo_id AND m.project_id=ANY(%s))
         AND (analysis_owner IS NULL OR analysis_owner=%s)
         ORDER BY (status='pending') DESC,updated_at DESC,todo_id LIMIT 20""",
         (ids, owner),
     )
     tasks = cur.fetchall()
     cur.execute(
-        """SELECT k.*,TRUE AS graph_link FROM intelligence_knowledge k
+        f"""SELECT k.*,TRUE AS graph_link FROM {graph_knowledge.ITEMS} k
         WHERE k.user_email=%s AND k.deleted_at IS NULL AND EXISTS (
-            SELECT 1 FROM knowledge_subjects s WHERE s.knowledge_id=k.knowledge_id
+            SELECT 1 FROM {graph_knowledge.SUBJECTS} s WHERE s.knowledge_id=k.knowledge_id
             AND s.subject_ref=ANY(%s))
         ORDER BY updated_at DESC,knowledge_id LIMIT 12""",
         (owner, ["project:" + p for p in ids]),
     )
     facts = cur.fetchall()
     cur.execute(
-        """WITH members AS (
+        messenger_reads.query(cur,owner,f"""WITH members AS (
             SELECT m.kind,m.record_id,m.project_id,r.record_date
-            FROM project_members m JOIN project_record_catalog r USING(kind,record_id)
+            FROM {graph_projects.MEMBERS} m JOIN {graph_projects.RECORDS} r USING(kind,record_id)
             WHERE m.project_id=ANY(%s) AND (r.owner_email IS NULL OR r.owner_email=%s)
             AND m.kind<>'task'
             ORDER BY (to_tsvector('simple',r.title) @@ to_tsquery('simple',%s)) DESC,
@@ -36,14 +44,14 @@ def project_context(cur, owner, projects, query):
         ), records AS (
             SELECT kind,record_id AS id,project_id FROM members WHERE kind IN ('event','document')
             UNION ALL SELECT 'message',msg.message_id,m.project_id FROM members m
-            CROSS JOIN LATERAL (SELECT message_id FROM messaging_messages
+            CROSS JOIN LATERAL (SELECT message_id FROM @messages
                 WHERE conversation_id=m.record_id AND NOT deleted AND sent_at<=now()
                 ORDER BY sent_at DESC,message_id LIMIT 3) msg WHERE m.kind='conversation'
             UNION ALL SELECT 'chat',msg.message_id::text,m.project_id FROM members m
-            CROSS JOIN LATERAL (SELECT message_id FROM conversation_messages
+            CROSS JOIN LATERAL (SELECT message_id FROM {CHAT_MESSAGES}
                 WHERE thread_id=m.record_id AND role='user' AND created_at<=now()
                 ORDER BY created_at DESC,message_id LIMIT 3) msg WHERE m.kind='thread'
-        ) SELECT * FROM records""",
+        ) SELECT * FROM records"""),
         (ids, owner, query),
     )
     return tasks, facts, cur.fetchall()
@@ -136,11 +144,10 @@ def expand(
     knowledge = list({k["knowledge_id"]: k for k in knowledge + facts}.values())
     # Recover accepted tasks via their original conversation, including terse replies.
     cur.execute(
-        """SELECT DISTINCT ON (t.todo_id) t.*, TRUE AS graph_link, e.evidence AS request_evidence FROM intelligence_task_evidence e
-        JOIN todos t USING(todo_id) WHERE e.user_email=%s AND t.status='pending'
+        f"""SELECT DISTINCT ON (t.todo_id) t.*, TRUE AS graph_link, e.evidence AS request_evidence FROM {graph_projects.TASK_EVIDENCE} e
+        JOIN {graph_projects.TASKS} t USING(todo_id) WHERE e.user_email=%s AND t.status='pending'
         AND (t.analysis_owner IS NULL OR t.analysis_owner=%s)
-        AND NOT EXISTS (SELECT 1 FROM intelligence_projects p WHERE p.project_id=t.project_id
-            AND p.user_email<>%s)
+        AND EXISTS(SELECT FROM {graph_projects.RECORDS} r WHERE r.kind='task' AND r.record_id=t.todo_id AND (r.owner_email IS NULL OR r.owner_email=%s))
         AND EXISTS (SELECT 1 FROM jsonb_array_elements(e.evidence) x
             JOIN intelligence_sources s ON s.source_id=(x->>'source_id')::bigint
             WHERE s.owner_email=%s AND s.payload->>'conversation_id'=ANY(%s))
@@ -148,11 +155,14 @@ def expand(
         (owner, owner, owner, owner, conversations),
     )
     tasks = list({t["todo_id"]: t for t in tasks + cur.fetchall()}.values())
-    cur.execute(
-        "SELECT message_id,external_id,reply_id,conversation_id FROM messaging_messages "
-        "WHERE message_id=ANY(%s) AND account_id IN (SELECT account_id FROM messaging_accounts WHERE user_email=%s)",
-        ([r["entity_id"] for r in batch if r["kind"] == "message"], owner),
-    )
+    if db.GRAPH_TASK_SCHEMA:
+        cur.execute("SELECT set_config('brain.graph_viewer',%s,true)",(owner,))
+        links_query = """SELECT message_id,message_id AS external_id,resolved_reply AS reply_id,
+            resolved_parent AS thread_parent_id,conversation_id FROM graph_context_messages """
+    else:
+        links_query = "SELECT message_id,external_id,reply_id,conversation_id FROM messaging_messages "
+    cur.execute(links_query + "WHERE message_id=ANY(%s) AND account_id IN (SELECT account_id FROM messaging_accounts WHERE user_email=%s)",
+        ([r["entity_id"] for r in batch if r["kind"] == "message"], owner))
     message_links = cur.fetchall()
     # Follow confirmed people from the actual source, never every member of a group.
     anchors = {r["payload"].get("contact_id") for r in batch}
@@ -163,10 +173,10 @@ def expand(
     anchors.discard(None)
     if anchors:
         cur.execute(
-            """SELECT kind,id FROM (
+            f"""SELECT kind,id FROM (
             SELECT 'document' AS kind,d.document_id AS id,d.document_date AS stamp
-            FROM document_contacts dc JOIN documents d USING(document_id) WHERE dc.contact_id=ANY(%s)
-            UNION SELECT 'event',e.id,e.start_date FROM event_contacts ec JOIN events e ON e.id=ec.event_id
+            FROM {graph_assoc.DOCUMENT_CONTACTS} dc JOIN documents d USING(document_id) WHERE dc.contact_id=ANY(%s)
+            UNION SELECT 'event',e.id,e.start_date FROM {graph_assoc.EVENT_CONTACTS} ec JOIN events e ON e.id=ec.event_id
             WHERE ec.contact_id=ANY(%s) AND NOT e.is_cancelled) matched
             ORDER BY stamp DESC NULLS LAST,id LIMIT 8""",
             (list(anchors), list(anchors)),

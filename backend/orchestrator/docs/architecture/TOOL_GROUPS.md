@@ -10,7 +10,7 @@ Project reads use the authenticated owner. `query_graph` can count projects or g
 
 ```python
 TOOL_GROUPS = {
-    "memory": ["search_projects", "get_project", "search_memories", "get_events", "get_document", "get_conversation", "get_message", "summarize_memories"],
+    "memory": ["get_project", "search_memories", "get_events", "get_document", "get_conversation", "get_message", "summarize_memories"],
     "graph": ["query_graph"],
     "resolution": [
         "resolve_contacts",

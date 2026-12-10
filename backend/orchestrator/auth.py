@@ -9,6 +9,7 @@ from fastapi import Header, HTTPException, Request, status
 from google.oauth2 import id_token
 from starlette.concurrency import run_in_threadpool
 
+from graph_request_context import request_viewer
 from google_token_transport import certificate_request
 from observability.logger import get_runtime_logger
 
@@ -216,7 +217,10 @@ async def get_current_user(
 ) -> dict:
     started = time.perf_counter()
     try:
-        return await _current_user(authorization)
+        user = await _current_user(authorization)
+        if request is not None:
+            request_viewer.set(user["email"])
+        return user
     finally:
         if request is not None:
             request.state.auth_duration_ms = round((time.perf_counter() - started) * 1000, 2)

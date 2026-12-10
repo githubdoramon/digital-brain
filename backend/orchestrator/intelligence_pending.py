@@ -6,6 +6,7 @@ from psycopg.types.json import Jsonb
 from pydantic import ValidationError
 
 import intelligence
+import graph_projects
 import intelligence_work
 from intelligence_context import json_for
 from llm_helpers import LLMEmptyContentError, LLMOutputExhaustedError
@@ -16,7 +17,7 @@ def review_next(run):
     owner = run["user_email"]
     with intelligence.get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """SELECT * FROM intelligence_proposals WHERE user_email=%s AND status='pending'
+            f"""SELECT * FROM {graph_projects.PROPOSALS} WHERE user_email=%s AND status='pending'
             AND kind IN ('task','event') AND created_at<=%s
             AND (work_reviewed_at IS NULL OR work_reviewed_at<%s)
             ORDER BY work_reviewed_at NULLS FIRST,created_at,proposal_id LIMIT 1""",
@@ -111,7 +112,7 @@ def review_next(run):
         if not cur.fetchone():
             raise ValueError("lease_expired")
         cur.execute(
-            """SELECT status FROM intelligence_proposals WHERE proposal_id=%s AND user_email=%s FOR UPDATE""",
+            f"""SELECT status FROM {graph_projects.PROPOSALS} WHERE proposal_id=%s AND user_email=%s FOR UPDATE""",
             (proposal["proposal_id"], owner),
         )
         live_proposal = cur.fetchone()
@@ -133,12 +134,13 @@ def review_next(run):
         expire = outcome in ("irrelevant", "duplicate", "stale")
         if outcome == "duplicate":
             duplicate = decision["duplicate_id"]
+            graph_projects.bind(cur,owner)
             cur.execute(
-                """SELECT EXISTS(SELECT 1 FROM events WHERE id=%s AND NOT is_cancelled)
-                OR EXISTS(SELECT 1 FROM todos t LEFT JOIN intelligence_projects p USING(project_id)
+                f"""SELECT EXISTS(SELECT 1 FROM events WHERE id=%s AND NOT is_cancelled)
+                OR EXISTS(SELECT 1 FROM todos t JOIN {graph_projects.RECORDS} r ON r.kind='task' AND r.record_id=t.todo_id
                     WHERE t.todo_id=%s AND (t.analysis_owner IS NULL OR t.analysis_owner=%s)
-                    AND (p.user_email IS NULL OR p.user_email=%s))
-                OR EXISTS(SELECT 1 FROM intelligence_proposals WHERE proposal_id=%s AND user_email=%s
+                    AND (r.owner_email IS NULL OR r.owner_email=%s))
+                OR EXISTS(SELECT 1 FROM {graph_projects.PROPOSALS} WHERE proposal_id=%s AND user_email=%s
                     AND status='pending' AND proposal_id<>%s) AS present""",
                 (duplicate, duplicate, owner, owner, duplicate, owner, proposal["proposal_id"]),
             )
@@ -160,11 +162,11 @@ def review_next(run):
                 expire = True
         if outcome in ("owner_task", "tracked_dependency", "event") and not expire:
             cur.execute(
-                "UPDATE intelligence_proposals SET reason=%s,evidence=%s WHERE proposal_id=%s",
+                f"UPDATE {graph_projects.PROPOSALS} SET reason=%s,evidence=%s WHERE proposal_id=%s",
                 (decision["reason"], Jsonb(decision["evidence"]), proposal["proposal_id"]),
             )
         cur.execute(
-            """UPDATE intelligence_proposals SET work_reviewed_at=%s,work_review_key=%s,
+            f"""UPDATE {graph_projects.PROPOSALS} SET work_reviewed_at=%s,work_review_key=%s,
             status=CASE WHEN %s THEN 'expired' ELSE status END,
             resolved_at=CASE WHEN %s THEN now() ELSE resolved_at END,
             resolution_evidence=CASE WHEN %s THEN %s ELSE resolution_evidence END WHERE proposal_id=%s""",

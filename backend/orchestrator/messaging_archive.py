@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import graph_archive_links as graph_archive
+
 import json
 from datetime import datetime
 from enum import Enum
 
 from psycopg.types.json import Jsonb
 
+import db
+import messenger_reads
 from db import get_conn
 from messaging_history import history_cutoff, within_history_window
 from messaging_normalization import (
@@ -145,6 +149,13 @@ def validate_record(record: dict) -> dict:
             "reply_id",
         )
     }
+    for name in ("reply_chat", "reply_sender"):
+        result[name] = jid(record.get(name)) or None
+    result["thread_parent"] = str(record.get("thread_parent") or "")
+    for name in ("provisional_sender", "partial_metadata", "unresolved_quote_scope"):
+        result[name] = record.get(name) is True
+    if any(len(str(result.get(k) or "")) > 512 for k in ("id","reply_id","thread_parent","reply_chat","reply_sender")):
+        raise ValueError("invalid_message_key")
     result["conversation_kind"] = record.get("conversation_kind")
     from messaging_links import phone, username
 
@@ -162,7 +173,13 @@ def validate_record(record: dict) -> dict:
     Origin(result["origin"])
     for key in ("chat", "sender", "self_jid"):
         result[key] = jid(result[key])
-    if not result["chat"] or not result["sender"] or not result["id"]:
+    partial_teams = (db.GRAPH_TASK_SCHEMA and result["partial_metadata"] and result["kind"] in ("edit","revoke")
+                     and result["chat"].endswith(("@teams.chat","@teams.channel")))
+    if result["thread_parent"] and not result["chat"].endswith("@teams.channel"):
+        raise ValueError("invalid_thread_scope")
+    if result["provisional_sender"] and "@telegram." not in result["chat"]:
+        raise ValueError("invalid_provisional_sender")
+    if not result["chat"] or not (result["sender"] or partial_teams) or not result["id"]:
         raise ValueError("missing_message_identity")
     for key in ("sent_at", "effective_at"):
         parsed = datetime.fromisoformat(result[key])
@@ -181,6 +198,19 @@ def validate_record(record: dict) -> dict:
     return result
 
 
+def _eligible_arrival(cur, account_id, record, cutoff=None):
+    if within_history_window(record, cutoff):
+        return True
+    if not db.GRAPH_TASK_SCHEMA or record["kind"] not in ("edit","revoke"):
+        return False
+    # History limits admission of old messages. An already-retained message
+    # still accepts subsequent provider corrections and revocations.
+    cur.execute("""SELECT FROM messaging_messages WHERE account_id=%s AND conversation_id=%s
+        AND external_id=%s AND thread_parent=%s LIMIT 1""",(account_id,stable_id(account_id,record["chat"]),
+        record["id"],record.get("thread_parent") or ""))
+    return cur.fetchone() is not None
+
+
 def stage_records(account_id: str, generation: int, records: list[dict], *, selection_version: int | None = None) -> int:
     if len(records) > MAX_BATCH:
         raise ValueError("batch_too_large")
@@ -194,9 +224,9 @@ def stage_records(account_id: str, generation: int, records: list[dict], *, sele
             return 0  # Late native callbacks cannot repopulate a stopped connection.
         cutoff = history_cutoff()
         records = [validate_record(record) for record in records]
-        records = [record for record in records if within_history_window(record, cutoff)]
+        records = [record for record in records if _eligible_arrival(cur,account_id,record,cutoff)]
         for record in records:
-            for key in ("chat", "sender", "self_jid"):
+            for key in ("chat", "sender", "self_jid", "reply_chat", "reply_sender"):
                 if not record[key]:
                     continue
                 identity_provider = ("telegram" if "@telegram." in record[key]
@@ -266,10 +296,23 @@ def stage_records(account_id: str, generation: int, records: list[dict], *, sele
 
 
 def _apply(cur, account_id: str, record: dict):
+    graph_archive.bind_account(cur,account_id)
+    version = record.get("selection_version")
     record = validate_record(record)
+    if db.GRAPH_TASK_SCHEMA == 'brain_graph':
+        cur.execute("SELECT graph_archive_slot_erased(%s,%s,%s,%s) AS blocked",
+                    (account_id,record["chat"],record["id"],record.get("thread_parent")))
+        if cur.fetchone()["blocked"]:
+            return
     conversation_id = stable_id(account_id, record["chat"])
     identity_id = stable_id(account_id, record["sender"])
     message_id = stable_id(account_id, record["chat"], record["sender"], record["id"])
+    if db.GRAPH_TASK_SCHEMA:
+        import messenger_revisions
+        message_id = messenger_revisions.resolve(cur,account_id,record,version)
+        if message_id is None:
+            return
+        identity_id = stable_id(account_id,record["sender"])
     is_mutation = record["kind"] != RecordKind.MESSAGE.value
     name = "" if is_mutation else record["name"]
     cur.execute(
@@ -322,16 +365,22 @@ def _apply(cur, account_id: str, record: dict):
             "UPDATE messaging_accounts SET self_jid = %s WHERE account_id = %s",
             (record["self_jid"], account_id),
         )
-    if not is_mutation:
-        cur.execute(
-            """INSERT INTO messaging_memberships
-            (account_id, conversation_id, identity_id, first_observed_at, last_observed_at)
-            VALUES (%s, %s, %s, %s, %s)
-            ON CONFLICT (conversation_id, identity_id) DO UPDATE SET
-                first_observed_at = LEAST(messaging_memberships.first_observed_at, EXCLUDED.first_observed_at),
-                last_observed_at = GREATEST(messaging_memberships.last_observed_at, EXCLUDED.last_observed_at)""",
-            (account_id, conversation_id, identity_id, record["sent_at"], record["sent_at"]),
-        )
+    if not is_mutation and not record["provisional_sender"]:
+        if db.GRAPH_TASK_SCHEMA:
+            cur.execute("SELECT graph_observe_sender(%s,%s,%s,%s)",(account_id,conversation_id,identity_id,record["sent_at"]))
+        else:
+            cur.execute(
+                """INSERT INTO messaging_memberships
+                (account_id, conversation_id, identity_id, first_observed_at, last_observed_at)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (conversation_id, identity_id) DO UPDATE SET
+                    first_observed_at = LEAST(messaging_memberships.first_observed_at, EXCLUDED.first_observed_at),
+                    last_observed_at = GREATEST(messaging_memberships.last_observed_at, EXCLUDED.last_observed_at)""",
+                (account_id, conversation_id, identity_id, record["sent_at"], record["sent_at"]),
+            )
+    if db.GRAPH_TASK_SCHEMA:
+        messenger_revisions.write(cur,account_id,record,message_id,conversation_id,identity_id,version)
+        return
     priority = 2 if record["kind"] == RecordKind.REVOKE.value else int(is_mutation)
     cur.execute(
         """INSERT INTO messaging_messages
@@ -400,13 +449,13 @@ def _apply(cur, account_id: str, record: dict):
     )
 
 
-def drain_once() -> int:
+def drain_once(account_id: str | None = None) -> int:
     """A committed record is its checkpoint; SKIP LOCKED allows safe worker overlap."""
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute("""SELECT * FROM messaging_inbox WHERE processed_at IS NULL
-            AND attempts < 5 AND next_attempt_at <= NOW()
+            AND attempts < 5 AND next_attempt_at <= NOW() AND (%s::text IS NULL OR account_id=%s)
             ORDER BY (payload->>'origin' = 'live') DESC, inbox_id
-            LIMIT 50 FOR UPDATE SKIP LOCKED""")
+            LIMIT 50 FOR UPDATE SKIP LOCKED""",(account_id,account_id))
         rows = cur.fetchall()
         for row in rows:
             # A savepoint permits one malformed item to fail without losing peers.
@@ -422,7 +471,7 @@ def drain_once() -> int:
                             (row["account_id"], row["payload"].get("chat"),
                              row["payload"].get("selection_version")))
                         allowed = allowed and bool(cur.fetchone())
-                    if allowed and within_history_window(row["payload"]):
+                    if allowed and _eligible_arrival(cur,row["account_id"],row["payload"]):
                         _apply(cur, row["account_id"], row["payload"])
                     cur.execute(
                         """UPDATE messaging_inbox SET processed_at = NOW(),
@@ -452,15 +501,16 @@ def identities(
     with get_conn() as conn, conn.cursor() as cur:
         # Collapse only a provider-verified pair with compatible contact links.
         # Filtering/pagination happen after grouping; message identities stay intact.
+        graph_archive.bind_owner(cur,owner)
         cur.execute(
-            """WITH resolved AS (
+            f"""WITH resolved AS (
                 SELECT i.*, CASE WHEN p.identity_id IS NOT NULL
                     AND p.contact_id IS NOT DISTINCT FROM i.contact_id
                     THEN p.identity_id ELSE i.identity_id END AS canonical_id
-                FROM messaging_identities i JOIN messaging_accounts a USING(account_id)
+                FROM {graph_archive.IDENTITIES} i JOIN messaging_accounts a USING(account_id)
                 LEFT JOIN messaging_identity_mappings m ON m.account_id=i.account_id
                     AND m.lid=i.external_id AND NOT m.conflicted
-                LEFT JOIN messaging_identities p ON p.account_id=i.account_id AND p.external_id=m.phone
+                LEFT JOIN {graph_archive.IDENTITIES} p ON p.account_id=i.account_id AND p.external_id=m.phone
                 WHERE a.user_email=%s AND a.provider=%s
                     AND (%s::text IS NULL OR i.contact_id=%s)
             ) SELECT r.*, c.display_name AS contact_name,
@@ -492,12 +542,12 @@ def identities(
         # from a mention or from the contents of the message.
         for row in rows if include_recent_message else []:
             aliases = [alias['identity_id'] for alias in row['source_identities']]
-            cur.execute("""SELECT c.title, m.sent_at, left(m.body, 180) AS body
-                FROM messaging_messages m JOIN messaging_conversations c
+            cur.execute(messenger_reads.query(cur,owner,"""SELECT c.title, m.sent_at, left(m.body, 180) AS body
+                FROM @messages m JOIN messaging_conversations c
                   ON c.account_id=m.account_id AND c.conversation_id=m.conversation_id
                 WHERE m.account_id=%s AND m.sender_identity_id=ANY(%s)
                   AND NOT m.deleted AND m.body<>''
-                ORDER BY m.sent_at DESC, m.message_id DESC LIMIT 1""",
+                ORDER BY m.sent_at DESC, m.message_id DESC LIMIT 1"""),
                 (row['account_id'], aliases))
             row['recent_message'] = cur.fetchone()
         return [{**row, 'display_name': row['resolved_display_name'], 'source_link': source_link(provider.value, row['external_id'],
@@ -517,7 +567,11 @@ def link_identity(
         account = cur.fetchone()
         if not account:
             raise LookupError('not_found')
-        cur.execute('SELECT * FROM messaging_identities WHERE identity_id=%s FOR UPDATE', (identity_id,))
+        graph_archive.bind_owner(cur,owner)
+        if db.GRAPH_TASK_SCHEMA:
+            cur.execute("SELECT identity_id FROM messaging_identities WHERE identity_id=%s FOR UPDATE",(identity_id,))
+        lock="" if db.GRAPH_TASK_SCHEMA else " FOR UPDATE"
+        cur.execute(f'SELECT * FROM {graph_archive.IDENTITIES} WHERE identity_id=%s{lock}', (identity_id,))
         old = cur.fetchone()
         if require_unchanged and old['contact_id'] != expected_contact_id:
             raise ValueError('link_changed')
@@ -525,15 +579,18 @@ def link_identity(
             cur.execute('SELECT contact_id FROM contacts WHERE contact_id=%s', (contact_id,))
             if not cur.fetchone():
                 raise LookupError('contact_not_found')
-        cur.execute("""SELECT i.identity_id,i.contact_id FROM messaging_identities i
+        cur.execute(f"""SELECT i.identity_id,i.contact_id FROM {graph_archive.IDENTITIES} i
             WHERE i.account_id=%s AND (i.identity_id=%s OR EXISTS (
               SELECT 1 FROM messaging_identity_mappings m WHERE m.account_id=i.account_id AND NOT m.conflicted
               AND (m.lid=%s OR m.phone=%s) AND i.external_id IN (m.lid,m.phone)))
-            ORDER BY i.identity_id FOR UPDATE""",
+            ORDER BY i.identity_id{lock}""",
                     (account['account_id'], identity_id, old['external_id'], old['external_id']))
         for row in cur.fetchall():
             if row['identity_id'] != identity_id and row['contact_id'] != old['contact_id']:
                 continue  # Conflicting assignments remain independent and reviewable.
+            if db.GRAPH_TASK_SCHEMA:
+                cur.execute("SELECT graph_link_identity(%s,%s,'manual')",(row["identity_id"],contact_id))
+                continue
             cur.execute('UPDATE messaging_identities SET contact_id=%s,link_origin=%s WHERE identity_id=%s',
                         (contact_id, 'manual' if contact_id else None, row['identity_id']))
             cur.execute('INSERT INTO messaging_identity_links(identity_id,old_contact_id,new_contact_id) VALUES (%s,%s,%s)',
@@ -555,10 +612,10 @@ def retry_pending(owner: str, provider: Provider = Provider.WHATSAPP):
 def conversations(owner: str, provider: Provider = Provider.WHATSAPP) -> list[dict]:
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """SELECT c.*, COALESCE(c.context, a.context) AS effective_context,
-            (SELECT count(*) FROM messaging_messages m WHERE m.conversation_id = c.conversation_id) AS message_count
+            messenger_reads.query(cur,owner,"""SELECT c.*, COALESCE(c.context, a.context) AS effective_context,
+            (SELECT count(*) FROM @messages m WHERE m.conversation_id = c.conversation_id) AS message_count
             FROM messaging_conversations c JOIN messaging_accounts a USING(account_id)
-            WHERE a.user_email = %s AND a.provider = %s ORDER BY c.title, c.external_id LIMIT 500""",
+            WHERE a.user_email = %s AND a.provider = %s ORDER BY c.title, c.external_id LIMIT 500"""),
             (owner, provider.value),
         )
         return cur.fetchall()
@@ -577,8 +634,9 @@ def search(
     provider: Provider | None = None,
 ) -> list[dict]:
     with get_conn() as conn, conn.cursor() as cur:
+        before_id = messenger_reads.canonical_id(cur,before_id)
         cur.execute(
-            """SELECT m.message_id, m.conversation_id, m.sent_at,
+            messenger_reads.query(cur,owner,f"""SELECT m.message_id, m.conversation_id, m.sent_at,
             m.body, m.deleted, m.outgoing, m.attachments, m.reply_id, m.external_id,
             c.source_username, c.source_phone,
             i.display_name AS sender_name, i.external_id AS sender_external_id,
@@ -586,24 +644,24 @@ def search(
             COALESCE(c.context, a.context) AS context,
             CASE WHEN %s = '' THEN 0 ELSE
                 ts_rank(m.body_tsv, websearch_to_tsquery('simple', %s)) END AS score
-            FROM messaging_messages m JOIN messaging_accounts a USING(account_id)
-            JOIN messaging_identities i ON i.identity_id = m.sender_identity_id
+            FROM @messages m JOIN messaging_accounts a USING(account_id)
+            JOIN {graph_archive.IDENTITIES} i ON i.identity_id = m.sender_identity_id
             JOIN messaging_conversations c ON c.conversation_id = m.conversation_id
             WHERE a.user_email = %s AND (%s::text IS NULL OR a.provider = %s)
               AND (%s = '' OR m.body_tsv @@ websearch_to_tsquery('simple', %s))
               AND (%s::text IS NULL OR m.conversation_id = %s)
-              AND (%s::text[] = '{}'::text[] OR i.contact_id = ANY(%s)
+              AND (%s::text[] = '{{}}'::text[] OR i.contact_id = ANY(%s)
                 OR (c.kind = 'direct' AND EXISTS (
-                    SELECT 1 FROM messaging_identities peer
+                    SELECT 1 FROM {graph_archive.IDENTITIES} peer
                     WHERE peer.account_id = m.account_id AND peer.external_id = c.external_id
                       AND peer.contact_id = ANY(%s))))
               AND (%s::timestamptz IS NULL OR m.sent_at >= %s::timestamptz)
               AND (%s::timestamptz IS NULL OR m.sent_at <= %s::timestamptz)
               AND (%s::text IS NULL OR (m.sent_at, m.message_id) <
-                (SELECT t.sent_at, t.message_id FROM messaging_messages t
+                (SELECT t.sent_at, t.message_id FROM @messages t
                  WHERE t.message_id = %s AND t.account_id = m.account_id
                    AND t.conversation_id = m.conversation_id))
-            ORDER BY score DESC, m.sent_at DESC, m.message_id DESC LIMIT %s""",
+            ORDER BY score DESC, m.sent_at DESC, m.message_id DESC LIMIT %s"""),
             (
                 query,
                 query,
@@ -635,12 +693,13 @@ def message_link(owner: str, message_id: str):
     from messaging_links import enrich
 
     with get_conn() as conn, conn.cursor() as cur:
+        message_id = messenger_reads.canonical_id(cur,message_id)
         cur.execute(
-            """SELECT a.provider, c.external_id AS conversation_external_id,
+            messenger_reads.query(cur,owner,"""SELECT a.provider, c.external_id AS conversation_external_id,
             c.source_username,c.source_phone,m.external_id,m.deleted
-            FROM messaging_messages m JOIN messaging_accounts a USING(account_id)
+            FROM @messages m JOIN messaging_accounts a USING(account_id)
             JOIN messaging_conversations c ON c.conversation_id=m.conversation_id
-            WHERE a.user_email=%s AND m.message_id=%s""", (owner,message_id),
+            WHERE a.user_email=%s AND m.message_id=%s"""), (owner,message_id),
         )
         row = cur.fetchone()
         return enrich(row)["source_link"] if row else None
@@ -648,12 +707,13 @@ def message_link(owner: str, message_id: str):
 
 def message_context(owner: str, message_id: str, provider: Provider | None = None) -> dict:
     with get_conn() as conn, conn.cursor() as cur:
+        message_id = messenger_reads.canonical_id(cur,message_id)
         cur.execute(
-            """SELECT m.conversation_id, a.provider, c.external_id AS conversation_external_id,
-            c.source_username, c.source_phone FROM messaging_messages m
+            messenger_reads.query(cur,owner,"""SELECT m.conversation_id, a.provider, c.external_id AS conversation_external_id,
+            c.source_username, c.source_phone FROM @messages m
             JOIN messaging_accounts a USING(account_id)
             JOIN messaging_conversations c ON c.conversation_id=m.conversation_id
-            WHERE a.user_email = %s AND m.message_id = %s AND (%s::text IS NULL OR a.provider = %s)""",
+            WHERE a.user_email = %s AND m.message_id = %s AND (%s::text IS NULL OR a.provider = %s)"""),
             (
                 owner,
                 message_id,
@@ -666,19 +726,19 @@ def message_context(owner: str, message_id: str, provider: Provider | None = Non
             raise LookupError("not_found")
         # Bounded neighbors centered on the matched message, not newest messages.
         cur.execute(
-            """WITH target AS (SELECT sent_at, message_id FROM messaging_messages
+            messenger_reads.query(cur,owner,"""WITH target AS (SELECT sent_at, message_id FROM @messages
                 WHERE message_id = %s), neighbors AS (
-                (SELECT m.* FROM messaging_messages m, target t
+                (SELECT m.* FROM @messages m, target t
                  WHERE m.conversation_id = %s AND (m.sent_at, m.message_id) <= (t.sent_at, t.message_id)
                  ORDER BY m.sent_at DESC, m.message_id DESC LIMIT 6)
                 UNION ALL
-                (SELECT m.* FROM messaging_messages m, target t
+                (SELECT m.* FROM @messages m, target t
                  WHERE m.conversation_id = %s AND (m.sent_at, m.message_id) > (t.sent_at, t.message_id)
                  ORDER BY m.sent_at, m.message_id LIMIT 5))
             SELECT n.message_id, n.external_id, n.sent_at, n.body, n.deleted, n.attachments,
                 n.outgoing, i.display_name AS sender_name, i.external_id AS sender_external_id
             FROM neighbors n JOIN messaging_identities i ON i.identity_id = n.sender_identity_id
-            ORDER BY n.sent_at, n.message_id""",
+            ORDER BY n.sent_at, n.message_id"""),
             (message_id, row["conversation_id"], row["conversation_id"]),
         )
         from messaging_links import enrich
@@ -695,11 +755,11 @@ def message_context(owner: str, message_id: str, provider: Provider | None = Non
 def counts(owner: str, provider: Provider = Provider.WHATSAPP) -> dict:
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """SELECT
-            (SELECT count(*) FROM messaging_messages m WHERE m.account_id = a.account_id) AS messages,
+            messenger_reads.query(cur,owner,"""SELECT
+            (SELECT count(*) FROM @messages m WHERE m.account_id = a.account_id) AS messages,
             (SELECT count(*) FROM messaging_inbox i WHERE i.account_id = a.account_id AND processed_at IS NULL) AS pending,
             (SELECT count(*) FROM messaging_inbox i WHERE i.account_id = a.account_id AND processed_at IS NULL AND attempts >= 5) AS failed
-            FROM messaging_accounts a WHERE a.user_email = %s AND a.provider = %s""",
+            FROM messaging_accounts a WHERE a.user_email = %s AND a.provider = %s"""),
             (owner, provider.value),
         )
         return cur.fetchone() or {"messages": 0, "pending": 0, "failed": 0}

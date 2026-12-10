@@ -68,6 +68,21 @@ def test_merge_deduplicates_assistant_recall_and_preserves_user_attribution():
     assert rows[1]["role"] == "user"
 
 
+def test_merge_keeps_distinct_work_and_fuses_each_source_once():
+    def hit(kind, key):
+        return {"kind": kind, "id": key, "snippet": "Same description", "score": 99}
+
+    rows = search.merge_memory_results(
+        [hit("event", "event")],
+        [hit("task", "one"), hit("task", "two")],
+        [hit("project", "one")],
+        limit=None, sort_order="relevance",
+    )
+    scores = {(r["kind"], r["id"]): r["score"] for r in rows}
+    assert len(scores) == 4
+    assert scores["task", "one"] == scores["project", "one"] > scores["task", "two"]
+
+
 def test_merge_sorts_by_message_date_and_keeps_unbounded_results():
     memories = [
         {"kind": "event", "id": "event-1", "start_date": "2025-01-01T00:00:00Z", "score": 1}
@@ -231,6 +246,13 @@ def test_source_changes_are_distinct_searches_and_do_not_force_contact_associati
     from agent.controller import AgentController
 
     controller = AgentController()
+    base = {"query": "dogs", "sources": ["task"]}
+    assert controller._memory_search_signature({**base, "status": "pending"}) != (
+        controller._memory_search_signature({**base, "status": "completed"})
+    )
+    assert controller._memory_search_signature({**base, "time_start": "2026-03-01"}) != (
+        controller._memory_search_signature({**base, "time_start": "2026-04-01"})
+    )
     assert controller._memory_search_signature(
         {"query": "garden"}
     ) != controller._memory_search_signature({"query": "garden", "sources": ["conversation"]})

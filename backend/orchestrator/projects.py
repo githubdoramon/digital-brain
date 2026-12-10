@@ -1,14 +1,21 @@
-"""Owner-scoped project membership. Tasks retain their single primary project."""
+"""Owner-scoped project memberships and their record catalog."""
+
+import graph_associations as graph_assoc
+
+import graph_task_link_reads as task_links
 
 from typing import Literal
 
 from fastapi import HTTPException
 from psycopg.errors import ForeignKeyViolation
+from psycopg.types.json import Jsonb
 
+import db
+import graph_projects
 from messaging_links import source_link
 
 ProjectStatus = Literal["planned", "ongoing", "done", "cancelled"]
-RecordKind = Literal["event", "document", "thread", "conversation", "task"]
+RecordKind = Literal["event", "document", "thread", "conversation", "task", "contact"]
 LINK_COLUMNS = {
     "event": "event_id",
     "document": "document_id",
@@ -18,8 +25,8 @@ LINK_COLUMNS = {
 
 
 # Parameters for these entity-filter subqueries are the signed-in owner and selected project IDs.
-_SELECTED_MEMBERS = """
-    SELECT m.kind, m.record_id FROM project_members m
+_SELECTED_MEMBERS = f"""
+    SELECT m.kind, m.record_id FROM {graph_projects.MEMBERS} m
     JOIN intelligence_projects p USING (project_id)
     WHERE p.user_email = %s AND p.project_id = ANY(%s)
 """
@@ -27,16 +34,17 @@ PROJECT_EVENT_IDS = f"SELECT record_id FROM ({_SELECTED_MEMBERS}) m WHERE kind =
 PROJECT_DOCUMENT_IDS = f"SELECT record_id FROM ({_SELECTED_MEMBERS}) m WHERE kind = 'document'"
 PROJECT_CONTACT_IDS = f"""
     WITH members AS ({_SELECTED_MEMBERS})
-    SELECT contact_id FROM event_contacts WHERE event_id IN (SELECT record_id FROM members WHERE kind='event')
-    UNION ALL SELECT contact_id FROM document_contacts WHERE document_id IN (SELECT record_id FROM members WHERE kind='document')
-    UNION ALL SELECT contact_id FROM todo_contacts WHERE todo_id IN (SELECT record_id FROM members WHERE kind='task')
-    UNION ALL SELECT assignee_ref FROM todos WHERE assignee_kind='contact'
+    SELECT record_id FROM members WHERE kind='contact'
+    UNION ALL SELECT contact_id FROM {graph_assoc.EVENT_CONTACTS} WHERE event_id IN (SELECT record_id FROM members WHERE kind='event')
+    UNION ALL SELECT contact_id FROM {graph_assoc.DOCUMENT_CONTACTS} WHERE document_id IN (SELECT record_id FROM members WHERE kind='document')
+    UNION ALL SELECT contact_id FROM {task_links.CONTACTS} WHERE todo_id IN (SELECT record_id FROM members WHERE kind='task')
+    UNION ALL SELECT assignee_ref FROM {graph_projects.TASKS} WHERE assignee_kind='contact'
         AND todo_id IN (SELECT record_id FROM members WHERE kind='task')
 """
 PROJECT_PLACE_IDS = f"""
     WITH members AS ({_SELECTED_MEMBERS})
-    SELECT place_id FROM events WHERE id IN (SELECT record_id FROM members WHERE kind='event')
-    UNION ALL SELECT place_id FROM todo_places WHERE todo_id IN (SELECT record_id FROM members WHERE kind='task')
+    SELECT place_id FROM {graph_assoc.EVENTS} WHERE id IN (SELECT record_id FROM members WHERE kind='event')
+    UNION ALL SELECT place_id FROM {task_links.PLACES} WHERE todo_id IN (SELECT record_id FROM members WHERE kind='task')
 """
 
 
@@ -55,7 +63,21 @@ def matching_title(cur, owner, title):
     return cur.fetchone()
 
 
+def create_project(cur, owner, ident, title, description, goal, status, evidence=()):
+    values = (ident, owner, title, description, goal, status)
+    if graph_projects.enabled():
+        graph_projects.bind(cur, owner)
+        cur.execute("""INSERT INTO intelligence_projects(project_id,user_email,title,description,goal,status)
+            VALUES(%s,%s,%s,%s,%s,%s)""", values)
+        if evidence:
+            cur.execute("SELECT graph_cite_project_creation(%s,%s)", (ident, Jsonb(list(evidence))))
+    else:
+        cur.execute("""INSERT INTO intelligence_projects(project_id,user_email,title,description,goal,status,evidence)
+            VALUES(%s,%s,%s,%s,%s,%s,%s)""", (*values, Jsonb(list(evidence))))
+
+
 def get_project(cur, owner, project_id, *, lock=False):
+    graph_projects.bind(cur, owner)
     lock_clause = " FOR UPDATE" if lock else ""
     cur.execute(
         """SELECT project_id,title,description,goal,status,archived,version,created_at FROM intelligence_projects
@@ -69,13 +91,40 @@ def get_project(cur, owner, project_id, *, lock=False):
     return row
 
 
+def legacy_memory_projects(cur, owner, query, *, thread, status, archived, date_scope, oldest, limit, offset):
+    """Read project search results before the graph cutover."""
+    cur.execute(
+        f"""WITH search AS (SELECT plainto_tsquery('simple', %(query)s) AS words)
+        SELECT 'project' AS kind,project_id AS id,project_id,title,left(goal,500) AS goal,
+               left(coalesce(nullif(description,''),goal),500) AS snippet,status,archived,created_at
+        FROM intelligence_projects p,search
+        WHERE p.user_email=%(owner)s AND (%(archived)s::boolean IS NULL OR archived=%(archived)s)
+          AND (%(status)s::text IS NULL OR p.status=%(status)s)
+          AND (%(start)s::timestamptz IS NULL OR p.created_at >= %(start)s)
+          AND (%(end)s::timestamptz IS NULL OR p.created_at <= %(end)s)
+          AND (%(thread)s::text IS NULL OR EXISTS (SELECT FROM {graph_projects.LINKS} l
+                JOIN conversation_threads t ON t.id=l.thread_id
+                WHERE l.project_id=p.project_id AND t.user_email=p.user_email AND t.id=%(thread)s))
+          AND (%(query)s='' OR strpos(lower(title),lower(%(query)s))>0 OR search_text @@ words)
+        ORDER BY (lower(title)=lower(%(query)s)) DESC,ts_rank(search_text,words) DESC,
+                 archived,CASE WHEN %(oldest)s THEN created_at END ASC,created_at DESC,project_id
+        LIMIT %(limit)s OFFSET %(offset)s""",
+        {"owner": owner, "query": query, "thread": thread, "status": status, "archived": archived,
+         "start": date_scope.get("start"), "end": date_scope.get("end"), "oldest": oldest,
+         "limit": limit + 1, "offset": offset},
+    )
+    return [{**row, "created_at": row["created_at"].isoformat()} for row in cur.fetchall()]
+
+
 def records(cur, owner, project_id, *, candidates=False, kind=None, query="", offset=0, limit=50):
+    graph_projects.bind(cur, owner)
     filters = ["(r.owner_email IS NULL OR r.owner_email=%s)"]
     params = [project_id, owner]
     if candidates:
         filters.append("m.project_id IS NULL")
         # Moving a task requires explicitly unlinking its existing primary project.
-        filters.append("""(r.kind <> 'task' OR NOT EXISTS (SELECT 1 FROM todos t
+        if not db.GRAPH_TASK_SCHEMA:
+            filters.append("""(r.kind <> 'task' OR NOT EXISTS (SELECT 1 FROM todos t
             WHERE t.todo_id=r.record_id AND t.project_id IS NOT NULL))""")
     else:
         filters.append("m.project_id IS NOT NULL")
@@ -85,9 +134,10 @@ def records(cur, owner, project_id, *, candidates=False, kind=None, query="", of
     if query:
         filters.append("strpos(lower(r.title), lower(%s)) > 0")
         params.append(query)
+    tokens = ",m.membership_id,m.membership_version" if db.GRAPH_TASK_SCHEMA else ""
     cur.execute(
-        """SELECT r.kind,r.record_id,r.title,r.record_date,r.provider FROM project_record_catalog r
-        LEFT JOIN project_members m ON m.kind=r.kind AND m.record_id=r.record_id AND m.project_id=%s
+        f"""SELECT r.kind,r.record_id,r.title,r.record_date,r.provider{tokens} FROM {graph_projects.RECORDS} r
+        LEFT JOIN {graph_projects.MEMBERS} m ON m.kind=r.kind AND m.record_id=r.record_id AND m.project_id=%s
         WHERE """
         + " AND ".join(filters)
         + " ORDER BY r.record_date DESC NULLS LAST,lower(r.title),r.kind,r.record_id LIMIT %s OFFSET %s",
@@ -115,10 +165,14 @@ def records(cur, owner, project_id, *, candidates=False, kind=None, query="", of
     return {"records": visible, "has_more": len(rows) > limit}
 
 
-def set_link(cur, owner, project_id, kind, record_id, *, add):
+def set_link(cur, owner, project_id, kind, record_id, *, add, expected_id=None, expected_version=None, operation_id=None):
     project = get_project(cur, owner, project_id, lock=True)
     if project["archived"]:
         raise HTTPException(409, "Restore this project to change its links")
+    if db.GRAPH_TASK_SCHEMA:
+        return graph_projects.change(cur,owner,project_id,kind,record_id,add,expected_id,expected_version,operation_id)
+    if kind=="contact":
+        raise HTTPException(422,"Project contributors require graph membership")
     cur.execute(
         """SELECT 1 FROM project_record_catalog WHERE kind=%s AND record_id=%s
         AND (owner_email IS NULL OR owner_email=%s)""",
@@ -164,6 +218,13 @@ def link_cited_sources(cur, owner, project_id, sources):
     for source in sources:
         kind = source["kind"]
         if kind == "message":
+            if db.GRAPH_TASK_SCHEMA:
+                graph_projects.bind(cur,owner)
+                cur.execute("SELECT conversation_id FROM graph_reader_messages WHERE message_id=%s",(source["entity_id"],))
+                row=cur.fetchone()
+                if row:
+                    set_link(cur,owner,project_id,"conversation",row["conversation_id"],add=True)
+                continue
             cur.execute(
                 """INSERT INTO project_record_links(project_id,conversation_id)
                 SELECT %s,m.conversation_id FROM messaging_messages m JOIN messaging_accounts a USING(account_id)

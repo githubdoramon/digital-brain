@@ -2,46 +2,11 @@
 
 from fastapi import HTTPException
 
+import graph_knowledge
+import graph_projects
 import projects
-from db import get_conn
+from db import CHAT_MESSAGES, get_conn
 from todos import _status_sql_expression, _status_sql_params
-
-
-def handle_search_projects(args, state=None, *, user_email=None, **kwargs):
-    thread_only = args.get("current_thread_only", False)
-    thread_id = getattr(state, "current_thread_id", None)
-    if not user_email or (thread_only and not thread_id):
-        return {"results": []}
-    query = (args.get("query") or "").strip()
-    offset = args.get("offset", 0)
-    with get_conn() as conn, conn.cursor() as cur:
-        cur.execute(
-            """WITH search AS (SELECT plainto_tsquery('simple',%s) AS words)
-            SELECT project_id,title,left(goal,500) AS goal,left(description,300) AS description,status,archived
-            FROM intelligence_projects p,search WHERE user_email=%s AND (%s OR NOT archived)
-            AND (%s::text IS NULL OR p.status=%s)
-            AND (NOT %s OR EXISTS (SELECT 1 FROM project_record_links l
-                JOIN conversation_threads t ON t.id=l.thread_id
-                WHERE l.project_id=p.project_id AND t.user_email=p.user_email AND t.id=%s))
-            AND (%s='' OR strpos(lower(title),lower(%s))>0 OR search_text @@ words)
-            ORDER BY (lower(title)=lower(%s)) DESC,ts_rank(search_text,words) DESC,
-                archived,created_at DESC,project_id LIMIT 11 OFFSET %s""",
-            (
-                query,
-                user_email,
-                args.get("include_archived", False),
-                args.get("status"),
-                args.get("status"),
-                thread_only,
-                thread_id,
-                query,
-                query,
-                query,
-                offset,
-            ),
-        )
-        rows = cur.fetchall()
-    return {"results": rows[:10], "has_more": len(rows) > 10}
 
 
 def handle_get_project(args, state=None, *, user_email=None, **kwargs):
@@ -51,6 +16,7 @@ def handle_get_project(args, state=None, *, user_email=None, **kwargs):
     section = args.get("section", "overview")
     offset = args.get("offset", 0)
     with get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur, user_email)
         try:
             project = projects.get_project(cur, user_email, project_id)
         except HTTPException as exc:
@@ -68,17 +34,38 @@ def handle_get_project(args, state=None, *, user_email=None, **kwargs):
                 role_hints=["subject_entity"],
             )
         result = {"project": project, "section": section, "offset": offset}
+        if section == "connections" and graph_projects.enabled():
+            from graph_traversal import walk
+
+            cur.execute(
+                "SELECT graph_read_origin('project','intelligence_projects',jsonb_build_array(%s::text)) AS node_id",
+                (project_id,),
+            )
+            origin = cur.fetchone()
+            return {
+                **result,
+                **(
+                    walk(
+                        user_email,
+                        "project",
+                        origin["node_id"],
+                        ("IN_PROJECT", "WORKS_ON", "ASSIGNED_TO"),
+                    )
+                    if origin
+                    else {"paths": [], "truncated": False}
+                ),
+            }
         if section == "overview":
             cur.execute(
-                """SELECT m.kind,count(*) AS count FROM project_members m
-                JOIN project_record_catalog r USING(kind,record_id) WHERE m.project_id=%s
+                f"""SELECT m.kind,count(*) AS count FROM {graph_projects.MEMBERS} m
+                JOIN {graph_projects.RECORDS} r USING(kind,record_id) WHERE m.project_id=%s
                 AND (r.owner_email IS NULL OR r.owner_email=%s) GROUP BY m.kind""",
                 (project_id, user_email),
             )
             result["member_counts"] = {r["kind"]: r["count"] for r in cur.fetchall()}
             cur.execute(
-                """SELECT k.statement,k.status,k.inferred,k.evidence->0 AS citation
-                FROM knowledge_subjects s JOIN intelligence_knowledge k USING(knowledge_id)
+                f"""SELECT k.statement,k.status,k.inferred,k.evidence->0 AS citation
+                FROM {graph_knowledge.SUBJECTS} s JOIN {graph_knowledge.ITEMS} k USING(knowledge_id)
                 WHERE s.subject_ref=%s AND k.user_email=%s AND k.deleted_at IS NULL
                   AND k.status='current' AND (k.valid_until IS NULL OR k.valid_until>=now())
                 ORDER BY k.updated_at DESC,k.knowledge_id LIMIT 5""",
@@ -90,17 +77,17 @@ def handle_get_project(args, state=None, *, user_email=None, **kwargs):
             cur.execute(
                 f"""WITH linked AS (
                 SELECT todo_id,description,due_date,{_status_sql_expression("status")} AS status
-                FROM todos WHERE project_id=%s AND (analysis_owner IS NULL OR analysis_owner=%s))
+                FROM todos WHERE todo_id IN (SELECT record_id FROM {graph_projects.MEMBERS} WHERE kind='task' AND project_id=%s) AND (analysis_owner IS NULL OR analysis_owner=%s))
                 SELECT * FROM linked WHERE (%s OR status='pending')
                 ORDER BY due_date NULLS LAST,todo_id LIMIT 11 OFFSET %s""",
                 (*_status_sql_params(), project_id, user_email, section == "tasks", offset),
             )
         elif section in {"decisions", "knowledge"}:
             cur.execute(
-                """SELECT k.knowledge_id,k.statement,k.category,
+                f"""SELECT k.knowledge_id,k.statement,k.category,
                 CASE WHEN k.status='current' AND k.valid_until < NOW() THEN 'historical' ELSE k.status END AS status,k.inferred,
                 k.applicable_at,k.valid_from,k.valid_until,k.evidence->0 AS citation
-                FROM intelligence_knowledge k JOIN knowledge_subjects s USING(knowledge_id)
+                FROM {graph_knowledge.ITEMS} k JOIN {graph_knowledge.SUBJECTS} s USING(knowledge_id)
                 WHERE k.user_email=%s AND s.subject_ref=%s AND k.deleted_at IS NULL
                 AND (%s OR k.category='decision') ORDER BY k.updated_at DESC,k.knowledge_id LIMIT 11 OFFSET %s""",
                 (user_email, "project:" + project_id, section == "knowledge", offset),
@@ -109,15 +96,15 @@ def handle_get_project(args, state=None, *, user_email=None, **kwargs):
             # Message hits provide anchors for the original evidence inspectors.
             query = (args.get("query") or "").strip()
             cur.execute(
-                """SELECT * FROM (
+                f"""SELECT * FROM (
                 SELECT 'thread' AS kind,t.id AS thread_id,NULL::text AS conversation_id,m.message_id::text AS message_id,
                     m.created_at AS source_time,left(m.content,400) AS excerpt
-                FROM project_record_links l JOIN conversation_threads t ON l.thread_id=t.id
-                JOIN conversation_messages m ON m.thread_id=t.id
+                FROM {graph_projects.LINKS} l JOIN conversation_threads t ON l.thread_id=t.id
+                JOIN {CHAT_MESSAGES} m ON m.thread_id=t.id
                 WHERE l.project_id=%s AND t.user_email=%s AND m.role='user'
                 AND t.id IS DISTINCT FROM %s AND (%s='' OR strpos(lower(m.content),lower(%s))>0)
                 UNION ALL SELECT 'conversation',NULL,m.conversation_id,m.message_id,m.sent_at,left(m.body,400)
-                FROM project_record_links l JOIN messaging_messages m ON m.conversation_id=l.conversation_id
+                FROM {graph_projects.LINKS} l JOIN {graph_projects.MESSAGES} m ON m.conversation_id=l.conversation_id
                 JOIN messaging_accounts a ON a.account_id=m.account_id
                 WHERE l.project_id=%s AND a.user_email=%s AND NOT m.deleted
                 AND (%s='' OR strpos(lower(m.body),lower(%s))>0)

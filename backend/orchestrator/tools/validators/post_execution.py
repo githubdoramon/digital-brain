@@ -251,6 +251,8 @@ class PostExecutionValidator:
                         suggested_next_tools.append("get_document")
                     elif candidate_kind == "event":
                         suggested_next_tools.append("get_events")
+                    elif candidate_kind == "project":
+                        suggested_next_tools.append("get_project")
                     elif candidate_kind == "conversation":
                         suggested_next_tools.append("get_conversation")
                     elif candidate_kind == "message":
@@ -283,15 +285,6 @@ class PostExecutionValidator:
                 coverage=GoalCoverage.NEEDS_MORE_TOOLS,
                 reason="Use the original passage with speaker attribution or continue at next_offset",
                 extracted_facts=["Retrieved an original current-chat passage"],
-            )
-
-        if tool_name == "search_projects":
-            matches = result.get("results") or []
-            return PostExecutionResult(
-                coverage=GoalCoverage.NEEDS_MORE_TOOLS,
-                reason="Use the matching project goals to resolve or clarify the intended project",
-                extracted_facts=[f"Found {len(matches)} matching projects on this page"],
-                suggested_next_tools=["get_project"] if matches else [],
             )
 
         if tool_name == "get_project":
@@ -927,7 +920,7 @@ class GoalCompletionValidator:
             intent in {None, "unknown"}
             and (
                 any(tc.tool_name in {
-                    "search_projects", "get_project", "search_memories", "get_events", "get_document", "get_conversation",
+                    "get_project", "search_graph", "search_memories", "get_events", "get_document", "get_conversation",
                     "get_message", "search_current_chat", "read_current_chat_message", "web_search", "lookup_contact", "resolve_contacts",
                     "fetch_web_page",
                 } for tc in tool_calls)
@@ -1118,7 +1111,7 @@ class GoalCompletionValidator:
             for tc in tool_calls
             if tc.tool_name
             in (
-                "search_projects", "get_project",
+                "get_project",
                 "search_memories",
                 "get_events",
                 "get_document",

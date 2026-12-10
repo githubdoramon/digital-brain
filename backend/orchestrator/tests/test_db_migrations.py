@@ -36,6 +36,10 @@ class _FakeConn:
     def __init__(self) -> None:
         self.cursor_obj = _FakeCursor()
         self.commit_count = 0
+        self.rollback_count = 0
+
+    def rollback(self):
+        self.rollback_count += 1
 
     def cursor(self):
         return self.cursor_obj

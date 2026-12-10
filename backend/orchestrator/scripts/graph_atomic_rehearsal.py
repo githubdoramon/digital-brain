@@ -1,0 +1,322 @@
+"""Rehearse the full SQL conversion as a single transaction on a local clone."""
+
+import argparse
+import contextlib
+import json
+import logging
+import os
+import sys
+import traceback
+from pathlib import Path
+from time import monotonic
+
+import psycopg
+from graph_clean_install import install, rebuild
+from graph_rehearsal_db import local_rehearsal
+from graph_relationship_rehearsal import (
+    OTHER,
+    OWNER,
+    counts,
+    exercise,
+    exercise_associations,
+    exercise_claims,
+    exercise_delivery,
+    exercise_delivery_recovery,
+    exercise_erasure_and_embedded_references,
+    exercise_merge_history,
+    exercise_native_records,
+    exercise_private_challenge,
+    exercise_read_role,
+    exercise_single_owner_contact_erasure,
+)
+
+SQL = Path(__file__).resolve().parents[1] / "graph_cutover"
+
+
+def apply(conn, migration, content):
+    from db_migrations import apply_graph_release
+
+    with conn.cursor() as cur:
+        apply_graph_release(cur, migration, content=content)
+
+
+def seed_legacy_workspace(conn):
+    from psycopg.types.json import Jsonb
+
+    conn.execute("SET LOCAL search_path=brain,public")
+    conn.execute(
+        "INSERT INTO brain.conversation_threads(id,user_email) VALUES('legacy-workspace',%s)",
+        (OWNER,),
+    )
+    first = conn.execute("""INSERT INTO brain.conversation_messages(thread_id,role,content)
+        VALUES('legacy-workspace','user','legacy synthetic fixture') RETURNING message_id""").fetchone()[
+        0
+    ]
+    conn.execute(
+        """UPDATE brain.conversation_threads SET active_workspace=%s WHERE id='legacy-workspace'""",
+        (
+            Jsonb(
+                {
+                    "goal_message_id": first,
+                    "last_user_message_id": first,
+                    "notes": [{"message_id": first, "offset": 0, "length": 5}],
+                }
+            ),
+        ),
+    )
+    conn.execute(
+        "INSERT INTO contacts(contact_id,display_name) VALUES('legacy-draft-contact','fixture')"
+    )
+    conn.execute(
+        "INSERT INTO events(id,start_date,title) VALUES('legacy-draft-target',now(),'fixture')"
+    )
+    conn.execute(
+        """INSERT INTO proposed_events(proposal_id,user_email,local_date,start_at,end_at,duration_minutes,
+      confidence,suggested_contact_ids,evidence,expires_at)
+      VALUES('legacy-event-draft',%s,current_date,now(),now()+interval '30 minutes',30,'high',
+        ARRAY['legacy-draft-contact'],%s,now()+interval '1 day')""",
+        (
+            OWNER,
+            Jsonb(
+                {
+                    "event_update": {"id": "legacy-draft-target"},
+                    "place_candidates": [{"provider_place_id": "fixture-provider-place"}],
+                    "llm_enrichment": {"selected_place_candidate_id": "fixture-provider-place"},
+                }
+            ),
+        ),
+    )
+    conn.commit()
+    return first
+
+
+def verify_legacy_workspace(conn, expected):
+    conn.execute("SET LOCAL search_path=brain_graph,brain,pg_catalog")
+    conn.execute("SELECT set_config('brain.graph_viewer',%s,true)", (OWNER,))
+    original, projected = (
+        conn.execute("""SELECT active_workspace,graph_read_workspace(id,active_workspace)
+        FROM conversation_threads WHERE id='legacy-workspace'""").fetchone()
+    )
+    if (
+        original["goal_message_id"] is not None
+        or projected["goal_message_id"] != expected
+        or projected["notes"][0]["message_id"] != expected
+    ):
+        raise AssertionError("Legacy typed workspace parity")
+    counts["legacy_embedded_reference_checks"] = 2
+    original, projected, contacts = conn.execute("""SELECT evidence,
+       graph_read_event_draft(proposal_id,jsonb_build_object('evidence',evidence))->'evidence',
+       graph_event_draft_contacts(proposal_id) FROM proposed_events WHERE proposal_id='legacy-event-draft'""").fetchone()
+    if (
+        original["event_update"]["id"] is not None
+        or projected["event_update"]["id"] != "legacy-draft-target"
+        or projected["llm_enrichment"]["selected_place_candidate_id"] != "fixture-provider-place"
+        or contacts != ["legacy-draft-contact"]
+    ):
+        raise AssertionError("Legacy event draft parity")
+    counts["legacy_event_draft_checks"] = 3
+
+
+def exercise_briefing_tasks():
+    from datetime import UTC, datetime
+    from unittest.mock import patch
+    from zoneinfo import ZoneInfo
+
+    import db
+    import todos
+    from agents.daily_briefing.executor import _build_event_contexts_parallel
+    from routes.todos import create_todos_router
+    from schemas import TodoIn
+
+    ingest = next(route.endpoint for route in create_todos_router().routes if route.name == "ingest_todo")
+    with db.get_conn() as conn:
+        for event_id in ("briefing-current", "briefing-related"):
+            conn.execute("INSERT INTO events(id,start_date,title) VALUES(%s,now(),'fixture')", (event_id,))
+        conn.commit()
+    for task, event_ids in (
+        ("briefing-direct-task", ["briefing-current"]),
+        ("briefing-related-task", ["briefing-related"]),
+        ("briefing-unlinked-task", []),
+    ):
+        ingest(TodoIn(todo_id=task, description="fixture", event_ids=event_ids), {"email": OWNER})
+
+    def task_ids(items):
+        return {item["todo_id"] for item in items}
+
+    with patch("agents.daily_briefing.executor._fetch_similar_events", return_value=[{"id": "briefing-related"}]):
+        def read_event(owner):
+            return _build_event_contexts_parallel(
+                [{"id": "briefing-current"}], ZoneInfo("UTC"), datetime.now(UTC), user_email=owner
+            )[0]
+
+        own = read_event(OWNER)
+        other = read_event(OTHER)
+    assert task_ids(own["todos"]) == {"briefing-direct-task"}
+    assert task_ids(own["related_todos"]) == {"briefing-related-task"}
+    assert not other["todos"] and not other["related_todos"]
+    assert "briefing-unlinked-task" in task_ids(todos.list_unlinked_relevant_todos(
+        pending_only=True, user_email=OWNER
+    ))
+    assert "briefing-unlinked-task" not in task_ids(todos.list_unlinked_relevant_todos(
+        pending_only=True, user_email=OTHER
+    ))
+    counts["briefing_task_scope_checks"] = 5
+
+
+def run(empty, restore, followups=False, wal=False, providers=False):
+    if wal and not empty:
+        raise ValueError("The isolated WAL check requires a clean synthetic database")
+    with local_rehearsal(
+        "graph_release_fixture_", (OWNER, OTHER), empty=empty, graph_schema="brain_graph"
+    ) as (params, target):
+        from db_migrations import _MIGRATIONS_DIR, _load_migration_files
+
+        migration = next(m for m in _load_migration_files(_MIGRATIONS_DIR) if m.version == "0102")
+        content = migration.path.read_bytes()
+        counts.update((install if empty else rebuild)(params, target, convert_now=False))
+        with psycopg.connect(**params, dbname=target) as conn:
+            if not empty:
+                conn.execute(
+                    "ALTER SCHEMA graph_identity_rehearsal RENAME TO brain_graph_conversion"
+                )
+                conn.commit()
+            expected_checkpoint = seed_legacy_workspace(conn) if empty else None
+            prior = conn.execute("SELECT count(*) FROM brain.project_members").fetchone()[0]
+            conn.commit()
+            start = monotonic()
+            apply(conn, migration, content)
+            conn.rollback()
+            if conn.execute(
+                "SELECT to_regnamespace('brain_graph') IS NOT NULL OR (SELECT count(*) FROM brain.project_members)<>%s",
+                (prior,),
+            ).fetchone()[0]:
+                raise RuntimeError("failed atomic rollback")
+            conn.commit()
+            counts["atomic_rollback_checks"] = 1
+            start = monotonic()
+            apply(conn, migration, content)
+            conn.commit()
+            counts["atomic_conversion_seconds"] = round(monotonic() - start)
+            counts["legacy_project_memberships"] = prior
+            if expected_checkpoint is not None:
+                verify_legacy_workspace(conn, expected_checkpoint)
+        import db
+        import db_migrations
+
+        try:
+            db.verify_graph_release()
+        except RuntimeError as exc:
+            if str(exc) != "Graph release is fenced":
+                raise
+            counts["startup_checks"] = 1
+        else:
+            raise AssertionError("Startup accepted a fenced release")
+        with psycopg.connect(**params, dbname=target) as fence:
+            from psycopg.errors import ObjectNotInPrerequisiteState
+
+            for contract, admitted in ((True, False), (False, True)):
+                if admitted:
+                    fence.execute(
+                        "UPDATE brain_graph.graph_release_state SET admission='open',opened_at=clock_timestamp() WHERE singleton"
+                    )
+                    fence.commit()
+                try:
+                    with fence.transaction():
+                        if contract:
+                            fence.execute("SET LOCAL brain.writer_contract='brain-graph-v1'")
+                        fence.execute("UPDATE brain.todos SET description=description WHERE false")
+                except ObjectNotInPrerequisiteState:
+                    counts["release_fence_checks"] = counts.get("release_fence_checks", 0) + 1
+                else:
+                    raise AssertionError("unadmitted writer")
+        db.verify_graph_release()
+        applied = db_migrations.run_pending_migrations()
+        if applied not in ([], ["0103_graph_search.sql"]):
+            raise AssertionError("Unexpected post-cutover migration")
+        if db_migrations.run_pending_migrations():
+            raise AssertionError("Migration was reapplied on startup")
+        counts["startup_checks"] += 2
+        if empty:
+            from proposed_events import get_owned_proposal
+
+            draft = get_owned_proposal(OWNER, "legacy-event-draft")
+            if draft["evidence"]["event_update"]["id"] != "legacy-draft-target" or draft[
+                "suggested_contact_ids"
+            ] != ["legacy-draft-contact"]:
+                raise AssertionError("Event draft API projection")
+            try:
+                get_owned_proposal(OTHER, "legacy-event-draft")
+            except LookupError:
+                counts["event_draft_api_checks"] = 2
+            else:
+                raise AssertionError("Private event draft leaked")
+        exercise()
+        exercise_associations()
+        exercise_native_records()
+        exercise_claims()
+        exercise_delivery()
+        exercise_private_challenge()
+        exercise_read_role()
+        exercise_merge_history()
+        exercise_delivery_recovery()
+        exercise_erasure_and_embedded_references()
+        if empty:
+            exercise_single_owner_contact_erasure()
+            exercise_briefing_tasks()
+        if providers:
+            import graph_messenger_rehearsal as archive
+
+            archive.exercise()
+            counts.update({"archive_" + k: v for k, v in archive.counts.items()})
+        if followups:
+            import graph_wait_rehearsal as replay
+
+            cases = json.loads((SQL.parent / "tests/fixtures/graph_followups.json").read_text())
+            for index, case in enumerate(cases):
+                for order in ("wait_first", "history_first"):
+                    replay.run_case(case, order, index)
+            counts.update({"followup_" + k: v for k, v in replay.counts.items()})
+            counts["followup_cases"] = len(cases)
+        if wal:
+            from graph_wal_rehearsal import recover
+
+            counts.update(recover(params, target))
+        if restore:
+            from graph_restore_rehearsal import verify_restore
+
+            counts.update(verify_restore(params, target, OWNER, graph_schema="brain_graph"))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--clean-install", action="store_true")
+    parser.add_argument("--restore", action="store_true")
+    parser.add_argument("--followups", action="store_true")
+    parser.add_argument("--wal", action="store_true")
+    parser.add_argument("--providers", action="store_true")
+    options = parser.parse_args()
+    logging.disable(logging.CRITICAL)
+    try:
+        with (
+            open(os.devnull, "w") as quiet,
+            contextlib.redirect_stdout(quiet),
+            contextlib.redirect_stderr(quiet),
+        ):
+            run(
+                options.clean_install,
+                options.restore,
+                options.followups,
+                options.wal,
+                options.providers,
+            )
+    except Exception as exc:
+        frames = traceback.extract_tb(exc.__traceback__)
+        print(
+            type(exc).__name__,
+            getattr(exc, "sqlstate", None),
+            getattr(exc, "graph_release_section", None),
+            [(Path(f.filename).name, f.lineno) for f in frames[-5:]],
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from None
+    print(json.dumps(counts, sort_keys=True, indent=2))

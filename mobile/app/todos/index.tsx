@@ -61,6 +61,7 @@ type TodoDetail = {
   assignee_kind?: string;
   assignee_name?: string | null;
   project_title?: string | null;
+  projects?: Pick<Project, 'project_id' | 'title'>[];
   analysis_evidence?: { action: string; evidence: ArchiveSource[] }[];
 };
 
@@ -92,7 +93,7 @@ function resolvePickerDate(value: DateType): Date | null {
 }
 
 function createTodoId() {
-  return `todo_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  return `todo_${Date.now()}_${Math.random().toString(36).slice(2)}`;
 }
 
 function normalizeIds(values: string[]) {
@@ -121,7 +122,7 @@ function TaskProjectPicker({
   onClose,
 }: {
   todoId: string;
-  onProject: (title: string) => void;
+  onProject: (project: Pick<Project, 'project_id' | 'title'>) => void;
   onClose: () => void;
 }) {
   const [query, setQuery] = React.useState('');
@@ -129,6 +130,7 @@ function TaskProjectPicker({
   const [limit, setLimit] = React.useState(8);
   const [adding, setAdding] = React.useState<string | null>(null);
   const [error, setError] = React.useState('');
+  const operationKeys = React.useRef(new Map<string, string>());
   const inFlight = React.useRef(false);
   const active = React.useRef(false);
   const { showNotice } = useTopNotice();
@@ -156,18 +158,22 @@ function TaskProjectPicker({
     inFlight.current = true;
     setAdding(project.project_id);
     setError('');
+    const key = JSON.stringify([todoId, project.project_id]);
+    const operationId = operationKeys.current.get(key) ?? createTodoId();
+    operationKeys.current.set(key, operationId);
     try {
       await apiFetch(
         projectsPath +
           '/' +
           encodeURIComponent(project.project_id) +
           '/links?kind=task&record_id=' +
-          encodeURIComponent(todoId),
+          encodeURIComponent(todoId) + '&operation_id=' + encodeURIComponent(operationId),
         { method: 'PUT' },
       );
+      operationKeys.current.delete(key);
       if (active.current) {
         showNotice('Task added to ' + project.title + '.', 'success');
-        onProject(project.title);
+        onProject(project);
       }
     } catch (cause) {
       if (!active.current) return;
@@ -176,9 +182,9 @@ function TaskProjectPicker({
         try {
           const task: TodoDetail = await apiFetch('/mobile/todos/' + encodeURIComponent(todoId));
           if (!active.current) return;
-          if (task.project_title) {
-            showNotice('Task already belongs to ' + task.project_title + '.', 'success');
-            onProject(task.project_title);
+          if (task.projects?.some((p) => p.project_id === project.project_id)) {
+            showNotice('Task already belongs to ' + project.title + '.', 'success');
+            onProject(project);
             return;
           }
         } catch {
@@ -269,6 +275,8 @@ function NewTodoContent() {
     return params.todoId || '';
   }, [params.todoId]);
   const isEditing = todoIdParam.trim().length > 0;
+  const [draftTodoId] = React.useState(createTodoId);
+  const lastSave = React.useRef<{ payload: string; operationId: string } | null>(null);
   const initialDue =
     !isEditing && typeof params.due === 'string' && dueDatePattern.test(params.due)
       ? params.due
@@ -567,17 +575,23 @@ function NewTodoContent() {
 
     setSaving(true);
     try {
+      const payload = {
+        todo_id: isEditing ? todoIdParam : draftTodoId,
+        create_only: !isEditing,
+        description: trimmedDescription,
+        status: isEditing ? todoStatus : 'pending',
+        due_date: trimmedDueDate || null,
+        contact_ids: selectedContacts.map((contact) => contact.contact_id),
+        event_ids: selectedEvents.map((event) => event.id),
+        place_ids: [],
+      };
+      const serialized = JSON.stringify(payload);
+      if (lastSave.current?.payload !== serialized) {
+        lastSave.current = { payload: serialized, operationId: createTodoId() };
+      }
       await apiFetch('/mobile/ingest/todo', {
         method: 'POST',
-        body: JSON.stringify({
-          todo_id: isEditing ? todoIdParam : createTodoId(),
-          description: trimmedDescription,
-          status: isEditing ? todoStatus : 'pending',
-          due_date: trimmedDueDate || null,
-          contact_ids: selectedContacts.map((contact) => contact.contact_id),
-          event_ids: selectedEvents.map((event) => event.id),
-          place_ids: [],
-        }),
+        body: JSON.stringify({ ...payload, operation_id: lastSave.current.operationId }),
       });
       showNotice(isEditing ? 'Todo updated.' : 'Todo added.', 'success');
       router.back();
@@ -588,6 +602,7 @@ function NewTodoContent() {
       setSaving(false);
     }
   }, [
+    draftTodoId,
     isEditing,
     router,
     selectedContacts,
@@ -708,17 +723,23 @@ function NewTodoContent() {
 
             {isEditing && analysisDetail?.todo_id === todoIdParam && (
               <>
-                <Text style={styles.label}>Project</Text>
-                {analysisDetail.project_title ? (
+                <Text style={styles.label}>Projects</Text>
+                {(analysisDetail.projects ?? []).map((p) => (
+                  <Text key={p.project_id} style={styles.suggestionText}>{p.title}</Text>
+                ))}
+                {!analysisDetail.projects && analysisDetail.project_title && (
                   <Text style={styles.suggestionText}>{analysisDetail.project_title}</Text>
-                ) : choosingProject ? (
+                )}
+                {choosingProject ? (
                   <TaskProjectPicker
                     key={todoIdParam}
                     todoId={todoIdParam}
                     onClose={() => setChoosingProject(false)}
-                    onProject={(title) => {
+                    onProject={(project) => {
                       setAnalysisDetail((task) =>
-                        task?.todo_id === todoIdParam ? { ...task, project_title: title } : task,
+                        task?.todo_id === todoIdParam ? {
+                          ...task, projects: [...(task.projects ?? []).filter((p) => p.project_id !== project.project_id), project],
+                        } : task,
                       );
                       setChoosingProject(false);
                     }}

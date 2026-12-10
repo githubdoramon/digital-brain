@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import graph_associations as graph_assoc
+
 import json
 import mimetypes
 import os
@@ -16,6 +18,7 @@ from uuid import uuid4
 
 from fastapi import UploadFile
 
+import graph_projects
 from db import get_conn
 from document_processing import (
     NormalizedDocument,
@@ -227,6 +230,7 @@ def list_documents(
     offset = max(0, offset)
     normalized_contact_ids = _normalize_contact_ids(contact_ids)
     with get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur,user_email)
         filters: list[str] = []
         params: list[Any] = []
         if project_ids:
@@ -234,7 +238,7 @@ def list_documents(
             params.extend([user_email, list(project_ids)])
         if normalized_contact_ids:
             filters.append(
-                "EXISTS (SELECT 1 FROM document_contacts dc WHERE dc.document_id = documents.document_id AND dc.contact_id = ANY(%s))"
+                f"EXISTS (SELECT 1 FROM {graph_assoc.DOCUMENT_CONTACTS} dc WHERE dc.document_id = documents.document_id AND dc.contact_id = ANY(%s))"
             )
             params.append(normalized_contact_ids)
         if missing_enhancement:
@@ -439,6 +443,7 @@ def search_documents(
     candidates = None
     if project_ids:
         with get_conn() as conn, conn.cursor() as cur:
+            graph_projects.bind(cur,user_email)
             cur.execute(PROJECT_DOCUMENT_IDS, (user_email, list(project_ids)))
             candidates = {row["record_id"] for row in cur.fetchall()}
         if normalized_contact_ids:
@@ -583,9 +588,9 @@ def _search_document_ids_by_contacts(contact_ids: Sequence[str] | None) -> set[s
         return set()
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """
+            f"""
             SELECT DISTINCT document_id
-            FROM document_contacts
+            FROM {graph_assoc.DOCUMENT_CONTACTS}
             WHERE contact_id = ANY(%s)
             """,
             (normalized_contact_ids,),
@@ -665,6 +670,9 @@ def _set_document_contacts(
     contact_ids: Sequence[str] | None,
 ) -> None:
     normalized_contact_ids = list(dict.fromkeys(_normalize_contact_ids(contact_ids)))
+    if graph_assoc.ENABLED:
+        graph_assoc.replace(cur,"DOCUMENT_CONTACT",document_id,normalized_contact_ids)
+        return
     cur.execute("DELETE FROM document_contacts WHERE document_id = %s", (document_id,))
     if not normalized_contact_ids:
         return
@@ -682,7 +690,7 @@ def _fetch_document_contacts_map(cur, document_ids: Sequence[str]) -> dict[str, 
     if not document_ids:
         return {}
     cur.execute(
-        """
+        f"""
         SELECT
             dc.document_id,
             dc.contact_id,
@@ -690,7 +698,7 @@ def _fetch_document_contacts_map(cur, document_ids: Sequence[str]) -> dict[str, 
             dc.source,
             dc.confidence,
             c.display_name
-        FROM document_contacts dc
+        FROM {graph_assoc.DOCUMENT_CONTACTS} dc
         LEFT JOIN contacts c ON c.contact_id = dc.contact_id
         WHERE dc.document_id = ANY(%s)
         ORDER BY dc.document_id ASC, c.display_name ASC NULLS LAST, dc.contact_id ASC

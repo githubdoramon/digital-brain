@@ -23,6 +23,8 @@ _SOURCE_FIELDS = (
     "text_source",
     "todo_id",
     "record_id",
+    "task_status",
+    "project_status",
     "record_date",
     "due_date",
     "excerpt",
@@ -123,6 +125,12 @@ def _source_excerpt(row):
     ):
         if isinstance(value := row.get(key), date):
             excerpt[key] = value.isoformat()
+    if isinstance(relationship := row.get("relationship"), dict):
+        excerpt["relationship"] = {
+            k: relationship[k] for k in ("predicate", "subject_role", "object_role", "other_node",
+                                          "basis_id", "basis_version", "relationship_count")
+            if relationship.get(k) is not None
+        }
     if isinstance(counts := row.get("member_counts"), dict):
         excerpt["member_counts"] = {k: v for k, v in counts.items() if isinstance(v, int)}
     if isinstance(citation := row.get("citation"), dict):
@@ -135,6 +143,7 @@ def _source_excerpt(row):
     if people:
         excerpt["people"] = [name[:160] for name in people if isinstance(name, str)][:12]
     for key, fields in (
+        ("linked_projects", ("project_id", "title", "predicate", "basis_id", "basis_version")),
         ("evidence", ("source_ref", "source_id", "ref", "quote")),
         ("messages", ("message_id", "role", "created_at", "content", "body")),
     ):

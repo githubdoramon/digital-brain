@@ -5,8 +5,10 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 
 from db import get_conn
+from graph_cutover.deployment import install_decisions, is_identity_section, release_sections
 from observability.logger import get_runtime_logger
 
 logger = get_runtime_logger(__name__)
@@ -25,12 +27,52 @@ class MigrationFile:
     checksum: str
 
 
-def run_pending_migrations() -> list[str]:
-    if not _env_flag("DB_AUTO_MIGRATE", default=True):
+def apply_graph_release(
+    cur, migration: MigrationFile, *, content: bytes | None = None, decisions=None, open_after=False
+) -> None:
+    # Plain psycopg cursors and the normal dict-row runner share this path.
+    # Legacy locks precede the conversion reads. Read committed includes any
+    # writer that finished before fencing and avoids a stale catalog snapshot.
+    cur.execute("SET LOCAL statement_timeout = 0")
+    if content is None:
+        content = migration.path.read_bytes()
+    if hashlib.sha256(content).hexdigest() != migration.checksum:
+        raise RuntimeError("Graph release changed since migration discovery")
+    for number, section in enumerate(release_sections(content), 1):
+        started = monotonic()
+        try:
+            cur.execute(section)
+            if decisions is not None and is_identity_section(section):
+                install_decisions(cur, decisions)
+        except Exception as exc:
+            exc.graph_release_section = number
+            raise
+        finally:
+            logger.info("[graph_cutover] section=%d seconds=%.2f", number, monotonic() - started)
+    if open_after:
+        cur.execute("""UPDATE brain_graph.graph_release_state
+           SET admission='open',opened_at=clock_timestamp()
+           WHERE singleton AND contract='brain-graph-v1' AND admission='fenced'""")
+        if cur.rowcount != 1:
+            raise RuntimeError("Cannot admit graph writers after conversion")
+    cur.execute("SET LOCAL search_path=brain,pg_catalog")
+    _record_applied_migration(cur, migration)
+
+
+def run_pending_migrations(
+    *, through: str | None = None, offline_graph: bool = False, graph_startup=None
+) -> list[str]:
+    if (
+        graph_startup is None
+        and not offline_graph
+        and not _env_flag("DB_AUTO_MIGRATE", default=True)
+    ):
         logger.info("[db_migrations] Auto-migrate disabled via DB_AUTO_MIGRATE")
         return []
 
     migration_files = _load_migration_files(_MIGRATIONS_DIR)
+    if through is not None:
+        migration_files = [m for m in migration_files if int(m.version) <= int(through)]
     if not migration_files:
         logger.info("[db_migrations] No migration files found")
         return []
@@ -58,8 +100,12 @@ def run_pending_migrations() -> list[str]:
             # recorded migration, leaving unknown histories to checksum checks.
             if applied.get("0099") == ("0099_thread_workspace.sql", _WORKSPACE_CHECKSUM):
                 target = next((item for item in migration_files if item.version == "0101"), None)
-                if (not target or target.filename != "0101_thread_workspace.sql"
-                        or target.checksum != _WORKSPACE_CHECKSUM or "0101" in applied):
+                if (
+                    not target
+                    or target.filename != "0101_thread_workspace.sql"
+                    or target.checksum != _WORKSPACE_CHECKSUM
+                    or "0101" in applied
+                ):
                     raise RuntimeError("Cannot reconcile the 0099 thread workspace migration")
                 cur.execute(
                     "UPDATE schema_migrations SET version = %s, filename = %s WHERE version = %s",
@@ -70,9 +116,7 @@ def run_pending_migrations() -> list[str]:
                 del applied["0099"]
 
             for migration in migration_files:
-                applied_filename, existing_checksum = applied.get(
-                    migration.version, ("", "")
-                )
+                applied_filename, existing_checksum = applied.get(migration.version, ("", ""))
                 if existing_checksum:
                     if existing_checksum != migration.checksum:
                         raise RuntimeError(
@@ -80,6 +124,19 @@ def run_pending_migrations() -> list[str]:
                             f"{migration.filename} (version={migration.version}; "
                             f"database_filename={applied_filename or 'unknown'})"
                         )
+                    continue
+
+                if migration.version == "0102":
+                    if graph_startup is None:
+                        raise RuntimeError("Graph conversion requires the offline release command")
+                    conn.commit()
+                    cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                    decisions = graph_startup(conn, migration)
+                    apply_graph_release(
+                        cur, migration, decisions=decisions, open_after=not offline_graph
+                    )
+                    conn.commit()
+                    applied_now.append(migration.filename)
                     continue
 
                 sql_text = migration.path.read_text(encoding="utf-8").strip()
@@ -95,6 +152,9 @@ def run_pending_migrations() -> list[str]:
                 _record_applied_migration(cur, migration)
                 conn.commit()
                 applied_now.append(migration.filename)
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             cur.execute("SELECT pg_advisory_unlock(%s)", (_ADVISORY_LOCK_KEY,))
 
@@ -129,7 +189,9 @@ def _load_migration_files(directory: Path) -> list[MigrationFile]:
     versions: dict[str, list[str]] = {}
     for migration in migrations:
         versions.setdefault(migration.version, []).append(migration.filename)
-    duplicates = {version: filenames for version, filenames in versions.items() if len(filenames) > 1}
+    duplicates = {
+        version: filenames for version, filenames in versions.items() if len(filenames) > 1
+    }
     if duplicates:
         details = "; ".join(
             f"{version}: {', '.join(filenames)}"

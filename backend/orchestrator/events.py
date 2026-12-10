@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+import graph_associations as graph_assoc
+
+import graph_contacts
+
+import graph_task_link_reads as task_links
+
 import hashlib
 import json
 import os
@@ -188,9 +194,9 @@ def _get_existing_relationship_ids(relationship_ids: Sequence[str]) -> set[str]:
 
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """
+            f"""
             SELECT relationship_id
-            FROM contact_relationships
+            FROM {graph_contacts.RELATIONSHIPS}
             WHERE relationship_id = ANY(%s)
             """,
             (list(relationship_ids),),
@@ -1222,7 +1228,7 @@ def get_meeting(meeting_id: str) -> dict[str, Any] | None:
 
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """
+            f"""
             SELECT
               e.id,
               e.start_date,
@@ -1240,7 +1246,7 @@ def get_meeting(meeting_id: str) -> dict[str, Any] | None:
               p.country,
               p.lat,
               p.lon
-            FROM events AS e
+            FROM {graph_assoc.EVENTS} AS e
             LEFT JOIN places AS p ON p.place_id = e.place_id
             WHERE e.id = %s
             """,
@@ -1358,13 +1364,16 @@ def ingest_event(event: EventIn) -> None:
             from async_jobs import require_current_job
 
             require_current_job(cur)
+        venue_column="" if graph_assoc.ENABLED else "place_id,"
+        venue_update="" if graph_assoc.ENABLED else "place_id=EXCLUDED.place_id,"
+        venue_parameter="" if graph_assoc.ENABLED else "%s,"
         cur.execute(
-            """
+            f"""
             INSERT INTO events (
               id,
               start_date,
               end_date,
-              place_id,
+              {venue_column}
               tags,
               types,
               title,
@@ -1374,11 +1383,11 @@ def ingest_event(event: EventIn) -> None:
               is_cancelled,
               what_embed
             )
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            VALUES (%s,%s,%s,{venue_parameter}%s,%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT (id) DO UPDATE
               SET start_date=EXCLUDED.start_date,
                   end_date=EXCLUDED.end_date,
-                  place_id=EXCLUDED.place_id,
+                  {venue_update}
                   tags=EXCLUDED.tags,
                   types=EXCLUDED.types,
                   title=EXCLUDED.title,
@@ -1392,7 +1401,7 @@ def ingest_event(event: EventIn) -> None:
                 event.id,
                 event.start_date,
                 event.end_date,
-                event.place_id,
+                *((event.place_id,) if not graph_assoc.ENABLED else ()),
                 normalized_tags,
                 types,
                 event.title or "",
@@ -1403,9 +1412,12 @@ def ingest_event(event: EventIn) -> None:
                 emb,
             ),
         )
+        if graph_assoc.ENABLED:
+            cur.execute("SELECT graph_set_venue(%s,%s)",(event.id,event.place_id))
         # Replace event_contacts rows (DELETE + INSERT) in same transaction.
         # Auto-create stub contacts for any IDs that don't exist yet.
-        cur.execute("DELETE FROM event_contacts WHERE event_id = %s", (event.id,))
+        if not graph_assoc.ENABLED:
+            cur.execute("DELETE FROM event_contacts WHERE event_id = %s", (event.id,))
         if people_ids:
             cur.execute(
                 "SELECT contact_id FROM contacts WHERE contact_id = ANY(%s)",
@@ -1415,10 +1427,13 @@ def ingest_event(event: EventIn) -> None:
             missing_ids = [cid for cid in people_ids if cid not in existing_ids]
             if missing_ids:
                 _ensure_stub_contacts(missing_ids)
-            cur.executemany(
-                "INSERT INTO event_contacts (event_id, contact_id) VALUES (%s, %s)",
-                [(event.id, cid) for cid in people_ids],
-            )
+            if not graph_assoc.ENABLED:
+                cur.executemany(
+                    "INSERT INTO event_contacts (event_id, contact_id) VALUES (%s, %s)",
+                    [(event.id, cid) for cid in people_ids],
+                )
+        if graph_assoc.ENABLED:
+            graph_assoc.replace(cur,"EVENT_CONTACT",event.id,people_ids)
         conn.commit()
     _enqueue_event_tag_enrichment(event.id)
 
@@ -1583,8 +1598,10 @@ def delete_event(event_id: str) -> bool:
         return False
 
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute("DELETE FROM event_contacts WHERE event_id = %s", (cleaned_event_id,))
-        cur.execute("DELETE FROM todo_events WHERE event_id = %s", (cleaned_event_id,))
+        if not graph_assoc.ENABLED:
+            cur.execute("DELETE FROM event_contacts WHERE event_id = %s", (cleaned_event_id,))
+        if not task_links.GRAPH:
+            cur.execute("DELETE FROM todo_events WHERE event_id = %s", (cleaned_event_id,))
         cur.execute(
             """
             DELETE FROM events
@@ -1686,10 +1703,10 @@ def _get_existing_todo_signatures(event_id: str | None) -> set[str]:
         return set()
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """
+            f"""
             SELECT t.description
             FROM todos AS t
-            INNER JOIN todo_events AS te ON te.todo_id = t.todo_id
+            INNER JOIN {task_links.EVENTS} AS te ON te.todo_id = t.todo_id
             WHERE te.event_id = %s
             """,
             (event_id,),
@@ -1733,7 +1750,7 @@ def _get_event_by_id(event_id: str | None) -> dict[str, Any] | None:
 
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """
+            f"""
             SELECT
               id,
               start_date,
@@ -1746,7 +1763,7 @@ def _get_event_by_id(event_id: str | None) -> dict[str, Any] | None:
               raw,
               external_id,
               is_cancelled
-            FROM events
+            FROM {graph_assoc.EVENTS}
             WHERE id = %s
             LIMIT 1
             """,

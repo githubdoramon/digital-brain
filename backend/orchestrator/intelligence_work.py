@@ -1,5 +1,7 @@
 """Review a proposed commitment against original evidence before it reaches the queue."""
 
+import graph_associations as graph_assoc
+
 from datetime import date, datetime, timezone
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -7,6 +9,7 @@ from zoneinfo import ZoneInfo
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field
 
+import graph_projects
 from evidence_quotes import source_quote
 from intelligence_context import fit_payload, json_for, request_limits
 from intelligence_conversation import actor_matches
@@ -625,17 +628,17 @@ def resolution_supported(cur, owner, finding, proof_rows, request_rows):
         if finding.get("assignee_kind") == "contact":
             contacts.add(finding["assignee_ref"])
         cur.execute(
-            """SELECT 1 FROM project_record_links doc JOIN intelligence_projects p USING(project_id)
+            f"""SELECT 1 FROM {graph_projects.LINKS} doc JOIN intelligence_projects p USING(project_id)
                 WHERE p.user_email=%s AND doc.document_id=%s AND (p.project_id=%s OR EXISTS (
-                    SELECT 1 FROM project_record_links src JOIN jsonb_to_recordset(%s)
+                    SELECT 1 FROM {graph_projects.LINKS} src JOIN jsonb_to_recordset(%s)
                     AS a(kind text,record_id text) USING(kind,record_id)
-                    WHERE src.project_id=p.project_id)) FOR SHARE OF doc,p""",
+                    WHERE src.project_id=p.project_id)) FOR SHARE OF p""",
             (owner, row["entity_id"], finding.get("project_id"), Jsonb(anchors)),
         )
         if cur.fetchone():
             return True
         cur.execute(
-            "SELECT 1 FROM document_contacts WHERE document_id=%s AND contact_id=ANY(%s) FOR SHARE",
+            f"SELECT 1 FROM {graph_assoc.DOCUMENT_CONTACTS} WHERE document_id=%s AND contact_id=ANY(%s) FOR SHARE",
             (row["entity_id"], sorted(contacts)),
         )
         return cur.fetchone() is not None

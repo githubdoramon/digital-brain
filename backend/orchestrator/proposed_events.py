@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import graph_associations as graph_assoc
+
 import json
 import os
 import re
@@ -20,6 +22,7 @@ import google_places
 import places as places_service
 import web_tools
 from db import get_conn
+from graph_projects import bind as bind_graph_viewer
 from llm_helpers import build_json_schema_response_format, call_llm_json
 from llm_json_schemas import (
     PROPOSED_EVENT_ENRICHMENT_RESPONSE_SCHEMA,
@@ -31,6 +34,19 @@ from schemas import EventIn, PlaceIn
 from search_normalization import normalize_search_text
 
 logger = get_runtime_logger(__name__)
+
+DRAFT_COLUMNS = (
+    "graph_event_draft_contacts(pe.proposal_id) AS suggested_contact_ids, "
+    "graph_read_event_draft(pe.proposal_id,jsonb_build_object('evidence',pe.evidence))->'evidence' AS evidence"
+    if graph_assoc.ENABLED
+    else "pe.suggested_contact_ids, pe.evidence"
+)
+DRAFT_VISIBLE = (
+    "AND EXISTS(SELECT FROM graph_node_origins o WHERE o.relation='proposed_events' "
+    "AND o.row_key=jsonb_build_array(pe.proposal_id) AND graph_can_read_nodes(ARRAY[o.node_id]))"
+    if graph_assoc.ENABLED else ""
+)
+
 
 MIN_STAY_MINUTES = 15
 UNKNOWN_PLACE_MIN_STAY_MINUTES = 30
@@ -326,6 +342,7 @@ def list_proposals(user_email: str, *, include_resolved: bool = False) -> list[d
     expire_pending(user_email=user_email)
     status_clause = "" if include_resolved else "AND pe.status = 'pending'"
     with get_conn() as conn, conn.cursor() as cur:
+        bind_graph_viewer(cur,user_email)
         cur.execute(
             f"""
             SELECT
@@ -347,8 +364,7 @@ def list_proposals(user_email: str, *, include_resolved: bool = False) -> list[d
                 pe.reason,
                 pe.suggested_title,
                 pe.suggested_summary,
-                pe.suggested_contact_ids,
-                pe.evidence,
+                {DRAFT_COLUMNS},
                 pe.accepted_event_id,
                 pe.expires_at,
                 pe.created_at,
@@ -356,7 +372,7 @@ def list_proposals(user_email: str, *, include_resolved: bool = False) -> list[d
                 p.name AS canonical_place_name
             FROM proposed_events pe
             LEFT JOIN places p ON p.place_id = pe.place_id
-            WHERE pe.user_email = %s
+            WHERE pe.user_email = %s {DRAFT_VISIBLE}
               {status_clause}
             ORDER BY
                 CASE pe.status WHEN 'pending' THEN 0 ELSE 1 END,
@@ -1047,7 +1063,12 @@ def _insert_proposal(candidate: dict[str, Any]) -> dict[str, Any] | None:
             {**candidate, "evidence": json.dumps(candidate["evidence"])},
         )
         row = cur.fetchone()
+        if row and graph_assoc.ENABLED:
+            bind_graph_viewer(cur,candidate["user_email"])
+            cur.execute("SELECT graph_normalize_event_draft(%s,false)",(row["proposal_id"],))
         conn.commit()
+    if row and graph_assoc.ENABLED:
+        row=_get_owned_proposal(candidate["user_email"],row["proposal_id"])
     if not row:
         logger.info(
             "[proposed_events] proposal_duplicate user=%s date=%s start=%s end=%s place_id=%s signature=%s",
@@ -1371,13 +1392,13 @@ def _linked_contacts_for_place(place_id: str | None) -> list[dict[str, Any]]:
         return []
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """
+            f"""
             SELECT
                 cp.contact_id,
                 cp.role,
                 cp.confidence,
                 c.display_name
-            FROM contact_places cp
+            FROM {graph_assoc.CONTACT_PLACES} cp
             JOIN contacts c ON c.contact_id = cp.contact_id
             WHERE cp.place_id = %s
             ORDER BY c.display_name NULLS LAST, cp.contact_id
@@ -1413,7 +1434,7 @@ def _recent_events_for_place(*, segment: StaySegment) -> list[dict[str, Any]]:
                 e.types,
                 e.place_id,
                 p.name AS place_name
-            FROM events e
+            FROM {graph_assoc.EVENTS} e
             LEFT JOIN places p ON p.place_id = e.place_id
             WHERE e.start_date < %s
               AND e.start_date >= %s
@@ -1437,9 +1458,9 @@ def _fetch_people_for_events(cur: Any, event_ids: list[str]) -> dict[str, list[d
     if not event_ids:
         return {}
     cur.execute(
-        """
+        f"""
         SELECT ec.event_id, ec.contact_id, c.display_name
-        FROM event_contacts ec
+        FROM {graph_assoc.EVENT_CONTACTS} ec
         LEFT JOIN contacts c ON c.contact_id = ec.contact_id
         WHERE ec.event_id = ANY(%s)
         ORDER BY c.display_name NULLS LAST, ec.contact_id
@@ -1790,8 +1811,9 @@ def _fetch_locations(*, user_email: str, start_at: datetime, end_at: datetime) -
 
 def _fetch_day_proposals(*, user_email: str, target_date: date) -> list[dict[str, Any]]:
     with get_conn() as conn, conn.cursor() as cur:
+        bind_graph_viewer(cur,user_email)
         cur.execute(
-            """
+            f"""
             SELECT
                 pe.proposal_id,
                 pe.status,
@@ -1811,8 +1833,7 @@ def _fetch_day_proposals(*, user_email: str, target_date: date) -> list[dict[str
                 pe.reason,
                 pe.suggested_title,
                 pe.suggested_summary,
-                pe.suggested_contact_ids,
-                pe.evidence,
+                {DRAFT_COLUMNS},
                 pe.accepted_event_id,
                 pe.expires_at,
                 pe.created_at,
@@ -1820,7 +1841,7 @@ def _fetch_day_proposals(*, user_email: str, target_date: date) -> list[dict[str
                 p.name AS canonical_place_name
             FROM proposed_events pe
             LEFT JOIN places p ON p.place_id = pe.place_id
-            WHERE pe.user_email = %s
+            WHERE pe.user_email = %s {DRAFT_VISIBLE}
               AND pe.local_date = %s
             ORDER BY pe.start_at ASC, pe.created_at ASC
             """,
@@ -2026,7 +2047,7 @@ def _find_overlapping_events(
     _ = user_email
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """
+            f"""
             SELECT e.id,
                    e.title,
                    e.summary,
@@ -2039,7 +2060,7 @@ def _find_overlapping_events(
                    p.city AS place_city,
                    p.country AS place_country,
                    e.raw
-            FROM events e
+            FROM {graph_assoc.EVENTS} e
             LEFT JOIN places p ON p.place_id = e.place_id
             WHERE e.start_date < %s
               AND COALESCE(e.end_date, e.start_date + INTERVAL '30 minutes') > %s
@@ -2175,9 +2196,9 @@ def _suggest_contacts_for_place(place_id: str | None) -> list[str]:
         return []
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """
+            f"""
             SELECT contact_id
-            FROM contact_places
+            FROM {graph_assoc.CONTACT_PLACES}
             WHERE place_id = %s
             ORDER BY
               CASE WHEN normalize_search_text_for_sort(role) = 'home' THEN 0 ELSE 1 END,
@@ -2204,11 +2225,13 @@ def _fetch_ignores(user_email: str) -> set[tuple[str, str]]:
 
 def _get_owned_proposal(user_email: str, proposal_id: str) -> dict[str, Any]:
     with get_conn() as conn, conn.cursor() as cur:
+        bind_graph_viewer(cur,user_email)
+        extra = f", {DRAFT_COLUMNS}" if graph_assoc.ENABLED else ""
         cur.execute(
-            """
-            SELECT *
-            FROM proposed_events
-            WHERE user_email = %s AND proposal_id = %s
+            f"""
+            SELECT pe.*{extra}
+            FROM proposed_events pe
+            WHERE pe.user_email = %s AND pe.proposal_id = %s {DRAFT_VISIBLE}
             LIMIT 1
             """,
             (user_email, proposal_id),
@@ -2239,7 +2262,7 @@ def _set_status(user_email: str, proposal_id: str, status: str) -> dict[str, Any
         conn.commit()
     if not row:
         raise LookupError("Pending proposal not found")
-    return _serialize_proposal(dict(row))
+    return _serialize_proposal(_get_owned_proposal(user_email,proposal_id) if graph_assoc.ENABLED else dict(row))
 
 
 def _latest_timezone(user_email: str) -> str | None:

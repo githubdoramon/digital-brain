@@ -15,7 +15,7 @@ from collections import OrderedDict
 from typing import Any
 
 import embeddings
-from db import get_conn
+from db import CHAT_MESSAGES, get_conn
 from search_normalization import normalize_search_text
 
 _QUERY_LOCK = threading.Lock()
@@ -129,8 +129,8 @@ def process_due_once() -> bool:
     try:
         with get_conn() as conn, conn.cursor() as cur:
             cur.execute(
-                """SELECT m.role, m.content, m.metadata, t.title
-                   FROM conversation_messages m JOIN conversation_threads t ON t.id = m.thread_id
+                f"""SELECT m.role, m.content, m.metadata, t.title
+                   FROM {CHAT_MESSAGES} m JOIN conversation_threads t ON t.id = m.thread_id
                    WHERE m.message_id = %s""",
                 (message_id,),
             )
@@ -174,7 +174,7 @@ def process_due_once() -> bool:
         with get_conn() as conn, conn.cursor() as cur:
             # Message first, then job: same lock order as the write trigger.
             cur.execute(
-                "SELECT message_id FROM conversation_messages WHERE message_id = %s FOR SHARE",
+                f"SELECT message_id FROM {CHAT_MESSAGES} WHERE message_id = %s FOR SHARE",
                 (message_id,),
             )
             if not cur.fetchone():
@@ -265,7 +265,7 @@ def search_messages(
                 ), hits AS (
                   SELECT m.message_id, m.thread_id, m.created_at, m.content,
                     ts_rank_cd(m.content_tsv, q.query) + 2 * ts_rank_cd(t.title_tsv, q.query) AS score
-                  FROM conversation_messages m JOIN conversation_threads t ON t.id = m.thread_id
+                  FROM {CHAT_MESSAGES} m JOIN conversation_threads t ON t.id = m.thread_id
                   CROSS JOIN search_query q
                   WHERE {where} AND m.content_tsv @@ q.query
                 ), ranked AS (
@@ -299,7 +299,7 @@ def search_messages(
                 f"""WITH scored AS MATERIALIZED (
                       SELECT c.message_id, m.thread_id, m.created_at, c.chunk_index, c.chunk_text AS snippet,
                         1 - (c.chunk_embed <=> %s::vector) AS score
-                      FROM conversation_chunks c JOIN conversation_messages m USING (message_id)
+                      FROM conversation_chunks c JOIN {CHAT_MESSAGES} m USING (message_id)
                       JOIN conversation_threads t ON t.id = m.thread_id
                       JOIN conversation_message_index i USING (message_id)
                       WHERE {where} AND i.indexed_revision = i.revision AND i.index_version = %s
@@ -403,9 +403,9 @@ def read_message_page(
         raise ValueError("Invalid message page bounds")
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """SELECT m.message_id, m.role, m.created_at, LENGTH(m.content) AS total_chars,
+            f"""SELECT m.message_id, m.role, m.created_at, LENGTH(m.content) AS total_chars,
                       SUBSTRING(m.content FROM %s FOR %s) AS content
-               FROM conversation_messages m JOIN conversation_threads t ON t.id = m.thread_id
+               FROM {CHAT_MESSAGES} m JOIN conversation_threads t ON t.id = m.thread_id
                WHERE t.user_email = %s AND m.thread_id = %s AND m.message_id = %s
                  AND m.role IN ('user', 'assistant')""",
             (offset + 1, length, user_email, thread_id, message_id),
@@ -421,24 +421,35 @@ def read_message_page(
 
 
 def merge_memory_results(
-    memories: list[dict], conversations: list[dict], *, limit: int | None, sort_order: str
+    memories: list[dict], *source_lanes: list[dict], limit: int | None, sort_order: str
 ) -> list[dict]:
-    """Fuse source ranks rather than comparing incompatible keyword/vector scores."""
-    if not conversations:
+    """Fuse each source's original rank once. Distinct work records retain their identity."""
+    if not any(source_lanes):
         return memories
-    original_ids = {(row.get("kind"), str(row.get("id"))) for row in memories}
-    merged, seen_text = [], set()
-    for weight, rows in ((1.0, memories), (0.95, conversations)):
+    lanes = (memories, *source_lanes)
+    original_ids = {
+        (row.get("kind"), str(row.get("id"))) for rows in lanes for row in rows
+        if row.get("role") != "assistant"
+    }
+    merged, seen_text, seen_records = [], set(), set()
+    for lane_index, rows in enumerate(lanes):
+        weight = 1.0 if lane_index == 0 else 0.95
         for rank, row in enumerate(rows, 1):
             if row.get("role") == "assistant" and any(
                 (ref.get("entity_type"), str(ref.get("entity_id"))) in original_ids
                 for ref in row.get("source_items", [])
             ):
                 continue
-            text_key = normalize_search_text(str(row.get("summary") or row.get("snippet") or ""))
-            if text_key and text_key in seen_text:
-                continue
-            seen_text.add(text_key)
+            if row.get("kind") in {"task", "project"}:
+                key = (row["kind"], row["id"])
+                if key in seen_records:
+                    continue
+                seen_records.add(key)
+            else:
+                text_key = normalize_search_text(str(row.get("summary") or row.get("snippet") or ""))
+                if text_key and text_key in seen_text:
+                    continue
+                seen_text.add(text_key)
             merged.append(
                 {**row, "retrieval_score": row.get("score"), "score": weight * 20 / (20 + rank)}
             )
@@ -447,7 +458,7 @@ def merge_memory_results(
         from datetime import datetime, timezone
 
         def date_key(row):
-            raw = row.get("start_date") or row.get("document_date") or row.get("created_at")
+            raw = row.get("record_date") or row.get("start_date") or row.get("document_date") or row.get("created_at")
             try:
                 parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
                 return (
@@ -468,7 +479,7 @@ def get_context(
     """Inspect the matching passage plus at most two neighbouring messages each side."""
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """SELECT t.title FROM conversation_threads t JOIN conversation_messages m ON m.thread_id = t.id
+            f"""SELECT t.title FROM conversation_threads t JOIN {CHAT_MESSAGES} m ON m.thread_id = t.id
                WHERE t.user_email = %s AND t.id = %s AND m.message_id = %s
                  AND m.role IN ('user', 'assistant')""",
             (user_email, thread_id, message_id),
@@ -477,11 +488,11 @@ def get_context(
         if not thread:
             return None
         cur.execute(
-            """WITH before AS (
-                 SELECT message_id FROM conversation_messages WHERE thread_id = %s AND message_id < %s AND role IN ('user', 'assistant')
+            f"""WITH before AS (
+                 SELECT message_id FROM {CHAT_MESSAGES} WHERE thread_id = %s AND message_id < %s AND role IN ('user', 'assistant')
                  ORDER BY message_id DESC LIMIT 2
                ), after AS (
-                 SELECT message_id FROM conversation_messages WHERE thread_id = %s AND message_id > %s AND role IN ('user', 'assistant')
+                 SELECT message_id FROM {CHAT_MESSAGES} WHERE thread_id = %s AND message_id > %s AND role IN ('user', 'assistant')
                  ORDER BY message_id LIMIT 2
                )
                SELECT m.message_id, m.role,
@@ -489,7 +500,7 @@ def get_context(
                    SUBSTRING(m.content FROM GREATEST(1, POSITION(%s IN m.content) - 1500) FOR 6000)
                  ELSE LEFT(m.content, 6000) END AS content,
                  LENGTH(m.content) > 6000 AS excerpted, m.created_at, m.metadata
-               FROM conversation_messages m JOIN conversation_threads t ON t.id = m.thread_id
+               FROM {CHAT_MESSAGES} m JOIN conversation_threads t ON t.id = m.thread_id
                WHERE t.user_email = %s AND t.id = %s AND m.role IN ('user', 'assistant') AND (m.message_id = %s
                  OR m.message_id IN (SELECT message_id FROM before UNION ALL SELECT message_id FROM after))
                ORDER BY m.message_id""",

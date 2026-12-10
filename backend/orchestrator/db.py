@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import graph_associations as graph_assoc
+
 import os
 from contextlib import contextmanager
 from typing import Any, cast
@@ -8,6 +10,7 @@ import psycopg
 from psycopg import sql
 from psycopg.rows import dict_row
 
+from graph_request_context import request_viewer
 from observability.logger import get_runtime_logger
 
 logger = get_runtime_logger(__name__)
@@ -20,6 +23,10 @@ POSTGRES_HOST = os.getenv("POSTGRES_HOST")
 POSTGRES_PORT = os.getenv("POSTGRES_PORT")
 POSTGRES_SCHEMA = (os.getenv("POSTGRES_SCHEMA") or "public").strip()
 
+GRAPH_TASK_SCHEMA = (os.getenv("BRAIN_GRAPH_SCHEMA") or os.getenv("GRAPH_TASK_SCHEMA") or "").strip()
+
+CHAT_MESSAGES = "graph_conversation_messages" if GRAPH_TASK_SCHEMA == "brain_graph" else "conversation_messages"
+
 DB_DSN = f"postgresql://{POSTGRES_USER}:{POSTGRES_PASSWORD}@{POSTGRES_HOST}:{POSTGRES_PORT}/{POSTGRES_DB}"
 
 # Log schema configuration at startup
@@ -30,10 +37,13 @@ def _set_search_path(conn: psycopg.Connection) -> None:
     if not POSTGRES_SCHEMA:
         logger.warning("[db] POSTGRES_SCHEMA is empty, using default search_path")
         return
+    schemas = [POSTGRES_SCHEMA]
+    if GRAPH_TASK_SCHEMA and GRAPH_TASK_SCHEMA != POSTGRES_SCHEMA:
+        schemas.append(GRAPH_TASK_SCHEMA)
     with conn.cursor() as cur:
-        cur.execute(
-            sql.SQL("SET search_path TO {}, public").format(sql.Identifier(POSTGRES_SCHEMA))
-        )
+        names = sql.SQL(", ").join(map(sql.Identifier, schemas))
+        cur.execute(sql.SQL("SET search_path TO {}, public").format(names))
+
 
 
 @contextmanager
@@ -41,11 +51,33 @@ def get_conn():
     if not POSTGRES_PASSWORD:
         raise RuntimeError("POSTGRES_PASSWORD environment variable is not set")
     conn = psycopg.connect(DB_DSN, row_factory=cast(Any, dict_row))  # type: ignore[arg-type]
-    _set_search_path(conn)
     try:
+        _set_search_path(conn)
+        if GRAPH_TASK_SCHEMA:
+            conn.execute("SET brain.writer_contract='brain-graph-v1'")
+        if GRAPH_TASK_SCHEMA and (owner := request_viewer.get()):
+            conn.execute("SELECT set_config('brain.graph_viewer',%s,false)", (owner,))
+            conn.execute("""SELECT graph_task_actor() WHERE NOT EXISTS(SELECT FROM graph_scopes s
+                JOIN graph_nodes n USING(scope_id) WHERE s.owner_email=%s AND n.kind='principal')""",(owner,))
+        # Session configuration must survive a rollback of the first command.
+        conn.commit()
         yield conn
     finally:
         conn.close()
+
+
+def verify_graph_release() -> None:
+    """Check admission before launching any service, including background writers."""
+    if POSTGRES_SCHEMA != "brain":
+        raise RuntimeError("Configure POSTGRES_SCHEMA=brain for this release")
+    if GRAPH_TASK_SCHEMA != "brain_graph":
+        raise RuntimeError("Configure BRAIN_GRAPH_SCHEMA=brain_graph for this release")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""SELECT EXISTS(SELECT FROM brain_graph.graph_release_state
+                          WHERE singleton AND contract='brain-graph-v1' AND admission='open') AS ready""")
+            if not cur.fetchone()["ready"]:
+                raise RuntimeError("Graph release is fenced")
 
 
 def resolve_contact_names(
@@ -77,7 +109,7 @@ def fetch_event_people(cur: Any, event_ids: list[str]) -> dict[str, list[str]]:
     if not event_ids:
         return {}
     cur.execute(
-        "SELECT event_id, contact_id FROM event_contacts WHERE event_id = ANY(%s)",
+        f"SELECT event_id, contact_id FROM {graph_assoc.EVENT_CONTACTS} WHERE event_id = ANY(%s)",
         (event_ids,),
     )
     result: dict[str, list[str]] = {}
@@ -91,7 +123,7 @@ def fetch_events(ids: list[str]):
         return []
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """
+            f"""
             SELECT e.id,
                    e.start_date,
                    e.end_date,
@@ -102,7 +134,7 @@ def fetch_events(ids: list[str]):
                    e.external_id,
                    e.is_cancelled,
                    p.place_id, p.name AS place_name, p.city, p.country, p.lat, p.lon
-            FROM events e
+            FROM {graph_assoc.EVENTS} e
             LEFT JOIN places p ON p.place_id = e.place_id
             WHERE e.id = ANY(%s)
             """,

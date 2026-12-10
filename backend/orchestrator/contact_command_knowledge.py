@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 
+import graph_knowledge
 import intelligence
 from birthdays import birthday_label
 from db import get_conn
@@ -124,10 +125,11 @@ def record_confirmation(owner, preview_id, command_data, proposal, contact_ids):
             row = cur.fetchone()
             label = row["display_name"] if row else names.get(ident, "Contact")
             # A user-confirmed correction supersedes the previous manually maintained value.
-            cur.execute(
-                "UPDATE intelligence_knowledge SET manual=FALSE WHERE user_email=%s AND subject_ref=%s AND predicate=%s",
-                (owner, ref, predicate),
-            )
+            if not graph_knowledge.db.GRAPH_TASK_SCHEMA:
+                cur.execute(
+                    "UPDATE intelligence_knowledge SET manual=FALSE WHERE user_email=%s AND subject_ref=%s AND predicate=%s",
+                    (owner, ref, predicate),
+                )
             intelligence._save_knowledge(
                 cur,
                 owner,
@@ -149,8 +151,9 @@ def record_confirmation(owner, preview_id, command_data, proposal, contact_ids):
                     "entity_records": [{"entity_ref": ref, "kind": "person", "label": label}],
                 },
             )
-            cur.execute(
-                "UPDATE intelligence_knowledge SET manual=TRUE WHERE user_email=%s AND subject_ref=%s AND predicate=%s",
-                (owner, ref, predicate),
-            )
+            if not graph_knowledge.db.GRAPH_TASK_SCHEMA:
+                cur.execute(
+                    "UPDATE intelligence_knowledge SET manual=TRUE WHERE user_email=%s AND subject_ref=%s AND predicate=%s",
+                    (owner, ref, predicate),
+                )
         conn.commit()

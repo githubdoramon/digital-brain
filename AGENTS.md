@@ -6,6 +6,9 @@ Personal memory orchestrator with a **bounded agent architecture**. Backend: Fas
 
 **Core principle**: "The model proposes. The controller validates, executes, and decides."
 
+**One agent tool per operation**. Before adding an agent-facing tool, check the tool registry and the agent guidance for an existing entry point. Extend that entry point with source, scope, or filter parameters when the operation is the same. Add a separate tool only when it has a distinct contract the model can reliably identify from the request. When consolidating tools, remove the redundant registration and update the guidance, callers, and evaluation cases in the same change.
+
+
 **Terminology**: When a user says "app", they mean the mobile app in `mobile`, not the web frontend.
 
 **Execution**: No need to propose ticket creation or plans for engineers to execute later. You are also the executor here.
@@ -111,7 +114,7 @@ intelligence uses project status for work eligibility and chat can retrieve clos
 Migration 0097 adds an optional goal for outcome-based recognition. Scheduled intelligence
 can suggest an existing project link for a current event, document or project-specific
 messenger conversation. Acceptance checks the evidence, owner and project version.
-Chat resolves project names, goals or current-thread membership with `search_projects`
+Chat resolves project names, goals or current-thread membership with `search_memories` and the project source
 and retrieves bounded sections with `get_project`. A conversation link supplies context only. Historical learning stays knowledge-only.
 
 **Work relevance and attendance**: Migration 0099 reviews current evidence through project,

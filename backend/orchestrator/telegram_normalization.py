@@ -104,4 +104,6 @@ def message_record(message, self_id: int, chat, sender=None, origin: Origin = Or
         "body": body,
         "attachments": attachments,
         "reply_id": str(reply) if reply else None,
+        "reply_chat": peer_id(message.reply_to.reply_to_peer_id) if reply and getattr(message.reply_to,"reply_to_peer_id",None) else None,
+        "provisional_sender": message.from_id is None and not message.out,
     }

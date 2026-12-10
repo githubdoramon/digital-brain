@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import graph_associations as graph_assoc
+
 import json
 from datetime import datetime
 from typing import Any
@@ -18,6 +20,7 @@ from fastapi import (
 import contacts as contacts_service
 import event_photos as event_photos_service
 import events as events_service
+import graph_projects
 import meeting_transcript_jobs
 import voice_profiles as voice_profiles_service
 from auth import get_current_user, require_service_api_key
@@ -151,7 +154,9 @@ def create_events_router(
         _: None = Depends(require_service_api_key),
     ):
         try:
-            event_id = events_service.ingest_external_event(payload)
+            from graph_request_context import as_viewer
+            with as_viewer("urn:brain:service:external-event"):
+                event_id = events_service.ingest_external_event(payload)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ok": True, "id": event_id}
@@ -262,10 +267,10 @@ def create_events_router(
 
         if clean_contact_ids:
             where_clauses.append(
-                """
+                f"""
                 (
                     SELECT COUNT(DISTINCT ec.contact_id)
-                    FROM event_contacts ec
+                    FROM {graph_assoc.EVENT_CONTACTS} ec
                     WHERE ec.event_id = e.id
                       AND ec.contact_id = ANY(%s)
                 ) = %s
@@ -283,6 +288,7 @@ def create_events_router(
 
         where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
         with get_conn() as conn, conn.cursor() as cur:
+            graph_projects.bind(cur,user["email"])
             cur.execute(
                 f"""
                 SELECT e.id,
@@ -291,7 +297,7 @@ def create_events_router(
                        e.start_date,
                        e.end_date,
                        e.is_cancelled
-                FROM events e
+                FROM {graph_assoc.EVENTS} e
                 {where_sql}
                 ORDER BY e.start_date DESC NULLS LAST, e.id DESC
                 LIMIT %s OFFSET %s

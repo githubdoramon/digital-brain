@@ -25,7 +25,7 @@ PARALLEL_SAFE_TOOLS = {
     "search_current_chat",
     "read_current_chat_message",
     "get_project",
-    "search_projects",
+    "search_graph",
     "get_message",
     "get_conversation",
     "search_memories",
@@ -40,7 +40,7 @@ DEDUPLICATION_SAFE_TOOLS = {
     "search_current_chat",
     "read_current_chat_message",
     "get_project",
-    "search_projects",
+    "search_graph",
     "get_message",
     "get_conversation",
     "search_memories",
@@ -847,7 +847,7 @@ class ToolExecutionCoordinator:
             if parsed_action is HomeAssistantAction.CALL_TOOL:
                 return f"Executed HA tool: {args.get('tool_name', 'unknown')}"
 
-        if tool_name in ("search_projects", "search_memories", "search_current_chat", "get_events", "web_search"):
+        if tool_name in ("search_graph", "search_memories", "search_current_chat", "get_events", "web_search"):
             count = result.get("count", 0)
             if count > 0:
                 return f"{tool_name}: found {count} results"
@@ -1090,6 +1090,11 @@ class ToolExecutionCoordinator:
                 "tags": row.get("tags"),
                 "types": row.get("types"),
             }
+            if row.get("kind") in {"task", "project"}:
+                for key in ("todo_id", "project_id", "node_id", "status", "due_date", "goal", "archived",
+                            "created_at", "record_date", "matches", "linked_projects"):
+                    if key in row:
+                        compact_row[key] = row[key]
             if row.get("kind") == "knowledge":
                 for key in ("knowledge_id", "statement", "subject_ref", "subjects", "category",
                             "status", "inferred", "inference_reason", "confidence", "valid_from",
@@ -1110,8 +1115,16 @@ class ToolExecutionCoordinator:
             if summary:
                 compact_row["summary"] = summary
             compact_rows.append(compact_row)
-        return {"results": compact_rows, "count": int(result.get("count", len(rows)) or 0),
-                "conversation_scope_note": result.get("conversation_scope_note")}
+        payload = {"results": compact_rows, "count": int(result.get("count", len(rows)) or 0),
+                   "conversation_scope_note": result.get("conversation_scope_note")}
+        if result.get("truncated_sources"):
+            payload["truncated_sources"] = result["truncated_sources"]
+        if "has_more" in result:
+            payload["has_more"] = result["has_more"] or len(rows) > len(compact_rows)
+            if payload["has_more"]:
+                page_start = result.get("next_offset", result.get("offset", 0) + len(rows)) - len(rows)
+                payload["next_offset"] = page_start + len(compact_rows)
+        return payload
 
     def _compact_get_document_result(
         self,

@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import contact_enrichment_jobs
 import contact_tag_jobs
 import conversation_index_jobs
+import graph_search_jobs
 import conversations
 import daily_briefing_jobs
 import database_backup_jobs
@@ -50,6 +51,7 @@ from routes.knowledge import create_knowledge_router
 from routes.llm_proxy import create_llm_proxy_router
 from routes.messaging import create_messaging_router
 from routes.microsoft_calendar import create_microsoft_calendar_router
+from graph_request_context import GraphRequestContext
 from routes.my_day import router as my_day_router
 from routes.news import create_news_router
 from routes.places import create_places_router
@@ -161,14 +163,15 @@ async def lifespan(_app: FastAPI):
             raise
         logger.exception("Database migration failed; continuing startup")
 
-    with get_conn():
-        pass
+    from db import verify_graph_release
+    verify_graph_release()
 
     meeting_transcript_jobs.start_worker()
     event_tag_jobs.start_worker()
     document_tag_jobs.start_worker()
     document_enhancement_jobs.start_worker()
     conversation_index_jobs.start_worker()
+    graph_search_jobs.start_worker()
     contact_tag_jobs.start_worker()
     contact_enrichment_jobs.start_worker()
     daily_briefing_jobs.start_worker()
@@ -204,6 +207,7 @@ async def lifespan(_app: FastAPI):
         contact_enrichment_jobs.stop_worker()
         document_tag_jobs.stop_worker()
         document_enhancement_jobs.stop_worker()
+        graph_search_jobs.stop_worker()
         conversation_index_jobs.stop_worker()
         event_tag_jobs.stop_worker()
         meeting_transcript_jobs.stop_worker()
@@ -211,6 +215,7 @@ async def lifespan(_app: FastAPI):
 
 api = FastAPI(title="Personal Memory Orchestrator", version="0.3.1", lifespan=lifespan)
 
+api.add_middleware(GraphRequestContext)
 api.include_router(create_daily_briefing_router())
 api.include_router(create_news_router())
 api.include_router(create_chat_router())

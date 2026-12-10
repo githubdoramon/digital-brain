@@ -7,6 +7,13 @@ using a high-water sequence that could skip a concurrently committed record.
 
 from __future__ import annotations
 
+import graph_knowledge
+import graph_archive_links as graph_archive
+
+import graph_contacts
+
+import graph_task_link_reads as task_links
+
 import hashlib
 import json
 import os
@@ -15,10 +22,13 @@ from datetime import datetime, timezone
 
 from psycopg.types.json import Jsonb
 
+import graph_projects
+import graph_tasks
 import intelligence_events
 import intelligence_graph
 import intelligence_work
 import knowledge_prose
+import messenger_reads
 import projects as project_store
 from db import get_conn
 from evidence_provenance import is_app_generated
@@ -240,19 +250,20 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
     identities = list({r["payload"].get("identity_id") for r in batch} - {None})
     conversations = list({r["payload"].get("conversation_id") for r in batch} - {None})
     with get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur,owner)
         anchors = [
             {"conversation_id": r["payload"].get("conversation_id"), "token": token}
             for r in batch if r["kind"] == "message"
             for token in whatsapp_mentions(r["text"])
             if r["payload"].get("conversation_id")
         ]
-        cur.execute("""SELECT DISTINCT anchor.conversation_id, anchor.token,
+        cur.execute(f"""SELECT DISTINCT anchor.conversation_id, anchor.token,
                 i.identity_id, i.contact_id, i.display_name, i.is_self
             FROM jsonb_to_recordset(%s) AS anchor(conversation_id TEXT, token TEXT)
             JOIN messaging_conversations c ON c.conversation_id=anchor.conversation_id
             JOIN messaging_accounts a ON a.account_id=c.account_id
                 AND a.user_email=%s AND a.provider='whatsapp'
-            JOIN messaging_identities i ON i.account_id=a.account_id
+            JOIN {graph_archive.IDENTITIES} i ON i.account_id=a.account_id
                 AND i.external_id IN (anchor.token || '@lid', anchor.token || '@s.whatsapp.net')
             WHERE NOT EXISTS (SELECT 1 FROM messaging_identity_mappings m
                 WHERE m.account_id=i.account_id AND m.conflicted
@@ -267,8 +278,8 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
                 if person['contact_id'] or person['is_self']:
                     mentioned.setdefault(person['identity_id'], set()).add('@' + token)
         cur.execute(
-            """SELECT i.identity_id, i.contact_id, i.display_name, i.is_self
-            FROM messaging_identities i JOIN messaging_accounts a USING(account_id)
+            f"""SELECT i.identity_id, i.contact_id, i.display_name, i.is_self
+            FROM {graph_archive.IDENTITIES} i JOIN messaging_accounts a USING(account_id)
             WHERE a.user_email = %s AND (i.identity_id = ANY(%s) OR i.identity_id IN (
                 SELECT sender_identity_id FROM messaging_messages WHERE conversation_id = ANY(%s)))
             ORDER BY (i.identity_id = ANY(%s)) DESC LIMIT 150""",
@@ -303,8 +314,8 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
         )
         contacts = [dict(r) for r in cur.fetchall()]
         cur.execute(
-            """SELECT relationship_id,from_contact_id,to_contact_id,relationship_type,reciprocal_type
-            FROM contact_relationships WHERE from_contact_id=ANY(%s) OR to_contact_id=ANY(%s)
+            f"""SELECT relationship_id,from_contact_id,to_contact_id,relationship_type,reciprocal_type
+            FROM {graph_contacts.RELATIONSHIPS} WHERE from_contact_id=ANY(%s) OR to_contact_id=ANY(%s)
             ORDER BY relationship_id LIMIT 100""",
             ([c["contact_id"] for c in contacts], [c["contact_id"] for c in contacts]),
         )
@@ -322,7 +333,7 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
                 {c["contact_id"]: c for c in contacts + [dict(r) for r in cur.fetchall()]}.values()
             )
         cur.execute(
-            """SELECT k.* FROM intelligence_knowledge k
+            f"""SELECT k.* FROM {graph_knowledge.ITEMS} k
             WHERE user_email = %s AND (subject_ref = ANY(%s)
                 OR to_tsvector('simple', statement) @@ to_tsquery('simple', %s))
             ORDER BY updated_at DESC LIMIT 60""",
@@ -336,18 +347,17 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
         )
         knowledge = [dict(r) for r in cur.fetchall()]
         cur.execute(
-            """SELECT t.* FROM todos t WHERE (analysis_owner IS NULL OR analysis_owner = %s)
-            AND NOT EXISTS (SELECT 1 FROM intelligence_projects p
-                WHERE p.project_id=t.project_id AND p.user_email<>%s)
+            f"""SELECT t.* FROM {graph_projects.TASKS} t WHERE (analysis_owner IS NULL OR analysis_owner = %s)
+            AND EXISTS (SELECT 1 FROM {graph_projects.RECORDS} r WHERE r.kind='task' AND r.record_id=t.todo_id AND (r.owner_email IS NULL OR r.owner_email=%s))
             AND (to_tsvector('simple', description) @@ to_tsquery('simple', %s)
                 OR (status='pending' AND due_date <= CURRENT_DATE + 14)
-                OR todo_id IN (SELECT todo_id FROM todo_contacts WHERE contact_id = ANY(%s)))
+                OR todo_id IN (SELECT todo_id FROM {task_links.CONTACTS} WHERE contact_id = ANY(%s)))
             ORDER BY updated_at DESC LIMIT 80""",
             (owner, owner, query, contact_ids),
         )
         tasks = [dict(r) for r in cur.fetchall()]
         cur.execute(
-            """SELECT p.* FROM intelligence_proposals p WHERE user_email = %s
+            f"""SELECT p.* FROM {graph_projects.PROPOSALS} p WHERE user_email = %s
             AND (to_tsvector('simple', payload::text) @@ to_tsquery('simple', %s)
                 OR (p.kind IN ('task','project') AND p.status='pending' AND EXISTS (
                     SELECT 1 FROM jsonb_array_elements(p.evidence) e
@@ -389,8 +399,8 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
                 kind, record_id = "thread", row["payload"].get("thread_id")
             source_records.append({"kind": kind, "record_id": record_id, "ref": row["ref"]})
         cur.execute(
-            """WITH linked AS (
-                SELECT l.project_id,array_agg(DISTINCT s.ref ORDER BY s.ref) AS linked_refs FROM project_record_links l
+            f"""WITH linked AS (
+                SELECT l.project_id,array_agg(DISTINCT s.ref ORDER BY s.ref) AS linked_refs FROM {graph_projects.LINKS} l
                 JOIN jsonb_to_recordset(%s) AS s(kind text, record_id text, ref text) USING(kind,record_id)
                 GROUP BY l.project_id
             ) SELECT p.project_id,p.title,p.goal,p.description,p.status,p.archived,p.version,linked.linked_refs,linked.project_id IS NOT NULL AS linked_source
@@ -473,6 +483,12 @@ def _current(cur, row, owner, *, lock=True):
     current = knowledge.source_is_current(cur, row, owner, lock=lock)
     if current is not None:
         return current
+    if graph_tasks.enabled() and row["kind"] == "message":
+        cur.execute(messenger_reads.query(cur,owner,"""SELECT FROM @messages m JOIN graph_node_origins source
+            ON source.relation='intelligence_sources' AND source.row_key=jsonb_build_array(%s::text)
+            WHERE m.message_id=%s AND graph_can_read_nodes(ARRAY[source.node_id])"""),(row["source_id"],row["entity_id"]))
+        if cur.fetchone() is None:
+            return False
     if row["kind"] == "message":
         cur.execute(
             """SELECT md5(intelligence_message_payload(m)::text) AS fingerprint,
@@ -724,6 +740,7 @@ def apply_batch(owner, run, batch, context, findings, *, review=False, advance_r
         0,
     )
     with get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur,owner)
         cur.execute(
             """SELECT 1 FROM intelligence_runs WHERE run_id = %s AND user_email = %s
             AND lease_token = %s AND lease_until > NOW() FOR UPDATE""",
@@ -874,6 +891,9 @@ def _save_knowledge(cur, owner, f):
 
     # Serialize writes from scheduled analysis, chat learning and manual corrections.
     cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("knowledge:" + owner,))
+    if graph_tasks.enabled():
+        import graph_knowledge
+        return graph_knowledge.save(cur, owner, f)
     outcome = _save_knowledge_base(cur, owner, f)
     knowledge.decorate(cur, owner, f, outcome)
     return outcome
@@ -1001,9 +1021,9 @@ def _save_knowledge_base(cur, owner, f):
 def _project_accepts_work(cur, owner, finding):
     """Allow edits to an existing primary assignment after the project closes."""
     cur.execute(
-        """SELECT 1 FROM intelligence_projects p WHERE p.project_id=%s AND p.user_email=%s
+        f"""SELECT 1 FROM intelligence_projects p WHERE p.project_id=%s AND p.user_email=%s
         AND ((NOT p.archived AND p.status IN ('planned','ongoing')) OR (%s AND EXISTS (
-            SELECT 1 FROM todos t WHERE t.todo_id=%s AND t.project_id=p.project_id))) FOR SHARE OF p""",
+            SELECT 1 FROM {graph_projects.MEMBERS} m WHERE m.kind='task' AND m.record_id=%s AND m.project_id=p.project_id))) FOR SHARE OF p""",
         (
             finding["project_id"],
             owner,
@@ -1060,11 +1080,11 @@ def _save_proposal(cur, owner, f):
         )
     if f["kind"] == "project_link":
         cur.execute(
-            """SELECT p.title,r.title AS record_title FROM intelligence_projects p
-            JOIN project_record_catalog r ON r.kind=%s AND r.record_id=%s
+            f"""SELECT p.title,r.title AS record_title FROM intelligence_projects p
+            JOIN {graph_projects.RECORDS} r ON r.kind=%s AND r.record_id=%s
             AND (r.owner_email IS NULL OR r.owner_email=p.user_email)
             WHERE p.user_email=%s AND p.project_id=%s AND NOT p.archived AND p.status IN ('planned','ongoing') AND p.version=%s
-            AND NOT EXISTS (SELECT 1 FROM project_members m WHERE m.project_id=p.project_id
+            AND NOT EXISTS (SELECT 1 FROM {graph_projects.MEMBERS} m WHERE m.project_id=p.project_id
                 AND m.kind=r.kind AND m.record_id=r.record_id)""",
             (f["record_kind"], f["record_id"], owner, f["project_id"], f["project_version"]),
         )
@@ -1081,7 +1101,7 @@ def _save_proposal(cur, owner, f):
             sorted({e["source_id"] for e in f["evidence"]}),
         )
         cur.execute(
-            """SELECT proposal_id, payload, evidence FROM intelligence_proposals
+            f"""SELECT proposal_id, payload, evidence FROM {graph_projects.PROPOSALS}
             WHERE user_email=%s AND kind='project_link' AND status='pending'
             AND payload->>'project_id'=%s AND payload->>'record_kind'=%s AND payload->>'record_id'=%s
             FOR UPDATE""",
@@ -1105,11 +1125,11 @@ def _save_proposal(cur, owner, f):
             ):
                 return "proposals_suppressed"
             cur.execute(
-                "UPDATE intelligence_proposals SET status='expired',resolved_at=NOW() WHERE proposal_id=%s",
+                f"UPDATE {graph_projects.PROPOSALS} SET status='expired',resolved_at=NOW() WHERE proposal_id=%s",
                 (pending["proposal_id"],),
             )
     cur.execute(
-        """INSERT INTO intelligence_proposals(proposal_id, user_email, kind, dedupe_key,
+        f"""INSERT INTO {graph_projects.PROPOSALS}(proposal_id, user_email, kind, dedupe_key,
         payload, evidence, reason,work_reviewed_at) VALUES (%s,%s,%s,%s,%s,%s,%s,CASE WHEN %s THEN NOW() END)
         ON CONFLICT DO NOTHING""",
         (
@@ -1133,7 +1153,7 @@ def _complete_task(cur, owner, f, task, batch, _context):
     refs = {(r["source_id"],r["part"]): r for r in batch}
     boundary = task["created_at"]
     if task.get("is_proposal"):
-        cur.execute("""SELECT evidence,created_at FROM intelligence_proposals
+        cur.execute(f"""SELECT evidence,created_at FROM {graph_projects.PROPOSALS}
             WHERE proposal_id=%s AND user_email=%s AND status='pending'
             AND created_at=%s FOR SHARE""", (task["todo_id"], owner, task["created_at"]))
         proposal = cur.fetchone()
@@ -1158,9 +1178,9 @@ def _complete_task(cur, owner, f, task, batch, _context):
             ):
                 continue
             cur.execute(
-                """SELECT 1 FROM project_record_links l JOIN intelligence_projects p USING(project_id)
-                WHERE l.project_id=%s AND l.document_id=%s AND p.user_email=%s FOR SHARE OF l,p""",
-                (task.get("project_id"), row["entity_id"], owner),
+                f"""SELECT 1 FROM {graph_projects.LINKS} l JOIN intelligence_projects p USING(project_id)
+                WHERE EXISTS (SELECT FROM {graph_projects.MEMBERS} m WHERE m.kind='task' AND m.record_id=%s AND m.project_id=p.project_id) AND l.document_id=%s AND p.user_email=%s FOR SHARE OF p""",
+                (task["todo_id"], row["entity_id"], owner),
             )
             if cur.fetchone():
                 matching.append(e)
@@ -1185,7 +1205,7 @@ def _complete_task(cur, owner, f, task, batch, _context):
         return "document_completions_observed"
     if task.get("is_proposal"):
         cur.execute(
-            """UPDATE intelligence_proposals SET status='expired', resolved_at=NOW(),
+            f"""UPDATE {graph_projects.PROPOSALS} SET status='expired', resolved_at=NOW(),
             resolution_evidence=%s WHERE user_email=%s AND proposal_id=%s
             AND status='pending' AND created_at=%s""",
             (Jsonb(matching), owner, task["todo_id"], task["created_at"]),
@@ -1199,22 +1219,27 @@ def _complete_task(cur, owner, f, task, batch, _context):
         (task["todo_id"], task["updated_at"], task.get("intelligence_manual_at"), owner),
     )
     if cur.rowcount:
-        cur.execute(
-            """INSERT INTO intelligence_task_evidence(todo_id, user_email, action, evidence)
-            VALUES (%s,%s,'completed',%s)""",
-            (task["todo_id"], owner, Jsonb(matching)),
-        )
+        if graph_tasks.enabled():
+            graph_tasks.bind(cur,owner)
+            cur.execute("SELECT graph_add_task_action(%s,'completed',%s)",(task["todo_id"],Jsonb(matching)))
+        else:
+            cur.execute(
+                """INSERT INTO intelligence_task_evidence(todo_id, user_email, action, evidence)
+                VALUES (%s,%s,'completed',%s)""",
+                (task["todo_id"], owner, Jsonb(matching)),
+            )
         return "tasks_completed"
 
 
 def list_proposals(owner):
     with get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur, owner)
         cur.execute(
-            """SELECT p.*, COALESCE(c.display_name, i.display_name) AS assignee_name
-            FROM intelligence_proposals p
+            f"""SELECT p.*, COALESCE(c.display_name, i.display_name) AS assignee_name
+            FROM {graph_projects.PROPOSALS} p
             LEFT JOIN contacts c ON p.payload->>'assignee_kind'='contact'
                 AND c.contact_id=p.payload->>'assignee_ref'
-            LEFT JOIN messaging_identities i ON p.payload->>'assignee_kind'='identity'
+            LEFT JOIN {graph_archive.IDENTITIES} i ON p.payload->>'assignee_kind'='identity'
                 AND i.identity_id=p.payload->>'assignee_ref'
                 AND i.account_id IN (SELECT account_id FROM messaging_accounts WHERE user_email=%s)
             WHERE p.user_email = %s AND p.status = 'pending'
@@ -1237,14 +1262,34 @@ def list_proposals(owner):
 
 def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None, event_edits=None):
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute(
-            "SELECT * FROM intelligence_proposals WHERE user_email = %s AND proposal_id = %s FOR UPDATE",
-            (owner, proposal_id),
-        )
+        graph_projects.bind(cur,owner)
+        # Serialize the workflow on its owner-scoped record. The graph view also
+        # joins optional targets and cannot itself be locked with FOR UPDATE.
+        cur.execute("SELECT proposal_id FROM intelligence_proposals WHERE user_email=%s AND proposal_id=%s FOR UPDATE",
+                    (owner,proposal_id))
+        cur.execute(f"SELECT * FROM {graph_projects.PROPOSALS} WHERE user_email=%s AND proposal_id=%s",
+                    (owner,proposal_id))
         row = cur.fetchone()
         if not row:
+            # A previously accepted owner receipt may survive revoked evidence.
+            # Reject the retry without disclosing its target or source.
+            if graph_tasks.enabled():
+                cur.execute("""SELECT 1 FROM intelligence_proposals p JOIN graph_node_origins o
+                    ON o.relation='intelligence_proposals' AND o.row_key=jsonb_build_array(p.proposal_id)
+                    JOIN graph_read_grants g USING(node_id) JOIN graph_scopes s ON s.scope_id=g.audience_scope
+                    WHERE p.proposal_id=%s AND p.user_email=%s AND p.status='accepted' AND s.owner_email=p.user_email""",
+                    (proposal_id, owner))
+                if cur.fetchone():
+                    return {"accepted": False, "reason": "related_item_changed"}
             return None
         if row["status"] != "pending":
+            if (
+                graph_tasks.enabled()
+                and row["kind"] in {"task", "task_change"}
+                and row["status"] == "accepted"
+                and not graph_tasks.replay_authorized(cur, owner, row)
+            ):
+                return {"accepted": False, "reason": "related_item_changed"}
             return {
                 "accepted": row["status"] == "accepted",
                 "reason": "already_resolved",
@@ -1285,7 +1330,7 @@ def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None, ev
                     return {"accepted": False, "reason": "related_item_changed"}
             elif f.get("project_id") and not _project_accepts_work(cur, owner, f):
                 return {"accepted": False, "reason": "related_item_changed"}
-            if f["assignee_kind"] in {"contact", "identity"}:
+            if f.get("assignee_kind") in {"contact", "identity"}:
                 if f["assignee_kind"] == "contact":
                     cur.execute(
                         "SELECT 1 FROM contacts WHERE contact_id=%s FOR SHARE",
@@ -1309,16 +1354,21 @@ def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None, ev
             elif row["kind"] == "project":
                 if project_store.matching_title(cur, owner, f["statement"]):
                     return {"accepted": False, "reason": "project_exists"}
-                cur.execute(
-                    """INSERT INTO intelligence_projects(project_id,user_email,title,description,goal,status,evidence)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s)""",
-                    (ident, owner, f["statement"], f.get("reason", ""), f.get("project_goal") or "", f.get("project_status") or "planned", Jsonb(row["evidence"])),
-                )
+                project_store.create_project(cur, owner, ident, f["statement"], f.get("reason", ""),
+                    f.get("project_goal") or "", f.get("project_status") or "planned", row["evidence"])
                 project_store.link_cited_sources(cur, owner, ident, sources)
             elif row["kind"] == "event":
                 failure = intelligence_events.save(cur, owner, ident, row, event_edits)
                 if failure:
                     return {"accepted": False, "reason": failure}
+            elif graph_tasks.enabled() and row["kind"] in {"task", "task_change"}:
+                if row["kind"] == "task_change":
+                    ident = f["existing_id"]
+                try:
+                    graph_tasks.accept_proposal(cur, owner, row, ident)
+                except graph_tasks.TaskConflict as exc:
+                    conn.rollback()
+                    return {"accepted": False, "reason": exc.reason}
             elif row["kind"] == "task":
                 cur.execute(
                     """INSERT INTO todos(todo_id, description, status, due_date,
@@ -1369,7 +1419,7 @@ def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None, ev
                     (ident, owner, Jsonb(row["evidence"])),
                 )
         cur.execute(
-            """UPDATE intelligence_proposals SET status = %s, accepted_id = %s,
+            f"""UPDATE {graph_projects.PROPOSALS} SET status = %s, accepted_id = %s,
             resolved_at = NOW() WHERE proposal_id = %s""",
             ("accepted" if accept else "dismissed", ident, proposal_id),
         )
@@ -1405,25 +1455,38 @@ def knowledge_for(owner, *, contact_id=None, query=None, limit=40):
 
 def briefing_digest(owner):
     with get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur,owner)
+        graph_enabled = graph_tasks.enabled()
+        waits = []
+        wait_filter = ""
+        if graph_enabled:
+            import graph_saved_waits
+
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            graph_saved_waits.viewer(cur, owner)
+            cur.execute("""SELECT title FROM graph_open_saved_waits WHERE user_email=%s
+                ORDER BY evidence_at DESC,knowledge_id LIMIT 5""", (owner,))
+            waits = [dict(r) for r in cur.fetchall()]
+            wait_filter = "AND NOT EXISTS (SELECT FROM graph_saved_waits w WHERE w.knowledge_id=k.knowledge_id)"
         cur.execute(
-            """SELECT k.statement,k.status,k.inferred,project.title AS project_title
-            FROM intelligence_knowledge k LEFT JOIN LATERAL (
-                SELECT p.title FROM knowledge_subjects s JOIN intelligence_projects p
+            f"""SELECT k.statement,k.status,k.inferred,project.title AS project_title
+            FROM {graph_knowledge.ITEMS} k LEFT JOIN LATERAL (
+                SELECT p.title FROM {graph_knowledge.SUBJECTS} s JOIN intelligence_projects p
                 ON s.subject_ref='project:'||p.project_id AND p.user_email=k.user_email
                 WHERE s.knowledge_id=k.knowledge_id AND NOT p.archived AND p.status IN ('ongoing','planned')
                 ORDER BY p.project_id LIMIT 1) project ON TRUE
             WHERE k.user_email=%s AND k.deleted_at IS NULL
-            AND updated_at >= NOW() - INTERVAL '1 day' AND status <> 'historical'
+            {wait_filter} AND updated_at >= NOW() - INTERVAL '1 day' AND status <> 'historical'
             AND (valid_until IS NULL OR valid_until >= NOW())
             ORDER BY (project.title IS NOT NULL AND k.category IN ('constraint','decision','goal')) DESC, updated_at DESC LIMIT 5""",
             (owner,),
         )
         knowledge = [dict(r) for r in cur.fetchall()]
         cur.execute(
-            """SELECT t.description FROM intelligence_task_evidence e JOIN todos t USING(todo_id)
+            f"""SELECT t.description FROM {graph_projects.TASK_EVIDENCE} e JOIN todos t USING(todo_id)
             WHERE e.user_email=%s AND e.action='completed' AND t.status='completed'
             AND e.recorded_at >= NOW() - INTERVAL '1 day' ORDER BY e.recorded_at DESC LIMIT 5""",
             (owner,),
         )
         completed = [dict(r) for r in cur.fetchall()]
-    return {"knowledge": knowledge, "completed": completed}
+    return {"knowledge": knowledge, "completed": completed, **({"waits": waits} if graph_enabled else {})}
