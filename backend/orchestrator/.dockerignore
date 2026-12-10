@@ -14,3 +14,9 @@ storage/telegram/
 
 # Private cutover approvals, review reports and database backups.
 storage/graph-cutover/
+
+# Graph rehearsals run from the source checkout against disposable databases.
+scripts/graph_*_rehearsal.py
+scripts/graph_clean_install.py
+scripts/graph_rehearsal_db.py
+tests/fixtures/graph_followups.json
