@@ -26,6 +26,7 @@ import { theme } from '@/theme';
 type ContactRelationship = {
   relationship_id: string;
   contact_id: string;
+  contact_name?: string | null;
   type: string;
   other_type: string | null;
 };
@@ -34,6 +35,7 @@ type Relationship = {
   relationship_id: string;
   from_contact_id: string;
   to_contact_id: string;
+  contact_name?: string | null;
   relationship_type: string;
   reciprocal_type: string | null;
 };
@@ -96,7 +98,7 @@ export default function RelationshipManagementScreen() {
       setLoadError(null);
       try {
         const result = (await apiFetch(
-          `/mobile/contacts/${encodeURIComponent(contactParam)}`,
+          `/mobile/contacts/${encodeURIComponent(contactParam)}?include_knowledge=false`,
         )) as Contact;
         if (mounted) {
           setContact(result);
@@ -105,6 +107,7 @@ export default function RelationshipManagementScreen() {
               relationship_id: rel.relationship_id,
               from_contact_id: contactParam,
               to_contact_id: rel.contact_id,
+              contact_name: rel.contact_name,
               relationship_type: rel.type,
               reciprocal_type: rel.other_type ?? rel.type,
             })),
@@ -132,7 +135,7 @@ export default function RelationshipManagementScreen() {
   useEffect(() => {
     (async () => {
       try {
-        const result = (await apiFetch('/mobile/contacts')) as { contacts: Contact[] };
+        const result = (await apiFetch('/mobile/contacts?include_relationships=false')) as { contacts: Contact[] };
         setAllContacts(result.contacts ?? []);
       } catch (error) {
         console.warn('[relationships] contacts load failed', error);
@@ -236,13 +239,14 @@ export default function RelationshipManagementScreen() {
         ),
       ]);
 
-      const refreshed = (await apiFetch(`/mobile/contacts/${encodedContact}`)) as Contact;
+      const refreshed = (await apiFetch(`/mobile/contacts/${encodedContact}?include_knowledge=false`)) as Contact;
       setContact(refreshed);
       setRelationships(
         (refreshed.relationships || []).map((rel) => ({
           relationship_id: rel.relationship_id,
           from_contact_id: contactParam ?? '',
           to_contact_id: rel.contact_id,
+          contact_name: rel.contact_name,
           relationship_type: rel.type,
           reciprocal_type: rel.other_type ?? null,
         })),
@@ -302,7 +306,7 @@ export default function RelationshipManagementScreen() {
             <Text style={styles.muted}>No relationships yet.</Text>
           ) : (
             relationships.map((rel) => {
-              const name = allContacts.find(
+              const name = rel.contact_name ?? allContacts.find(
                 (item) => item.contact_id === rel.to_contact_id,
               )?.display_name;
               return (

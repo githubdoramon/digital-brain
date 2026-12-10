@@ -39,6 +39,7 @@ import { birthdayPickerValue, formatBirthday } from '@/utils/birthdays';
 type Relationship = {
   relationship_id: string;
   contact_id: string;
+  contact_name?: string | null;
   type: string;
   other_type: string | null;
   direction: 'incoming' | 'outgoing';
@@ -234,7 +235,9 @@ export default function ContactDetailScreen() {
 
   useEffect(() => {
     let active = true;
-    const relatedIds = [...new Set((contact?.relationships ?? []).map((rel) => rel.contact_id))];
+    const relatedIds = [...new Set((contact?.relationships ?? [])
+      .filter((rel) => rel.contact_name === undefined)
+      .map((rel) => rel.contact_id))];
     if (!relatedIds.length) {
       setContactsIndex(new Map());
       return () => {
@@ -244,6 +247,7 @@ export default function ContactDetailScreen() {
     (async () => {
       try {
         const params = new URLSearchParams();
+        params.set('include_relationships', 'false');
         relatedIds.forEach((id) => params.append('contact_ids', id));
         const result = (await apiFetch(`/mobile/contacts?${params}`)) as { contacts: Contact[] };
         const map = new Map<string, string>();
@@ -276,8 +280,8 @@ export default function ContactDetailScreen() {
   const relationshipChips = useMemo(() => {
     if (!contact) return [];
     return (contact.relationships || []).slice(0, 6).map((rel) => {
-      const name = contactsIndex.get(rel.contact_id) ?? 'Unknown';
-      return { label: `${rel.type} · ${name}` };
+      const name = rel.contact_name ?? contactsIndex.get(rel.contact_id);
+      return { label: name ? `${rel.type} · ${name}` : rel.type };
     });
   }, [contact, contactsIndex]);
 
