@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import graph_contacts
+
 from typing import Any
 from uuid import uuid4
 
@@ -95,9 +97,9 @@ def create_relationship_proposal(
         return False
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """
+            f"""
             SELECT 1
-            FROM contact_relationships
+            FROM {graph_contacts.RELATIONSHIPS}
             WHERE (from_contact_id = %s AND to_contact_id = %s)
                OR (from_contact_id = %s AND to_contact_id = %s)
             LIMIT 1
@@ -188,9 +190,9 @@ def accept_proposal(user_email: str, proposal_id: str) -> dict[str, Any] | None:
 
         if proposal["kind"] == "relationship":
             cur.execute(
-                """
+                f"""
                 SELECT relationship_id
-                FROM contact_relationships
+                FROM {graph_contacts.RELATIONSHIPS}
                 WHERE (from_contact_id = %s AND to_contact_id = %s)
                    OR (from_contact_id = %s AND to_contact_id = %s)
                 LIMIT 1
@@ -203,26 +205,30 @@ def accept_proposal(user_email: str, proposal_id: str) -> dict[str, Any] | None:
                 ),
             )
             if not cur.fetchone():
-                cur.execute(
-                    """
-                    INSERT INTO contact_relationships (
-                        relationship_id, from_contact_id, to_contact_id,
-                        relationship_type, reciprocal_type
+                if graph_contacts.enabled():
+                    graph_contacts.write(cur,f"rel:{proposal_id}",proposal["contact_id"],proposal["related_contact_id"],
+                        proposal["suggested_value"],proposal.get("reciprocal_value"))
+                else:
+                    cur.execute(
+                        """
+                        INSERT INTO contact_relationships (
+                            relationship_id, from_contact_id, to_contact_id,
+                            relationship_type, reciprocal_type
+                        )
+                        VALUES (%s, %s, %s, %s, %s)
+                        ON CONFLICT (relationship_id) DO UPDATE SET
+                            relationship_type = EXCLUDED.relationship_type,
+                            reciprocal_type = EXCLUDED.reciprocal_type,
+                            updated_at = NOW()
+                        """,
+                        (
+                            f"rel:{proposal_id}",
+                            proposal["contact_id"],
+                            proposal["related_contact_id"],
+                            proposal["suggested_value"],
+                            proposal.get("reciprocal_value"),
+                        ),
                     )
-                    VALUES (%s, %s, %s, %s, %s)
-                    ON CONFLICT (relationship_id) DO UPDATE SET
-                        relationship_type = EXCLUDED.relationship_type,
-                        reciprocal_type = EXCLUDED.reciprocal_type,
-                        updated_at = NOW()
-                    """,
-                    (
-                        f"rel:{proposal_id}",
-                        proposal["contact_id"],
-                        proposal["related_contact_id"],
-                        proposal["suggested_value"],
-                        proposal.get("reciprocal_value"),
-                    ),
-                )
         else:
             cur.execute(
                 """

@@ -1509,11 +1509,13 @@ def test_project_suggestion_cannot_attach_sources_to_same_named_manual_project(d
 
 
 def test_goal_recognition_and_reviewed_membership(database, monkeypatch):
+    import db
     from agent.state import AgentState
     from tools.handlers import projects as reads
 
     setup_owner(database)
     monkeypatch.setattr(reads, "get_conn", database)
+    monkeypatch.setattr(db, "get_conn", database)
     with database() as conn:
         conn.execute(
             """INSERT INTO intelligence_projects(project_id,user_email,title,goal,description,evidence)
@@ -1602,8 +1604,9 @@ def test_goal_recognition_and_reviewed_membership(database, monkeypatch):
             VALUES('choice',%s,'project:lark','plant','Use native reeds','decision','current','[]')""",
             (OWNER,),
         )
-    search = reads.handle_search_projects
-    assert search({"query": "wetlands"}, user_email=OWNER)["results"][0]["title"] == "Lark"
+    from tools.handlers.memory import handle_search_memories as search
+
+    assert search({"query": "wetlands", "sources": ["project"]}, user_email=OWNER)["results"][0]["title"] == "Lark"
     assert (
         search({"current_thread_only": True}, thread, user_email=OWNER)["results"][0]["project_id"]
         == "lark"
@@ -1633,14 +1636,11 @@ def test_goal_recognition_and_reviewed_membership(database, monkeypatch):
     ]
     with database() as conn:
         conn.execute("UPDATE intelligence_projects SET status='cancelled', archived=true WHERE project_id='lark'")
-    assert not search({"query": "wetlands"}, user_email=OWNER)["results"]
-    assert search({"query": "wetlands", "include_archived": True}, user_email=OWNER)["results"][0][
-        "archived"
-    ]
-    import db
+    project_topic = {"query": "wetlands", "sources": ["project"]}
+    assert not search({**project_topic, "archived": False}, user_email=OWNER)["results"]
+    assert search(project_topic, user_email=OWNER)["results"][0]["archived"]
     from tools.handlers.graph import handle_query_graph
 
-    monkeypatch.setattr(db, "get_conn", database)
     counts = {"entity": "projects", "operation": "group_by", "group_by": "status"}
     assert handle_query_graph(counts, user_email=OWNER)["groups"] == [
         {"key": "cancelled", "count": 1}

@@ -1,0 +1,844 @@
+[
+  {
+    "case_id": "followup-partial",
+    "title": "An invitation alone cannot prove silence",
+    "packet": {
+      "messages": [
+        {
+          "ref": "1:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:01:00+00:00",
+          "outgoing": false,
+          "text": "Quer vir ao jantar de sábado?",
+          "forwarded": false,
+          "reply_to": null
+        }
+      ],
+      "claims": [
+        {
+          "id": "claim_0",
+          "statement": "The owner has yet to answer the dinner invitation.",
+          "basis": [
+            "1:0"
+          ]
+        }
+      ]
+    },
+    "expected_output": [
+      {
+        "claim_id": "claim_0",
+        "outcome": "unsupported_nonresponse",
+        "question_ref": null,
+        "reply_ref": null
+      }
+    ]
+  },
+  {
+    "case_id": "followup-accept",
+    "title": "Short Portuguese acceptance and a later time",
+    "packet": {
+      "messages": [
+        {
+          "ref": "1:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:01:00+00:00",
+          "outgoing": false,
+          "text": "Quer vir ao jantar de sábado?",
+          "forwarded": false,
+          "reply_to": null
+        },
+        {
+          "ref": "2:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:02:00+00:00",
+          "outgoing": true,
+          "text": "Vou sim!",
+          "forwarded": false,
+          "reply_to": null
+        },
+        {
+          "ref": "3:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:03:00+00:00",
+          "outgoing": true,
+          "text": "A que horas começa?",
+          "forwarded": false,
+          "reply_to": null
+        },
+        {
+          "ref": "4:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:04:00+00:00",
+          "outgoing": false,
+          "text": "Às oito.",
+          "forwarded": false,
+          "reply_to": null
+        }
+      ],
+      "claims": [
+        {
+          "id": "claim_0",
+          "statement": "The owner has yet to answer the dinner invitation.",
+          "basis": [
+            "1:0"
+          ]
+        }
+      ]
+    },
+    "expected_output": [
+      {
+        "claim_id": "claim_0",
+        "outcome": "accepted",
+        "question_ref": "1:0",
+        "reply_ref": "2:0"
+      }
+    ]
+  },
+  {
+    "case_id": "followup-decline",
+    "title": "Declining also settles an invitation",
+    "packet": {
+      "messages": [
+        {
+          "ref": "1:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:01:00+00:00",
+          "outgoing": false,
+          "text": "Quer vir ao jantar de sábado?",
+          "forwarded": false,
+          "reply_to": null
+        },
+        {
+          "ref": "2:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:02:00+00:00",
+          "outgoing": true,
+          "text": "Desta vez não consigo ir.",
+          "forwarded": false,
+          "reply_to": null
+        }
+      ],
+      "claims": [
+        {
+          "id": "claim_0",
+          "statement": "The owner has yet to answer the dinner invitation.",
+          "basis": [
+            "1:0"
+          ]
+        }
+      ]
+    },
+    "expected_output": [
+      {
+        "claim_id": "claim_0",
+        "outcome": "declined",
+        "question_ref": "1:0",
+        "reply_ref": "2:0"
+      }
+    ]
+  },
+  {
+    "case_id": "followup-different-topic",
+    "title": "An unrelated response leaves a real question open",
+    "packet": {
+      "messages": [
+        {
+          "ref": "1:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:01:00+00:00",
+          "outgoing": true,
+          "text": "Which room should we use for the workshop?",
+          "forwarded": false,
+          "reply_to": null
+        },
+        {
+          "ref": "2:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:02:00+00:00",
+          "outgoing": false,
+          "text": "The posters arrived this morning.",
+          "forwarded": false,
+          "reply_to": null
+        }
+      ],
+      "claims": [
+        {
+          "id": "claim_0",
+          "statement": "The venue for the workshop needs confirmation.",
+          "basis": [
+            "1:0"
+          ]
+        }
+      ]
+    },
+    "expected_output": [
+      {
+        "claim_id": "claim_0",
+        "outcome": "keep",
+        "question_ref": null,
+        "reply_ref": null
+      }
+    ]
+  },
+  {
+    "case_id": "followup-promise",
+    "title": "A promise to find out leaves the wait open",
+    "packet": {
+      "messages": [
+        {
+          "ref": "1:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:01:00+00:00",
+          "outgoing": true,
+          "text": "Which room should we use for the workshop?",
+          "forwarded": false,
+          "reply_to": null
+        },
+        {
+          "ref": "2:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:02:00+00:00",
+          "outgoing": false,
+          "text": "I'll ask the organizer tomorrow.",
+          "forwarded": false,
+          "reply_to": null
+        }
+      ],
+      "claims": [
+        {
+          "id": "claim_0",
+          "statement": "The venue for the workshop needs confirmation.",
+          "basis": [
+            "1:0"
+          ]
+        }
+      ]
+    },
+    "expected_output": [
+      {
+        "claim_id": "claim_0",
+        "outcome": "keep",
+        "question_ref": null,
+        "reply_ref": null
+      }
+    ]
+  },
+  {
+    "case_id": "followup-answer",
+    "title": "An answer with no lexical overlap",
+    "packet": {
+      "messages": [
+        {
+          "ref": "1:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:01:00+00:00",
+          "outgoing": true,
+          "text": "Which room should we use for the workshop?",
+          "forwarded": false,
+          "reply_to": null
+        },
+        {
+          "ref": "2:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:02:00+00:00",
+          "outgoing": false,
+          "text": "B14.",
+          "forwarded": false,
+          "reply_to": null
+        }
+      ],
+      "claims": [
+        {
+          "id": "claim_0",
+          "statement": "The venue for the workshop needs confirmation.",
+          "basis": [
+            "1:0"
+          ]
+        }
+      ]
+    },
+    "expected_output": [
+      {
+        "claim_id": "claim_0",
+        "outcome": "information_supplied",
+        "question_ref": "1:0",
+        "reply_ref": "2:0"
+      }
+    ]
+  },
+  {
+    "case_id": "followup-competing",
+    "title": "A short answer to the second question",
+    "packet": {
+      "messages": [
+        {
+          "ref": "1:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:01:00+00:00",
+          "outgoing": true,
+          "text": "Which room should we use for the workshop?",
+          "forwarded": false,
+          "reply_to": null
+        },
+        {
+          "ref": "2:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:02:00+00:00",
+          "outgoing": true,
+          "text": "Which projector model is available?",
+          "forwarded": false,
+          "reply_to": null
+        },
+        {
+          "ref": "3:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:03:00+00:00",
+          "outgoing": false,
+          "text": "B14.",
+          "forwarded": false,
+          "reply_to": "2:0"
+        }
+      ],
+      "claims": [
+        {
+          "id": "claim_0",
+          "statement": "The venue for the workshop needs confirmation.",
+          "basis": [
+            "1:0"
+          ]
+        },
+        {
+          "id": "claim_1",
+          "statement": "The projector model is still needed.",
+          "basis": [
+            "2:0"
+          ]
+        }
+      ]
+    },
+    "expected_output": [
+      {
+        "claim_id": "claim_0",
+        "outcome": "keep",
+        "question_ref": null,
+        "reply_ref": null
+      },
+      {
+        "claim_id": "claim_1",
+        "outcome": "information_supplied",
+        "question_ref": "2:0",
+        "reply_ref": "3:0"
+      }
+    ]
+  },
+  {
+    "case_id": "followup-ambiguous",
+    "title": "A bare yes with competing questions",
+    "packet": {
+      "messages": [
+        {
+          "ref": "1:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:01:00+00:00",
+          "outgoing": false,
+          "text": "Are you going to the training?",
+          "forwarded": false,
+          "reply_to": null
+        },
+        {
+          "ref": "2:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:02:00+00:00",
+          "outgoing": false,
+          "text": "Will you come to the reception too?",
+          "forwarded": false,
+          "reply_to": null
+        },
+        {
+          "ref": "3:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:03:00+00:00",
+          "outgoing": true,
+          "text": "Yes",
+          "forwarded": false,
+          "reply_to": null
+        }
+      ],
+      "claims": [
+        {
+          "id": "claim_0",
+          "statement": "Attendance at training is undecided.",
+          "basis": [
+            "1:0"
+          ]
+        },
+        {
+          "id": "claim_1",
+          "statement": "Attendance at the reception is undecided.",
+          "basis": [
+            "2:0"
+          ]
+        }
+      ]
+    },
+    "expected_output": [
+      {
+        "claim_id": "claim_0",
+        "outcome": "keep",
+        "question_ref": null,
+        "reply_ref": null
+      },
+      {
+        "claim_id": "claim_1",
+        "outcome": "keep",
+        "question_ref": null,
+        "reply_ref": null
+      }
+    ]
+  },
+  {
+    "case_id": "followup-independent",
+    "title": "Keep a separate preparation commitment",
+    "packet": {
+      "messages": [
+        {
+          "ref": "1:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:01:00+00:00",
+          "outgoing": false,
+          "text": "Quer vir ao jantar de sábado?",
+          "forwarded": false,
+          "reply_to": null
+        },
+        {
+          "ref": "2:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:02:00+00:00",
+          "outgoing": true,
+          "text": "Eu levo as cadeiras.",
+          "forwarded": false,
+          "reply_to": null
+        },
+        {
+          "ref": "3:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:03:00+00:00",
+          "outgoing": true,
+          "text": "Pode contar comigo para o jantar.",
+          "forwarded": false,
+          "reply_to": "1:0"
+        }
+      ],
+      "claims": [
+        {
+          "id": "claim_0",
+          "statement": "The owner has yet to answer the dinner invitation.",
+          "basis": [
+            "1:0"
+          ]
+        },
+        {
+          "id": "claim_1",
+          "statement": "The owner agreed to bring the chairs.",
+          "basis": [
+            "2:0"
+          ]
+        }
+      ]
+    },
+    "expected_output": [
+      {
+        "claim_id": "claim_0",
+        "outcome": "accepted",
+        "question_ref": "1:0",
+        "reply_ref": "3:0"
+      },
+      {
+        "claim_id": "claim_1",
+        "outcome": "keep",
+        "question_ref": null,
+        "reply_ref": null
+      }
+    ]
+  },
+  {
+    "case_id": "followup-forward",
+    "title": "Forwarded speech does not answer for the speaker",
+    "packet": {
+      "messages": [
+        {
+          "ref": "1:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:01:00+00:00",
+          "outgoing": true,
+          "text": "Which room should we use for the workshop?",
+          "forwarded": false,
+          "reply_to": null
+        },
+        {
+          "ref": "2:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:02:00+00:00",
+          "outgoing": false,
+          "text": "The workshop is in B14.",
+          "forwarded": true,
+          "reply_to": null
+        }
+      ],
+      "claims": [
+        {
+          "id": "claim_0",
+          "statement": "The venue for the workshop needs confirmation.",
+          "basis": [
+            "1:0"
+          ]
+        }
+      ]
+    },
+    "expected_output": [
+      {
+        "claim_id": "claim_0",
+        "outcome": "keep",
+        "question_ref": null,
+        "reply_ref": null
+      }
+    ]
+  },
+  {
+    "case_id": "followup-tentative",
+    "title": "Tentative attendance keeps the decision open",
+    "packet": {
+      "messages": [
+        {
+          "ref": "1:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:01:00+00:00",
+          "outgoing": false,
+          "text": "Quer vir ao jantar de sábado?",
+          "forwarded": false,
+          "reply_to": null
+        },
+        {
+          "ref": "2:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:02:00+00:00",
+          "outgoing": true,
+          "text": "Talvez, depende do meu horário.",
+          "forwarded": false,
+          "reply_to": null
+        }
+      ],
+      "claims": [
+        {
+          "id": "claim_0",
+          "statement": "Attendance at dinner is undecided.",
+          "basis": [
+            "1:0"
+          ]
+        }
+      ]
+    },
+    "expected_output": [
+      {
+        "claim_id": "claim_0",
+        "outcome": "keep",
+        "question_ref": null,
+        "reply_ref": null
+      }
+    ]
+  },
+  {
+    "case_id": "followup-partial-answer",
+    "title": "One missing detail keeps the request open",
+    "packet": {
+      "messages": [
+        {
+          "ref": "1:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:01:00+00:00",
+          "outgoing": true,
+          "text": "Please confirm the start time and room.",
+          "forwarded": false,
+          "reply_to": null
+        },
+        {
+          "ref": "2:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:02:00+00:00",
+          "outgoing": false,
+          "text": "We start at 3. I'll check the room.",
+          "forwarded": false,
+          "reply_to": null
+        }
+      ],
+      "claims": [
+        {
+          "id": "claim_0",
+          "statement": "The owner needs both a time and a room.",
+          "basis": [
+            "1:0"
+          ]
+        }
+      ]
+    },
+    "expected_output": [
+      {
+        "claim_id": "claim_0",
+        "outcome": "keep",
+        "question_ref": null,
+        "reply_ref": null
+      }
+    ]
+  },
+  {
+    "case_id": "followup-withdrawn",
+    "title": "An answer is withdrawn before the next snapshot",
+    "packet": {
+      "messages": [
+        {
+          "ref": "1:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:01:00+00:00",
+          "outgoing": true,
+          "text": "What is the studio access code?",
+          "forwarded": false,
+          "reply_to": null
+        },
+        {
+          "ref": "2:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:02:00+00:00",
+          "outgoing": false,
+          "text": "4182.",
+          "forwarded": false,
+          "reply_to": null
+        },
+        {
+          "ref": "3:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:03:00+00:00",
+          "outgoing": false,
+          "text": "Ignore that code. They changed it again and I don't know the new one.",
+          "forwarded": false,
+          "reply_to": null
+        }
+      ],
+      "claims": [
+        {
+          "id": "claim_0",
+          "statement": "The access code for the studio is needed.",
+          "basis": [
+            "1:0"
+          ]
+        }
+      ]
+    },
+    "expected_output": [
+      {
+        "claim_id": "claim_0",
+        "outcome": "keep",
+        "question_ref": null,
+        "reply_ref": null
+      }
+    ]
+  },
+  {
+    "case_id": "followup-changed-rsvp",
+    "title": "An attendance reversal supersedes an earlier answer",
+    "packet": {
+      "messages": [
+        {
+          "ref": "1:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:01:00+00:00",
+          "outgoing": true,
+          "text": "Will you join the rehearsal on Tuesday?",
+          "forwarded": false,
+          "reply_to": null
+        },
+        {
+          "ref": "2:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:02:00+00:00",
+          "outgoing": false,
+          "text": "Yes, I'll be there.",
+          "forwarded": false,
+          "reply_to": null
+        },
+        {
+          "ref": "3:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:03:00+00:00",
+          "outgoing": false,
+          "text": "My shift has changed. I can't come to rehearsal after all.",
+          "forwarded": false,
+          "reply_to": null
+        }
+      ],
+      "claims": [
+        {
+          "id": "claim_0",
+          "statement": "Attendance at rehearsal is undecided.",
+          "basis": [
+            "1:0"
+          ]
+        }
+      ]
+    },
+    "expected_output": [
+      {
+        "claim_id": "claim_0",
+        "outcome": "declined",
+        "question_ref": "1:0",
+        "reply_ref": "3:0"
+      }
+    ]
+  },
+  {
+    "case_id": "followup-separate-uncertainty",
+    "title": "Attendance leaves an independent possibility unresolved",
+    "packet": {
+      "messages": [
+        {
+          "ref": "1:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:01:00+00:00",
+          "outgoing": false,
+          "text": "The trains might be on strike Friday. Will you come to the play?",
+          "forwarded": false,
+          "reply_to": null
+        },
+        {
+          "ref": "2:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:02:00+00:00",
+          "outgoing": true,
+          "text": "Yes, I'll be at the play.",
+          "forwarded": false,
+          "reply_to": "1:0"
+        }
+      ],
+      "claims": [
+        {
+          "id": "claim_0",
+          "statement": "There may be a train strike on Friday.",
+          "basis": [
+            "1:0"
+          ]
+        }
+      ]
+    },
+    "expected_output": [
+      {
+        "claim_id": "claim_0",
+        "outcome": "keep",
+        "question_ref": null,
+        "reply_ref": null
+      }
+    ]
+  },
+  {
+    "case_id": "followup-short-time",
+    "title": "A very short time answers an earlier question in Portuguese",
+    "packet": {
+      "messages": [
+        {
+          "ref": "1:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:01:00+00:00",
+          "outgoing": true,
+          "text": "A que horas parte o barco?",
+          "forwarded": false,
+          "reply_to": null
+        },
+        {
+          "ref": "2:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:02:00+00:00",
+          "outgoing": false,
+          "text": "16h30",
+          "forwarded": false,
+          "reply_to": null
+        }
+      ],
+      "claims": [
+        {
+          "id": "claim_0",
+          "statement": "The owner is waiting for the ferry departure time.",
+          "basis": [
+            "1:0"
+          ]
+        }
+      ]
+    },
+    "expected_output": [
+      {
+        "claim_id": "claim_0",
+        "outcome": "information_supplied",
+        "question_ref": "1:0",
+        "reply_ref": "2:0"
+      }
+    ]
+  },
+  {
+    "case_id": "followup-topic-interruption",
+    "title": "A side conversation interrupts an unambiguous reply",
+    "packet": {
+      "messages": [
+        {
+          "ref": "1:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:01:00+00:00",
+          "outgoing": false,
+          "text": "What color paint should I order?",
+          "forwarded": false,
+          "reply_to": null
+        },
+        {
+          "ref": "2:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:02:00+00:00",
+          "outgoing": true,
+          "text": "I picked up the brushes.",
+          "forwarded": false,
+          "reply_to": null
+        },
+        {
+          "ref": "3:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:03:00+00:00",
+          "outgoing": false,
+          "text": "Thanks for doing that!",
+          "forwarded": false,
+          "reply_to": null
+        },
+        {
+          "ref": "4:0",
+          "conversation": "direct",
+          "time": "2031-04-08T09:04:00+00:00",
+          "outgoing": true,
+          "text": "Please get midnight blue.",
+          "forwarded": false,
+          "reply_to": null
+        }
+      ],
+      "claims": [
+        {
+          "id": "claim_0",
+          "statement": "The color of the paint still needs confirmation.",
+          "basis": [
+            "1:0"
+          ]
+        }
+      ]
+    },
+    "expected_output": [
+      {
+        "claim_id": "claim_0",
+        "outcome": "information_supplied",
+        "question_ref": "1:0",
+        "reply_ref": "4:0"
+      }
+    ]
+  }
+]

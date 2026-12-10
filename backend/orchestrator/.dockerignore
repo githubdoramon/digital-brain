@@ -11,3 +11,6 @@ requirements-dev.txt
 storage/whatsapp/
 
 storage/telegram/
+
+# Private cutover approvals, review reports and database backups.
+storage/graph-cutover/

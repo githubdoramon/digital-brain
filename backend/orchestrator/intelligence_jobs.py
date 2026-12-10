@@ -8,6 +8,8 @@ from time import monotonic
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+import db
+import graph_saved_waits
 import intelligence
 import intelligence_model
 import intelligence_pending
@@ -262,7 +264,10 @@ def _process_run(run):
                 )
             more = bool(review_batch)
             if not more and not run["knowledge_only"]:
-                more = intelligence_pending.review_next(run)
+                if db.GRAPH_TASK_SCHEMA:
+                    more = graph_saved_waits.review_next(run["user_email"])
+                if not more:
+                    more = intelligence_pending.review_next(run)
             finish_run(run, more=more)
             return True
         needs_model = bool(intelligence_model.eligible_sources(batch))

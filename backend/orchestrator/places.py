@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import graph_associations as graph_assoc
+
 import re
 from typing import Any
 
@@ -92,13 +94,14 @@ def delete_place(place_id: str) -> bool:
         return False
 
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute(
-            """
-            DELETE FROM contact_places
-            WHERE place_id = %s
-            """,
-            (clean_place_id,),
-        )
+        if not graph_assoc.ENABLED:
+            cur.execute(
+                """
+                DELETE FROM contact_places
+                WHERE place_id = %s
+                """,
+                (clean_place_id,),
+            )
 
         cur.execute("SELECT to_regclass('todo_places') AS table_name")
         todo_places_table = cur.fetchone() or {}
@@ -113,7 +116,7 @@ def delete_place(place_id: str) -> bool:
 
         cur.execute("SELECT to_regclass('events') AS table_name")
         events_table = cur.fetchone() or {}
-        if events_table.get("table_name"):
+        if events_table.get("table_name") and not graph_assoc.ENABLED:
             cur.execute(
                 """
                 UPDATE events
@@ -380,6 +383,11 @@ def upsert_contact_place(
     clean_confidence = str(confidence or "").strip() or None
 
     with get_conn() as conn, conn.cursor() as cur:
+        if graph_assoc.ENABLED:
+            fields={k:v for k,v in (("role",clean_role),("source",clean_source),("confidence",clean_confidence)) if v is not None}
+            graph_assoc.change(cur,"ASSOCIATED_PLACE",clean_contact_id,clean_place_id,True,fields)
+            conn.commit()
+            return
         cur.execute(
             """
             INSERT INTO contact_places (contact_id, place_id, role, source, confidence)
@@ -402,6 +410,10 @@ def unlink_contact_place(*, contact_id: str, place_id: str) -> bool:
         return False
 
     with get_conn() as conn, conn.cursor() as cur:
+        if graph_assoc.ENABLED:
+            removed=graph_assoc.change(cur,"ASSOCIATED_PLACE",clean_contact_id,clean_place_id,False)
+            conn.commit()
+            return removed
         cur.execute(
             """
             DELETE FROM contact_places
@@ -422,7 +434,7 @@ def list_contact_places(contact_id: str, role_hint: str | None = None) -> list[d
 
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """
+            f"""
             SELECT
                 cp.contact_id,
                 cp.place_id,
@@ -437,7 +449,7 @@ def list_contact_places(contact_id: str, role_hint: str | None = None) -> list[d
                 p.country,
                 p.lat,
                 p.lon
-            FROM contact_places cp
+            FROM {graph_assoc.CONTACT_PLACES} cp
             JOIN places p ON p.place_id = cp.place_id
             WHERE cp.contact_id = %s
             """,
@@ -472,7 +484,7 @@ def list_place_contacts(
         return []
 
     with get_conn() as conn, conn.cursor() as cur:
-        base_query = """
+        base_query = f"""
             SELECT
                 cp.contact_id,
                 cp.place_id,
@@ -485,7 +497,7 @@ def list_place_contacts(
                 c.emails,
                 c.phones,
                 c.tags
-            FROM contact_places cp
+            FROM {graph_assoc.CONTACT_PLACES} cp
             JOIN contacts c ON c.contact_id = cp.contact_id
             WHERE cp.place_id = %s
             ORDER BY c.display_name NULLS LAST, cp.contact_id

@@ -29,11 +29,15 @@ services:
         condition: service_healthy
     env_file:
       - ./backend/.env
+    environment:
+      BRAIN_GRAPH_SCHEMA: brain_graph
+      POSTGRES_SCHEMA: brain
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
       - "8000:8000"
     volumes:
+      - ./backend/orchestrator/storage/graph-cutover:/app/storage/graph-cutover
       - ./backend/orchestrator/config/service_manifest.dev.json:/app/config/service_manifest.json:ro
       - ./backend/orchestrator/storage/documents:/app/storage/documents
       - ./backend/orchestrator/storage/glasses-media:/app/storage/glasses-media

@@ -16,6 +16,7 @@ import re
 from collections import Counter
 from typing import TYPE_CHECKING, Any, Optional
 
+import graph_associations as graph_assoc
 from memory_graph_terms import contains_personal_document_term
 from observability.instrumentation import timed_workflow_stage
 from tools.limit_policy import wants_all_results
@@ -25,6 +26,8 @@ if TYPE_CHECKING:
 
 
 def _queue_retrieved_knowledge(owner, results):
+    if not owner or not results:
+        return
     from knowledge_demand import queue_retrieved
 
     queue_retrieved(owner, results)
@@ -37,22 +40,33 @@ def handle_search_memories(
     search_limit: int = 30,
     **kwargs,
 ) -> dict[str, Any]:
-    """
-    Execute search_memories tool.
+    """Run topic search or list projects within the requested scope."""
+    from tools.registry import is_project_memory_search, memory_sources
 
-    Performs semantic (vector) search over user's memories.
-    """
-    # Lazy import to avoid circular dependencies
-    import retrieval
-
-    query = args.get("query", question)
-    limit = None if wants_all_results(question) else args.get("limit", search_limit)
+    project_only = is_project_memory_search(args)
+    current_thread_only = args.get("current_thread_only", False)
+    offset = args.get("offset", 0)
+    if (current_thread_only or offset) and not project_only:
+        return {"error": "Use sources=['project'] with current_thread_only or offset."}
+    query = str(args.get("query", "" if project_only else question) or "").strip()
+    if not query and not project_only:
+        return {"error": "Provide a retrieval topic, or select only the project source to list projects."}
+    owner = kwargs.get("user_email")
+    thread = getattr(state, "current_thread_id", None) if current_thread_only else None
+    if project_only and (not owner or (current_thread_only and not thread)):
+        return {"results": [], "count": 0, "has_more": False}
+    listing = project_only and not query
+    if project_only:
+        limit = args.get("limit", 10)
+    else:
+        limit = None if wants_all_results(question) else args.get("limit", search_limit)
     time_start = args.get("time_start")
     time_end = args.get("time_end")
     raw_contact_ids = args.get("contact_ids") or []
-    contact_ids = [
+    work_contact_ids = [
         str(contact_id).strip() for contact_id in raw_contact_ids if str(contact_id).strip()
     ]
+    contact_ids = work_contact_ids
     sort_order = args.get("sort_order", "relevance")
     tags = args.get("tags")
     salience_hints = state.get_episodic_hints() if state is not None else []
@@ -77,9 +91,35 @@ def handle_search_memories(
                             "Removed self contact from document-oriented search scope to avoid over-constraining legacy documents"
                         )
 
-    sources = set(args.get("sources") or ["event", "document", "conversation", "message", "knowledge"])
-    search_result = (
-        retrieval.search_memories(
+    sources = {"project"} if project_only else set(args.get("sources") or memory_sources())
+    status = args.get("status")
+    archived = args.get("archived", False if listing or current_thread_only else None)
+    work_kinds = sources.intersection({"task", "project"})
+    if work_kinds or status is not None or archived is not None:
+        import graph_search
+
+        if status is not None:
+            work_kinds = {kind for kind in work_kinds if status in graph_search.WORK_STATUSES[kind]}
+        if archived is not None:
+            work_kinds &= {"project"}
+        if status is not None or archived is not None:
+            if not work_kinds or tags or (not graph_search.enabled() and work_kinds != {"project"}):
+                return {"error": "Select task or project sources compatible with the status/archive filter. Work records have no tags."}
+            sources = work_kinds
+        if work_kinds and not tags:
+            try:
+                date_scope = graph_search.work_date_scope(time_start, time_end)
+            except ValueError:
+                return {"error": "Use ISO 8601 dates for time_start and time_end."}
+
+    other_lanes = []
+    bounded_sources = []
+    project_page_in_db = listing
+
+    if sources & {"event", "document"}:
+        import retrieval
+
+        search_result = retrieval.search_memories(
             query,
             people=contact_ids,
             time_start=time_start,
@@ -89,10 +129,9 @@ def handle_search_memories(
             tags=tags,
             salience_hints=salience_hints,
         )
-        if sources & {"event", "document"}
-        else {"results": []}
-    )
-    results = [row for row in search_result.get("results", []) if row.get("kind") in sources]
+        results = [row for row in search_result.get("results", []) if row.get("kind") in sources]
+    else:
+        results = []
     conversation_scope_note = None
     if "conversation" in sources:
         # Chat mentions are not verified contact/tag associations.
@@ -114,12 +153,9 @@ def handle_search_memories(
                 per_thread=None if limit is None else 2,
                 sort_order=sort_order,
             )
-            results = conversation_search.merge_memory_results(
-                results, matches, limit=limit, sort_order=sort_order
-            )
+            other_lanes.append(matches)
 
     if "message" in sources and kwargs.get("user_email") and not tags:
-        import conversation_search
         import messaging_archive
 
         matches = messaging_archive.search(
@@ -131,13 +167,10 @@ def handle_search_memories(
             "title": row["conversation_title"] or f"{row['provider'].title()} conversation",
             "snippet": row["body"][:1200], "created_at": row["sent_at"].isoformat(),
         } for row in matches]
-        results = conversation_search.merge_memory_results(
-            results, message_results, limit=limit, sort_order=sort_order,
-        )
+        other_lanes.append(message_results)
 
     if "knowledge" in sources and kwargs.get("user_email") and not tags:
         import knowledge
-        from conversation_search import merge_memory_results
         from knowledge_references import contact_ref
 
         owner = kwargs["user_email"]
@@ -151,15 +184,53 @@ def handle_search_memories(
                               "title": fact["statement"], "snippet": fact["statement"],
                               "created_at": str(fact.get("updated_at") or "")}
                              for fact in facts.values()]
-        results = merge_memory_results(results, knowledge_results, limit=limit, sort_order=sort_order)
+        other_lanes.append(knowledge_results)
 
+    if work_kinds and not tags and owner and graph_search.enabled():
+        lanes, bounded_sources = graph_search.memory_topics(
+            owner, query, work_kinds, contact_ids=work_contact_ids, date_scope=date_scope,
+            status=status, archived=archived, thread=thread,
+            project_listing=(limit, offset, sort_order) if listing else None,
+        )
+        other_lanes.extend(lanes)
+    elif project_only and not tags and not work_contact_ids:
+        from db import get_conn
+        from projects import legacy_memory_projects
+
+        with get_conn() as conn, conn.cursor() as cur:
+            results = legacy_memory_projects(
+                cur, owner, query, thread=thread, status=status, archived=archived,
+                date_scope=date_scope, oldest=sort_order == "oldest", limit=limit, offset=offset,
+            )
+        project_page_in_db = True
+
+    if project_page_in_db and other_lanes:
+        results = other_lanes[0]
+    elif any(other_lanes):
+        from conversation_search import merge_memory_results
+
+        results = merge_memory_results(
+            results, *other_lanes, limit=None if project_only else limit, sort_order=sort_order,
+        )
+
+    if project_only and not project_page_in_db:
+        results = results[offset:]
+    has_more = limit is not None and len(results) > limit
     results = results if limit is None else results[:limit]
     _queue_retrieved_knowledge(kwargs.get("user_email"), results)
     # Update state if provided
     if state is not None and results:
-        state.add_fact(f"Found {len(results)} memory candidates for '{query}'")
+        state.add_fact(f"Found {len(results)} project results" if not query else
+                       f"Found {len(results)} memory candidates for '{query}'")
 
     output = {"results": results, "count": len(results)}
+    if project_only:
+        output["has_more"] = has_more
+        output["offset"] = offset
+        if has_more:
+            output["next_offset"] = offset + len(results)
+    if bounded_sources:
+        output["truncated_sources"] = bounded_sources
     if conversation_scope_note:
         output["conversation_scope_note"] = conversation_scope_note
     return output
@@ -347,7 +418,7 @@ def handle_get_events(
 
             if contact_ids:
                 filters.append(
-                    "EXISTS (SELECT 1 FROM event_contacts ec WHERE ec.event_id = e.id AND ec.contact_id = ANY(%s))"
+                    f"EXISTS (SELECT 1 FROM {graph_assoc.EVENT_CONTACTS} ec WHERE ec.event_id = e.id AND ec.contact_id = ANY(%s))"
                 )
                 params.append(contact_ids)
             if tags:
@@ -371,7 +442,7 @@ def handle_get_events(
                            e.summary,
                            e.external_id,
                            p.place_id, p.name AS place_name, p.city, p.country, p.lat, p.lon
-                    FROM events e
+                    FROM {graph_assoc.EVENTS} e
                     LEFT JOIN places p ON p.place_id = e.place_id
                     WHERE {' AND '.join(filters)}
                     ORDER BY {order_sql}

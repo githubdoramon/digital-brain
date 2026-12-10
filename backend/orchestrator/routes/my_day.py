@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
+import graph_projects
 from auth import get_current_user
 from db import get_conn
 from todos import LEGACY_COMPLETED_STATUSES, TODO_STATUS_COMPLETED
@@ -44,6 +45,7 @@ def my_day(
         "offset": offset,
     }
     with get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur, owner)
         # The review screen fetches the first 100 pending rows of each kind.
         cur.execute(
             """
@@ -58,8 +60,8 @@ def my_day(
         )
         pending = cur.fetchone()["pending"]
         # project_record_catalog gives legacy shared tasks and private tasks their canonical owner.
-        open_tasks = """
-            FROM todos t JOIN project_record_catalog r ON r.kind='task' AND r.record_id=t.todo_id
+        open_tasks = f"""
+            FROM todos t JOIN {graph_projects.RECORDS} r ON r.kind='task' AND r.record_id=t.todo_id
             WHERE (r.owner_email IS NULL OR r.owner_email=%(owner)s)
               AND lower(coalesce(t.status, '')) <> ALL(%(closed)s)
         """
@@ -73,7 +75,7 @@ def my_day(
                        NULL::timestamptz AS starts,false AS all_day
             """
             + open_tasks
-            + """
+            + f"""
                 AND CASE WHEN %(overdue)s THEN t.due_date<%(today)s
                     ELSE (%(include_other_tasks)s OR t.due_date=%(day)s) END
                 UNION ALL
@@ -87,7 +89,7 @@ def my_day(
                 ELSE e.start_date < %(end)s AND (e.start_date >= %(start)s OR e.end_date > %(start)s) END
             ), memberships AS (
                 SELECT m.kind,m.record_id,p.project_id,p.title
-                FROM project_members m JOIN intelligence_projects p USING(project_id)
+                FROM {graph_projects.MEMBERS} m JOIN intelligence_projects p USING(project_id)
                 WHERE p.user_email=%(owner)s AND NOT p.archived
             )
             SELECT i.kind,i.id,left(i.title,240) AS title,i.due_date,i.starts,i.all_day,

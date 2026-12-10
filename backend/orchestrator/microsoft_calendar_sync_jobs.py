@@ -65,54 +65,56 @@ def sync_once(*, now_utc: datetime | None = None) -> dict[str, int]:
 
     for connection in connections:
         owner = str(connection.get("user_email") or "").strip()
-        selected_ids = connection.get("selected_calendar_ids") or []
-        account_reconciled = False
-        try:
-            if not selected_ids:
-                microsoft_calendar.record_sync_result(owner)
-                continue
-            for calendar_id in selected_ids:
-                calendar_id = str(calendar_id).strip()
-                if not calendar_id:
+        from graph_request_context import as_viewer
+        with as_viewer(owner):
+            selected_ids = connection.get("selected_calendar_ids") or []
+            account_reconciled = False
+            try:
+                if not selected_ids:
+                    microsoft_calendar.record_sync_result(owner)
                     continue
-                provider_events = microsoft_calendar.list_events(
-                    owner, calendar_id, time_min=window_start, time_max=window_end
-                )
-                seen_ids: set[str] = set()
-                for provider_event in provider_events:
-                    event_id = str(provider_event.get("id") or "").strip()
-                    if not event_id:
+                for calendar_id in selected_ids:
+                    calendar_id = str(calendar_id).strip()
+                    if not calendar_id:
                         continue
-                    seen_ids.add(event_id)
-                    if provider_event.get("status") == "cancelled":
-                        events_service.ingest_calendar_event("microsoft", calendar_id, provider_event)
-                        events_service.mark_calendar_event_cancelled("microsoft", calendar_id, event_id)
-                    else:
-                        if events_service.ingest_calendar_event("microsoft", calendar_id, provider_event):
-                            synced_count += 1
-
-                if reconcile:
-                    local_ids = events_service.list_calendar_event_ids(
-                        "microsoft", calendar_id,
-                        start_date=reconciliation_start,
-                        end_date=reconciliation_end,
+                    provider_events = microsoft_calendar.list_events(
+                        owner, calendar_id, time_min=window_start, time_max=window_end
                     )
-                    for local_id in local_ids:
-                        if local_id in seen_ids:
+                    seen_ids: set[str] = set()
+                    for provider_event in provider_events:
+                        event_id = str(provider_event.get("id") or "").strip()
+                        if not event_id:
                             continue
-                        current = microsoft_calendar.get_event(owner, calendar_id, local_id)
-                        if not current or current.get("status") == "cancelled":
-                            events_service.mark_calendar_event_cancelled("microsoft", calendar_id, local_id)
+                        seen_ids.add(event_id)
+                        if provider_event.get("status") == "cancelled":
+                            events_service.ingest_calendar_event("microsoft", calendar_id, provider_event)
+                            events_service.mark_calendar_event_cancelled("microsoft", calendar_id, event_id)
                         else:
-                            events_service.ingest_calendar_event("microsoft", calendar_id, current)
-                        reconciled_count += 1
-            account_reconciled = reconcile
-            microsoft_calendar.record_sync_result(owner, reconciled=account_reconciled)
-        except Exception as exc:
-            message = _safe_error(exc)
-            errors.append(f"{owner}: {message}")
-            microsoft_calendar.record_sync_result(owner, error=message)
-            logger.exception("[microsoft_calendar.sync] account sync failed owner=%s", owner)
+                            if events_service.ingest_calendar_event("microsoft", calendar_id, provider_event):
+                                synced_count += 1
+
+                    if reconcile:
+                        local_ids = events_service.list_calendar_event_ids(
+                            "microsoft", calendar_id,
+                            start_date=reconciliation_start,
+                            end_date=reconciliation_end,
+                        )
+                        for local_id in local_ids:
+                            if local_id in seen_ids:
+                                continue
+                            current = microsoft_calendar.get_event(owner, calendar_id, local_id)
+                            if not current or current.get("status") == "cancelled":
+                                events_service.mark_calendar_event_cancelled("microsoft", calendar_id, local_id)
+                            else:
+                                events_service.ingest_calendar_event("microsoft", calendar_id, current)
+                            reconciled_count += 1
+                account_reconciled = reconcile
+                microsoft_calendar.record_sync_result(owner, reconciled=account_reconciled)
+            except Exception as exc:
+                message = _safe_error(exc)
+                errors.append(f"{owner}: {message}")
+                microsoft_calendar.record_sync_result(owner, error=message)
+                logger.exception("[microsoft_calendar.sync] account sync failed owner=%s", owner)
 
     completed_at = now.isoformat()
     with _STATUS_LOCK:

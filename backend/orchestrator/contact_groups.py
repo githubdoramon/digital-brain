@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import graph_associations as graph_assoc
+
 from typing import Any
 from uuid import uuid4
 
@@ -118,9 +120,9 @@ def _serialize_group_for_owner(owner_contact_id: str, group_row: dict[str, Any])
 
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """
+            f"""
             SELECT c.contact_id, c.display_name
-            FROM contact_group_members gm
+            FROM {graph_assoc.GROUP_MEMBERS} gm
             JOIN contacts c ON c.contact_id = gm.contact_id
             JOIN contact_groups cg ON cg.group_id = gm.group_id
             WHERE gm.group_id = %s
@@ -246,26 +248,34 @@ def upsert_group_from_selector(
                 (group_id, alias),
             )
 
-        if replace_members:
-            cur.execute("DELETE FROM contact_group_members WHERE group_id = %s", (group_id,))
+        if graph_assoc.ENABLED:
+            attributes={"added_via":added_via,"confidence":confidence}
+            if replace_members:
+                graph_assoc.replace(cur,"MEMBER_OF_GROUP",group_id,unique_member_ids,attributes,reverse=True)
+            else:
+                for ident in unique_member_ids:
+                    graph_assoc.change(cur,"MEMBER_OF_GROUP",ident,group_id,True,attributes)
+        else:
+            if replace_members:
+                cur.execute("DELETE FROM contact_group_members WHERE group_id = %s", (group_id,))
 
-        for contact_id in unique_member_ids:
-            cur.execute(
-                """
-                INSERT INTO contact_group_members (
-                    group_id,
-                    contact_id,
-                    added_via,
-                    confidence
+            for contact_id in unique_member_ids:
+                cur.execute(
+                    """
+                    INSERT INTO contact_group_members (
+                        group_id,
+                        contact_id,
+                        added_via,
+                        confidence
+                    )
+                    VALUES (%s, %s, %s, %s)
+                    ON CONFLICT (group_id, contact_id) DO UPDATE
+                      SET added_via = EXCLUDED.added_via,
+                          confidence = EXCLUDED.confidence,
+                          updated_at = NOW()
+                    """,
+                    (group_id, contact_id, added_via, confidence),
                 )
-                VALUES (%s, %s, %s, %s)
-                ON CONFLICT (group_id, contact_id) DO UPDATE
-                  SET added_via = EXCLUDED.added_via,
-                      confidence = EXCLUDED.confidence,
-                      updated_at = NOW()
-                """,
-                (group_id, contact_id, added_via, confidence),
-            )
         conn.commit()
 
     return {
@@ -314,9 +324,9 @@ def resolve_group_members(
         if not group_row:
             return {"found": False, "group": None, "contacts": []}
 
-        base_query = """
+        base_query = f"""
             SELECT c.contact_id, c.display_name, c.aliases, c.emails, c.phones, c.tags, c.comments
-            FROM contact_group_members gm
+            FROM {graph_assoc.GROUP_MEMBERS} gm
             JOIN contacts c ON c.contact_id = gm.contact_id
             WHERE gm.group_id = %s
             ORDER BY c.display_name ASC
@@ -449,15 +459,18 @@ def update_contact_group(
             (group_name, embedding, owner_contact_id, group_id),
         )
         cur.execute("DELETE FROM group_aliases WHERE group_id = %s", (group_id,))
-        cur.execute("DELETE FROM contact_group_members WHERE group_id = %s", (group_id,))
-        for contact_id in member_ids:
-            cur.execute(
-                """
-                INSERT INTO contact_group_members (group_id, contact_id, added_via, confidence)
-                VALUES (%s, %s, 'manual', 1.0)
-                """,
-                (group_id, contact_id),
-            )
+        if graph_assoc.ENABLED:
+            graph_assoc.replace(cur,"MEMBER_OF_GROUP",group_id,member_ids,{"added_via":"manual","confidence":1.0},reverse=True)
+        else:
+            cur.execute("DELETE FROM contact_group_members WHERE group_id = %s", (group_id,))
+            for contact_id in member_ids:
+                cur.execute(
+                    """
+                    INSERT INTO contact_group_members (group_id, contact_id, added_via, confidence)
+                    VALUES (%s, %s, 'manual', 1.0)
+                    """,
+                    (group_id, contact_id),
+                )
         conn.commit()
     return get_contact_group(user_email, group_id)
 

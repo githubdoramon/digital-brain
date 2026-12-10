@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import graph_archive_links as graph_archive
+
 import json
 import threading
 import time
@@ -16,7 +18,7 @@ import knowledge_prose
 import learning_fairness
 import learning_ownership
 import llm_admission
-from db import get_conn
+from db import CHAT_MESSAGES, get_conn
 from job_leases import HEARTBEAT_SECONDS, LEASE_INTERVAL_SQL, LEASE_SECONDS, lease_heartbeat
 from learning_failures import rejection_details
 from llm_policy import failure_code
@@ -34,6 +36,7 @@ logger = get_runtime_logger(__name__)
 def initialize_owner(owner):
     intelligence.initialize(owner)
     with get_conn() as conn, conn.cursor() as cur:
+        graph_archive.bind_owner(cur,owner)
         cur.execute(
             "INSERT INTO knowledge_backfills(user_email) VALUES(%s) ON CONFLICT DO NOTHING",
             (owner,),
@@ -44,10 +47,10 @@ def initialize_owner(owner):
         fresh = cur.fetchone()["version"] < 1
         if fresh:
             cur.execute(
-                """INSERT INTO intelligence_sources(kind,entity_id,owner_email,fingerprint,payload,historical)
+                f"""INSERT INTO intelligence_sources(kind,entity_id,owner_email,fingerprint,payload,historical)
                 SELECT 'chat',m.message_id::text,t.user_email,md5(m.content),jsonb_build_object(
                     'text',m.content,'thread_id',m.thread_id,'sent_at',m.created_at,'outgoing',TRUE,'learning_owner',m.metadata->>'learning_owner'),TRUE
-                FROM conversation_messages m JOIN conversation_threads t ON t.id=m.thread_id
+                FROM {CHAT_MESSAGES} m JOIN conversation_threads t ON t.id=m.thread_id
                 WHERE t.user_email=%s AND m.role='user' AND NOT EXISTS(SELECT 1 FROM intelligence_sources s
                     WHERE s.kind='chat' AND s.entity_id=m.message_id::text)""",
                 (owner,),
@@ -81,7 +84,7 @@ def initialize_owner(owner):
         # New context in the same thread/conversation, or a confirmed identity link, permits
         # reconsidering deferred assertions without inventing an unresolved knowledge record.
         cur.execute(
-            """UPDATE knowledge_learning j SET status='pending',attempts=0,next_attempt_at=NOW()
+            f"""UPDATE knowledge_learning j SET status='pending',attempts=0,next_attempt_at=NOW()
             FROM intelligence_sources s WHERE j.user_email=%s AND j.source_id=s.source_id AND j.status='deferred'
             AND s.duplicate_of_source_id IS NULL
             AND (EXISTS(SELECT 1 FROM intelligence_sources n WHERE n.source_id>s.source_id
@@ -90,9 +93,9 @@ def initialize_owner(owner):
                 AND n.observed_at>j.next_attempt_at
                 AND ((n.kind=s.kind AND n.entity_id=s.entity_id) OR (s.kind='chat' AND n.kind='chat' AND n.payload->>'thread_id'=s.payload->>'thread_id')
                     OR (s.kind='message' AND n.kind='message' AND n.payload->>'conversation_id'=s.payload->>'conversation_id')))
-                OR EXISTS(SELECT 1 FROM messaging_identities i JOIN messaging_accounts a USING(account_id)
+                OR EXISTS(SELECT 1 FROM {graph_archive.IDENTITIES} i JOIN messaging_accounts a USING(account_id)
                     WHERE a.user_email=%s AND i.identity_id=s.payload->>'identity_id'
-                    AND i.contact_id IS NOT NULL AND EXISTS(SELECT 1 FROM messaging_identity_links l WHERE l.identity_id=i.identity_id AND l.changed_at>j.next_attempt_at)))""",
+                    AND i.contact_id IS NOT NULL AND EXISTS(SELECT 1 FROM {graph_archive.HISTORY} l WHERE l.identity_id=i.identity_id AND l.changed_at>j.next_attempt_at)))""",
             (owner, owner, owner),
         )
         conn.commit()
@@ -465,9 +468,11 @@ def summarize_once(owners):
         row["version"],
     )
     try:
+        import graph_knowledge
         facts = []
+        pins = []
         budget = 14000
-        for f in knowledge.list_items(row["user_email"], subject=row["subject_ref"], limit=80):
+        for f in knowledge.list_items(row["user_email"], subject=row["subject_ref"], limit=80, include_manifest=True):
             if f["status"] == "historical":
                 continue
             item = {
@@ -478,6 +483,8 @@ def summarize_once(owners):
             size = len(json.dumps(item, ensure_ascii=False))
             if size <= budget:
                 facts.append(item)
+                if graph_knowledge.db.GRAPH_TASK_SCHEMA:
+                    pins.append((f["assertion_id"], f["graph_version"], f["graph_manifest"]))
                 budget -= size
         summary = ""
         if facts:
@@ -514,6 +521,7 @@ def summarize_once(owners):
                 else:
                     raise intelligence_model.InvalidModelOutput("invalid_summary")
         with get_conn() as conn, conn.cursor() as cur:
+            graph_knowledge.bind(cur, row["user_email"])
             summary = knowledge_prose.clean_rows(
                 cur, row["user_email"], [{"summary": summary}], field="summary"
             )[0]["summary"]
@@ -529,6 +537,18 @@ def summarize_once(owners):
                 ),
             )
             published = bool(cur.rowcount)
+            if published and graph_knowledge.db.GRAPH_TASK_SCHEMA:
+                from psycopg.types.json import Jsonb
+                for aid, ver, manifest in pins:
+                    cur.execute("SELECT graph_validate_packet(ARRAY[%s::bigint],%s) AS valid",(aid,Jsonb(manifest)))
+                    if not cur.fetchone()["valid"]:
+                        raise ValueError("summary_basis_changed")
+                    cur.execute("""INSERT INTO graph_summary_pins(user_email,subject_node,summary_version,assertion_id,version)
+                       SELECT %s,%s,%s,k.assertion_id,k.graph_version FROM graph_knowledge_items k
+                       WHERE k.assertion_id=%s AND k.graph_version=%s""",
+                       (row["user_email"],row["subject_node"],row["version"],aid,ver))
+                    if cur.rowcount != 1:
+                        raise ValueError("summary_basis_changed")
             conn.commit()
         logger.info(
             "[knowledge] summary_completed published=%s facts=%d elapsed_s=%.1f",
@@ -609,20 +629,27 @@ def _summary_response(facts, schema, attempt):
 
 def index_once(owners):
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute(
-            "SELECT knowledge_id,statement FROM intelligence_knowledge WHERE user_email=ANY(%s) AND deleted_at IS NULL AND embedding IS NULL ORDER BY updated_at DESC LIMIT 1",
-            (list(owners),),
-        )
-        row = cur.fetchone()
+        import graph_knowledge
+        if graph_knowledge.db.GRAPH_TASK_SCHEMA:
+            row = graph_knowledge.index_candidate(cur,owners)
+        else:
+            cur.execute(
+                "SELECT knowledge_id,statement FROM intelligence_knowledge WHERE user_email=ANY(%s) AND deleted_at IS NULL AND embedding IS NULL ORDER BY updated_at DESC LIMIT 1",
+                (list(owners),),
+            )
+            row = cur.fetchone()
     if not row:
         return False
     vector = knowledge.vector_for(row["statement"])
     if vector:
         with get_conn() as conn, conn.cursor() as cur:
-            cur.execute(
-                "UPDATE intelligence_knowledge SET embedding=%s WHERE knowledge_id=%s AND statement=%s",
-                (list(vector), row["knowledge_id"], row["statement"]),
-            )
+            if graph_knowledge.db.GRAPH_TASK_SCHEMA:
+                graph_knowledge.index_result(cur,row,vector)
+            else:
+                cur.execute(
+                    "UPDATE intelligence_knowledge SET embedding=%s WHERE knowledge_id=%s AND statement=%s",
+                    (list(vector), row["knowledge_id"], row["statement"]),
+                )
             conn.commit()
     return True
 
@@ -672,13 +699,18 @@ def _loop():
                 initialize_owner(owner)
             if time.monotonic() - last_refresh > 10:
                 last_refresh = time.monotonic()
+            from graph_knowledge import dispatch_invalidation
+            dispatch_invalidation()
             processed = process_once(owners)
-            with get_conn() as conn, conn.cursor() as cur:
-                cur.execute(
-                    "UPDATE intelligence_knowledge SET status='historical' WHERE user_email=ANY(%s) AND status='current' AND valid_until<NOW()",
-                    (list(owners),),
-                )
-                conn.commit()
+            # Graph versions retain the recorded status and evaluate validity at read time.
+            import graph_knowledge
+            if not graph_knowledge.db.GRAPH_TASK_SCHEMA:
+                with get_conn() as conn, conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE intelligence_knowledge SET status='historical' WHERE user_email=ANY(%s) AND status='current' AND valid_until<NOW()",
+                        (list(owners),),
+                    )
+                    conn.commit()
         except Exception:
             logger.warning("[knowledge] worker_tick_failed")
             processed = False

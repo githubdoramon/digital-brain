@@ -187,7 +187,7 @@ class PreExecutionValidator:
                             normalized_values.append(normalized.strip())
                     obj[key] = normalized_values
 
-        read_tools = {"search_projects", "get_project", "search_memories", "get_events", "get_document", "get_message",
+        read_tools = {"get_project", "search_graph", "search_memories", "get_events", "get_document", "get_message",
                       "get_conversation", "search_current_chat", "read_current_chat_message", "summarize_memories", "lookup_contact",
                       "resolve_contacts", "query_graph", "lookup_places",
                       "lookup_contact_places", "lookup_place_contacts",
@@ -344,7 +344,10 @@ class PreExecutionValidator:
                 hints.append("Use an object for 'arguments' when calling a Home Assistant MCP tool")
 
         if tool_name == "search_memories" and not str(params.get("query") or "").strip():
-            hints.append("Provide a focused 'query' describing the topic to retrieve")
+            from tools.registry import is_project_memory_search
+
+            if not is_project_memory_search(params):
+                hints.append("Provide a focused 'query' or use sources=['project'] to list projects")
 
         if tool_name == "get_events":
             action = GetEventsAction.from_value(params.get("action"))

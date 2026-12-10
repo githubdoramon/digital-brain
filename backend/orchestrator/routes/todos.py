@@ -1,10 +1,28 @@
 from __future__ import annotations
 
+from typing import Annotated
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 
+import graph_tasks
+import graph_search
 import todos as todos_service
 from auth import get_current_user
-from schemas import TodoIn, TodoStatusUpdateIn
+from db import get_conn
+from schemas import TaskReassignmentIn, TodoIn, TodoStatusUpdateIn
+
+
+def _list_tasks(owner, *, open_only, order, query, offset):
+    if query.strip() and graph_search.enabled():
+        if offset >= graph_search.MAX_RANKED:
+            return {"todos": [], "has_more": False, "truncated": True}
+        result = graph_search.search(owner, graph_search.SearchRequest(
+            kind="task", query=query, status="pending" if open_only else None, limit=100, offset=offset
+        ))
+        keys = [row["record_id"] for row in result["results"]]
+        rows = todos_service.list_todos(open_only=open_only, user_email=owner, ranked_ids=keys)
+        return {"todos": rows, "has_more": result["has_more"], "truncated": result["truncated"]}
+    return {"todos": todos_service.list_todos(open_only=open_only, order=order, user_email=owner)}
 
 
 def create_todos_router() -> APIRouter:
@@ -13,28 +31,52 @@ def create_todos_router() -> APIRouter:
     @router.post("/ingest/todo")
     @router.post("/mobile/ingest/todo")
     def ingest_todo(todo: TodoIn, user: dict = Depends(get_current_user)):
-        todos_service.ingest_todo(todo)
+        try:
+            todos_service.ingest_todo(todo, user_email=user["email"])
+        except graph_tasks.TaskConflict as exc:
+            raise HTTPException(exc.status, exc.reason) from exc
         return {"ok": True, "id": todo.todo_id}
+
+    @router.patch("/todos/{todo_id}/assignment")
+    @router.patch("/mobile/todos/{todo_id}/assignment")
+    def reassign_task(
+        todo_id: str, cmd: TaskReassignmentIn, user: dict = Depends(get_current_user)
+    ):
+        if not graph_tasks.enabled():
+            raise HTTPException(404)
+        try:
+            with get_conn() as conn, conn.cursor() as cur:
+                result = graph_tasks.reassign(cur, user["email"], todo_id, cmd)
+                conn.commit()
+                return result
+        except graph_tasks.TaskConflict as exc:
+            raise HTTPException(exc.status, exc.reason) from exc
 
     @router.get("/todos")
     def list_todos(
         user: dict = Depends(get_current_user),
         open_only: bool = Query(default=False),
         order: str | None = Query(default=None),
+        q: Annotated[str, Query(max_length=400)] = "",
+        offset: Annotated[int, Query(ge=0)] = 0,
     ):
-        return {"todos": todos_service.list_todos(open_only=open_only, order=order, user_email=user.get("email"))}
+        return _list_tasks(user["email"], open_only=open_only, order=order, query=q, offset=offset)
 
     @router.get("/mobile/todos")
     def list_mobile_todos(
         user: dict = Depends(get_current_user),
         order: str | None = Query(default=None),
+        q: Annotated[str, Query(max_length=400)] = "",
+        offset: Annotated[int, Query(ge=0)] = 0,
     ):
-        return {"todos": todos_service.list_todos(open_only=True, order=order, user_email=user.get("email"))}
+        return _list_tasks(user["email"], open_only=True, order=order, query=q, offset=offset)
 
     @router.get("/todos/{todo_id}")
     @router.get("/mobile/todos/{todo_id}")
     def get_todo(todo_id: str, user: dict = Depends(get_current_user)):
-        todo = todos_service.get_todo(todo_id, user_email=user.get("email") or user.get("user_email"))
+        todo = todos_service.get_todo(
+            todo_id, user_email=user.get("email") or user.get("user_email")
+        )
         if not todo:
             raise HTTPException(status_code=404, detail="Todo not found")
         return todo
@@ -46,14 +88,16 @@ def create_todos_router() -> APIRouter:
         payload: TodoStatusUpdateIn,
         user: dict = Depends(get_current_user),
     ):
-        updated = todos_service.update_todo_status(todo_id, payload.status, user_email=user["email"])
+        updated = todos_service.update_todo_status(
+            todo_id, payload.status, user_email=user["email"]
+        )
         if not updated:
             raise HTTPException(status_code=404, detail="Todo not found")
         return {"ok": True}
 
     @router.delete("/todos/{todo_id}")
     def delete_todo(todo_id: str, user: dict = Depends(get_current_user)):
-        deleted = todos_service.delete_todo(todo_id)
+        deleted = todos_service.delete_todo(todo_id, user_email=user["email"])
         if not deleted:
             raise HTTPException(status_code=404, detail="Todo not found")
         return {"ok": True}

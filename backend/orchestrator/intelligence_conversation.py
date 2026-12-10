@@ -1,9 +1,13 @@
 """Bounded owner-scoped conversation context and controller completion checks."""
 
+import graph_archive_links as graph_archive
+
 from datetime import datetime
 
 from psycopg.types.json import Jsonb
 
+import db
+import messenger_reads
 from evidence_quotes import source_quote
 
 
@@ -17,31 +21,37 @@ def surrounding_messages(cur, owner, batch, now):
         return []
     # Separate quotas keep earlier discussion from displacing all later replies.
     # Explicit replies are preferred even when the conversation is busy.
+    if db.GRAPH_TASK_SCHEMA:
+        cur.execute("SELECT set_config('brain.graph_viewer',%s,true)",(owner,))
+        table, key, reply = "graph_context_messages", "message_id", "resolved_reply"
+        cross_peer = "OR m.message_id=a.resolved_reply OR m.resolved_reply=a.message_id"
+    else:
+        table, key, reply, cross_peer = "messaging_messages", "external_id", "reply_id", ""
     cur.execute(
-        """WITH anchors AS (
+        f"""WITH anchors AS (
         SELECT m.*,x.ref FROM jsonb_to_recordset(%s) x(message_id TEXT,ref TEXT)
-        JOIN messaging_messages m USING(message_id)
+        JOIN {table} m USING(message_id)
         JOIN messaging_accounts a USING(account_id)
         JOIN messaging_conversations c USING(account_id,conversation_id)
         WHERE a.user_email=%s AND NOT m.deleted AND NOT c.analysis_excluded AND (c.kind<>'channel' OR a.provider='teams')
     ), neighbors AS (
         SELECT a.ref AS anchor_ref,n.* FROM anchors a CROSS JOIN LATERAL (
             (SELECT m.*, 'before' AS direction,
-                row_number() OVER (ORDER BY (m.external_id=a.reply_id) DESC NULLS LAST,m.sent_at DESC,m.message_id) AS rank
-             FROM messaging_messages m WHERE m.account_id=a.account_id AND m.conversation_id=a.conversation_id
+                row_number() OVER (ORDER BY (m.{key}=a.{reply}) DESC NULLS LAST,m.sent_at DESC,m.message_id) AS rank
+             FROM {table} m WHERE m.account_id=a.account_id AND (m.conversation_id=a.conversation_id {cross_peer})
                 AND NOT m.deleted AND (m.sent_at,m.message_id)<(a.sent_at,a.message_id)
-                AND (m.sent_at>=a.sent_at-INTERVAL '2 days' OR m.external_id=a.reply_id)
-                AND m.sent_at<=%s ORDER BY (m.external_id=a.reply_id) DESC NULLS LAST,m.sent_at DESC,m.message_id LIMIT 6)
+                AND (m.sent_at>=a.sent_at-INTERVAL '2 days' OR m.{key}=a.{reply})
+                AND m.sent_at<=%s ORDER BY (m.{key}=a.{reply}) DESC NULLS LAST,m.sent_at DESC,m.message_id LIMIT 6)
             UNION ALL
             (SELECT m.*, 'after' AS direction,
-                row_number() OVER (ORDER BY (m.reply_id=a.external_id) DESC NULLS LAST,m.sent_at,m.message_id) AS rank
-             FROM messaging_messages m WHERE m.account_id=a.account_id AND m.conversation_id=a.conversation_id
+                row_number() OVER (ORDER BY (m.{reply}=a.{key}) DESC NULLS LAST,m.sent_at,m.message_id) AS rank
+             FROM {table} m WHERE m.account_id=a.account_id AND (m.conversation_id=a.conversation_id {cross_peer})
                 AND NOT m.deleted AND (m.sent_at,m.message_id)>(a.sent_at,a.message_id)
-                AND (m.sent_at<=a.sent_at+INTERVAL '7 days' OR m.reply_id=a.external_id)
-                AND m.sent_at<=%s ORDER BY (m.reply_id=a.external_id) DESC NULLS LAST,m.sent_at,m.message_id LIMIT 12)
+                AND (m.sent_at<=a.sent_at+INTERVAL '7 days' OR m.{reply}=a.{key})
+                AND m.sent_at<=%s ORDER BY (m.{reply}=a.{key}) DESC NULLS LAST,m.sent_at,m.message_id LIMIT 12)
         ) n
     ) SELECT message_id,left(body,1200) AS body,md5(body) AS body_hash,sent_at,sender_identity_id,outgoing,
-        conversation_id,reply_id,forwarded,anchor_ref,direction,external_id
+        conversation_id,{reply} AS reply_id,forwarded,anchor_ref,direction,{key} AS external_id
     FROM neighbors ORDER BY rank,anchor_ref,direction,message_id LIMIT 60""",
         (Jsonb(anchors), owner, now, now),
     )
@@ -83,8 +93,10 @@ def actor_matches(cur, task, message):
     if kind == "identity":
         return assignee == message["sender_identity_id"]
     if kind == "contact":
+        if graph_archive.ENABLED:
+            cur.execute("SELECT identity_id FROM messaging_identities WHERE identity_id=%s FOR SHARE",(message["sender_identity_id"],))
         cur.execute(
-            "SELECT contact_id FROM messaging_identities WHERE identity_id=%s FOR SHARE",
+            f"SELECT contact_id FROM {graph_archive.IDENTITIES} WHERE identity_id=%s{graph_archive.READ_LOCK}",
             (message["sender_identity_id"],),
         )
         actor = cur.fetchone()
@@ -112,6 +124,10 @@ def resolution_is_current(cur, owner, finding, batch):
     resolution = finding.get("verified_resolution")
     if finding["kind"] != "task" or not resolution:
         return False
+    if db.GRAPH_TASK_SCHEMA:
+        cur.execute(messenger_reads.query(cur,owner,"SELECT FROM @messages WHERE message_id=%s"),(resolution["message_id"],))
+        if cur.fetchone() is None:
+            return False
     cur.execute(
         """SELECT m.*,md5(m.body) AS body_hash FROM messaging_messages m JOIN messaging_accounts a USING(account_id)
         JOIN messaging_conversations c USING(account_id,conversation_id)

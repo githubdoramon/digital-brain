@@ -1,5 +1,8 @@
 """Human-readable learned prose; stable references remain in structured fields."""
 
+import graph_knowledge
+import graph_archive_links as graph_archive
+
 import re
 
 from knowledge_references import contact_ref
@@ -82,13 +85,13 @@ def clean_rows(cur, owner, rows, *, field="statement"):
     labels = {}
     if refs:
         cur.execute(
-            """SELECT 'contact:'||contact_id AS ref,display_name AS label FROM contacts
+            f"""SELECT 'contact:'||contact_id AS ref,display_name AS label FROM contacts
             WHERE 'contact:'||contact_id=ANY(%s)
             UNION ALL SELECT 'identity:'||i.identity_id,COALESCE(c.display_name,i.display_name)
-            FROM messaging_identities i JOIN messaging_accounts a USING(account_id)
+            FROM {graph_archive.IDENTITIES} i JOIN messaging_accounts a USING(account_id)
             LEFT JOIN contacts c ON c.contact_id=i.contact_id
             WHERE a.user_email=%s AND 'identity:'||i.identity_id=ANY(%s)
-            UNION ALL SELECT entity_ref,label FROM knowledge_entities
+            UNION ALL SELECT entity_ref,label FROM {graph_knowledge.ENTITIES}
             WHERE user_email=%s AND entity_ref=ANY(%s)""",
             (refs, owner, refs, owner, refs),
         )

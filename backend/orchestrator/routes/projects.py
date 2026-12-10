@@ -4,6 +4,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 import projects
+import graph_knowledge
+import graph_projects
+import graph_search
 from auth import get_current_user
 from db import get_conn
 
@@ -31,9 +34,27 @@ def create_projects_router():
         offset: int = Query(0, ge=0),
         user=Depends(get_current_user),
     ):
+        if q.strip() and graph_search.enabled():
+            if offset >= graph_search.MAX_RANKED:
+                return {"projects": [], "has_more": False, "truncated": True}
+            owner = user["email"]
+            result = graph_search.search(owner, graph_search.SearchRequest(
+                kind="project", query=q, archived=archived, limit=100, offset=offset
+            ), owned_projects_only=True)
+            keys = [row["record_id"] for row in result["results"]]
+            with get_conn() as conn, conn.cursor() as cur:
+                graph_projects.bind(cur, owner)
+                cur.execute(f"""SELECT project_id,user_email,title,description,goal,status,
+                  {graph_projects.CREATION_EVIDENCE} AS evidence,archived,version,created_at
+                  FROM intelligence_projects p WHERE user_email=%s AND archived=%s
+                    AND project_id=ANY(%s) AND graph_read_origin('project','intelligence_projects',jsonb_build_array(project_id)) IS NOT NULL
+                  ORDER BY array_position(%s::text[],project_id)""", (owner, archived, keys, keys))
+                rows = cur.fetchall()
+            return {"projects": rows, "has_more": result["has_more"], "truncated": result["truncated"]}
         with get_conn() as conn, conn.cursor() as cur:
+            graph_projects.bind(cur, user["email"])
             cur.execute(
-                """SELECT project_id,user_email,title,description,goal,status,evidence,archived,version,created_at FROM intelligence_projects WHERE user_email=%s AND archived=%s
+                f"""SELECT project_id,user_email,title,description,goal,status,{graph_projects.CREATION_EVIDENCE} AS evidence,archived,version,created_at FROM intelligence_projects WHERE user_email=%s AND archived=%s
                 AND (%s='' OR strpos(lower(title),lower(%s))>0 OR search_text @@ plainto_tsquery('simple',%s))
                 ORDER BY created_at DESC,project_id LIMIT 101 OFFSET %s""",
                 (user["email"], archived, q.strip(), q.strip(), q.strip(), offset),
@@ -46,21 +67,10 @@ def create_projects_router():
         with get_conn() as conn, conn.cursor() as cur:
             if projects.matching_title(cur, user["email"], body.title):
                 raise HTTPException(409, "A project with this name already exists")
-            cur.execute(
-                """INSERT INTO intelligence_projects(project_id,user_email,title,description,goal,status,evidence)
-                VALUES (%s,%s,%s,%s,%s,%s,'[]') RETURNING project_id""",
-                (
-                    "project_" + uuid4().hex,
-                    user["email"],
-                    body.title,
-                    body.description,
-                    body.goal,
-                    body.status,
-                ),
-            )
-            row = cur.fetchone()
+            ident = "project_" + uuid4().hex
+            projects.create_project(cur, user["email"], ident, body.title, body.description, body.goal, body.status)
             conn.commit()
-            return row
+            return {"project_id": ident}
 
     @router.get("/{project_id}")
     def project(project_id: str, user=Depends(get_current_user)):
@@ -88,10 +98,7 @@ def create_projects_router():
                     project_id,
                 ),
             )
-            cur.execute(
-                """UPDATE knowledge_entities SET label=%s WHERE user_email=%s AND entity_ref=%s""",
-                (body.title, user["email"], "project:" + project_id),
-            )
+            graph_knowledge.label(cur, user["email"], "project:" + project_id, "project", body.title, rename=True)
             row = projects.get_project(cur, user["email"], project_id)
             conn.commit()
             return row
@@ -124,11 +131,15 @@ def create_projects_router():
         kind: projects.RecordKind,
         record_id: str,
         request: Request,
+        membership_id: int | None = None,
+        membership_version: int | None = None,
+        operation_id: str | None = Query(None, min_length=1, max_length=160),
         user=Depends(get_current_user),
     ):
         with get_conn() as conn, conn.cursor() as cur:
             projects.set_link(
-                cur, user["email"], project_id, kind, record_id, add=request.method == "PUT"
+                cur, user["email"], project_id, kind, record_id, add=request.method == "PUT",
+                expected_id=membership_id,expected_version=membership_version,operation_id=operation_id
             )
             conn.commit()
         return {"ok": True}

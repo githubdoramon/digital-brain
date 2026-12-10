@@ -1,8 +1,18 @@
 """Build an on-demand working snapshot from records and accepted extraction outputs."""
 
+import graph_knowledge
+import graph_associations as graph_assoc
+
+import graph_contacts
+
+import graph_task_link_reads as task_links
+
 from datetime import timedelta
 from zoneinfo import ZoneInfo
 
+import db
+import graph_projects
+import graph_saved_waits
 import intelligence
 import learning_progress
 from db import get_conn
@@ -14,34 +24,35 @@ PER_KIND = 60
 
 # Each reader returns a canonical id, title and state. Optional parents are explicit
 # record links. Dates used for ranking are civil dates in the caller's timezone.
-PROJECTS = """
+PROJECTS = f"""
     SELECT project_id AS id, title, status AS state, coalesce(nullif(goal,''),description) AS detail, version AS revision,
-        created_at AS recorded_at, evidence
+        created_at AS recorded_at, {graph_projects.CREATION_EVIDENCE} AS evidence
     FROM intelligence_projects p WHERE user_email=%(owner)s AND NOT archived
       AND status IN ('ongoing','planned')
       AND (status='ongoing' OR EXISTS (
-        SELECT 1 FROM todos t WHERE t.project_id=p.project_id
+        SELECT 1 FROM todos t JOIN {graph_projects.MEMBERS} pm ON pm.kind='task' AND pm.record_id=t.todo_id WHERE pm.project_id=p.project_id
         AND lower(trim(coalesce(t.status,''))) <> ALL(%(closed)s)) OR EXISTS (
-          SELECT 1 FROM project_record_links l JOIN events e ON e.id=l.event_id
+          SELECT 1 FROM {graph_projects.LINKS} l JOIN events e ON e.id=l.event_id
           WHERE l.project_id=p.project_id AND NOT e.is_cancelled AND e.start_date>=NOW()))
     ORDER BY (status='ongoing') DESC, created_at DESC, project_id
 """
 
-TASKS = """
+TASKS = f"""
     SELECT t.todo_id AS id, t.description AS title, t.due_date AS day,
-        CASE t.assignee_kind WHEN 'user' THEN 'Your commitment'
+        CASE coalesce(t.assignee_kind,'unknown') WHEN 'user' THEN 'Your commitment'
           WHEN 'unknown' THEN 'Open task' ELSE 'Waiting for someone' END AS state,
         coalesce(c.display_name,i.display_name) AS detail, t.updated_at AS recorded_at,
         CASE WHEN c.contact_id IS NOT NULL THEN 'contact:'||c.contact_id
              WHEN i.identity_id IS NOT NULL THEN 'identity:'||i.identity_id
              WHEN t.assignee_kind='user' THEN 'self' END AS assignee,
-        t.project_id, ARRAY(SELECT event_id FROM todo_events WHERE todo_id=t.todo_id ORDER BY event_id) AS event_ids,
+        ARRAY(SELECT pm.project_id FROM {graph_projects.MEMBERS} pm JOIN intelligence_projects proj USING(project_id)
+            WHERE pm.kind='task' AND pm.record_id=t.todo_id AND proj.user_email=%(owner)s ORDER BY pm.project_id) AS project_ids, ARRAY(SELECT event_id FROM {task_links.EVENTS} WHERE todo_id=t.todo_id ORDER BY event_id) AS event_ids,
         coalesce(proof.evidence,'[]') AS evidence
-    FROM todos t JOIN project_record_catalog r ON r.kind='task' AND r.record_id=t.todo_id
+    FROM {graph_projects.TASKS} t JOIN {graph_projects.RECORDS} r ON r.kind='task' AND r.record_id=t.todo_id
     LEFT JOIN contacts c ON t.assignee_kind='contact' AND c.contact_id=t.assignee_ref
     LEFT JOIN (messaging_identities i JOIN messaging_accounts a USING(account_id))
       ON t.assignee_kind='identity' AND i.identity_id=t.assignee_ref AND a.user_email=%(owner)s
-    LEFT JOIN LATERAL (SELECT evidence FROM intelligence_task_evidence
+    LEFT JOIN LATERAL (SELECT evidence FROM {graph_projects.TASK_EVIDENCE}
         WHERE todo_id=t.todo_id AND user_email=%(owner)s ORDER BY recorded_at DESC LIMIT 1) proof ON TRUE
     WHERE (r.owner_email IS NULL OR r.owner_email=%(owner)s)
         AND lower(trim(coalesce(t.status,''))) <> ALL(%(closed)s)
@@ -50,12 +61,12 @@ TASKS = """
         abs(t.due_date-%(today)s::date) NULLS LAST, t.updated_at DESC, t.todo_id
 """
 
-EVENTS = """
+EVENTS = f"""
     SELECT e.id, coalesce(nullif(e.title,''),'Calendar event') AS title, 'On your calendar' AS state,
         coalesce((e.raw->>'calendarStartDay')::date,(e.start_date AT TIME ZONE %(zone)s)::date) AS day,
         e.start_date AS recorded_at, nullif(left(e.summary,480),'') AS detail,
-        ARRAY(SELECT 'contact:'||contact_id FROM event_contacts WHERE event_id=e.id ORDER BY contact_id) AS refs,
-        ARRAY(SELECT l.project_id FROM project_record_links l JOIN intelligence_projects p USING(project_id)
+        ARRAY(SELECT 'contact:'||contact_id FROM {graph_assoc.EVENT_CONTACTS} WHERE event_id=e.id ORDER BY contact_id) AS refs,
+        ARRAY(SELECT l.project_id FROM {graph_projects.LINKS} l JOIN intelligence_projects p USING(project_id)
               WHERE l.event_id=e.id AND p.user_email=%(owner)s AND NOT p.archived
                 AND p.status IN ('ongoing','planned') ORDER BY l.project_id) AS project_ids
     FROM events e WHERE NOT e.is_cancelled AND
@@ -67,10 +78,10 @@ EVENTS = """
     ORDER BY day,e.start_date,e.id
 """
 
-BIRTHDAYS = """
+BIRTHDAYS = f"""
     WITH close_contacts AS (
       SELECT DISTINCT CASE WHEN r.from_contact_id=me.contact_id THEN r.to_contact_id ELSE r.from_contact_id END AS id
-      FROM contacts me JOIN contact_relationships r ON me.contact_id IN (r.from_contact_id,r.to_contact_id)
+      FROM contacts me JOIN {graph_contacts.RELATIONSHIPS} r ON me.contact_id IN (r.from_contact_id,r.to_contact_id)
       WHERE EXISTS (SELECT 1 FROM unnest(me.emails) email WHERE lower(email)=lower(%(owner)s))
         AND lower(r.relationship_type) = ANY(%(relationships)s)
     )
@@ -85,7 +96,7 @@ BIRTHDAYS = """
 
 # Only original supporting citations establish freshness. Review quotes may add
 # context, and re-running extraction does not advance the underlying situation.
-PROPOSALS = """
+PROPOSALS = f"""
     SELECT proposal_id AS id, payload->>'statement' AS title,
         CASE payload->>'work_basis' WHEN 'tracked_dependency' THEN 'Possible dependency'
           WHEN 'event' THEN 'Possible attendance' ELSE 'Possible commitment' END AS state,
@@ -95,7 +106,7 @@ PROPOSALS = """
         evidence AS primary_evidence, evidence || coalesce(payload->'review_evidence','[]') AS evidence,
         dates.day, dates.day >= %(today)s AS current_anchor,
         false AS standing, NULL::timestamptz AS confirmed_at, 0 AS importance
-    FROM intelligence_proposals
+    FROM {graph_projects.PROPOSALS}
     CROSS JOIN LATERAL (SELECT CASE WHEN kind='event' THEN payload->>'event_date'
         ELSE payload->>'due_date' END AS target) timing
     CROSS JOIN LATERAL (SELECT CASE WHEN pg_input_is_valid(timing.target,'date')
@@ -109,8 +120,17 @@ PROPOSALS = """
             AND (p.archived OR p.status IN ('done','cancelled')))
 """
 
-KNOWLEDGE = """
-    SELECT k.knowledge_id AS id, k.statement AS title, CASE
+def _knowledge_query(graph=False):
+    title = "coalesce(wait.title,k.statement)" if graph else "k.statement"
+    joins = (
+        """LEFT JOIN graph_saved_waits binding USING(knowledge_id)
+        LEFT JOIN graph_open_saved_waits wait USING(knowledge_id)"""
+        if graph
+        else ""
+    )
+    visible = "AND (binding.knowledge_id IS NULL OR wait.knowledge_id IS NOT NULL)" if graph else ""
+    return f"""
+    SELECT k.knowledge_id AS id, {title} AS title, CASE
         WHEN k.predicate ~ '(^|[_.-])open_question([_.-]|$)' THEN 'open question'
         WHEN k.predicate ~ '(^|[_.-])waiting_for([_.-]|$)' THEN 'waiting for a reply'
         ELSE k.category END AS state, k.inferred,
@@ -121,7 +141,7 @@ KNOWLEDGE = """
         (k.predicate !~ '(^|[_.-])(open_question|waiting_for)([_.-]|$)' AND
          (k.category IN ('constraint','preference','compatibility') OR
           k.predicate ~ '(^|[_.-])(interest|uses|dependency)([_.-]|$)')) AS standing
-    FROM intelligence_knowledge k
+    FROM {graph_knowledge.ITEMS} k {joins}
     CROSS JOIN LATERAL (SELECT array_agg(s.subject_ref ORDER BY s.subject_ref) AS refs,
           array_agg(p.project_id ORDER BY p.project_id) FILTER (WHERE NOT p.archived AND p.status IN ('ongoing','planned')) AS projects,
           array_agg(e.id ORDER BY e.id) FILTER (WHERE e.id=ANY(%(event_ids)s)) AS events,
@@ -132,17 +152,20 @@ KNOWLEDGE = """
               (NOT e.is_cancelled AND coalesce((e.raw->>'calendarEndDay')::date > %(today)s,
                                                coalesce(e.end_date,e.start_date) >= NOW()))) AS open_context,
           bool_or(s.subject_ref IN ('self','general') OR s.subject_ref=ANY(%(self_refs)s)) AS owner_subject
-        FROM knowledge_subjects s LEFT JOIN intelligence_projects p ON s.subject_ref='project:'||p.project_id
+        FROM {graph_knowledge.SUBJECTS} s LEFT JOIN intelligence_projects p ON s.subject_ref='project:'||p.project_id
           AND p.user_email=k.user_email
         LEFT JOIN events e ON s.subject_ref='event:'||e.id
         WHERE s.knowledge_id=k.knowledge_id) subjects
-    WHERE k.user_email=%(owner)s AND k.deleted_at IS NULL AND k.status='current'
+    WHERE k.user_email=%(owner)s {visible} AND k.deleted_at IS NULL AND k.status='current'
       AND (k.valid_until IS NULL OR k.valid_until>NOW()) AND (k.valid_from IS NULL OR k.valid_from<=NOW())
       AND (subjects.closed_context IS NOT TRUE OR subjects.open_context IS TRUE)
       AND (cardinality(subjects.projects)>0 OR cardinality(subjects.events)>0 OR (subjects.owner_subject AND
         (k.category IN ('goal','decision','constraint','preference','compatibility')
          OR k.predicate ~ '(^|[_.-])(interest|uses|dependency|open_question|waiting_for)([_.-]|$)')))
 """
+
+
+KNOWLEDGE = _knowledge_query()
 
 
 def _dated_candidates(query):
@@ -152,8 +175,8 @@ def _dated_candidates(query):
     return f"""
         WITH candidates AS ({query}), closed_requests AS MATERIALIZED (
             SELECT lower(trim(t.description)) AS title, t.updated_at AS closed_at, request
-            FROM intelligence_task_evidence proof JOIN todos t USING(todo_id)
-            JOIN project_record_catalog r ON r.kind='task' AND r.record_id=t.todo_id
+            FROM {graph_projects.TASK_EVIDENCE} proof JOIN todos t USING(todo_id)
+            JOIN {graph_projects.RECORDS} r ON r.kind='task' AND r.record_id=t.todo_id
             CROSS JOIN LATERAL jsonb_array_elements(proof.evidence) request
             WHERE proof.user_email=%(owner)s AND proof.action='created'
               AND (r.owner_email IS NULL OR r.owner_email=%(owner)s)
@@ -402,8 +425,12 @@ def snapshot(owner, zone: ZoneInfo):
         params["self_refs"] = [r["ref"] for r in cur.fetchall()]
         records, limited = [], []
         current_sources = set()
+        if db.GRAPH_TASK_SCHEMA:
+            graph_saved_waits.viewer(cur, owner)
         for kind, query in READERS.items():
             if kind == "knowledge":
+                if db.GRAPH_TASK_SCHEMA:
+                    query = _knowledge_query(graph=True)
                 params["event_ids"] = [r["id"] for r in records if r["kind"] == "event"]
             if kind in {"proposal", "knowledge"}:
                 rows = _read_dated(conn, cur, kind, query, params, current_sources)

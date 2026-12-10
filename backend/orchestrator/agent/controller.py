@@ -1488,7 +1488,7 @@ class AgentController:
             if not call.success or contract is None or "read_only" not in contract.constraints:
                 continue
             payload = self.tool_executor.build_tool_message_payload(call.tool_name, call.result, args=call.arguments)
-            detailed = call.tool_name not in {"search_projects", "search_memories", "search_current_chat"} and (
+            detailed = call.tool_name not in {"search_memories", "search_current_chat"} and (
                 call.tool_name != "get_events" or call.arguments.get("action") == "by_ids"
             )
             sources.append((call.tool_name, payload, detailed))
@@ -2147,6 +2147,12 @@ class AgentController:
             - preempt_result is set when we should ask the user for clarification instead
               of running an unfiltered memory search.
         """
+        from tools.registry import is_project_memory_search
+
+        project_only = is_project_memory_search(args)
+        if project_only and not str(args.get("query") or "").strip():
+            return dict(args), None
+
         normalized_args = dict(args)
         goal_text = sanitize_goal_text(state.evidence_goal or question)
         recap = meeting_recap_request(goal_text)
@@ -2209,10 +2215,10 @@ class AgentController:
                 parsed_limit = int(current_limit) if current_limit is not None else 0
             except (TypeError, ValueError):
                 parsed_limit = 0
-            if parsed_limit < 25:
+            if parsed_limit < 25 and not project_only:
                 normalized_args["limit"] = 25
 
-        if recap or normalized_args.get("sources") == ["conversation"]:
+        if project_only or recap or normalized_args.get("sources") == ["conversation"]:
             # A name in a chat is a text mention, not an entity association.
             return normalized_args, None
 
@@ -2417,7 +2423,7 @@ class AgentController:
         same_scope = tuple(
             sorted(str(cid) for cid in (reference_args.get("contact_ids") or []))
         ) == tuple(sorted(str(cid) for cid in (args.get("contact_ids") or [])))
-        if not same_scope or self._memory_search_signature(reference_args)[-1] != self._memory_search_signature(args)[-1]:
+        if not same_scope or self._memory_search_signature(reference_args)[1:] != self._memory_search_signature(args)[1:]:
             return None
 
         label = str(inspected_candidate.get("label") or "untitled").strip()
@@ -2438,8 +2444,14 @@ class AgentController:
         time_start = str(args.get("time_start") or "")
         time_end = str(args.get("time_end") or "")
         sort_order = str(args.get("sort_order") or "relevance").lower()
-        sources = tuple(sorted(args.get("sources") or ["event", "document", "conversation", "message"]))
-        return (query, contact_ids, tags, time_start, time_end, sort_order, sources)
+        from tools.registry import is_project_memory_search, memory_sources
+
+        project_only = is_project_memory_search(args)
+        current_thread_only = bool(args.get("current_thread_only"))
+        archive_default = False if current_thread_only or (project_only and not query) else None
+        sources = ("project",) if project_only else tuple(sorted(args.get("sources") or memory_sources()))
+        return (query, contact_ids, tags, time_start, time_end, sort_order, args.get("status"),
+                args.get("archived", archive_default), current_thread_only, args.get("offset", 0), sources)
 
     def _coerce_limit(self, value: Any) -> int:
         """Parse result limit from arbitrary input with a sane default."""

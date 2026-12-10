@@ -19,8 +19,10 @@ export type Project = {
   archived: boolean;
   status: ProjectStatus;
 };
-export type RecordKind = 'task' | 'event' | 'document' | 'thread' | 'conversation';
+export type RecordKind = 'task' | 'event' | 'document' | 'thread' | 'conversation' | 'contact';
 export type ProjectRecord = {
+  membership_id?: number;
+  membership_version?: number;
   kind: RecordKind;
   record_id: string;
   title: string;

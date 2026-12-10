@@ -155,11 +155,13 @@ def process_due_once(
             return True
 
         with lease_heartbeat(lambda: async_jobs.heartbeat_job(job_id, revision)):
-            result = events_service.ingest_meeting_transcript(
-                transcript,
-                current_user=dict(payload.get("current_user") or {}),
-                todo_writer=todo_writer or todos_service.ingest_todo,
-            )
+            from graph_request_context import as_viewer
+            with as_viewer((payload.get("current_user") or {}).get("email")):
+                result = events_service.ingest_meeting_transcript(
+                    transcript,
+                    current_user=dict(payload.get("current_user") or {}),
+                    todo_writer=todo_writer or todos_service.ingest_todo,
+                )
     except llm_admission.BackgroundDeferred:
         raise
     except async_jobs.JobSuperseded:

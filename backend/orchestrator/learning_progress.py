@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import graph_knowledge
+
 import json
 
 import intelligence
@@ -273,9 +275,9 @@ def snapshot(owner):
         analysis = _intelligence(cur, owner, state["as_of"])
         summaries = _summaries(cur, owner)
         cur.execute(
-            """SELECT COUNT(*) AS total,COUNT(*) FILTER (WHERE embedding IS NOT NULL) AS processed,
+            f"""SELECT COUNT(*) AS total,COUNT(*) FILTER (WHERE embedding IS NOT NULL) AS processed,
                 COUNT(*) FILTER (WHERE embedding IS NULL) AS remaining
-            FROM intelligence_knowledge WHERE user_email=%s AND deleted_at IS NULL""",
+            FROM {graph_knowledge.ITEMS} WHERE user_email=%s AND deleted_at IS NULL""",
             (owner,),
         )
         indexing = {"unit": "facts", **dict(cur.fetchone())}

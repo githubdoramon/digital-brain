@@ -70,59 +70,61 @@ def sync_once(*, now_utc: datetime | None = None) -> dict[str, int]:
 
     for connection in connections:
         email = str(connection.get("user_email") or "").strip()
-        selected_ids = connection.get("selected_calendar_ids") or []
-        account_error: str | None = None
-        account_reconciled = False
-        try:
-            if not selected_ids:
-                google_calendar.record_sync_result(email)
-                continue
-            for calendar_id in selected_ids:
-                calendar_id = str(calendar_id).strip()
-                if not calendar_id:
+        from graph_request_context import as_viewer
+        with as_viewer(email):
+            selected_ids = connection.get("selected_calendar_ids") or []
+            account_error: str | None = None
+            account_reconciled = False
+            try:
+                if not selected_ids:
+                    google_calendar.record_sync_result(email)
                     continue
-                provider_events = google_calendar.list_events(
-                    email,
-                    calendar_id,
-                    time_min=window_start,
-                    time_max=window_end,
-                )
-                seen_ids: set[str] = set()
-                for provider_event in provider_events:
-                    provider_id = str(provider_event.get("id") or "").strip()
-                    if not provider_id:
+                for calendar_id in selected_ids:
+                    calendar_id = str(calendar_id).strip()
+                    if not calendar_id:
                         continue
-                    seen_ids.add(provider_id)
-                    if provider_event.get("status") == "cancelled":
-                        events_service.ingest_google_calendar_event(calendar_id, provider_event)
-                        events_service.mark_google_calendar_event_cancelled(calendar_id, provider_id)
-                    else:
-                        event_id = events_service.ingest_google_calendar_event(calendar_id, provider_event)
-                        if event_id:
-                            synced_count += 1
-
-                if reconcile:
-                    local_ids = events_service.list_google_calendar_event_ids(
+                    provider_events = google_calendar.list_events(
+                        email,
                         calendar_id,
-                        start_date=reconciliation_start,
-                        end_date=reconciliation_end,
+                        time_min=window_start,
+                        time_max=window_end,
                     )
-                    for local_id in local_ids:
-                        if local_id in seen_ids:
+                    seen_ids: set[str] = set()
+                    for provider_event in provider_events:
+                        provider_id = str(provider_event.get("id") or "").strip()
+                        if not provider_id:
                             continue
-                        current = google_calendar.get_event(email, calendar_id, local_id)
-                        if not current or current.get("status") == "cancelled":
-                            events_service.mark_google_calendar_event_cancelled(calendar_id, local_id)
+                        seen_ids.add(provider_id)
+                        if provider_event.get("status") == "cancelled":
+                            events_service.ingest_google_calendar_event(calendar_id, provider_event)
+                            events_service.mark_google_calendar_event_cancelled(calendar_id, provider_id)
                         else:
-                            events_service.ingest_google_calendar_event(calendar_id, current)
-                        reconciled_count += 1
-            account_reconciled = reconcile
-            google_calendar.record_sync_result(email, reconciled=account_reconciled)
-        except Exception as exc:
-            account_error = _safe_error(exc)
-            errors.append(f"{email}: {account_error}")
-            google_calendar.record_sync_result(email, error=account_error)
-            logger.exception("[google_calendar.sync] account sync failed user=%s", email)
+                            event_id = events_service.ingest_google_calendar_event(calendar_id, provider_event)
+                            if event_id:
+                                synced_count += 1
+
+                    if reconcile:
+                        local_ids = events_service.list_google_calendar_event_ids(
+                            calendar_id,
+                            start_date=reconciliation_start,
+                            end_date=reconciliation_end,
+                        )
+                        for local_id in local_ids:
+                            if local_id in seen_ids:
+                                continue
+                            current = google_calendar.get_event(email, calendar_id, local_id)
+                            if not current or current.get("status") == "cancelled":
+                                events_service.mark_google_calendar_event_cancelled(calendar_id, local_id)
+                            else:
+                                events_service.ingest_google_calendar_event(calendar_id, current)
+                            reconciled_count += 1
+                account_reconciled = reconcile
+                google_calendar.record_sync_result(email, reconciled=account_reconciled)
+            except Exception as exc:
+                account_error = _safe_error(exc)
+                errors.append(f"{email}: {account_error}")
+                google_calendar.record_sync_result(email, error=account_error)
+                logger.exception("[google_calendar.sync] account sync failed user=%s", email)
 
     completed_at = now.isoformat()
     with _STATUS_LOCK:

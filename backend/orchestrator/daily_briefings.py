@@ -4,6 +4,7 @@ from datetime import date, datetime
 from typing import Any
 from uuid import uuid4
 
+import db
 from async_jobs import require_current_job
 from db import get_conn
 
@@ -20,9 +21,17 @@ def upsert_daily_briefing(
 ) -> dict[str, Any]:
     briefing_id = f"briefing:{uuid4().hex}"
     with get_conn() as conn, conn.cursor() as cur:
+        if db.GRAPH_TASK_SCHEMA:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         require_current_job(cur)
+        wait_section = ""
+        if user_email and db.GRAPH_TASK_SCHEMA:
+            from graph_saved_waits import viewer
+
+            viewer(cur, user_email)
+            wait_section = " || graph_wait_briefing_section()"
         cur.execute(
-            """
+            f"""
             INSERT INTO daily_briefings (
               briefing_id,
               user_email,
@@ -33,14 +42,14 @@ def upsert_daily_briefing(
               event_count,
               todo_count
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s{wait_section}, %s, %s, %s)
             ON CONFLICT (user_email, briefing_date, timezone) DO UPDATE
               SET markdown = EXCLUDED.markdown,
                   summary = EXCLUDED.summary,
                   event_count = EXCLUDED.event_count,
                   todo_count = EXCLUDED.todo_count,
                   updated_at = NOW()
-            RETURNING briefing_id
+            RETURNING briefing_id, markdown
             """,
             (
                 briefing_id,
@@ -54,6 +63,8 @@ def upsert_daily_briefing(
             ),
         )
         raw_row = cur.fetchone()
+        if wait_section:
+            cur.execute("SELECT graph_pin_wait_briefing(%s)",(raw_row["briefing_id"],))
         conn.commit()
 
     row = _row_to_dict(raw_row)
@@ -63,7 +74,7 @@ def upsert_daily_briefing(
         "user_email": user_email,
         "briefing_date": briefing_date.isoformat(),
         "timezone": timezone,
-        "markdown": markdown,
+        "markdown": row.get("markdown", markdown) if row else markdown,
         "summary": summary,
         "event_count": event_count,
         "todo_count": todo_count,
@@ -77,9 +88,14 @@ def get_daily_briefing(
     timezone: str | None = None,
 ) -> dict[str, Any] | None:
     with get_conn() as conn, conn.cursor() as cur:
+        source="daily_briefings"
+        if db.GRAPH_TASK_SCHEMA:
+            from graph_saved_waits import viewer
+            viewer(cur,user_email)
+            source="graph_visible_briefings"
         if timezone:
             cur.execute(
-                """
+                f"""
                 SELECT
                   briefing_id,
                   user_email,
@@ -91,7 +107,7 @@ def get_daily_briefing(
                   todo_count,
                   created_at,
                   updated_at
-                FROM daily_briefings
+                FROM {source}
                 WHERE user_email = %s
                   AND briefing_date = %s
                   AND timezone = %s
@@ -102,7 +118,7 @@ def get_daily_briefing(
             )
         else:
             cur.execute(
-                """
+                f"""
                 SELECT
                   briefing_id,
                   user_email,
@@ -114,7 +130,7 @@ def get_daily_briefing(
                   todo_count,
                   created_at,
                   updated_at
-                FROM daily_briefings
+                FROM {source}
                 WHERE user_email = %s
                   AND briefing_date = %s
                 ORDER BY updated_at DESC
@@ -135,8 +151,13 @@ def get_daily_briefing(
 
 def get_latest_daily_briefing(*, user_email: str | None) -> dict[str, Any] | None:
     with get_conn() as conn, conn.cursor() as cur:
+        source="daily_briefings"
+        if db.GRAPH_TASK_SCHEMA:
+            from graph_saved_waits import viewer
+            viewer(cur,user_email)
+            source="graph_visible_briefings"
         cur.execute(
-            """
+            f"""
             SELECT
               briefing_id,
               user_email,
@@ -148,7 +169,7 @@ def get_latest_daily_briefing(*, user_email: str | None) -> dict[str, Any] | Non
               todo_count,
               created_at,
               updated_at
-            FROM daily_briefings
+            FROM {source}
             WHERE user_email = %s
             ORDER BY briefing_date DESC, updated_at DESC
             LIMIT 1

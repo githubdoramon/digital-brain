@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import graph_associations as graph_assoc
+
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 import contacts as contacts_service
+import graph_projects
 import places as places_service
 from auth import get_current_user
 from db import get_conn
@@ -62,10 +65,10 @@ def _search_mobile_places(
         if not contact_ids:
             return []
         filters.append(
-            """
+            f"""
             (
                 SELECT COUNT(DISTINCT cp.contact_id)
-                FROM contact_places cp
+                FROM {graph_assoc.CONTACT_PLACES} cp
                 WHERE cp.place_id = p.place_id
                   AND cp.contact_id = ANY(%s)
             ) = %s
@@ -81,10 +84,10 @@ def _search_mobile_places(
         if not event_ids:
             return []
         filters.append(
-            """
+            f"""
             EXISTS (
                 SELECT 1
-                FROM events e
+                FROM {graph_assoc.EVENTS} e
                 WHERE e.place_id = p.place_id
                   AND e.id = ANY(%s)
             )
@@ -94,6 +97,7 @@ def _search_mobile_places(
 
     where_clause = f"WHERE {' AND '.join(filters)}" if filters else ""
     with get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur,user_email)
         cur.execute(
             f"""
             SELECT p.place_id, p.name, p.aliases, p.description, p.address, p.city, p.country, p.lat, p.lon

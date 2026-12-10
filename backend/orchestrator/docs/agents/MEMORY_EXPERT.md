@@ -10,7 +10,9 @@ This document captures memory-expert profile behavior around retrieval, contact 
 
 ## Project retrieval
 
-Use `search_projects` for a project name, goal, or a follow-up in a linked Brain thread.
+Use `search_memories` for a topic across sources, including tasks and projects. Set `sources=["task"]` for a task-only topic. Use `search_graph` when a recorded relationship is required for each result. A topic query can rank the related tasks or projects. Status, project archive state and dates filter topic results in `search_memories` and can further constrain a required relationship in `search_graph`. Both paths use the same task and project ranking.
+
+Use `search_memories` with `sources=["project"]` for a project name or goal. Omit `query` to list projects, and set `current_thread_only=true` to list projects linked to the active chat.
 Use the returned titles and goals to disambiguate. Request the relevant section with
 `get_project` and follow source IDs to inspect original evidence for decisions or
 discussion. A linked group can contain unrelated exchanges.

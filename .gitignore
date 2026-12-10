@@ -68,3 +68,6 @@ backend/orchestrator/storage/decision-benchmarks/
 
 # Local evaluation exports and run results
 /outputs/
+
+# Private graph cutover data.
+backend/orchestrator/storage/graph-cutover/

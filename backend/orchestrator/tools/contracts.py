@@ -37,11 +37,12 @@ class ToolParameter:
     # actionable repair feedback instead of a generic "failed validation".
     validator: Optional[Callable[[Any], Any]] = None
     items_schema: Optional[dict[str, Any]] = None
+    nullable: bool = False
 
     def to_json_schema(self) -> dict[str, Any]:
         """Convert to JSON Schema format."""
         schema: dict[str, Any] = {
-            "type": self.type,
+            "type": [self.type, "null"] if self.nullable else self.type,
             "description": self.description,
         }
 
@@ -188,6 +189,9 @@ class ToolContract:
     ) -> list[str]:
         """Validate a single parameter value against its schema."""
         errors = []
+
+        if value is None and param.nullable:
+            return errors
 
         # Type checking
         expected_type = param.type

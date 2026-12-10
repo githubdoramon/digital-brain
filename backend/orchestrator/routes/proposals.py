@@ -63,6 +63,9 @@ def create_proposals_router() -> APIRouter:
                 "task_changed": "This task has changed. Review the task before accepting a suggestion.",
                 "related_item_changed": "A related person or project has changed. Review this suggestion again.",
                 "already_resolved": "This suggestion has already been handled.",
+                "assignee_unavailable": "The assignee is unavailable. Review who owns this task.",
+                "assignee_requires_review": "Review who committed to this task before accepting it.",
+                "assignment_unavailable": "This assignment is unavailable.",
                 "contact_changed": "This contact has changed. Review the latest details before accepting.",
                 "contact_resolution_required": "Choose the person for each suggested contact change.",
             }.get(result.get("reason"), "This suggestion is no longer available.")

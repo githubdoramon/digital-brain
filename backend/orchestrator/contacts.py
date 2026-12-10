@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+import graph_associations as graph_assoc
+
+import graph_contacts
+
+import graph_task_link_reads as task_links
+
 import re
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
@@ -67,7 +73,7 @@ def _avatar_url(contact_id: str, external_id: str | None) -> str | None:
     return f"/mobile/contacts/{encoded}/avatar"
 
 
-def _upsert_contact_relationships(cur, contact_id: str, relationships: Sequence[Any]) -> None:
+def _upsert_contact_relationships(cur, contact_id: str, relationships: Sequence[Any], *, proof=()) -> None:
     if not relationships:
         return
 
@@ -85,6 +91,9 @@ def _upsert_contact_relationships(cur, contact_id: str, relationships: Sequence[
         if not to_id or not relationship_type:
             continue
 
+        if graph_contacts.enabled():
+            graph_contacts.write(cur,relationship_id,from_id,to_id,relationship_type,reciprocal_type,proof)
+            continue
         cur.execute(
             """
             INSERT INTO contact_relationships (
@@ -796,28 +805,31 @@ def merge_contacts(primary_contact_id: str, duplicate_contact_id: str) -> dict[s
         )
 
         # Update relationships
-        cur.execute(
-            """
-            UPDATE contact_relationships
-            SET from_contact_id = %s
-            WHERE from_contact_id = %s
-            """,
-            (primary_contact_id, duplicate_contact_id),
-        )
-        cur.execute(
-            """
-            UPDATE contact_relationships
-            SET to_contact_id = %s
-            WHERE to_contact_id = %s
-            """,
-            (primary_contact_id, duplicate_contact_id),
-        )
+        if graph_contacts.enabled():
+            graph_contacts.merge_visible(cur,primary_contact_id,duplicate_contact_id)
+        else:
+            cur.execute(
+                """
+                UPDATE contact_relationships
+                SET from_contact_id = %s
+                WHERE from_contact_id = %s
+                """,
+                (primary_contact_id, duplicate_contact_id),
+            )
+            cur.execute(
+                """
+                UPDATE contact_relationships
+                SET to_contact_id = %s
+                WHERE to_contact_id = %s
+                """,
+                (primary_contact_id, duplicate_contact_id),
+            )
 
         # Update todo linkages
         cur.execute(
-            """
+            f"""
             SELECT todo_id
-            FROM todo_contacts
+            FROM {task_links.CONTACTS}
             WHERE contact_id = %s
             """,
             (duplicate_contact_id,),
@@ -825,6 +837,11 @@ def merge_contacts(primary_contact_id: str, duplicate_contact_id: str) -> dict[s
         todo_rows = [dict(row) for row in cur.fetchall()]
         for todo_row in todo_rows:
             todo_id = todo_row["todo_id"]
+            if task_links.GRAPH:
+                import graph_tasks
+                graph_tasks.change_link(cur,todo_id,"TASK_CONTACT",primary_contact_id,True)
+                graph_tasks.change_link(cur,todo_id,"TASK_CONTACT",duplicate_contact_id,False)
+                continue
             cur.execute(
                 """
                 INSERT INTO todo_contacts (todo_id, contact_id)
@@ -833,7 +850,7 @@ def merge_contacts(primary_contact_id: str, duplicate_contact_id: str) -> dict[s
                 """,
                 (todo_id, primary_contact_id),
             )
-        if todo_rows:
+        if todo_rows and not task_links.GRAPH:
             cur.execute(
                 """
                 DELETE FROM todo_contacts
@@ -844,9 +861,9 @@ def merge_contacts(primary_contact_id: str, duplicate_contact_id: str) -> dict[s
 
         # Update event linkages
         cur.execute(
-            """
+            f"""
             SELECT event_id
-            FROM event_contacts
+            FROM {graph_assoc.EVENT_CONTACTS}
             WHERE contact_id = %s
             """,
             (duplicate_contact_id,),
@@ -854,6 +871,10 @@ def merge_contacts(primary_contact_id: str, duplicate_contact_id: str) -> dict[s
         event_rows = [dict(row) for row in cur.fetchall()]
         for event_row in event_rows:
             event_id = event_row["event_id"]
+            if graph_assoc.ENABLED:
+                graph_assoc.change(cur,"EVENT_CONTACT",event_id,primary_contact_id)
+                graph_assoc.change(cur,"EVENT_CONTACT",event_id,duplicate_contact_id,False)
+                continue
             cur.execute(
                 """
                 INSERT INTO event_contacts (event_id, contact_id)
@@ -862,7 +883,7 @@ def merge_contacts(primary_contact_id: str, duplicate_contact_id: str) -> dict[s
                 """,
                 (event_id, primary_contact_id),
             )
-        if event_rows:
+        if event_rows and not graph_assoc.ENABLED:
             cur.execute(
                 """
                 DELETE FROM event_contacts
@@ -875,6 +896,8 @@ def merge_contacts(primary_contact_id: str, duplicate_contact_id: str) -> dict[s
 
         knowledge.relink_contacts(cur, primary_contact_id, duplicate_contact_id)
 
+        if graph_contacts.enabled():
+            cur.execute("SELECT graph_record_contact_merge(%s,%s)", (duplicate_contact_id,primary_contact_id))
         cur.execute(
             """
             DELETE FROM contacts
@@ -1238,6 +1261,10 @@ def delete_contact(contact_id: str) -> bool:
 
 def upsert_contact_relationship(rel: ContactRelationshipIn) -> None:
     with get_conn() as conn, conn.cursor() as cur:
+        if graph_contacts.enabled():
+            graph_contacts.write(cur,rel.relationship_id,rel.from_contact_id,rel.to_contact_id,rel.relationship_type,rel.reciprocal_type)
+            conn.commit()
+            return
         cur.execute(
             """
             INSERT INTO contact_relationships (
@@ -1268,6 +1295,10 @@ def upsert_contact_relationship(rel: ContactRelationshipIn) -> None:
 
 def delete_contact_relationship(relationship_id: str, contact_id: str) -> bool:
     with get_conn() as conn, conn.cursor() as cur:
+        if graph_contacts.enabled():
+            result=graph_contacts.remove(cur,relationship_id,contact_id)
+            conn.commit()
+            return result
         cur.execute(
             """
             DELETE FROM contact_relationships
@@ -1826,10 +1857,10 @@ def search_contacts_by_group_hint(
 
     query_like = f"%{hint}%"
     with get_conn() as conn, conn.cursor() as cur:
-        base_query = """
+        base_query = f"""
             WITH event_scores AS (
               SELECT ec.contact_id, COUNT(*)::int AS event_hits
-              FROM event_contacts ec
+              FROM {graph_assoc.EVENT_CONTACTS} ec
               JOIN events e ON e.id = ec.event_id
               WHERE (
                 unaccent(LOWER(COALESCE(e.title, ''))) LIKE %s
@@ -2177,7 +2208,7 @@ def _collect_contact_relationships(
           reciprocal_type,
           created_at,
           updated_at
-        FROM contact_relationships
+        FROM {graph_contacts.RELATIONSHIPS}
         {where_clause}
         ORDER BY created_at ASC
     """

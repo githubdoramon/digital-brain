@@ -1,3 +1,4 @@
+import graph_associations as graph_assoc
 """Owner-reviewed attendance drafts. Acceptance and the event write share a transaction."""
 
 from datetime import datetime
@@ -70,22 +71,30 @@ def save(cur, owner, ident, proposal, edits):
         )
         if len(cur.fetchall()) != len(contacts):
             return "related_item_changed"
+    venue_column="" if graph_assoc.ENABLED else "place_id,"
+    venue_parameter="" if graph_assoc.ENABLED else "%s,"
     cur.execute(
-        """INSERT INTO events(id,start_date,end_date,title,summary,place_id,tags,types,raw)
-        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+        f"""INSERT INTO events(id,start_date,end_date,title,summary,{venue_column}tags,types,raw)
+        VALUES(%s,%s,%s,%s,%s,{venue_parameter}%s,%s,%s)""",
         (
             ident,
             edits.start,
             edits.end,
             edits.title,
             edits.summary,
-            edits.place_id,
+            *((edits.place_id,) if not graph_assoc.ENABLED else ()),
             edits.tags,
             normalize_event_types(edits.types),
             Jsonb({"source": "confirmed_attendance", "where": edits.place_name}),
         ),
     )
-    if contacts:
+    if graph_assoc.ENABLED:
+        cur.execute("SELECT set_config('brain.graph_viewer',%s,true)",(owner,))
+        cur.execute("SELECT graph_set_venue(%s,%s)",(ident,edits.place_id))
+    if contacts and graph_assoc.ENABLED:
+        for contact in contacts:
+            graph_assoc.change(cur,"EVENT_CONTACT",ident,contact)
+    elif contacts:
         cur.executemany(
             "INSERT INTO event_contacts(event_id,contact_id) VALUES(%s,%s)",
             [(ident, c) for c in contacts],

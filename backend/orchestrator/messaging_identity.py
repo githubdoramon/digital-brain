@@ -1,6 +1,8 @@
 """Provider-observed profiles and verified aliases, independent of message keys."""
 from __future__ import annotations
 
+import graph_archive_links as graph_archive
+
 import asyncio
 import re
 from datetime import datetime, timezone
@@ -96,11 +98,15 @@ def retain_profile(cur, account_id, profile, self_jid=''):
 
 def retain_mapping(cur, account_id, mapping):
     # Callers hold the account lock, shared with manual contact-link changes.
+    graph_archive.bind_account(cur,account_id)
     lid, pn = mapping['lid'], mapping['phone']
     cur.execute('''SELECT 1 FROM messaging_identity_mappings WHERE account_id=%s
         AND (lid=%s OR phone=%s) AND (lid<>%s OR phone<>%s) LIMIT 1''',
                 (account_id, lid, pn, lid, pn))
     conflict = bool(cur.fetchone())
+    cur.execute('SELECT 1 FROM messaging_identity_mappings WHERE account_id=%s AND lid=%s AND phone=%s AND NOT conflicted',
+                (account_id, lid, pn))
+    already_verified = bool(cur.fetchone())
     if conflict:
         cur.execute('''UPDATE messaging_identity_mappings SET conflicted=TRUE
             WHERE account_id=%s AND (lid=%s OR phone=%s)''', (account_id, lid, pn))
@@ -108,9 +114,14 @@ def retain_mapping(cur, account_id, mapping):
         VALUES (%s,%s,%s,%s) ON CONFLICT(account_id,lid,phone) DO UPDATE
         SET verified_at=NOW(), conflicted=messaging_identity_mappings.conflicted OR EXCLUDED.conflicted
         RETURNING conflicted''', (account_id, lid, pn, conflict))
-    if cur.fetchone()['conflicted']:
+    conflicted = cur.fetchone()['conflicted']
+    import db
+    if db.GRAPH_TASK_SCHEMA and (conflict or not already_verified):
+        from messenger_revisions import reconcile_mapping
+        reconcile_mapping(cur, account_id, mapping)
+    if conflicted:
         return
-    cur.execute('''SELECT contact_id,is_self FROM messaging_identities
+    cur.execute(f'''SELECT contact_id,is_self FROM {graph_archive.IDENTITIES}
         WHERE account_id=%s AND external_id IN (%s,%s)''', (account_id, lid, pn))
     existing = cur.fetchall()
     for external in (lid, pn):
@@ -121,6 +132,11 @@ def retain_mapping(cur, account_id, mapping):
     contacts = {row['contact_id'] for row in existing if row['contact_id']}
     if len(contacts) == 1:
         target = contacts.pop()
+        if graph_archive.ENABLED:
+            cur.execute("SELECT identity_id FROM graph_identity_records WHERE account_id=%s AND external_id IN (%s,%s) AND contact_id IS NULL ORDER BY identity_id",(account_id,lid,pn))
+            for row in cur.fetchall():
+                cur.execute("SELECT graph_link_identity(%s,%s,'identifier')",(row["identity_id"],target))
+            return
         cur.execute('''UPDATE messaging_identities SET contact_id=%s,link_origin='identifier'
             WHERE account_id=%s AND external_id IN (%s,%s) AND contact_id IS NULL
             RETURNING identity_id''', (target, account_id, lid, pn))

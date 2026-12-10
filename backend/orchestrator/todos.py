@@ -4,6 +4,9 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import graph_projects
+import graph_task_link_reads as task_links
+import graph_tasks
 from db import get_conn
 from schemas import TodoIn
 
@@ -51,9 +54,13 @@ def _status_sql_params() -> tuple[str, str, list[str], str, str]:
     )
 
 
-def ingest_todo(todo: TodoIn) -> None:
+def ingest_todo(todo: TodoIn, *, user_email: str) -> None:
     normalized_status = normalize_todo_status(todo.status)
     with get_conn() as conn, conn.cursor() as cur:
+        if graph_tasks.enabled():
+            graph_tasks.manual(cur, user_email, todo)
+            conn.commit()
+            return
         cur.execute(
             """
             INSERT INTO todos (
@@ -88,16 +95,27 @@ def ingest_todo(todo: TodoIn) -> None:
         conn.commit()
 
 
-def list_todos(*, open_only: bool = False, order: str | None = None, user_email: str | None = None) -> list[dict[str, Any]]:
+def list_todos(*, open_only: bool = False, order: str | None = None, user_email: str | None = None,
+               ranked_ids: list[str] | None = None) -> list[dict[str, Any]]:
     status_expr = _status_sql_expression("status")
-    where_clause = ""
-    params: list[Any] = [*_status_sql_params(), user_email]
+    filters = []
+    params: list[Any] = list(_status_sql_params())
+    if not graph_tasks.enabled():
+        params.append(user_email)
     if open_only:
-        where_clause = f"WHERE ({status_expr}) = %s"
+        filters.append(f"({status_expr}) = %s")
         params.extend(_status_sql_params())
         params.append(TODO_STATUS_PENDING)
 
-    if order == "due":
+    if ranked_ids is not None:
+        filters.append("todo_id=ANY(%s)")
+        params.append(ranked_ids)
+    where_clause = "WHERE " + " AND ".join(filters) if filters else ""
+
+    if ranked_ids is not None:
+        order_clause = "ORDER BY array_position(%s::text[],todo_id)"
+        params.append(ranked_ids)
+    elif order == "due":
         order_clause = (
             "ORDER BY "
             "CASE "
@@ -117,11 +135,13 @@ def list_todos(*, open_only: bool = False, order: str | None = None, user_email:
         )
 
     with get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur,user_email)
+        project_col="NULL::text" if graph_tasks.enabled() else "(SELECT p.project_id FROM intelligence_projects p WHERE p.project_id=todos.project_id AND p.user_email=%s)"
+        assignment_cols = "" if graph_tasks.enabled() else "assignee_kind,assignee_ref,"
         cur.execute(
             f"""
             SELECT todo_id, description, ({status_expr}) AS status, due_date, created_at, updated_at,
-                   assignee_kind, assignee_ref, (SELECT p.project_id FROM intelligence_projects p
-                       WHERE p.project_id=todos.project_id AND p.user_email=%s) AS project_id
+                   {assignment_cols} {project_col} AS project_id
             FROM todos
             {where_clause}
             {order_clause}
@@ -131,6 +151,14 @@ def list_todos(*, open_only: bool = False, order: str | None = None, user_email:
         rows = [dict(row) for row in cur.fetchall()]
 
         todo_ids: list[str] = [str(row.get("todo_id")) for row in rows if row.get("todo_id")]
+        if graph_tasks.enabled():
+            visible = graph_tasks.assignment_reads(cur, user_email, todo_ids)
+            rows = [{**r, **visible[r["todo_id"]]} for r in rows if r["todo_id"] in visible]
+            todo_ids = list(visible)
+            by_task=graph_projects.memberships(cur,user_email,todo_ids)
+            for record in rows:
+                linked=by_task.get(record["todo_id"],[])
+                record.update(project_id=linked[0]["project_id"] if len(linked)==1 else None,projects=linked)
         link_map = _collect_todo_links(conn, todo_ids)
 
         todos: list[dict[str, Any]] = []
@@ -152,7 +180,9 @@ def list_todos(*, open_only: bool = False, order: str | None = None, user_email:
                     "places": links.get("places", []),
                     "assignee_kind": row.get("assignee_kind", "user"),
                     "assignee_ref": row.get("assignee_ref"),
+                    **{k: row[k] for k in ("assignment_id", "assignment_version") if k in row},
                     "project_id": row.get("project_id"),
+                    **({"projects":row["projects"]} if "projects" in row else {}),
                 }
             )
         return todos
@@ -163,6 +193,7 @@ def list_event_todos(
     days: int = 14,
     *,
     pending_only: bool = False,
+    user_email: str | None = None,
 ) -> list[dict[str, Any]]:
     if not event_id:
         return []
@@ -195,6 +226,8 @@ def list_event_todos(
             cutoff,
         )
     with get_conn() as conn, conn.cursor() as cur:
+        if user_email:
+            graph_projects.bind(cur, user_email)
         cur.execute(
             f"""
             SELECT
@@ -204,8 +237,8 @@ def list_event_todos(
               t.due_date,
               t.created_at,
               t.updated_at
-            FROM todos AS t
-            INNER JOIN todo_events AS te ON te.todo_id = t.todo_id
+            FROM {graph_projects.TASKS} AS t
+            INNER JOIN {task_links.EVENTS} AS te ON te.todo_id = t.todo_id
             WHERE te.event_id = %s
               {status_filter}
             ORDER BY
@@ -223,6 +256,7 @@ def list_unlinked_relevant_todos(
     days: int = 14,
     *,
     pending_only: bool = False,
+    user_email: str | None = None,
 ) -> list[dict[str, Any]]:
     status_expr = _status_sql_expression("t.status")
     if pending_only:
@@ -248,6 +282,8 @@ def list_unlinked_relevant_todos(
             cutoff,
         )
     with get_conn() as conn, conn.cursor() as cur:
+        if user_email:
+            graph_projects.bind(cur, user_email)
         cur.execute(
             f"""
             SELECT
@@ -257,10 +293,10 @@ def list_unlinked_relevant_todos(
               t.due_date,
               t.created_at,
               t.updated_at
-            FROM todos AS t
+            FROM {graph_projects.TASKS} AS t
             WHERE NOT EXISTS (
               SELECT 1
-              FROM todo_events AS te
+              FROM {task_links.EVENTS} AS te
               WHERE te.todo_id = t.todo_id
             )
               {status_filter}
@@ -275,18 +311,30 @@ def list_unlinked_relevant_todos(
     return _serialize_todo_rows(rows)
 
 
+def _writable_task_node(cur, user_email, todo_id):
+    graph_tasks.bind(cur, user_email)
+    graph_tasks.lock(cur, "graph_task", todo_id)
+    try:
+        _, node = graph_tasks.task_access(cur, user_email, todo_id)
+    except graph_tasks.TaskConflict:
+        return None
+    return node
+
+
 def update_todo_status(todo_id: str, status: str, *, user_email: str) -> bool:
     if not todo_id:
         return False
     cleaned_status = normalize_todo_status(status)
     with get_conn() as conn, conn.cursor() as cur:
+        if graph_tasks.enabled() and _writable_task_node(cur, user_email, todo_id) is None:
+            return False
         cur.execute(
-            """
+            f"""
             UPDATE todos
             SET status = %s,
                 updated_at = NOW()
             WHERE todo_id = %s AND EXISTS (
-                SELECT 1 FROM project_record_catalog r WHERE r.kind='task' AND r.record_id=todos.todo_id
+                SELECT 1 FROM {graph_projects.RECORDS} r WHERE r.kind='task' AND r.record_id=todos.todo_id
                 AND (r.owner_email IS NULL OR r.owner_email=%s)
             )
             """,
@@ -299,29 +347,44 @@ def update_todo_status(todo_id: str, status: str, *, user_email: str) -> bool:
 
 def get_todo(todo_id: str, *, user_email: str | None = None) -> dict[str, Any] | None:
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT t.todo_id, t.description, t.status, t.due_date, t.created_at, t.updated_at,
-                   t.assignee_kind, t.assignee_ref, p.project_id, p.title AS project_title,
-                   c.display_name AS assignee_name
-            FROM todos t LEFT JOIN intelligence_projects p ON p.project_id=t.project_id AND p.user_email=%s
-            LEFT JOIN contacts c ON t.assignee_kind='contact' AND c.contact_id=t.assignee_ref
-            WHERE t.todo_id = %s
-            """,
-            (user_email, todo_id),
-        )
+        graph_projects.bind(cur,user_email)
+        if graph_tasks.enabled():
+            cur.execute("""SELECT t.todo_id,t.description,t.status,t.due_date,t.created_at,t.updated_at
+                FROM todos t WHERE t.todo_id=%s""",(todo_id,))
+        else:
+            cur.execute(
+                """
+                SELECT t.todo_id, t.description, t.status, t.due_date, t.created_at, t.updated_at,
+                       t.assignee_kind, t.assignee_ref, p.project_id, p.title AS project_title,
+                       c.display_name AS assignee_name
+                FROM todos t LEFT JOIN intelligence_projects p ON p.project_id=t.project_id AND p.user_email=%s
+                LEFT JOIN contacts c ON t.assignee_kind='contact' AND c.contact_id=t.assignee_ref
+                WHERE t.todo_id = %s
+                """,
+                (user_email, todo_id),
+            )
         raw_row = cur.fetchone()
         row = dict(raw_row) if raw_row else None
         if not row:
             return None
 
+        if graph_tasks.enabled():
+            visible = graph_tasks.assignment_reads(cur, user_email, [todo_id])
+            if todo_id not in visible:
+                return None
+            row.update(visible[todo_id])
+            linked=graph_projects.memberships(cur,user_email,[todo_id]).get(todo_id,[])
+            row.update(projects=linked,project_id=linked[0]["project_id"] if len(linked)==1 else None,
+                       project_title=linked[0]["title"] if len(linked)==1 else None)
         link_map = _collect_todo_links(conn, [todo_id])
         links = link_map.get(todo_id, {})
         evidence = []
         if user_email:
-            cur.execute("""SELECT action, evidence, recorded_at FROM intelligence_task_evidence
+            cur.execute(f"""SELECT action, evidence, recorded_at FROM {graph_projects.TASK_EVIDENCE}
                 WHERE todo_id=%s AND user_email=%s ORDER BY recorded_at DESC LIMIT 10""", (todo_id, user_email))
             evidence = [dict(r) for r in cur.fetchall()]
+            if graph_tasks.enabled():
+                evidence = [r for r in evidence if graph_tasks.evidence_visible(cur, user_email, r["evidence"])]
 
         return {
             "todo_id": row.get("todo_id"),
@@ -335,18 +398,26 @@ def get_todo(todo_id: str, *, user_email: str | None = None) -> dict[str, Any] |
             "places": links.get("places", []),
             "assignee_kind": row.get("assignee_kind", "user"),
             "assignee_ref": row.get("assignee_ref"),
+            **{k: row[k] for k in ("assignment_id", "assignment_version") if k in row},
             "assignee_name": row.get("assignee_name"),
             "project_id": row.get("project_id"),
+                    **({"projects":row["projects"]} if "projects" in row else {}),
             "project_title": row.get("project_title"),
             "analysis_evidence": evidence,
         }
 
 
-def delete_todo(todo_id: str) -> bool:
+def delete_todo(todo_id: str, *, user_email: str) -> bool:
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute("DELETE FROM todo_contacts WHERE todo_id = %s", (todo_id,))
-        cur.execute("DELETE FROM todo_events WHERE todo_id = %s", (todo_id,))
-        cur.execute("DELETE FROM todo_places WHERE todo_id = %s", (todo_id,))
+        if graph_tasks.enabled():
+            node = _writable_task_node(cur, user_email, todo_id)
+            if node is None:
+                return False
+            cur.execute("UPDATE graph_nodes SET retired_at=clock_timestamp() WHERE node_id=%s", (node,))
+        else:
+            cur.execute("DELETE FROM todo_contacts WHERE todo_id = %s", (todo_id,))
+            cur.execute("DELETE FROM todo_events WHERE todo_id = %s", (todo_id,))
+            cur.execute("DELETE FROM todo_places WHERE todo_id = %s", (todo_id,))
         cur.execute(
             """
             DELETE FROM todos
@@ -366,6 +437,9 @@ def _replace_todo_links(
     event_ids: Sequence[str],
     place_ids: Sequence[str],
 ) -> None:
+    if graph_tasks.enabled():
+        graph_tasks.replace_links(cur,todo_id,contact_ids,event_ids,place_ids)
+        return
     cur.execute("DELETE FROM todo_contacts WHERE todo_id = %s", (todo_id,))
     cur.execute("DELETE FROM todo_events WHERE todo_id = %s", (todo_id,))
     cur.execute("DELETE FROM todo_places WHERE todo_id = %s", (todo_id,))
@@ -402,9 +476,9 @@ def _collect_todo_links(conn, todo_ids: Sequence[str]) -> dict[str, dict[str, An
 
     with conn.cursor() as cur:
         cur.execute(
-            """
+            f"""
             SELECT todo_id, contact_id
-            FROM todo_contacts
+            FROM {task_links.CONTACTS}
             WHERE todo_id = ANY(%s)
             """,
             (list(todo_ids),),
@@ -415,13 +489,13 @@ def _collect_todo_links(conn, todo_ids: Sequence[str]) -> dict[str, dict[str, An
             ].append(row["contact_id"])
 
         cur.execute(
-            """
+            f"""
             SELECT
               te.todo_id,
               te.event_id,
               ev.title,
               ev.start_date
-            FROM todo_events AS te
+            FROM {task_links.EVENTS} AS te
             LEFT JOIN events AS ev ON ev.id = te.event_id
             WHERE te.todo_id = ANY(%s)
             ORDER BY ev.start_date NULLS LAST, te.event_id
@@ -442,9 +516,9 @@ def _collect_todo_links(conn, todo_ids: Sequence[str]) -> dict[str, dict[str, An
             events.append(event_detail)
 
         cur.execute(
-            """
+            f"""
             SELECT todo_id, place_id
-            FROM todo_places
+            FROM {task_links.PLACES}
             WHERE todo_id = ANY(%s)
             """,
             (list(todo_ids),),

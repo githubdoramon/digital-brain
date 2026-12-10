@@ -20,6 +20,7 @@ import { theme } from '@/theme';
 
 const labels: Record<RecordKind, string> = {
   task: 'Tasks',
+  contact: 'Contributors',
   event: 'Events',
   document: 'Documents',
   thread: 'Brain chats',
@@ -27,6 +28,7 @@ const labels: Record<RecordKind, string> = {
 };
 const recordRoutes = {
   task: '/todos/',
+  contact: '/contacts/',
   event: '/events/',
   document: '/documents/',
   thread: '/chat/',
@@ -39,6 +41,7 @@ function Records({ base, archived }: { base: string; archived: boolean }) {
   const [query, setQuery] = React.useState('');
   const [search, setSearch] = React.useState('');
   const [saving, setSaving] = React.useState(false);
+  const operationKeys = React.useRef(new Map<string, string>());
   const [notice, setNotice] = React.useState('');
   React.useEffect(() => {
     const timer = setTimeout(() => setSearch(query.trim()), 220);
@@ -52,11 +55,18 @@ function Records({ base, archived }: { base: string; archived: boolean }) {
   async function change(record: ProjectRecord, add: boolean) {
     if (saving) return;
     setSaving(true);
+    const episode = !add && record.membership_id != null
+      ? '&membership_id=' + record.membership_id + '&membership_version=' + record.membership_version
+      : '';
+    const key = JSON.stringify([base, record.kind, record.record_id, add, episode]);
+    const operationId = operationKeys.current.get(key) ?? (Date.now().toString(36) + Math.random().toString(36).slice(2));
+    operationKeys.current.set(key, operationId);
     try {
       await apiFetch(
-        base + '/links?kind=' + record.kind + '&record_id=' + encodeURIComponent(record.record_id),
+        base + '/links?kind=' + record.kind + '&record_id=' + encodeURIComponent(record.record_id) + episode + '&operation_id=' + operationId,
         { method: add ? 'PUT' : 'DELETE' },
       );
+      operationKeys.current.delete(key);
       setNotice((add ? 'Linked ' : 'Unlinked ') + record.title + '.');
       page.refresh();
     } catch {
@@ -143,6 +153,7 @@ function Records({ base, archived }: { base: string; archived: boolean }) {
               : record.provider === 'teams'
                 ? 'Teams'
                 : {
+                    contact: 'Contact',
                     task: 'Task',
                     event: 'Event',
                     document: 'Document',

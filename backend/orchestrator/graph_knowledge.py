@@ -1,0 +1,252 @@
+"""Owner-scoped concept labels share the same identity as graph assertion subjects."""
+
+import db
+from graph_projects import bind
+
+ENTITIES = "graph_knowledge_entities" if db.GRAPH_TASK_SCHEMA else "knowledge_entities"
+
+
+def label(cur, owner, ref, kind, name, *, rename=False):
+    if db.GRAPH_TASK_SCHEMA:
+        bind(cur, owner)
+        cur.execute("SELECT graph_subject_label(%s,%s,%s,%s)", (ref, kind, name, rename))
+    elif rename:
+        cur.execute(
+            "UPDATE knowledge_entities SET label=%s WHERE user_email=%s AND entity_ref=%s",
+            (name, owner, ref),
+        )
+    else:
+        cur.execute(
+            "INSERT INTO knowledge_entities VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+            (owner, ref, kind, name),
+        )
+
+
+ITEMS = "graph_knowledge_items" if db.GRAPH_TASK_SCHEMA else "intelligence_knowledge"
+SUBJECTS = "graph_knowledge_subjects" if db.GRAPH_TASK_SCHEMA else "knowledge_subjects"
+
+
+def _write(cur, ident, version, fields, related, evidence, *, archive=False):
+    from intelligence import json_value
+
+    cur.execute(
+        "SELECT graph_store_claim(%s,%s,%s,%s,%s,%s) AS version",
+        (ident, version, json_value(fields), related, json_value(evidence), archive),
+    )
+    return cur.fetchone()["version"]
+
+
+def _related(cur, ident):
+    cur.execute(
+        """SELECT subject_ref FROM graph_claim_subject_rows WHERE knowledge_id=%s AND role='about'
+                   AND subject_ref IS NOT NULL ORDER BY subject_ref""",
+        (ident,),
+    )
+    return [r["subject_ref"] for r in cur.fetchall()]
+
+
+def save(cur, owner, finding):
+    from datetime import datetime, timezone
+    import intelligence
+    from knowledge import permits_relearning
+
+    bind(cur, owner)
+    cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", ("knowledge:" + owner,))
+    existing = finding.get("existing_id")
+    ref, predicate = finding["subject_ref"], finding["predicate"]
+    cur.execute(
+        """SELECT k.* FROM graph_claim_rows k WHERE user_email=%s AND
+        ((%s::text IS NOT NULL AND knowledge_id=%s) OR (%s::text IS NULL AND subject_ref=%s AND predicate=%s))""",
+        (owner, existing, existing, existing, ref, predicate),
+    )
+    old = cur.fetchone()
+    cur.execute(
+        """SELECT 1 FROM graph_claim_keys k JOIN graph_nodes n ON n.node_id=k.assertion_id
+                JOIN graph_scopes s USING(scope_id) WHERE s.owner_email=%s AND n.erased_at IS NOT NULL AND k.knowledge_id=ANY(%s)""",
+        (owner, [key for key in (existing, intelligence.key(owner, ref, predicate)) if key]),
+    )
+    if cur.fetchone():
+        return "facts_protected"
+    confirmed = bool(finding.get("user_confirmed"))
+    evidence = finding["evidence"]
+    if not permits_relearning(old, evidence):
+        return "facts_protected"
+    if old and (
+        (old["manual"] and not old.get("deleted_at") and not confirmed)
+        or (old["subject_ref"] != ref and not old.get("legacy_fact_id"))
+    ):
+        return "facts_protected"
+    if old and old["status"] == "current" and finding["status"] in {"historical", "uncertain"}:
+        return save(
+            cur,
+            owner,
+            {**finding, "existing_id": None, "predicate": predicate[:85] + "." + finding["status"]},
+        )
+    for entity in finding.get("entity_records", []):
+        label(cur, owner, entity["entity_ref"], entity["kind"], entity["label"])
+    ident = old["knowledge_id"] if old else existing or intelligence.key(owner, ref, predicate)
+    now = datetime.now(timezone.utc)
+    fields = {
+        k: v
+        for k, v in (old or {}).items()
+        if k not in {"assertion_id", "graph_version", "search_text", "evidence", "embedding"}
+    }
+    fields.update(
+        subject_ref=ref,
+        predicate=predicate,
+        statement=finding["statement"],
+        status=finding["status"],
+        applicable_at=finding.get("applicable_at"),
+        valid_from=finding.get("valid_from"),
+        valid_until=finding.get("valid_until"),
+        updated_at=now,
+        deleted_at=None,
+        revision=(old["revision"] + 1 if old else 1),
+        category=finding.get("category", "general"),
+        inferred=bool(finding.get("inferred")),
+        inference_reason=finding.get("inference_reason"),
+        manual=confirmed or bool(old and old["manual"] and not old.get("deleted_at")),
+    )
+    fields.setdefault("created_at", now)
+    fields.setdefault("importance", 5)
+    fields.setdefault("context", finding.get("context", "unclassified"))
+    related = list(dict.fromkeys(finding.get("related_subjects", [])))
+    version = old["graph_version"] if old else None
+    if old:
+
+        def latest(items):
+            return max(
+                (datetime.fromisoformat(e["sent_at"]) for e in items if e.get("sent_at")),
+                default=datetime.min.replace(tzinfo=timezone.utc),
+            )
+
+        if old.get("legacy_fact_id") and not confirmed and latest(evidence) <= old["updated_at"]:
+            fields.update(statement=old["statement"], status=old["status"])
+        combined = list(old["evidence"])
+        combined.extend(e for e in evidence if e not in combined)
+        if latest(evidence) < latest(old["evidence"]) and not confirmed:
+            _write(
+                cur,
+                ident,
+                version,
+                {**fields, "status": "historical"},
+                related,
+                evidence,
+                archive=True,
+            )
+            return "facts_supported"
+        comparison = (
+            "statement",
+            "subject_ref",
+            "predicate",
+            "status",
+            "applicable_at",
+            "valid_from",
+            "valid_until",
+            "category",
+            "manual",
+            "deleted_at",
+            "inferred",
+            "inference_reason",
+        )
+        if (
+            all(old[k] == fields[k] for k in comparison)
+            and combined == old["evidence"]
+            and set(related) == set(_related(cur, ident))
+        ):
+            return "facts_supported"
+        evidence = combined[-64:]
+    _write(cur, ident, version, fields, related, evidence)
+    return "facts_updated" if old else "facts_created"
+
+
+def change(cur, owner, ident, *, statement=None, category=None, importance=None, delete=False):
+    from datetime import datetime, timezone
+
+    bind(cur, owner)
+    cur.execute(
+        "SELECT * FROM graph_knowledge_items WHERE knowledge_id=%s AND deleted_at IS NULL", (ident,)
+    )
+    row = cur.fetchone()
+    if not row:
+        return None
+    now = datetime.now(timezone.utc)
+    fields = {
+        **row,
+        "manual": True,
+        "updated_at": now,
+        "deleted_at": now if delete else None,
+        "revision": row["revision"] + 1,
+    }
+    if statement is not None:
+        fields.update(statement=statement.strip(), inferred=False, inference_reason=None)
+    if category is not None:
+        fields["category"] = category
+    if importance is not None:
+        fields["importance"] = importance
+    _write(cur, ident, row["graph_version"], fields, _related(cur, ident), row["evidence"])
+    cur.execute("SELECT * FROM graph_knowledge_items WHERE knowledge_id=%s", (ident,))
+    return cur.fetchone()
+
+
+def move_visible_subject(cur, before, after):
+    """Correct readable current claims. Keep old evidence and historical endpoints pinned."""
+    cur.execute(
+        """SELECT k.* FROM graph_knowledge_items k WHERE EXISTS(SELECT FROM graph_claim_subject_rows s
+        WHERE s.knowledge_id=k.knowledge_id AND s.subject_ref=%s) ORDER BY k.knowledge_id""",
+        (before,),
+    )
+    for row in cur.fetchall():
+        fields = dict(row)
+        related = [after if ref == before else ref for ref in _related(cur, row["knowledge_id"])]
+        if row["subject_ref"] == before:
+            cur.execute(
+                "SELECT 1 FROM graph_claim_rows WHERE user_email=%s AND subject_ref=%s AND predicate=%s",
+                (row["user_email"], after, row["predicate"]),
+            )
+            if cur.fetchone():
+                fields["predicate"] = row["predicate"][:65] + ".merged." + row["knowledge_id"][:20]
+            fields["subject_ref"] = after
+        fields["revision"] += 1
+        _write(cur, row["knowledge_id"], row["graph_version"], fields, related, row["evidence"])
+
+
+def index_candidate(cur, owners):
+    selected = None
+    for owner in owners:
+        bind(cur, owner)
+        cur.execute(
+            """SELECT knowledge_id,statement,user_email,graph_version,updated_at FROM graph_knowledge_items
+          WHERE user_email=%s AND deleted_at IS NULL AND embedding IS NULL ORDER BY updated_at DESC,knowledge_id LIMIT 1""",
+            (owner,),
+        )
+        candidate = cur.fetchone()
+        if candidate and (not selected or candidate["updated_at"] > selected["updated_at"]):
+            selected = candidate
+    return selected
+
+
+def index_result(cur, row, vector):
+    bind(cur, row["user_email"])
+    cur.execute(
+        """UPDATE graph_claim_keys k SET embedding=%s,embedding_version=%s FROM graph_knowledge_items v
+        WHERE v.assertion_id=k.assertion_id AND k.knowledge_id=%s AND v.graph_version=%s AND v.deleted_at IS NULL""",
+        (list(vector), row["graph_version"], row["knowledge_id"], row["graph_version"]),
+    )
+
+
+def dispatch_invalidation():
+    if not db.GRAPH_TASK_SCHEMA:
+        return
+    from uuid import uuid4
+
+    token = uuid4()
+    with db.get_conn() as conn:
+        work = conn.execute(
+            "SELECT change_id FROM graph_claim_deliveries('summary_invalidation',10,%s,120)",
+            (token,),
+        ).fetchall()
+        conn.commit()
+        for row in work:
+            conn.execute("SELECT graph_invalidate_summaries(%s,%s)", (row["change_id"], token))
+            conn.commit()

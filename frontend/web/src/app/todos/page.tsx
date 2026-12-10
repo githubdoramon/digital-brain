@@ -244,6 +244,7 @@ export default function TodosPage() {
 
     try {
       await api.post("/ingest/todo", {
+        operation_id: Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-"),
         todo_id: todo.todo_id,
         description: todo.description,
         status: nextStatus,
@@ -293,6 +294,7 @@ export default function TodosPage() {
 
     try {
       await api.post("/ingest/todo", {
+        operation_id: Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-"),
         todo_id: todo.todo_id,
         description: todo.description,
         status: todo.status,

@@ -232,6 +232,18 @@ CONVERSATION_INDEX = ScheduledJobSpec(
     trigger_source="conversation persistence and startup backfill",
 )
 
+GRAPH_SEARCH_INDEX = ScheduledJobSpec(
+    job_type="graph_search_index",
+    label="Task and project search index",
+    worker_module="graph_search_jobs",
+    schedule_kind="polling",
+    time_utc=None,
+    poll_seconds=2,
+    retry_seconds=5,
+    description="Indexes task and project text for semantic search. Text edits trigger reindexing.",
+    trigger_source="task and project edits and startup backfill",
+)
+
 SCHEDULED_INTELLIGENCE = ScheduledJobSpec(
     job_type="scheduled_intelligence",
     label="Memory analysis",
@@ -263,6 +275,7 @@ SCHEDULED_JOBS: tuple[ScheduledJobSpec, ...] = (
     KNOWLEDGE_LEARNING,
     SCHEDULED_INTELLIGENCE,
     CONVERSATION_INDEX,
+    GRAPH_SEARCH_INDEX,
     PROPOSED_EVENTS_DAILY,
     DAILY_BRIEFING,
     EMERGENCY_STOCK,
@@ -330,6 +343,12 @@ def _load_runtime_status() -> dict[str, dict[str, Any]]:
             "worker_alive": False,
             "error": "Conversation index status unavailable",
         }
+    try:
+        import graph_search_jobs
+
+        status[GRAPH_SEARCH_INDEX.job_type] = graph_search_jobs.get_worker_status()
+    except Exception:
+        status[GRAPH_SEARCH_INDEX.job_type] = {"worker_alive": False}
     try:
         import proposed_event_jobs
 

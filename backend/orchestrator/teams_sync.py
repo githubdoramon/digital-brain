@@ -8,6 +8,7 @@ from datetime import datetime
 from html.parser import HTMLParser
 from urllib.parse import quote
 
+import db
 import teams_connection
 import teams_graph
 from db import get_conn
@@ -41,13 +42,16 @@ def projection(item, source, tenant, self_id, cutoff, reply_id=None):
     sender_tenant = sender.get("tenantId") or tenant
     sent = item.get("createdDateTime")
     message_id = item.get("id")
-    if not sender_id or not sent or not message_id:
+    deleted = item.get("deletedDateTime")
+    edited = item.get("lastEditedDateTime")
+    partial = not sender_id or not sent
+    if not message_id or (partial and (not db.GRAPH_TASK_SCHEMA or not (deleted or edited))):
         return None
     try:
-        sent_time = datetime.fromisoformat(sent.replace("Z", "+00:00"))
+        sent_time = datetime.fromisoformat((sent or deleted or edited).replace("Z", "+00:00"))
     except (ValueError, AttributeError):
         return None
-    if sent_time.tzinfo is None or sent_time < cutoff:
+    if sent_time.tzinfo is None or (sent_time < cutoff and not (deleted or edited)):
         return None
     body = item.get("body") or {}
     value = str(body.get("content") or "")
@@ -59,16 +63,15 @@ def projection(item, source, tenant, self_id, cutoff, reply_id=None):
         return None
     attachments = [{"type": "attachment", "filename": str(a.get("name") or "")[:512], "size": 0}
                    for a in (item.get("attachments") or [])[:5] if isinstance(a, dict)]
-    deleted = item.get("deletedDateTime")
     if not value and not attachments and not deleted:
         return None
-    edited = item.get("lastEditedDateTime")
     return {"kind": "revoke" if deleted else "edit" if edited else "message", "origin": "history", "chat": source["archive_chat"],
-            "sender": stable_id(sender_tenant, sender_id) + "@teams.user", "id": str(message_id),
+            "sender": (stable_id(sender_tenant, sender_id) + "@teams.user") if sender_id else "", "id": str(message_id),
             "sent_at": sent_time.isoformat(), "effective_at": (deleted or edited or sent).replace("Z", "+00:00"),
             "outgoing": sender_id == self_id and sender_tenant == tenant, "name": str(sender.get("displayName") or "")[:512],
             "title": source["title"], "self_jid": stable_id(tenant, self_id) + "@teams.user",
-            "body": value, "attachments": attachments, "reply_id": reply_id,
+            "body": value, "attachments": attachments, "reply_id": reply_id or item.get("replyToId"),
+            "partial_metadata": partial, "thread_parent": (reply_id or item.get("replyToId") or "") if source["kind"]=="channel" else "",
             "forwarded": False, "conversation_kind": ("channel" if source["kind"] == "channel" else
                                   "direct" if source.get("source_metadata", {}).get("chat_type") == "oneOnOne" else "group")}
 

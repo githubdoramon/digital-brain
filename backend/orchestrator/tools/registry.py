@@ -11,6 +11,7 @@ The registry maintains all tool contracts and provides:
 import threading
 from typing import Any, Optional
 
+import db
 from observability.logger import get_runtime_logger
 from ui_dsl.validator import validate_ui_directive_tool_param
 
@@ -22,11 +23,23 @@ from .contracts import (
 
 logger = get_runtime_logger(__name__)
 
+def memory_sources() -> list[str]:
+    sources = ["event", "document", "conversation", "message", "knowledge"]
+    if db.GRAPH_TASK_SCHEMA == "brain_graph":
+        sources.extend(["task", "project"])
+    return sources
+
+
+def is_project_memory_search(args: dict[str, Any]) -> bool:
+    sources = args.get("sources")
+    return sources == ["project"] or (not sources and bool(args.get("current_thread_only")))
+
+
 # Tool group definitions - maps group names to tool names
 TOOL_GROUPS = {
-    "memory": ["search_projects", "get_project", "search_memories", "get_events", "get_document", "get_conversation",
+    "memory": ["get_project", "search_memories", "get_events", "get_document", "get_conversation",
                "search_current_chat", "read_current_chat_message", "get_message", "summarize_memories"],
-    "graph": ["query_graph"],
+    "graph": ["query_graph", "search_graph"],
     "resolution": [
         "resolve_contacts",
         "lookup_contact",
@@ -197,41 +210,6 @@ def _register_all_tools(registry: ToolRegistry) -> None:
 
     registry.register(
         ToolContract(
-            name="search_projects",
-            description="Find the user's projects by title, goal or description. Omit query to list unarchived projects. Clarify ambiguous matches before fetching members.",
-            parameters=[
-                ToolParameter(
-                    name="query",
-                    type="string",
-                    max_length=200,
-                    description="Project name or distinctive outcome keywords.",
-                ),
-                ToolParameter(
-                    name="status", type="string", enum=["planned", "ongoing", "done", "cancelled"],
-                    description="Filter by project lifecycle status.",
-                ),
-                ToolParameter(
-                    name="current_thread_only",
-                    type="boolean",
-                    description="Only projects linked to this Brain chat. Use for an implicit project follow-up.",
-                ),
-                ToolParameter(
-                    name="include_archived",
-                    type="boolean",
-                    description="Include archived projects when relevant.",
-                ),
-                ToolParameter(
-                    name="offset",
-                    type="integer",
-                    minimum=0,
-                    description="Skip this many prior results (pages of ten).",
-                ),
-            ],
-            constraints=["read_only"],
-        )
-    )
-    registry.register(
-        ToolContract(
             name="get_project",
             description="Read one resolved project and the requested part of its graph. Use open_tasks for outstanding work, decisions for project decisions. Inspect linked event/document/message evidence for explanations. Conversation membership alone does not establish relevance.",
             parameters=[
@@ -240,7 +218,7 @@ def _register_all_tools(registry: ToolRegistry) -> None:
                     type="string",
                     required=True,
                     min_length=1,
-                    description="Exact project ID returned by search_projects.",
+                    description="Exact project_id returned by search_memories with sources=[project].",
                 ),
                 ToolParameter(
                     name="section",
@@ -255,6 +233,7 @@ def _register_all_tools(registry: ToolRegistry) -> None:
                         "conversation",
                         "knowledge",
                         "decisions",
+                        *(["connections"] if db.GRAPH_TASK_SCHEMA else []),
                         "messages",
                     ],
                     description="The information needed to answer the question.",
@@ -281,6 +260,9 @@ def _register_all_tools(registry: ToolRegistry) -> None:
         ToolContract(
             name="search_memories",
             description=(
+                "Find records by topic across searchable sources. Narrow by sources and use status, archive and date filters for topic searches. "
+                "Find projects by title, goal or description using sources=[project]. Omit query to list projects. Set current_thread_only for projects linked to this chat. "
+                "Use search_graph to test other required relationships. "
                 "Search learned facts and entity relationships with original evidence, personal events, notes, documents, past assistant conversations, and archived WhatsApp and Telegram messages. "
                 "External message retrieval is keyword-based: use concise topic words. Inspect message hits with get_message. "
                 "Conversation results exclude the current chat; inspect them with get_conversation. For this chat use search_current_chat. "
@@ -294,18 +276,30 @@ def _register_all_tools(registry: ToolRegistry) -> None:
             parameters=[
                 ToolParameter(
                     name="sources", type="array", required=False, items_type="string",
-                    description="Optional sources: event, document, conversation, message, knowledge. Defaults to all. Knowledge retains source evidence, uncertainty and applicability dates; tags exclude knowledge. Message contact filters use confirmed sender or direct-chat counterpart links. Tags exclude external messages.",
-                    validator=lambda values: all(value in {"event", "document", "conversation", "message", "knowledge"} for value in values),
+                    description=("Defaults to all listed sources. Tasks match their text or a linked project. "
+                                 "Contact filters use recorded task contacts, direct contact assignees and project contributors. "
+                                 "Time filters use task due date (creation if undated) or project creation. "
+                                 "Tags exclude tasks, projects, knowledge and external messages. "
+                                 "Messages use confirmed sender or direct-chat counterpart links."),
+                    items_schema={"type": "string", "enum": sorted(set(memory_sources()) | {"project"})},
+                    validator=lambda values: all(value in {*memory_sources(), "project"} for value in values),
                 ),
                 ToolParameter(
                     name="query",
                     type="string",
                     description=(
-                        "Natural-language retrieval topic. Prefer semantic intent terms (for example interactions, calls, 1:1, lunch, "
+                        "Required retrieval topic except for project-only listing. Prefer semantic intent terms (for example interactions, calls, 1:1, lunch, "
                         "conversation) over narrow single labels. Avoid stuffing person names when `contact_ids` are provided."
                     ),
-                    required=True,
                     min_length=1,
+                ),
+                ToolParameter(
+                    name="current_thread_only", type="boolean",
+                    description="Only projects linked to the current Brain chat. Use with sources=[project], or omit sources to imply project.",
+                ),
+                ToolParameter(
+                    name="offset", type="integer", minimum=0,
+                    description="Project-only searches can resume from next_offset in the previous page.",
                 ),
                 ToolParameter(
                     name="limit",
@@ -336,6 +330,15 @@ def _register_all_tools(registry: ToolRegistry) -> None:
                     required=False,
                 ),
                 ToolParameter(
+                    name="status", type="string",
+                    enum=["pending", "completed", "planned", "ongoing", "done", "cancelled"],
+                    description="Filter by lifecycle status. Tasks use pending, completed or cancelled. Projects use planned, ongoing, done or cancelled.",
+                ),
+                ToolParameter(
+                    name="archived", type="boolean", nullable=True,
+                    description="Project archive filter: true for archived, false for unarchived, null for both. Project listings and current-chat lookups default to unarchived.",
+                ),
+                ToolParameter(
                     name="contact_ids",
                     type="array",
                     description=(
@@ -350,7 +353,7 @@ def _register_all_tools(registry: ToolRegistry) -> None:
                     name="tags",
                     type="array",
                     description=(
-                        "Optional tag filter for action=`by_time_span`. Use for domain-bounded windows like work or health. Multiple tags use OR logic."
+                        "Filter to sources with the requested tags, including events and documents. Multiple tags use OR logic."
                     ),
                     required=False,
                     items_type="string",
@@ -669,6 +672,52 @@ def _register_all_tools(registry: ToolRegistry) -> None:
             constraints=["read_only"],
         )
     )
+
+    if db.GRAPH_TASK_SCHEMA == "brain_graph":
+        registry.register(
+            ToolContract(
+                name="search_graph",
+                description=(
+                    "Find records by a required relationship. For a known project's tasks, use kind=task, "
+                    "predicate=IN_PROJECT, side=subject and connected_to=the project's graph node_id. get_project "
+                    "task sections list tasks; use search_graph for membership combined with a topic or date "
+                    "window. Build one call from the user's constraints: query is the topic in the user's own "
+                    "words, status is the task state, time_start and time_end are the requested date bounds. "
+                    "Include all that apply together. With no query, the result includes every topic. Resolve an "
+                    "unknown node_id with search_memories and sources=[project]. For recorded mothers use "
+                    "kind=contact, predicate=PARENT_OF, side=subject, role=mother. Use search_memories for a "
+                    "topic without a required relationship."
+                ),
+                parameters=[
+                    ToolParameter(name="kind", type="string", required=True, enum=["contact", "task", "project", "event", "document", "place", "thread", "conversation"],
+                                  description="Kind of record to return."),
+                    ToolParameter(name="query", type="string", max_length=400,
+                                  description="Search terms or a topic for task or project search."),
+                    ToolParameter(name="predicate", type="string", required=True, max_length=40,
+                                  description="Canonical graph predicate such as PARENT_OF, SPOUSE_OF, IN_PROJECT or ASSIGNED_TO."),
+                    ToolParameter(name="side", type="string", enum=["subject","object"], default="subject",
+                                  description="Which endpoint of the relationship to return."),
+                    ToolParameter(name="role", type="string", max_length=40,
+                                  description="Recorded role on the selected endpoint, such as mother, father or daughter."),
+                    ToolParameter(name="connected_to", type="integer",
+                                  description="Optional exact graph node ID on the opposite endpoint."),
+                    ToolParameter(name="status", type="string",
+                                  enum=["pending","completed","planned","ongoing","done","cancelled"],
+                                  description="Task or project status filter."),
+                    ToolParameter(name="archived", type="boolean",
+                                  description="Filter project archive status. Omit for all."),
+                    ToolParameter(name="time_start", type="string",
+                                  description="Optional ISO 8601 lower bound for task due date (creation if undated) or project creation."),
+                    ToolParameter(name="time_end", type="string",
+                                  description="Optional ISO 8601 upper bound for task due date (creation if undated) or project creation."),
+                    ToolParameter(name="limit", type="integer", minimum=1, maximum=100, default=20,
+                                  description="Maximum results per page."),
+                    ToolParameter(name="offset", type="integer", minimum=0, default=0,
+                                  description="Skip this many prior results for the same query."),
+                ],
+                constraints=["read_only"],
+            )
+        )
 
     # query_graph
     registry.register(

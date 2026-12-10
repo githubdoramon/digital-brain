@@ -8,7 +8,9 @@ from uuid import uuid4
 from psycopg.rows import dict_row
 from psycopg.types.json import Json
 
-from db import get_conn
+import db
+from db import CHAT_MESSAGES, get_conn
+from graph_projects import bind
 from observability.logger import get_runtime_logger
 
 logger = get_runtime_logger(__name__)
@@ -146,7 +148,7 @@ def list_threads(user_email: str) -> list[dict[str, Any]]:
         return []
     with get_conn() as conn, conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
-            """
+            f"""
             SELECT
                 t.id,
                 t.title,
@@ -154,7 +156,7 @@ def list_threads(user_email: str) -> list[dict[str, Any]]:
                 t.updated_at,
                 (
                     SELECT LEFT(content, 160)
-                    FROM conversation_messages m
+                    FROM {CHAT_MESSAGES} m
                     WHERE m.thread_id = t.id
                     ORDER BY m.created_at DESC, m.message_id DESC
                     LIMIT 1
@@ -178,7 +180,7 @@ def _keyword_search_threads(user_email: str, query: str, limit: int = 100) -> li
     bounded_limit = max(1, min(int(limit), 200))
     with get_conn() as conn, conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
-            """
+            f"""
             WITH search_query AS (
                 SELECT plainto_tsquery('simple', unaccent(%s)) AS tsquery
             ), message_matches AS (
@@ -187,7 +189,7 @@ def _keyword_search_threads(user_email: str, query: str, limit: int = 100) -> li
                     m.message_id AS matched_message_id,
                     ts_rank_cd(m.content_tsv, q.tsquery) AS message_score,
                     LEFT(m.content, 160) AS matched_message_preview
-                FROM conversation_messages m
+                FROM {CHAT_MESSAGES} m
                 JOIN conversation_threads owner
                     ON owner.id = m.thread_id AND owner.user_email = %s
                 CROSS JOIN search_query q
@@ -201,7 +203,7 @@ def _keyword_search_threads(user_email: str, query: str, limit: int = 100) -> li
                 t.updated_at,
                 (
                     SELECT LEFT(content, 160)
-                    FROM conversation_messages m
+                    FROM {CHAT_MESSAGES} m
                     WHERE m.thread_id = t.id
                     ORDER BY m.created_at DESC, m.message_id DESC
                     LIMIT 1
@@ -239,8 +241,8 @@ def search_threads(user_email: str, query: str, limit: int = 100) -> list[dict[s
     if missing:
         with get_conn() as conn, conn.cursor(row_factory=dict_row) as cur:
             cur.execute(
-                """SELECT t.id, t.title, t.created_at, t.updated_at,
-                   (SELECT LEFT(m.content, 160) FROM conversation_messages m WHERE m.thread_id = t.id
+                f"""SELECT t.id, t.title, t.created_at, t.updated_at,
+                   (SELECT LEFT(m.content, 160) FROM {CHAT_MESSAGES} m WHERE m.thread_id = t.id
                     ORDER BY m.created_at DESC, m.message_id DESC LIMIT 1) AS last_message_preview
                    FROM conversation_threads t WHERE t.user_email = %s AND t.id = ANY(%s)""",
                 (user_email, missing),
@@ -274,14 +276,14 @@ def get_thread_with_messages(thread_id: str, user_email: str) -> dict[str, Any] 
             return None
 
         cur.execute(
-            """
+            f"""
             SELECT
                 message_id,
                 role,
                 content,
                 metadata,
                 created_at
-            FROM conversation_messages
+            FROM {CHAT_MESSAGES}
             WHERE thread_id = %s
             ORDER BY created_at ASC, message_id ASC
             """,
@@ -345,8 +347,12 @@ def load_working_context(thread_id: str, user_email: str) -> tuple[list[dict], d
     import conversation_workspace as workspace
 
     with get_conn() as conn, conn.cursor(row_factory=dict_row) as cur:
+        bind(cur,user_email)
+        checkpoint="active_workspace"
+        if db.GRAPH_TASK_SCHEMA:
+            checkpoint="graph_read_workspace(id,active_workspace)"
         cur.execute(
-            """SELECT active_workspace, clock_timestamp() AS started_at
+            f"""SELECT {checkpoint} AS active_workspace, clock_timestamp() AS started_at
                FROM conversation_threads WHERE id = %s AND user_email = %s FOR SHARE""",
             (thread_id, user_email),
         )
@@ -355,11 +361,11 @@ def load_working_context(thread_id: str, user_email: str) -> tuple[list[dict], d
             raise LookupError("Thread not found for user")
         saved = thread["active_workspace"]
         cur.execute(
-            """SELECT message_id, role, left(content, %s) AS content, length(content) AS content_length,
+            f"""SELECT message_id, role, left(content, %s) AS content, length(content) AS content_length,
                       created_at, metadata->'request_time' AS clock, metadata->'resolved_place' AS place,
                       metadata->>'learning_owner' AS learning_owner,
                       metadata->>'attachment_pdf_id' AS attachment_pdf_id
-               FROM conversation_messages WHERE thread_id = %s AND role IN ('user','assistant')
+               FROM {CHAT_MESSAGES} WHERE thread_id = %s AND role IN ('user','assistant')
                ORDER BY created_at DESC, message_id DESC LIMIT %s""",
             (workspace.MAX_MESSAGE_CHARS, thread_id, workspace.RECENT_MESSAGES),
         )
@@ -368,11 +374,11 @@ def load_working_context(thread_id: str, user_email: str) -> tuple[list[dict], d
         if saved.get("goal_message_id"):
             spans = [{"message_id": saved["goal_message_id"]}, *saved.get("notes", [])]
             cur.execute(
-                """SELECT m.message_id, left(m.content, 1101) AS content, m.created_at,
+                f"""SELECT m.message_id, left(m.content, 1101) AS content, m.created_at,
                           m.metadata->'request_time' AS clock,
                           substr(m.content, span.start_at + 1, span.size) AS selection
                    FROM unnest(%s::bigint[], %s::int[], %s::int[]) AS span(id, start_at, size)
-                   JOIN conversation_messages m ON m.message_id = span.id
+                   JOIN {CHAT_MESSAGES} m ON m.message_id = span.id
                    WHERE m.thread_id = %s AND m.role = 'user'""",
                 ([s["message_id"] for s in spans], [s.get("offset", 0) for s in spans],
                  [s.get("length", 0) for s in spans], thread_id),
@@ -395,9 +401,9 @@ def get_latest_assistant_metadata(thread_id: str, user_email: str) -> dict[str, 
 
     with get_conn() as conn, conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
-            """
+            f"""
             SELECT m.metadata
-            FROM conversation_messages m
+            FROM {CHAT_MESSAGES} m
             JOIN conversation_threads t ON t.id = m.thread_id
             WHERE m.thread_id = %s
               AND t.user_email = %s
@@ -429,9 +435,9 @@ def get_active_command_preview_id(thread_id: str, user_email: str) -> str | None
 
     with get_conn() as conn, conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
-            """
+            f"""
             SELECT m.metadata
-            FROM conversation_messages m
+            FROM {CHAT_MESSAGES} m
             JOIN conversation_threads t ON t.id = m.thread_id
             WHERE m.thread_id = %s
               AND t.user_email = %s
@@ -476,14 +482,14 @@ def get_command_exchange_from_metadata(
 
     with get_conn() as conn, conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
-            """
+            f"""
             SELECT
                 m.thread_id,
                 m.message_id AS assistant_message_id,
                 m.metadata AS assistant_metadata,
                 (
                     SELECT u.content
-                    FROM conversation_messages u
+                    FROM {CHAT_MESSAGES} u
                     WHERE u.thread_id = m.thread_id
                       AND u.role = 'user'
                       AND (
@@ -493,7 +499,7 @@ def get_command_exchange_from_metadata(
                     ORDER BY u.created_at DESC, u.message_id DESC
                     LIMIT 1
                 ) AS user_message
-            FROM conversation_messages m
+            FROM {CHAT_MESSAGES} m
             JOIN conversation_threads t ON t.id = m.thread_id
             WHERE t.user_email = %s
               AND m.role = 'assistant'
@@ -551,14 +557,14 @@ def record_exchange(
 
     with get_conn() as conn, conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
-            """
+            f"""
             SELECT
                 id,
                 title,
                 active_workspace,
                 (
                     SELECT COUNT(*)
-                    FROM conversation_messages
+                    FROM {CHAT_MESSAGES}
                     WHERE thread_id = %s
                 ) AS message_count
             FROM conversation_threads
@@ -597,10 +603,18 @@ def record_exchange(
             from conversation_workspace import advance
 
             user_id = next(item["message_id"] for item in inserted if item["role"] == "user")
-            checkpoint = advance(row["active_workspace"], workspace_change, user_id, user_message)
+            saved=row["active_workspace"]
+            if db.GRAPH_TASK_SCHEMA:
+                bind(cur,user_email)
+                cur.execute("SELECT graph_read_workspace(%s,%s) AS checkpoint",(thread_id,Json(saved)))
+                saved=cur.fetchone()["checkpoint"]
+            checkpoint = advance(saved, workspace_change, user_id, user_message)
             if checkpoint is not None:
-                cur.execute("UPDATE conversation_threads SET active_workspace=%s WHERE id=%s",
-                            (Json(checkpoint), thread_id))
+                if db.GRAPH_TASK_SCHEMA:
+                    cur.execute("SELECT graph_write_workspace(%s,%s)",(thread_id,Json(checkpoint)))
+                else:
+                    cur.execute("UPDATE conversation_threads SET active_workspace=%s WHERE id=%s",
+                                (Json(checkpoint), thread_id))
 
         if title_candidate:
             cur.execute(
@@ -679,9 +693,9 @@ def find_message_id_by_metadata_preview(preview_id: str) -> int | None:
     """
     with get_conn() as conn, conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
-            """
+            f"""
             SELECT message_id
-            FROM conversation_messages
+            FROM {CHAT_MESSAGES}
             WHERE role = 'assistant'
               AND metadata -> 'command_result' ->> 'preview_id' = %s
             ORDER BY created_at DESC
@@ -859,12 +873,12 @@ def delete_empty_threads(user_email: str | None = None) -> int:
     with get_conn() as conn, conn.cursor() as cur:
         if user_email:
             cur.execute(
-                """
+                f"""
                 DELETE FROM conversation_threads t
                 WHERE t.user_email = %s
                   AND NOT EXISTS (
                       SELECT 1
-                      FROM conversation_messages m
+                      FROM {CHAT_MESSAGES} m
                       WHERE m.thread_id = t.id
                   )
                   AND NOT EXISTS (
@@ -879,11 +893,11 @@ def delete_empty_threads(user_email: str | None = None) -> int:
             )
         else:
             cur.execute(
-                """
+                f"""
                 DELETE FROM conversation_threads t
                 WHERE NOT EXISTS (
                     SELECT 1
-                    FROM conversation_messages m
+                    FROM {CHAT_MESSAGES} m
                     WHERE m.thread_id = t.id
                 )
                   AND NOT EXISTS (

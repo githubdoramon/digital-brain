@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import graph_associations as graph_assoc
+
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 import contact_groups as contact_groups_service
 import contacts as contacts_service
+import graph_projects
 import immich_client
 import places as places_service
 from auth import get_current_user, require_service_api_key
@@ -102,10 +105,10 @@ def _search_mobile_contacts(
         if not place_ids:
             return []
         filters.append(
-            """
+            f"""
             EXISTS (
                 SELECT 1
-                FROM contact_places cp
+                FROM {graph_assoc.CONTACT_PLACES} cp
                 WHERE cp.contact_id = c.contact_id
                   AND cp.place_id = ANY(%s)
             )
@@ -121,10 +124,10 @@ def _search_mobile_contacts(
         if not event_ids:
             return []
         filters.append(
-            """
+            f"""
             EXISTS (
                 SELECT 1
-                FROM event_contacts ec
+                FROM {graph_assoc.EVENT_CONTACTS} ec
                 WHERE ec.contact_id = c.contact_id
                   AND ec.event_id = ANY(%s)
             )
@@ -134,6 +137,7 @@ def _search_mobile_contacts(
 
     where_clause = " AND ".join(filters)
     with get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur,user_email)
         cur.execute(
             f"""
             SELECT c.contact_id

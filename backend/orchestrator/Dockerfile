@@ -50,5 +50,6 @@ RUN mkdir -p /app/models/kokoro \
 
 COPY . /app
 
+ENV BRAIN_GRAPH_SCHEMA=brain_graph POSTGRES_SCHEMA=brain
 EXPOSE 8000
-CMD ["uvicorn", "app:api", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["/bin/sh", "/app/scripts/start_orchestrator.sh"]

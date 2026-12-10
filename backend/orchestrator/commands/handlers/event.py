@@ -5,6 +5,8 @@ The /event command allows users to add new memories/events to the database.
 It extracts entities, checks for existing ones, and asks for confirmation.
 """
 
+import graph_associations as graph_assoc
+
 import re
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
@@ -1958,7 +1960,7 @@ def _load_time_bounded_event_candidates(
     try:
         with get_conn() as conn, conn.cursor() as cur:
             cur.execute(
-                """
+                f"""
                 SELECT
                   e.id,
                   e.start_date,
@@ -1969,7 +1971,7 @@ def _load_time_bounded_event_candidates(
                   e.title,
                   e.summary,
                   p.name AS place_name
-                FROM events AS e
+                FROM {graph_assoc.EVENTS} AS e
                 LEFT JOIN places AS p ON p.place_id = e.place_id
                 WHERE e.start_date >= %s
                   AND e.start_date < %s

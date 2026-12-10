@@ -99,7 +99,7 @@ def present(obj: Any, name: str) -> bool:
         return False
 
 
-def content(proto: Any) -> tuple[str, list[dict], str | None]:
+def content(proto: Any) -> tuple[str, list[dict], Any]:
     # Unwrap only known message wrappers; do not recurse through arbitrary fields.
     for _ in range(4):
         wrapper = next(
@@ -126,7 +126,7 @@ def content(proto: Any) -> tuple[str, list[dict], str | None]:
         extended = proto.extendedTextMessage
         text = extended.text
         if present(extended, "contextInfo"):
-            reply = extended.contextInfo.stanzaId or None
+            reply = extended.contextInfo if extended.contextInfo.stanzaId else None
     for field, kind in (
         ("imageMessage", "image"),
         ("videoMessage", "video"),
@@ -145,7 +145,7 @@ def content(proto: Any) -> tuple[str, list[dict], str | None]:
                 }
             )
             if present(media, "contextInfo"):
-                reply = media.contextInfo.stanzaId or reply
+                reply = media.contextInfo if media.contextInfo.stanzaId else reply
     if len(text) > MAX_TEXT:
         raise ValueError("message_too_large")
     return text, attachments, reply
@@ -192,6 +192,8 @@ def normalize_message(
         ):
             return None
         key = control.key
+        if getattr(key, "remoteJID", "") and jid(key.remoteJID) != chat_id:
+            raise ValueError("mutation_chat_mismatch")
         target_sender = key.participant or (self_jid if key.fromMe else "")
         if not target_sender and not chat_id.endswith("@g.us"):
             target_sender = chat_id
@@ -209,7 +211,16 @@ def normalize_message(
             record["effective_at"] = timestamp(control.timestampMs / 1000)
         proto = control.editedMessage if control.type == ProtocolKind.EDIT else None
     body, attachments, reply = content(proto) if proto is not None else ("", [], None)
-    record.update(body=body, attachments=attachments, reply_id=reply)
+    record.update(body=body, attachments=attachments, reply_id=reply.stanzaId if reply else None)
+    if reply:
+        # Only the optional routing fields. The quoted payload stays outside the projection.
+        for field, attr in (("reply_sender", "participant"), ("reply_chat", "remoteJID")):
+            value = getattr(reply, attr, "")
+            if value:
+                try:
+                    record[field] = jid(value)
+                except ValueError:
+                    record["unresolved_quote_scope"] = True
     # Only a boolean authorship signal is retained; never forwarding authors,
     # quoted bodies, media keys or the rest of ContextInfo.
     record["forwarded"] = False

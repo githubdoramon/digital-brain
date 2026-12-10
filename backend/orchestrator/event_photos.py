@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import graph_associations as graph_assoc
+
 import hashlib
 import os
 from collections.abc import Sequence
@@ -150,7 +152,7 @@ def list_event_photos_for_events(event_ids: Sequence[str]) -> dict[str, list[dic
 
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """
+            f"""
             SELECT ep.event_id,
                    ep.immich_asset_id,
                    ep.checksum,
@@ -166,8 +168,8 @@ def list_event_photos_for_events(event_ids: Sequence[str]) -> dict[str, list[dic
                    ep.metadata,
                    epc.contact_id,
                    c.display_name
-            FROM event_photos ep
-            LEFT JOIN event_photo_contacts epc
+            FROM {graph_assoc.PHOTOS} ep
+            LEFT JOIN {graph_assoc.PHOTO_CONTACTS} epc
               ON epc.event_id = ep.event_id
              AND epc.immich_asset_id = ep.immich_asset_id
             LEFT JOIN contacts c
@@ -213,6 +215,11 @@ def unlink_event_photo(event_id: str, asset_id: str) -> bool:
     normalized_event_id = _normalize_required_string(event_id, "event_id")
     normalized_asset_id = _normalize_required_string(asset_id, "asset_id")
     with get_conn() as conn, conn.cursor() as cur:
+        if graph_assoc.ENABLED:
+            cur.execute("SELECT graph_event_photo(%s,%s,'{}','{}',false) AS removed",(normalized_event_id,normalized_asset_id))
+            removed=cur.fetchone()["removed"]
+            conn.commit()
+            return removed
         cur.execute(
             "DELETE FROM event_photos WHERE event_id = %s AND immich_asset_id = %s",
             (normalized_event_id, normalized_asset_id),
@@ -261,80 +268,88 @@ def _upsert_event_photo(
     )
 
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute(
-            """
-            INSERT INTO event_photos (
-              event_id,
-              immich_asset_id,
-              checksum,
-              original_file_name,
-              mime_type,
-              captured_at,
-              local_asset_id,
-              source,
-              width,
-              height,
-              metadata
-            )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (event_id, immich_asset_id) DO UPDATE
-              SET checksum = EXCLUDED.checksum,
-                  original_file_name = EXCLUDED.original_file_name,
-                  mime_type = EXCLUDED.mime_type,
-                  captured_at = EXCLUDED.captured_at,
-                  local_asset_id = EXCLUDED.local_asset_id,
-                  source = EXCLUDED.source,
-                  width = EXCLUDED.width,
-                  height = EXCLUDED.height,
-                  metadata = EXCLUDED.metadata,
-                  updated_at = NOW()
-            RETURNING event_id,
-                      immich_asset_id,
-                      checksum,
-                      original_file_name,
-                      mime_type,
-                      captured_at,
-                      local_asset_id,
-                      source,
-                      width,
-                      height,
-                      created_at,
-                      updated_at,
-                      metadata
-            """,
-            (
-                event_id,
-                asset_id,
-                checksum,
-                normalized_filename,
-                asset_mime_type,
-                captured_at_value,
-                normalized_local_asset_id,
-                normalized_source,
-                asset_width,
-                asset_height,
-                Jsonb(metadata),
-            ),
-        )
-        photo_row = dict(cur.fetchone() or {})
-        cur.execute(
-            "DELETE FROM event_photo_contacts WHERE event_id = %s AND immich_asset_id = %s",
-            (event_id, asset_id),
-        )
-        if tagged_contacts:
-            cur.executemany(
+        if graph_assoc.ENABLED:
+            attributes={"checksum":checksum,"original_file_name":normalized_filename,"mime_type":asset_mime_type,
+                "captured_at":captured_at_value.isoformat() if captured_at_value else None,"local_asset_id":normalized_local_asset_id,
+                "source":normalized_source,"width":asset_width,"height":asset_height,"metadata":metadata}
+            cur.execute("SELECT graph_event_photo(%s,%s,%s,%s,true)",(event_id,asset_id,Jsonb(attributes),[c["contact_id"] for c in tagged_contacts]))
+            cur.execute("SELECT * FROM graph_event_photos WHERE event_id=%s AND immich_asset_id=%s",(event_id,asset_id))
+            photo_row=dict(cur.fetchone())
+        else:
+            cur.execute(
                 """
-                INSERT INTO event_photo_contacts (event_id, immich_asset_id, contact_id, source)
-                VALUES (%s, %s, %s, %s)
-                ON CONFLICT (event_id, immich_asset_id, contact_id) DO UPDATE
-                  SET source = EXCLUDED.source,
+                INSERT INTO event_photos (
+                  event_id,
+                  immich_asset_id,
+                  checksum,
+                  original_file_name,
+                  mime_type,
+                  captured_at,
+                  local_asset_id,
+                  source,
+                  width,
+                  height,
+                  metadata
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (event_id, immich_asset_id) DO UPDATE
+                  SET checksum = EXCLUDED.checksum,
+                      original_file_name = EXCLUDED.original_file_name,
+                      mime_type = EXCLUDED.mime_type,
+                      captured_at = EXCLUDED.captured_at,
+                      local_asset_id = EXCLUDED.local_asset_id,
+                      source = EXCLUDED.source,
+                      width = EXCLUDED.width,
+                      height = EXCLUDED.height,
+                      metadata = EXCLUDED.metadata,
                       updated_at = NOW()
+                RETURNING event_id,
+                          immich_asset_id,
+                          checksum,
+                          original_file_name,
+                          mime_type,
+                          captured_at,
+                          local_asset_id,
+                          source,
+                          width,
+                          height,
+                          created_at,
+                          updated_at,
+                          metadata
                 """,
-                [
-                    (event_id, asset_id, contact["contact_id"], "immich_tag")
-                    for contact in tagged_contacts
-                ],
+                (
+                    event_id,
+                    asset_id,
+                    checksum,
+                    normalized_filename,
+                    asset_mime_type,
+                    captured_at_value,
+                    normalized_local_asset_id,
+                    normalized_source,
+                    asset_width,
+                    asset_height,
+                    Jsonb(metadata),
+                ),
             )
+            photo_row = dict(cur.fetchone() or {})
+            cur.execute(
+                "DELETE FROM event_photo_contacts WHERE event_id = %s AND immich_asset_id = %s",
+                (event_id, asset_id),
+            )
+            if tagged_contacts:
+                cur.executemany(
+                    """
+                    INSERT INTO event_photo_contacts (event_id, immich_asset_id, contact_id, source)
+                    VALUES (%s, %s, %s, %s)
+                    ON CONFLICT (event_id, immich_asset_id, contact_id) DO UPDATE
+                      SET source = EXCLUDED.source,
+                          updated_at = NOW()
+                    """,
+                    [
+                        (event_id, asset_id, contact["contact_id"], "immich_tag")
+                        for contact in tagged_contacts
+                    ],
+                )
         conn.commit()
 
     photo = _serialize_photo_row(photo_row)
@@ -399,6 +414,11 @@ def _merge_event_contacts(event_id: str, tagged_contacts: Sequence[dict[str, str
     if not contact_ids:
         return
     with get_conn() as conn, conn.cursor() as cur:
+        if graph_assoc.ENABLED:
+            for contact in contact_ids:
+                graph_assoc.change(cur,"EVENT_CONTACT",event_id,contact)
+            conn.commit()
+            return
         cur.executemany(
             """
             INSERT INTO event_contacts (event_id, contact_id)
@@ -426,7 +446,7 @@ def _event_exists(event_id: str) -> bool:
 def _event_photo_exists(event_id: str, asset_id: str) -> bool:
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            "SELECT 1 FROM event_photos WHERE event_id = %s AND immich_asset_id = %s LIMIT 1",
+            f"SELECT 1 FROM {graph_assoc.PHOTOS} WHERE event_id = %s AND immich_asset_id = %s LIMIT 1",
             (event_id, asset_id),
         )
         return cur.fetchone() is not None

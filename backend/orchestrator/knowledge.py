@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import graph_knowledge
+import graph_archive_links as graph_archive
+
 import math
 import re
 from datetime import datetime
 from functools import lru_cache
 
-from db import get_conn
+from db import CHAT_MESSAGES, get_conn
 from knowledge_references import contact_ref, normalize_finding
 from learning_validation import reject
 
@@ -118,10 +121,7 @@ def decorate(cur, owner, finding, outcome):
         return
     ident = row["knowledge_id"]
     for entity in finding.get("entity_records", []):
-        cur.execute(
-            "INSERT INTO knowledge_entities VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING",
-            (owner, entity["entity_ref"], entity["kind"], entity["label"]),
-        )
+        graph_knowledge.label(cur, owner, entity["entity_ref"], entity["kind"], entity["label"])
     cur.execute(
         """UPDATE intelligence_knowledge SET category=%s,inferred=%s,inference_reason=%s,
         revision=revision+1,deleted_at=NULL WHERE knowledge_id=%s""",
@@ -167,6 +167,10 @@ def change(owner, ident, *, statement=None, category=None, importance=None, dele
     import intelligence
 
     with get_conn() as conn, conn.cursor() as cur:
+        if graph_knowledge.db.GRAPH_TASK_SCHEMA:
+            result = graph_knowledge.change(cur, owner, ident, statement=statement, category=category, importance=importance, delete=delete)
+            conn.commit()
+            return result
         cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", ("knowledge:" + owner,))
         cur.execute(
             "SELECT * FROM intelligence_knowledge WHERE user_email=%s AND knowledge_id=%s AND deleted_at IS NULL FOR UPDATE",
@@ -211,7 +215,7 @@ def vector_for(text):
 
 
 def list_items(
-    owner, *, query=None, subject=None, limit=40, offset=0, include_deleted=False, profile=False
+    owner, *, query=None, subject=None, limit=40, offset=0, include_deleted=False, profile=False, include_manifest=False
 ):
     """One lexical/entity search with semantic fallback; all paths retain owner boundaries."""
     import intelligence
@@ -219,22 +223,24 @@ def list_items(
     words = intelligence._query(query or "")
     vector = list(vector_for(query) or []) if query else []
     with get_conn() as conn, conn.cursor() as cur:
+        graph_knowledge.bind(cur, owner)
+        manifest = ",graph_packet_manifest(ARRAY[k.assertion_id]) AS graph_manifest" if include_manifest and graph_knowledge.db.GRAPH_TASK_SCHEMA else ""
         cur.execute(
-            """SELECT k.*, CASE WHEN k.status='current' AND k.valid_until < NOW()
+            f"""SELECT k.*, CASE WHEN k.status='current' AND k.valid_until < NOW()
             THEN 'historical' ELSE k.status END AS status,
-            ARRAY(SELECT subject_ref FROM knowledge_subjects WHERE knowledge_id=k.knowledge_id) AS subjects
-            FROM intelligence_knowledge k
+            ARRAY(SELECT subject_ref FROM {graph_knowledge.SUBJECTS} WHERE knowledge_id=k.knowledge_id) AS subjects{manifest}
+            FROM {graph_knowledge.ITEMS} k
             WHERE k.user_email=%s AND (%s OR k.deleted_at IS NULL)
             AND (NOT %s OR k.category NOT IN ('experience','observation','compatibility','decision'))
-            AND (%s::text IS NULL OR EXISTS(SELECT 1 FROM knowledge_subjects s WHERE s.knowledge_id=k.knowledge_id AND
+            AND (%s::text IS NULL OR EXISTS(SELECT 1 FROM {graph_knowledge.SUBJECTS} s WHERE s.knowledge_id=k.knowledge_id AND
                 (s.subject_ref=%s OR s.subject_ref IN (SELECT 'identity:'||i.identity_id
-                    FROM messaging_identities i JOIN messaging_accounts a USING(account_id)
+                    FROM {graph_archive.IDENTITIES} i JOIN messaging_accounts a USING(account_id)
                     WHERE a.user_email=%s AND 'contact:'||i.contact_id=%s)
                 OR (s.subject_ref='self' AND EXISTS(SELECT 1 FROM contacts c,unnest(c.emails) address
                     WHERE 'contact:'||c.contact_id=%s AND lower(address)=lower(%s))))))
             AND (%s::text IS NULL OR k.search_text @@ to_tsquery('simple',%s)
                 OR knowledge_cosine(k.embedding,%s::float8[]) >= 0.65
-                OR EXISTS(SELECT 1 FROM knowledge_subjects s JOIN knowledge_entities e
+                OR EXISTS(SELECT 1 FROM {graph_knowledge.SUBJECTS} s JOIN {graph_knowledge.ENTITIES} e
                     ON e.user_email=k.user_email AND e.entity_ref=s.subject_ref
                     WHERE s.knowledge_id=k.knowledge_id AND to_tsvector('simple',e.label) @@ to_tsquery('simple',%s)))
             ORDER BY GREATEST(COALESCE(knowledge_cosine(k.embedding,%s::float8[]),0), ts_rank(k.search_text,to_tsquery('simple',%s))) DESC,k.manual DESC,k.importance DESC,k.updated_at DESC,k.knowledge_id LIMIT %s OFFSET %s""",
@@ -269,14 +275,15 @@ def entities_for(owner, query=None, limit=100):
     import intelligence
 
     with get_conn() as conn, conn.cursor() as cur:
+        graph_knowledge.bind(cur, owner)
         cur.execute(
-            """SELECT DISTINCT CASE WHEN i.contact_id IS NOT NULL THEN 'contact:'||i.contact_id ELSE s.subject_ref END AS entity_ref,
+            f"""SELECT DISTINCT CASE WHEN i.contact_id IS NOT NULL THEN 'contact:'||i.contact_id ELSE s.subject_ref END AS entity_ref,
             CASE WHEN s.subject_ref='self' THEN 'Me' ELSE COALESCE(c.display_name,linked.display_name,i.display_name,e.label,'Topic') END AS label,
             COALESCE(e.kind,CASE WHEN s.subject_ref LIKE 'contact:%%' OR s.subject_ref LIKE 'identity:%%' OR s.subject_ref='self' THEN 'person' ELSE 'topic' END) AS kind
-            FROM knowledge_subjects s JOIN intelligence_knowledge k USING(knowledge_id)
-            LEFT JOIN knowledge_entities e ON e.user_email=k.user_email AND e.entity_ref=s.subject_ref
+            FROM {graph_knowledge.SUBJECTS} s JOIN {graph_knowledge.ITEMS} k USING(knowledge_id)
+            LEFT JOIN {graph_knowledge.ENTITIES} e ON e.user_email=k.user_email AND e.entity_ref=s.subject_ref
             LEFT JOIN contacts c ON 'contact:'||c.contact_id=s.subject_ref
-            LEFT JOIN messaging_identities i ON 'identity:'||i.identity_id=s.subject_ref AND i.account_id IN (SELECT account_id FROM messaging_accounts WHERE user_email=k.user_email)
+            LEFT JOIN {graph_archive.IDENTITIES} i ON 'identity:'||i.identity_id=s.subject_ref AND i.account_id IN (SELECT account_id FROM messaging_accounts WHERE user_email=k.user_email)
             LEFT JOIN contacts linked ON linked.contact_id=i.contact_id
             WHERE k.user_email=%s AND k.deleted_at IS NULL
             AND (%s::text IS NULL OR to_tsvector('simple',COALESCE(c.display_name,linked.display_name,i.display_name,e.label,'Me')) @@ to_tsquery('simple',%s))
@@ -288,8 +295,10 @@ def entities_for(owner, query=None, limit=100):
 
 def summary_for(owner, subject):
     with get_conn() as conn, conn.cursor() as cur:
+        graph_knowledge.bind(cur, owner)
+        summary_rows = "graph_visible_summaries" if graph_knowledge.db.GRAPH_TASK_SCHEMA else "knowledge_summaries"
         cur.execute(
-            """SELECT summary,version,rendered_version FROM knowledge_summaries
+            f"""SELECT summary,version,rendered_version FROM {summary_rows}
             WHERE user_email=%s AND subject_ref=%s""",
             (owner, subject),
         )
@@ -306,7 +315,7 @@ def source_is_current(cur, row, owner, *, lock=True):
         return None
     if kind == "chat":
         cur.execute(
-            """SELECT m.content AS text FROM conversation_messages m JOIN conversation_threads t
+            f"""SELECT m.content AS text FROM {CHAT_MESSAGES} m JOIN conversation_threads t
             ON t.id=m.thread_id WHERE m.message_id::text=%s AND t.user_email=%s AND m.role='user'"""
             + (" FOR SHARE OF m" if lock else ""),
             (row["entity_id"], owner),
@@ -364,7 +373,7 @@ def contact_matches(owner, query, limit=40):
             elif ref.startswith("identity:"):
                 with get_conn() as conn, conn.cursor() as cur:
                     cur.execute(
-                        """SELECT i.contact_id FROM messaging_identities i JOIN messaging_accounts a USING(account_id)
+                        f"""SELECT i.contact_id FROM {graph_archive.IDENTITIES} i JOIN messaging_accounts a USING(account_id)
                         WHERE a.user_email=%s AND i.identity_id=%s AND i.contact_id IS NOT NULL""",
                         (owner, ref.removeprefix("identity:")),
                     )
@@ -425,6 +434,12 @@ def relink_contacts(cur, primary, duplicate):
     import intelligence
 
     old_ref, new_ref = contact_ref(duplicate), contact_ref(primary)
+    if graph_archive.ENABLED:
+        graph_knowledge.move_visible_subject(cur, old_ref, new_ref)
+        cur.execute("SELECT identity_id FROM graph_identity_records WHERE contact_id=%s ORDER BY identity_id",(duplicate,))
+        for row in cur.fetchall():
+            cur.execute("SELECT graph_link_identity(%s,%s,'manual')",(row["identity_id"],primary))
+        return
     cur.execute(
         "SELECT DISTINCT k.user_email FROM intelligence_knowledge k JOIN knowledge_subjects s USING(knowledge_id) WHERE s.subject_ref=%s",
         (old_ref,),

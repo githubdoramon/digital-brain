@@ -409,7 +409,22 @@ class ContactGroupOut(BaseModel):
     member_count: int = 0
 
 
+class TaskAssigneeIn(BaseModel):
+    kind: Literal["user", "contact", "identity"]
+    ref: str | None = None
+
+
+class TaskReassignmentIn(BaseModel):
+    operation_id: str = Field(min_length=1, max_length=160)
+    expected_assignment_id: int
+    expected_version: int = Field(ge=1)
+    assignee: TaskAssigneeIn
+
+
 class TodoIn(BaseModel):
+    operation_id: str | None = Field(default=None, min_length=1, max_length=160)
+    create_only: bool = False
+    assignee: TaskAssigneeIn | None = None
     todo_id: str
     description: str
     status: str | None = "pending"

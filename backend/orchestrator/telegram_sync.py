@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+import db
 from db import get_conn
 from messaging_archive import stage_records
 from messaging_normalization import Origin, Provider, RecordKind, stable_id
@@ -46,6 +47,9 @@ def checkpoint(
 def stage_deletions(account_id: str, generation: int, ids: list[int], chat: str | None):
     # Non-channel Telegram message IDs are account-wide. Channel IDs are scoped
     # to their chat; a chatless update must never revoke a channel's same ID.
+    if db.GRAPH_TASK_SCHEMA:
+        from messenger_revisions import telegram_deletions
+        return telegram_deletions(account_id,generation,ids,chat)
     ids = [str(i) for i in ids[:100]]
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
