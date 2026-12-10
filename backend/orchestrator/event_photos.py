@@ -149,6 +149,31 @@ def list_event_photos_for_events(event_ids: Sequence[str]) -> dict[str, list[dic
     if not normalized_event_ids:
         return {}
 
+    if graph_assoc.ENABLED:
+        # Find this event's attachments before authorizing and loading photo metadata.
+        photos = f"""(
+            SELECT photo.* FROM (SELECT DISTINCT unnest(%s::text[]) AS event_id) requested
+            JOIN graph_node_origins o ON o.relation='events' AND o.row_key=jsonb_build_array(requested.event_id)
+            CROSS JOIN LATERAL (
+                SELECT assertion_id FROM graph_binary_heads
+                WHERE subject_id=o.node_id AND predicate='ATTACHED_ASSET' OFFSET 0
+            ) attachment
+            CROSS JOIN LATERAL (
+                SELECT * FROM {graph_assoc.PHOTOS} WHERE basis_id=attachment.assertion_id OFFSET 0
+            ) photo
+        ) ep"""
+        photo_contacts = """LEFT JOIN LATERAL (
+            SELECT o.row_key->>0 AS contact_id FROM graph_readable_binary tag
+            JOIN graph_node_origins o ON o.node_id=tag.object_id AND o.relation='contacts'
+            WHERE tag.subject_id=ep.basis_id AND tag.predicate='PICTURES' OFFSET 0
+        ) epc ON true"""
+        event_filter = ""
+    else:
+        photos = f"{graph_assoc.PHOTOS} ep"
+        photo_contacts = f"""LEFT JOIN {graph_assoc.PHOTO_CONTACTS} epc
+            ON epc.event_id=ep.event_id AND epc.immich_asset_id=ep.immich_asset_id"""
+        event_filter = "WHERE ep.event_id=ANY(%s)"
+
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             f"""
@@ -167,13 +192,11 @@ def list_event_photos_for_events(event_ids: Sequence[str]) -> dict[str, list[dic
                    ep.metadata,
                    epc.contact_id,
                    c.display_name
-            FROM {graph_assoc.PHOTOS} ep
-            LEFT JOIN {graph_assoc.PHOTO_CONTACTS} epc
-              ON epc.event_id = ep.event_id
-             AND epc.immich_asset_id = ep.immich_asset_id
+            FROM {photos}
+            {photo_contacts}
             LEFT JOIN contacts c
               ON c.contact_id = epc.contact_id
-            WHERE ep.event_id = ANY(%s)
+            {event_filter}
             ORDER BY ep.captured_at DESC NULLS LAST,
                      ep.created_at DESC,
                      ep.immich_asset_id,

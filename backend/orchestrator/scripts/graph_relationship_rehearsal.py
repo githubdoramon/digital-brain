@@ -91,6 +91,9 @@ def exercise():
     check("retry_checks", pin(first) == p1)
     change(second, True, "two")
     check("multi_project_read_checks", len(todos.get_todo(todo, user_email=OWNER)["projects"]) == 2)
+    with db.get_conn() as conn, conn.cursor() as cur:
+        candidates = projects.records(cur, OWNER, first, kind="task", candidates=True)["records"]
+        check("project_candidate_checks", not any(row["record_id"] == todo for row in candidates))
     items = my_day(Response(), day, "UTC", False, False, 0, {"email": OWNER})["items"]
     check("agenda_checks", {r["project_id"] for r in items if r["id"] == todo} == {first, second})
     summary = handle_get_project({"project_id": first, "section": "overview"}, user_email=OWNER)
@@ -152,14 +155,18 @@ def exercise():
 
 
 def exercise_associations():
+    from fastapi import HTTPException
+    from psycopg.types.json import Jsonb
+
     import contacts
     import db
     import graph_associations as associations
     import graph_contacts
     import graph_projects
     import graph_tasks
-    import todos
     from graph_request_context import as_viewer
+    from routes.todos import create_todos_router
+    from schemas import TaskReassignmentIn
 
     parent, child = "release-parent", "release-child"
     group, event, place, task = (
@@ -222,6 +229,19 @@ def exercise_associations():
         )
         check("association_checks", tuple(cur.fetchone().values()) == ("current", "manual"))
         graph_tasks.replace_links(cur, task, [parent], [event], [place])
+        assigned = graph_tasks.assignment_reads(cur, OWNER, [task])[task]
+        graph_tasks.reassign(cur, OWNER, task, TaskReassignmentIn(
+            operation_id="linked-task-assignee",
+            expected_assignment_id=assigned["assignment_id"],
+            expected_version=assigned["assignment_version"],
+            assignee={"kind": "contact", "ref": parent},
+        ))
+        cur.execute(
+            "SELECT source_id FROM intelligence_sources WHERE kind='event' AND entity_id=%s",
+            (event,),
+        )
+        proof = [{"source_id": cur.fetchone()["source_id"], "quote": "synthetic"}]
+        cur.execute("SELECT graph_add_task_action(%s,'completed',%s)", (task, Jsonb(proof)))
         graph_projects.bind(cur, OTHER)
         cur.execute(
             "SELECT count(*) AS n FROM graph_contact_group_members WHERE group_id=%s", (group,)
@@ -239,11 +259,20 @@ def exercise_associations():
         check("contact_detail_checks", [row["contact_name"] for row in parents] == ["Parent"])
         check("contact_detail_checks", [row["contact_name"] for row in children] == ["Child"])
         check("contact_detail_checks", not any(row["relationships"] for row in contacts.list_contacts(include_relationships=False)))
-    detail = todos.get_todo(task, user_email=OWNER)
+    detail_route = next(route.endpoint for route in create_todos_router().routes if route.name == "get_todo")
+    detail = detail_route(task, {"email": OWNER})
     check(
         "association_checks",
         len(detail["contacts"]) == len(detail["events"]) == len(detail["places"]) == 1,
     )
+    check("task_detail_checks", detail["assignee_kind"] == "contact" and detail["assignee_name"] == "Parent")
+    check("task_detail_checks", detail["analysis_evidence"][0]["evidence"] == proof)
+    try:
+        outsider = detail_route(task, {"email": OTHER})
+    except HTTPException as exc:
+        check("task_detail_checks", exc.status_code == 404)
+    else:
+        check("task_detail_checks", not outsider["analysis_evidence"])
     with db.get_conn() as conn, conn.cursor() as cur:
         graph_projects.bind(cur, OWNER)
         graph_tasks.replace_links(cur, task, [], [], [])
@@ -255,8 +284,13 @@ def exercise_associations():
 
 
 def exercise_native_records():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
     import db
     import graph_projects
+    from auth import get_current_user
+    from routes.events import create_events_router
 
     with db.get_conn() as conn, conn.cursor() as cur:
         graph_projects.bind(cur, OWNER)
@@ -348,7 +382,24 @@ def exercise_native_records():
             "SELECT event_id FROM graph_event_photo_contacts WHERE immich_asset_id='release-asset'"
         )
         check("photo_checks", [r["event_id"] for r in cur.fetchall()] == ["release-other-event"])
+        cur.execute("SELECT graph_set_venue('release-other-event','release-other-place')")
+        cur.execute("SELECT graph_change_association('EVENT_CONTACT','release-other-event','release-child',true,'{}')")
+        cur.execute("""UPDATE events SET raw='{"transcript":"synthetic transcript","action_items":[{"task":"Review the notes"}]}'
+            WHERE id='release-other-event'""")
         conn.commit()
+    app = FastAPI()
+    app.include_router(create_events_router())
+    app.dependency_overrides[get_current_user] = lambda: {"email": OWNER}
+    client = TestClient(app)
+    response = client.get("/mobile/events/release-other-event")
+    check("event_detail_checks", response.status_code == 200)
+    detail = response.json()
+    check("event_detail_checks", detail["place"]["place_id"] == "release-other-place")
+    check("event_detail_checks", detail["people"] == [{"contact_id": "release-child", "display_name": "Child"}])
+    check("event_detail_checks", detail["photos"][0]["tagged_contacts"] == detail["people"])
+    check("event_detail_checks", detail["raw"]["transcript"] == "synthetic transcript" and
+          detail["action_items"][0]["task"] == "Review the notes")
+    check("event_detail_checks", client.get("/mobile/events/missing-fixture-event").status_code == 404)
 
 
 def exercise_claims():

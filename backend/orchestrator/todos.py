@@ -379,12 +379,12 @@ def get_todo(todo_id: str, *, user_email: str | None = None) -> dict[str, Any] |
         link_map = _collect_todo_links(conn, [todo_id])
         links = link_map.get(todo_id, {})
         evidence = []
-        if user_email:
+        if user_email and graph_tasks.enabled():
+            evidence = graph_tasks.detail_evidence(cur, user_email, todo_id)
+        elif user_email:
             cur.execute(f"""SELECT action, evidence, recorded_at FROM {graph_projects.TASK_EVIDENCE}
                 WHERE todo_id=%s AND user_email=%s ORDER BY recorded_at DESC LIMIT 10""", (todo_id, user_email))
             evidence = [dict(r) for r in cur.fetchall()]
-            if graph_tasks.enabled():
-                evidence = [r for r in evidence if graph_tasks.evidence_visible(cur, user_email, r["evidence"])]
 
         return {
             "todo_id": row.get("todo_id"),

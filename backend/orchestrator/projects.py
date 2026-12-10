@@ -117,14 +117,32 @@ def legacy_memory_projects(cur, owner, query, *, thread, status, archived, date_
 def records(cur, owner, project_id, *, candidates=False, kind=None, query="", offset=0, limit=50):
     graph_projects.bind(cur, owner)
     filters = ["(r.owner_email IS NULL OR r.owner_email=%s)"]
-    params = [project_id, owner]
+    params: list[str | list[str]] = [[project_id] if db.GRAPH_TASK_SCHEMA else project_id, owner]
+    members = graph_projects.MEMBERS
+    prefix = ""
+    if db.GRAPH_TASK_SCHEMA:
+        prefix = f"WITH members AS MATERIALIZED ({graph_projects.SCOPED_MEMBERS})"
+        members = "members"
+        member_filter = ""
+    else:
+        member_filter = "AND m.project_id=%s"
+    if db.GRAPH_TASK_SCHEMA and not candidates:
+        # Resolve the selected project's memberships before reading record metadata.
+        source = f"""members m CROSS JOIN LATERAL (
+            SELECT kind,record_id,title,record_date,provider,owner_email
+            FROM {graph_projects.RECORDS}
+            WHERE kind=m.kind AND record_id=m.record_id OFFSET 0
+        ) r"""
+    else:
+        source = f"""{graph_projects.RECORDS} r
+            LEFT JOIN {members} m ON m.kind=r.kind AND m.record_id=r.record_id {member_filter}"""
     if candidates:
         filters.append("m.project_id IS NULL")
         # Moving a task requires explicitly unlinking its existing primary project.
         if not db.GRAPH_TASK_SCHEMA:
             filters.append("""(r.kind <> 'task' OR NOT EXISTS (SELECT 1 FROM todos t
             WHERE t.todo_id=r.record_id AND t.project_id IS NOT NULL))""")
-    else:
+    elif not db.GRAPH_TASK_SCHEMA:
         filters.append("m.project_id IS NOT NULL")
     if kind:
         filters.append("r.kind=%s")
@@ -134,8 +152,8 @@ def records(cur, owner, project_id, *, candidates=False, kind=None, query="", of
         params.append(query)
     tokens = ",m.membership_id,m.membership_version" if db.GRAPH_TASK_SCHEMA else ""
     cur.execute(
-        f"""SELECT r.kind,r.record_id,r.title,r.record_date,r.provider{tokens} FROM {graph_projects.RECORDS} r
-        LEFT JOIN {graph_projects.MEMBERS} m ON m.kind=r.kind AND m.record_id=r.record_id AND m.project_id=%s
+        f"""{prefix}
+        SELECT r.kind,r.record_id,r.title,r.record_date,r.provider{tokens} FROM {source}
         WHERE """
         + " AND ".join(filters)
         + " ORDER BY r.record_date DESC NULLS LAST,lower(r.title),r.kind,r.record_id LIMIT %s OFFSET %s",

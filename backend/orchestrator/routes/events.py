@@ -14,6 +14,8 @@ from fastapi import (
     Response,
     UploadFile,
 )
+from psycopg import OperationalError
+from psycopg.errors import LockNotAvailable, QueryCanceled
 
 import contacts as contacts_service
 import event_photos as event_photos_service
@@ -24,7 +26,8 @@ import meeting_transcript_jobs
 import voice_profiles as voice_profiles_service
 from auth import get_current_user, require_service_api_key
 from commands.event import confirm_event_command as confirm_event_command_impl
-from db import get_conn
+from db import bounded_graph_reads, get_conn
+from graph_request_context import as_viewer
 from observability.logger import get_runtime_logger
 from projects import PROJECT_EVENT_IDS
 from schemas import (
@@ -316,19 +319,13 @@ def create_events_router(
     @router.get("/events/{event_id}")
     @router.get("/mobile/events/{event_id}")
     def get_event_detail(event_id: str, user: dict = Depends(get_current_user)):
-        event = events_service.get_event_by_id(event_id)
+        try:
+            with as_viewer(user["email"]), bounded_graph_reads():
+                event = events_service.get_event_detail(event_id)
+        except (LockNotAvailable, QueryCanceled, OperationalError):
+            raise HTTPException(503, "Could not load the event. Please try again.") from None
         if not event:
             raise HTTPException(status_code=404, detail="Event not found")
-
-        # Keep the enriched people/place/photo representation while including
-        # the raw meeting transcript needed by the meeting detail screen.
-        enriched_events = events_service.get_events([event_id])
-        if enriched_events:
-            enriched = enriched_events[0]
-            event["people"] = enriched.get("people", event.get("people") or [])
-            event["place"] = enriched.get("place")
-            event["photos"] = enriched.get("photos", event.get("photos") or [])
-        event["action_items"] = events_service.get_event_action_items(event_id)
         return event
 
     @router.post("/mobile/events/{event_id}/photos")

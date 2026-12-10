@@ -303,8 +303,11 @@ def assignment_reads(cur, owner, ids):
     bind(cur, owner)
     cur.execute(
         """WITH visible AS MATERIALIZED (
-        SELECT o.row_key->>0 AS todo_id,o.node_id FROM graph_node_origins o
-        WHERE o.relation='todos' AND o.row_key->>0=ANY(%s) AND graph_can_read_nodes(ARRAY[o.node_id])
+        SELECT requested.todo_id,o.node_id
+        FROM (SELECT DISTINCT unnest(%s::text[]) AS todo_id) requested
+        JOIN graph_node_origins o
+          ON o.relation='todos' AND o.row_key=jsonb_build_array(requested.todo_id)
+        WHERE graph_can_read_nodes(ARRAY[o.node_id])
       )
       SELECT t.todo_id,e.basis_id AS assignment_id,e.basis_version AS assignment_version,
         CASE WHEN n.kind='principal' THEN 'user' ELSE n.kind END AS assignee_kind,
@@ -319,6 +322,29 @@ def assignment_reads(cur, owner, ids):
         (ids,),
     )
     return {r["todo_id"]: dict(r) for r in cur.fetchall()}
+
+
+def detail_evidence(cur, owner, todo_id):
+    task_node = native_node(cur, "todos", todo_id)
+    if task_node is None:
+        return []
+    cur.execute(
+        """SELECT action.action,action.recorded_at,
+                  coalesce((SELECT jsonb_agg(c.passage ORDER BY c.ordinal)
+                    FROM graph_record_citations c
+                    WHERE c.record_id=action.action_id AND c.path='evidence.source_id'),'[]'::jsonb) AS evidence
+           FROM (
+               SELECT a.action_id,a.action,a.recorded_at
+               FROM graph_structure e JOIN graph_task_actions a ON a.action_id=e.basis_id
+               JOIN graph_nodes n ON n.node_id=a.action_id JOIN graph_scopes s USING(scope_id)
+               WHERE e.object_id=%s AND e.predicate='ACTION_ON' AND s.owner_email=%s
+                 AND graph_can_read_nodes(ARRAY[a.action_id])
+               ORDER BY a.recorded_at DESC LIMIT 10
+           ) action
+           ORDER BY action.recorded_at DESC""",
+        (task_node, owner),
+    )
+    return [dict(row) for row in cur.fetchall() if evidence_visible(cur, owner, row["evidence"])]
 
 
 def accept_proposal(cur, owner, row, todo_id):

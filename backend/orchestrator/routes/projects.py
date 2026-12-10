@@ -1,6 +1,8 @@
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from psycopg import OperationalError
+from psycopg.errors import LockNotAvailable, QueryCanceled
 from pydantic import BaseModel, ConfigDict, Field
 
 import graph_knowledge
@@ -8,7 +10,7 @@ import graph_projects
 import graph_search
 import projects
 from auth import get_current_user
-from db import get_conn
+from db import bounded_graph_reads, get_conn
 
 
 class ProjectFields(BaseModel):
@@ -115,17 +117,20 @@ def create_projects_router():
         offset: int = Query(0, ge=0),
         user=Depends(get_current_user),
     ):
-        with get_conn() as conn, conn.cursor() as cur:
-            projects.get_project(cur, user["email"], project_id)
-            return projects.records(
-                cur,
-                user["email"],
-                project_id,
-                candidates=candidates,
-                kind=kind,
-                query=q.strip(),
-                offset=offset,
-            )
+        try:
+            with bounded_graph_reads(), get_conn() as conn, conn.cursor() as cur:
+                projects.get_project(cur, user["email"], project_id)
+                return projects.records(
+                    cur,
+                    user["email"],
+                    project_id,
+                    candidates=candidates,
+                    kind=kind,
+                    query=q.strip(),
+                    offset=offset,
+                )
+        except (LockNotAvailable, QueryCanceled, OperationalError):
+            raise HTTPException(503, "Could not load project records. Please try again.") from None
 
     @router.put("/{project_id}/links")
     @router.delete("/{project_id}/links")

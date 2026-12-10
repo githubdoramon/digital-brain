@@ -20,12 +20,13 @@ MESSAGES = "graph_reader_messages" if db.GRAPH_TASK_SCHEMA else "messaging_messa
 
 # Resolve exact project endpoints before reading memberships or claim participants.
 SCOPED_MEMBERS = """
-    SELECT p.project_id,n.kind,r.row_key->>0 AS record_id,s.owner_email
+    SELECT p.project_id,n.kind,r.row_key->>0 AS record_id,s.owner_email,
+        member.basis_id AS membership_id,member.basis_version AS membership_version
     FROM unnest(%s::text[]) p(project_id)
     JOIN graph_node_origins project_origin
       ON project_origin.relation='intelligence_projects' AND project_origin.row_key=jsonb_build_array(p.project_id)
     CROSS JOIN LATERAL (
-        SELECT e.subject_id FROM graph_readable_binary e
+        SELECT e.subject_id,e.basis_id,e.basis_version FROM graph_readable_binary e
         WHERE e.object_id=project_origin.node_id AND e.predicate IN ('IN_PROJECT','WORKS_ON')
         OFFSET 0
     ) member
@@ -89,8 +90,18 @@ def change(
 def memberships(cur, owner, tasks):
     bind(cur, owner)
     cur.execute(
-        """SELECT m.record_id,m.project_id,p.title FROM graph_project_memberships m
-        JOIN intelligence_projects p USING(project_id) WHERE m.kind='task' AND m.record_id=ANY(%s)
+        """SELECT requested.record_id,p.project_id,p.title
+        FROM (SELECT DISTINCT unnest(%s::text[]) AS record_id) requested
+        JOIN graph_node_origins task
+          ON task.relation='todos' AND task.row_key=jsonb_build_array(requested.record_id)
+        CROSS JOIN LATERAL (
+            SELECT e.object_id FROM graph_readable_binary e
+            WHERE e.subject_id=task.node_id AND e.predicate='IN_PROJECT'
+            OFFSET 0
+        ) member
+        JOIN graph_node_origins project
+          ON project.node_id=member.object_id AND project.relation='intelligence_projects'
+        JOIN intelligence_projects p ON p.project_id=project.row_key->>0
         ORDER BY lower(p.title),p.project_id""",
         (tasks,),
     )

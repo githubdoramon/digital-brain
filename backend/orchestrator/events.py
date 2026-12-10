@@ -1614,6 +1614,10 @@ def delete_event(event_id: str) -> bool:
 def get_events(ids: list[str]) -> list[dict[str, Any]]:
     rows = fetch_events(ids)
     photos_by_event = event_photos_service.list_event_photos_for_events(ids)
+    return _event_details(rows, photos_by_event)
+
+
+def _event_details(rows, photos_by_event):
     return [
         {
             "id": r["id"],
@@ -1642,6 +1646,26 @@ def get_events(ids: list[str]) -> list[dict[str, Any]]:
         }
         for r in rows
     ]
+
+
+def get_event_detail(event_id: str) -> dict[str, Any] | None:
+    event_id = event_id.strip()
+    if not event_id:
+        return None
+    rows = fetch_events([event_id], include_raw=True)
+    if not rows:
+        return None
+    row = rows[0]
+    detail = _event_details(rows, event_photos_service.list_event_photos_for_events([event_id]))[0]
+    raw = _event_raw(row["raw"])
+    return {
+        **detail,
+        "tags": row["tags"] or [],
+        "types": row["types"] or [],
+        "place_id": row["source_place_id"],
+        "raw": raw,
+        "action_items": _extract_event_action_items(raw),
+    }
 
 
 def get_event_action_items(event_id: str | None) -> list[dict[str, Any]]:
@@ -1771,12 +1795,7 @@ def _get_event_by_id(event_id: str | None) -> dict[str, Any] | None:
             return None
         people_map = fetch_event_people(cur, [normalized])
         people = people_map.get(normalized, [])
-        raw_data = row["raw"] or {}
-        if isinstance(raw_data, str):
-            try:
-                raw_data = json.loads(raw_data)
-            except json.JSONDecodeError:
-                raw_data = {"content": raw_data}
+        raw_data = _event_raw(row["raw"])
         return {
             "id": row["id"],
             "start_date": row["start_date"],
@@ -1792,6 +1811,15 @@ def _get_event_by_id(event_id: str | None) -> dict[str, Any] | None:
             "is_cancelled": bool(row.get("is_cancelled")),
             "photos": event_photos_service.list_event_photos(normalized),
         }
+
+
+def _event_raw(raw: Any) -> Any:
+    if isinstance(raw, str) and raw:
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return {"content": raw}
+    return raw or {}
 
 
 def _merge_text(existing: str | None, incoming: str | None) -> str:

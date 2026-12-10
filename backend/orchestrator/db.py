@@ -121,22 +121,51 @@ def enrich_people(
 
 
 def fetch_event_people(cur: Any, event_ids: list[str]) -> dict[str, list[str]]:
-    """Fetch contact IDs per event from the event_contacts junction table."""
+    """Fetch visible contact IDs for the requested events."""
     if not event_ids:
         return {}
-    cur.execute(
-        f"SELECT event_id, contact_id FROM {graph_assoc.EVENT_CONTACTS} WHERE event_id = ANY(%s)",
-        (event_ids,),
-    )
+    if graph_assoc.ENABLED:
+        cur.execute(
+            """SELECT requested.event_id,c.row_key->>0 AS contact_id
+            FROM (SELECT DISTINCT unnest(%s::text[]) AS event_id) requested
+            JOIN graph_node_origins o ON o.relation='events' AND o.row_key=jsonb_build_array(requested.event_id)
+            CROSS JOIN LATERAL (
+                SELECT object_id FROM graph_readable_binary
+                WHERE subject_id=o.node_id AND predicate='EVENT_CONTACT' OFFSET 0
+            ) link
+            JOIN graph_node_origins c ON c.node_id=link.object_id AND c.relation='contacts'""",
+            (event_ids,),
+        )
+    else:
+        cur.execute(
+            f"SELECT event_id, contact_id FROM {graph_assoc.EVENT_CONTACTS} WHERE event_id = ANY(%s)",
+            (event_ids,),
+        )
     result: dict[str, list[str]] = {}
     for row in cur.fetchall():
         result.setdefault(row["event_id"], []).append(row["contact_id"])
     return result
 
 
-def fetch_events(ids: list[str]):
+def fetch_events(ids: list[str], *, include_raw: bool = False):
     if not ids:
         return []
+    if graph_assoc.ENABLED:
+        venue = """
+            FROM events e
+            LEFT JOIN graph_node_origins o ON o.relation='events' AND o.row_key=jsonb_build_array(e.id)
+            LEFT JOIN LATERAL (
+                SELECT v.object_id FROM graph_readable_binary v
+                WHERE v.subject_id=o.node_id AND v.predicate='AT_PLACE' OFFSET 0
+            ) v ON true
+            LEFT JOIN graph_node_origins place ON place.node_id=v.object_id AND place.relation='places'
+            LEFT JOIN places p ON p.place_id=place.row_key->>0
+        """
+        place_id = "place.row_key->>0"
+    else:
+        venue = "FROM events e LEFT JOIN places p ON p.place_id=e.place_id"
+        place_id = "e.place_id"
+    raw_columns = f",e.raw,{place_id} AS source_place_id" if include_raw else ""
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             f"""
@@ -149,9 +178,8 @@ def fetch_events(ids: list[str]):
                    e.summary,
                    e.external_id,
                    e.is_cancelled,
-                   p.place_id, p.name AS place_name, p.city, p.country, p.lat, p.lon
-            FROM {graph_assoc.EVENTS} e
-            LEFT JOIN places p ON p.place_id = e.place_id
+                   p.place_id, p.name AS place_name, p.city, p.country, p.lat, p.lon{raw_columns}
+            {venue}
             WHERE e.id = ANY(%s)
             """,
             (ids,),

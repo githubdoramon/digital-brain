@@ -284,7 +284,8 @@ function NewTodoContent() {
   const [description, setDescription] = React.useState('');
   const [dueDate, setDueDate] = React.useState(initialDue);
   const [saving, setSaving] = React.useState(false);
-  const [loadingTodo, setLoadingTodo] = React.useState(false);
+  const [failedTodoId, setFailedTodoId] = React.useState('');
+  const [todoLoadAttempt, setTodoLoadAttempt] = React.useState(0);
   const [todoStatus, setTodoStatus] = React.useState('pending');
   const [choosingProject, setChoosingProject] = React.useState(false);
   const [analysisDetail, setAnalysisDetail] = React.useState<TodoDetail | null>(null);
@@ -311,7 +312,8 @@ function NewTodoContent() {
 
   const trimmedDescription = description.trim();
   const trimmedDueDate = dueDate.trim();
-  const canSave = trimmedDescription.length > 0 && !saving && !loadingTodo;
+  const todoReady = !isEditing || analysisDetail?.todo_id === todoIdParam;
+  const canSave = trimmedDescription.length > 0 && !saving && todoReady;
   const selectedContactIds = React.useMemo(
     () => new Set(selectedContacts.map((contact) => contact.contact_id)),
     [selectedContacts],
@@ -358,7 +360,9 @@ function NewTodoContent() {
     let mounted = true;
     (async () => {
       try {
-        const result = (await apiFetch('/mobile/contacts')) as { contacts: Contact[] };
+        const result = (await apiFetch('/mobile/contacts?include_relationships=false')) as {
+          contacts: Contact[];
+        };
         if (mounted) {
           setContacts(result.contacts ?? []);
         }
@@ -391,7 +395,6 @@ function NewTodoContent() {
     setChoosingProject(false);
     if (!isEditing) {
       setDueDate(initialDue);
-      setLoadingTodo(false);
       setTodoStatus('pending');
       setInitialSnapshot(
         buildTodoSnapshot({
@@ -404,14 +407,18 @@ function NewTodoContent() {
       );
       return;
     }
-    let mounted = true;
+    const request = new AbortController();
+    const deadline = setTimeout(() => {
+      request.abort();
+      setFailedTodoId(todoIdParam);
+    }, 15000);
     (async () => {
-      setLoadingTodo(true);
       try {
         const result = (await apiFetch(
           `/mobile/todos/${encodeURIComponent(todoIdParam)}`,
+          { signal: request.signal },
         )) as TodoDetail;
-        if (!mounted) return;
+        if (request.signal.aborted) return;
         setAnalysisDetail(result);
         setDescription(result.description?.trim() || '');
         setDueDate(result.due_date || '');
@@ -440,18 +447,16 @@ function NewTodoContent() {
           }),
         );
       } catch {
-        if (!mounted) return;
-        showNotice('Unable to load todo.', 'error');
+        if (!request.signal.aborted) setFailedTodoId(todoIdParam);
       } finally {
-        if (mounted) {
-          setLoadingTodo(false);
-        }
+        clearTimeout(deadline);
       }
     })();
     return () => {
-      mounted = false;
+      clearTimeout(deadline);
+      request.abort();
     };
-  }, [isEditing, initialDue, showNotice, todoIdParam]);
+  }, [isEditing, initialDue, todoIdParam, todoLoadAttempt]);
 
   React.useEffect(() => {
     if (contacts.length === 0) return;
@@ -461,7 +466,7 @@ function NewTodoContent() {
         return match ? { contact_id: match.contact_id, display_name: match.display_name } : contact;
       }),
     );
-  }, [contacts]);
+  }, [contacts, analysisDetail?.todo_id]);
 
   React.useEffect(() => {
     const trimmed = eventQuery.trim();
@@ -614,17 +619,33 @@ function NewTodoContent() {
     trimmedDueDate,
   ]);
 
-  return (
-    <LinearGradient colors={theme.gradients.dusk} style={styles.container}>
-      {isEditing && loadingTodo ? (
+  if (!todoReady) {
+    const failed = failedTodoId === todoIdParam;
+    return (
+      <LinearGradient colors={theme.gradients.dusk} style={styles.container}>
         <View style={[styles.loadingContainer, { paddingTop: insets.top + 64 }]}>
           <Card style={styles.loadingCard}>
-            <ActivityIndicator size="small" color={theme.colors.accentDeep} />
-            <Text style={styles.loadingTitle}>Loading todo</Text>
-            <Text style={styles.loadingText}>Fetching details and links...</Text>
+            {!failed && <ActivityIndicator size="small" color={theme.colors.accentDeep} />}
+            <Text style={styles.loadingTitle}>{failed ? 'Couldn’t load this task' : 'Loading task'}</Text>
+            {failed && (
+              <Pressable onPress={() => {
+                setFailedTodoId('');
+                setTodoLoadAttempt((attempt) => attempt + 1);
+              }} style={styles.cancelRow}>
+                <Text style={styles.loadingTitle}>Try again</Text>
+              </Pressable>
+            )}
+            <Pressable onPress={() => router.back()} style={styles.cancelRow}>
+              <Text style={styles.loadingTitle}>Go back</Text>
+            </Pressable>
           </Card>
         </View>
-      ) : null}
+      </LinearGradient>
+    );
+  }
+
+  return (
+    <LinearGradient colors={theme.gradients.dusk} style={styles.container}>
       <KeyboardAvoidingView
         style={styles.container}
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
@@ -652,7 +673,6 @@ function NewTodoContent() {
         >
           <Card style={styles.formCard}>
             <Text style={styles.label}>Todo</Text>
-            {loadingTodo ? <Text style={styles.helper}>Loading todo details...</Text> : null}
             <TextInput
               style={[styles.input, styles.descriptionInput]}
               value={description}
@@ -947,10 +967,6 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '700',
     color: theme.colors.ink,
-  },
-  loadingText: {
-    fontSize: 12,
-    color: theme.colors.mutedInk,
   },
   label: {
     fontSize: 13,

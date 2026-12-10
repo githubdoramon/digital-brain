@@ -3,12 +3,14 @@ from __future__ import annotations
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from psycopg import OperationalError
+from psycopg.errors import LockNotAvailable, QueryCanceled
 
 import graph_search
 import graph_tasks
 import todos as todos_service
 from auth import get_current_user
-from db import get_conn
+from db import bounded_graph_reads, get_conn
 from schemas import TaskReassignmentIn, TodoIn, TodoStatusUpdateIn
 
 
@@ -77,9 +79,13 @@ def create_todos_router() -> APIRouter:
     @router.get("/todos/{todo_id}")
     @router.get("/mobile/todos/{todo_id}")
     def get_todo(todo_id: str, user: dict = Depends(get_current_user)):
-        todo = todos_service.get_todo(
-            todo_id, user_email=user.get("email") or user.get("user_email")
-        )
+        try:
+            with bounded_graph_reads():
+                todo = todos_service.get_todo(
+                    todo_id, user_email=user.get("email") or user.get("user_email")
+                )
+        except (LockNotAvailable, QueryCanceled, OperationalError):
+            raise HTTPException(503, "Task temporarily unavailable. Try again.") from None
         if not todo:
             raise HTTPException(status_code=404, detail="Todo not found")
         return todo

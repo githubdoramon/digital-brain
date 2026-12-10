@@ -1,12 +1,13 @@
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import React from 'react';
-import { Alert, StyleSheet } from 'react-native';
+import { Alert, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Ionicons from '@expo/vector-icons/Ionicons';
 
 import { apiFetch } from '@/api/client';
 import { useAuth } from '@/auth/AuthContext';
 import { AppPressable as Pressable } from '@/components/AppPressable';
+import { Button } from '@/components/Button';
 import { extractAssetCapturedAt } from '@/chat/mediaAttachments';
 import {
   EventDetailsForm,
@@ -14,7 +15,6 @@ import {
   type EventActionItem,
 } from '@/components/event-draft/EventDraftEditorScreen';
 import {
-  EMPTY_EVENT_DRAFT,
   type EventDraft,
   type EventPhoto,
   type EventPlaceOption,
@@ -98,10 +98,7 @@ type EventPerson = {
   displayName: string;
 };
 
-function normalizeEventPeople(
-  people: EventDetail['people'],
-  contactMap: Map<string, string>,
-): EventPerson[] {
+function normalizeEventPeople(people: EventDetail['people']): EventPerson[] {
   if (!Array.isArray(people)) return [];
 
   const uniqueByContactId = new Map<string, EventPerson>();
@@ -111,7 +108,7 @@ function normalizeEventPeople(
       if (!contactId || uniqueByContactId.has(contactId)) continue;
       uniqueByContactId.set(contactId, {
         contactId,
-        displayName: contactMap.get(contactId) || contactId,
+        displayName: contactId,
       });
       continue;
     }
@@ -124,14 +121,14 @@ function normalizeEventPeople(
     const rawDisplayName = String(person.display_name || '').trim();
     uniqueByContactId.set(contactId, {
       contactId,
-      displayName: rawDisplayName || contactMap.get(contactId) || contactId,
+      displayName: rawDisplayName || contactId,
     });
   }
 
   return Array.from(uniqueByContactId.values());
 }
 
-function toDraft(event: EventDetail, contactMap: Map<string, string>): EventDraft {
+function toDraft(event: EventDetail): EventDraft {
   const placeLabel = [event.place?.name, event.place?.city, event.place?.country]
     .map((value) => String(value || '').trim())
     .filter(Boolean)
@@ -150,7 +147,7 @@ function toDraft(event: EventDetail, contactMap: Map<string, string>): EventDraf
     types: Array.isArray(event.types)
       ? event.types.map((typeValue) => String(typeValue || '').trim()).filter(Boolean)
       : [],
-    participants: normalizeEventPeople(event.people, contactMap),
+    participants: normalizeEventPeople(event.people),
     operation: 'create',
     existingEventId: null,
     matchedEvent: null,
@@ -178,7 +175,7 @@ export default function EventScreenRoute() {
     return <EventDraftEditorScreen sessionId={draftSessionId} />;
   }
 
-  return <EventDetailView eventId={eventId} editable={editable} />;
+  return <EventDetailView key={eventId} eventId={eventId} editable={editable} />;
 }
 
 type EventDetailViewProps = {
@@ -193,70 +190,76 @@ function EventDetailView({ eventId, editable }: EventDetailViewProps) {
   const { showSuccess, showError } = useAppNotice();
   const { pickImages, imagePickerSheet } = useSingleImagePicker();
   const [event, setEvent] = React.useState<EventDetail | null>(null);
-  const [contactMap, setContactMap] = React.useState<Map<string, string>>(new Map());
+  const [loadError, setLoadError] = React.useState(false);
+  const [loadAttempt, setLoadAttempt] = React.useState(0);
   const [availableContacts, setAvailableContacts] = React.useState<Contact[]>([]);
   const [availablePlaces, setAvailablePlaces] = React.useState<EventPlaceOption[]>([]);
   const [isEditing, setIsEditing] = React.useState(editable);
   const [isSaving, setIsSaving] = React.useState(false);
   const [isDeleting, setIsDeleting] = React.useState(false);
   const [isUploadingPhoto, setIsUploadingPhoto] = React.useState(false);
+  const loadedEventId = event?.id;
 
   React.useEffect(() => {
     setIsEditing(editable);
   }, [editable]);
 
   React.useEffect(() => {
-    let mounted = true;
     if (!eventId) {
-      setEvent(null);
+      setLoadError(true);
       return () => undefined;
     }
 
+    setLoadError(false);
+    const request = new AbortController();
+    const deadline = setTimeout(() => {
+      request.abort();
+      setLoadError(true);
+    }, 15000);
     (async () => {
       try {
         const result = (await apiFetch(
           `/mobile/events/${encodeURIComponent(eventId)}`,
+          { signal: request.signal },
         )) as EventDetail;
-        if (mounted) {
+        if (!request.signal.aborted) {
           setEvent(result);
         }
       } catch {
-        if (mounted) {
-          setEvent(null);
+        if (!request.signal.aborted) {
+          setLoadError(true);
         }
+      } finally {
+        clearTimeout(deadline);
       }
     })();
 
     return () => {
-      mounted = false;
+      clearTimeout(deadline);
+      request.abort();
     };
-  }, [eventId]);
+  }, [eventId, loadAttempt]);
 
   React.useEffect(() => {
+    if (!isEditing || !loadedEventId) return;
     let mounted = true;
     (async () => {
       try {
-        const result = (await apiFetch('/mobile/contacts')) as { contacts: Contact[] };
+        const result = (await apiFetch('/mobile/contacts?include_relationships=false')) as { contacts: Contact[] };
         if (!mounted) return;
         setAvailableContacts(result.contacts || []);
-        const map = new Map<string, string>();
-        for (const contact of result.contacts || []) {
-          map.set(contact.contact_id, contact.display_name);
-        }
-        setContactMap(map);
       } catch {
-        if (mounted) {
-          setContactMap(new Map());
-        }
+        if (mounted) setAvailableContacts([]);
       }
     })();
 
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [isEditing, loadedEventId]);
 
   React.useEffect(() => {
+    if (!isEditing || !loadedEventId) return;
     let mounted = true;
     (async () => {
       try {
@@ -274,12 +277,12 @@ function EventDetailView({ eventId, editable }: EventDetailViewProps) {
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [isEditing, loadedEventId]);
 
   const draft = React.useMemo(() => {
     if (!event) return null;
-    return toDraft(event, contactMap);
-  }, [contactMap, event]);
+    return toDraft(event);
+  }, [event]);
 
   const title = String(event?.title || '').trim() || 'Event details';
   const subtitle = formatDateRange(event?.start_date, event?.end_date);
@@ -481,9 +484,23 @@ function EventDetailView({ eventId, editable }: EventDetailViewProps) {
     [eventId, showError, showSuccess, token],
   );
 
+  if (!event || !draft) {
+    return (
+      <View style={[styles.loadState, { paddingTop: insets.top }]}>
+        <Button label="Back" variant="clear" onPress={() => router.back()} />
+        <Text style={styles.loadMessage}>
+          {loadError ? 'Could not load the event.' : 'Loading event…'}
+        </Text>
+        {loadError && eventId && (
+          <Button label="Try again" onPress={() => setLoadAttempt((attempt) => attempt + 1)} />
+        )}
+      </View>
+    );
+  }
+
   const content = (
     <EventDetailsForm
-      initialDraft={draft || EMPTY_EVENT_DRAFT}
+      initialDraft={draft}
       availableContacts={availableContacts}
       availablePlaces={availablePlaces}
       photos={photos}
@@ -539,6 +556,8 @@ function EventDetailView({ eventId, editable }: EventDetailViewProps) {
 }
 
 const styles = StyleSheet.create({
+  loadState: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 },
+  loadMessage: { color: theme.colors.ink },
   fab: {
     position: 'absolute',
     right: 20,

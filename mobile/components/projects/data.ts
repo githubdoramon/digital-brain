@@ -64,6 +64,12 @@ export function useProjectPage<T>(path: string, field: 'projects' | 'records', e
         loading: true,
         failed: false,
       }));
+      const deadline = setTimeout(() => {
+        if (controller.current !== request) return;
+        controller.current = null;
+        request.abort();
+        setPage((prev) => ({ ...prev, loading: false, refreshing: false, failed: true }));
+      }, 15000);
       try {
         const result = await apiFetch(
           path + (path.includes('?') ? '&' : '?') + 'offset=' + offset,
@@ -82,6 +88,7 @@ export function useProjectPage<T>(path: string, field: 'projects' | 'records', e
         if (!request.signal.aborted)
           setPage((prev) => ({ ...prev, loading: false, refreshing: false, failed: true }));
       } finally {
+        clearTimeout(deadline);
         if (controller.current === request) controller.current = null;
       }
     },
