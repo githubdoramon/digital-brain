@@ -225,45 +225,70 @@ def list_items(
         vector = list(vector_for(query) or []) if query else []
     with chat_stage("knowledge_database_read"), get_conn() as conn, conn.cursor() as cur:
         graph_knowledge.bind(cur, owner)
-        manifest = ",graph_packet_manifest(ARRAY[k.assertion_id]) AS graph_manifest" if include_manifest and graph_knowledge.db.GRAPH_TASK_SCHEMA else ""
+        graph = bool(graph_knowledge.db.GRAPH_TASK_SCHEMA)
+        manifest = ",graph_packet_manifest(ARRAY[k.assertion_id]) AS graph_manifest" if include_manifest and graph else ""
+        candidates = "graph_claim_rows" if graph else graph_knowledge.ITEMS
+        # A readable claim already requires every participant to be readable.
+        # Match participant refs before authorizing candidate claims and hydrate
+        # the visible evidence and subjects only for the selected page.
+        candidate_subjects = "graph_claim_subject_rows" if graph else graph_knowledge.SUBJECTS
+        graph_fields = ",k.assertion_id,k.graph_version" if graph else ""
+        visibility = """
+            WHERE graph_can_read_nodes(ARRAY[assertion_id])
+              AND graph_premises_current(assertion_id,graph_version)
+        """ if graph else ""
         cur.execute(
-            f"""SELECT k.*, CASE WHEN k.status='current' AND k.valid_until < NOW()
+            f"""
+            WITH matched AS MATERIALIZED (
+                SELECT k.knowledge_id,k.manual,k.importance,k.updated_at{graph_fields},
+                    greatest(coalesce(similarity.score,0),
+                        ts_rank(k.search_text,to_tsquery('simple',%(words)s))) AS score
+                FROM {candidates} k
+                CROSS JOIN LATERAL (
+                    SELECT CASE WHEN cardinality(k.embedding)=cardinality(%(vector)s::float8[])
+                            AND cardinality(%(vector)s::float8[])>0
+                        THEN knowledge_cosine(k.embedding,%(vector)s::float8[]) END AS score
+                    OFFSET 0
+                ) similarity
+                WHERE k.user_email=%(owner)s AND (%(include_deleted)s OR k.deleted_at IS NULL)
+                AND (NOT %(profile)s OR k.category NOT IN ('experience','observation','compatibility','decision'))
+                AND (%(subject)s::text IS NULL OR EXISTS(
+                    SELECT FROM {candidate_subjects} s WHERE s.knowledge_id=k.knowledge_id AND
+                    (s.subject_ref=%(subject)s OR s.subject_ref IN (SELECT 'identity:'||i.identity_id
+                        FROM {graph_archive.IDENTITIES} i JOIN messaging_accounts a USING(account_id)
+                        WHERE a.user_email=%(owner)s AND 'contact:'||i.contact_id=%(subject)s)
+                    OR (s.subject_ref='self' AND EXISTS(SELECT FROM contacts c,unnest(c.emails) address
+                        WHERE 'contact:'||c.contact_id=%(subject)s AND lower(address)=lower(%(owner)s))))))
+                AND (%(query)s::text IS NULL OR k.search_text @@ to_tsquery('simple',%(words)s)
+                    OR similarity.score >= 0.65
+                    OR k.knowledge_id IN (
+                        SELECT s.knowledge_id FROM {candidate_subjects} s JOIN {graph_knowledge.ENTITIES} e
+                        ON e.entity_ref=s.subject_ref WHERE e.user_email=%(owner)s
+                        AND to_tsvector('simple',e.label) @@ to_tsquery('simple',%(words)s)))
+            ), page AS MATERIALIZED (
+                SELECT * FROM matched {visibility}
+                ORDER BY score DESC,manual DESC,importance DESC,updated_at DESC,knowledge_id
+                LIMIT %(limit)s OFFSET %(offset)s
+            )
+            SELECT k.*, CASE WHEN k.status='current' AND k.valid_until < NOW()
             THEN 'historical' ELSE k.status END AS status,
             ARRAY(SELECT subject_ref FROM {graph_knowledge.SUBJECTS} WHERE knowledge_id=k.knowledge_id) AS subjects{manifest}
-            FROM {graph_knowledge.ITEMS} k
-            WHERE k.user_email=%s AND (%s OR k.deleted_at IS NULL)
-            AND (NOT %s OR k.category NOT IN ('experience','observation','compatibility','decision'))
-            AND (%s::text IS NULL OR EXISTS(SELECT 1 FROM {graph_knowledge.SUBJECTS} s WHERE s.knowledge_id=k.knowledge_id AND
-                (s.subject_ref=%s OR s.subject_ref IN (SELECT 'identity:'||i.identity_id
-                    FROM {graph_archive.IDENTITIES} i JOIN messaging_accounts a USING(account_id)
-                    WHERE a.user_email=%s AND 'contact:'||i.contact_id=%s)
-                OR (s.subject_ref='self' AND EXISTS(SELECT 1 FROM contacts c,unnest(c.emails) address
-                    WHERE 'contact:'||c.contact_id=%s AND lower(address)=lower(%s))))))
-            AND (%s::text IS NULL OR k.search_text @@ to_tsquery('simple',%s)
-                OR knowledge_cosine(k.embedding,%s::float8[]) >= 0.65
-                OR EXISTS(SELECT 1 FROM {graph_knowledge.SUBJECTS} s JOIN {graph_knowledge.ENTITIES} e
-                    ON e.user_email=k.user_email AND e.entity_ref=s.subject_ref
-                    WHERE s.knowledge_id=k.knowledge_id AND to_tsvector('simple',e.label) @@ to_tsquery('simple',%s)))
-            ORDER BY GREATEST(COALESCE(knowledge_cosine(k.embedding,%s::float8[]),0), ts_rank(k.search_text,to_tsquery('simple',%s))) DESC,k.manual DESC,k.importance DESC,k.updated_at DESC,k.knowledge_id LIMIT %s OFFSET %s""",
-            (
-                owner,
-                include_deleted,
-                profile,
-                subject,
-                subject,
-                owner,
-                subject,
-                subject,
-                owner,
-                query,
-                words,
-                vector,
-                words,
-                vector,
-                words,
-                limit,
-                offset,
-            ),
+            FROM page p CROSS JOIN LATERAL (
+                SELECT * FROM {candidates} WHERE knowledge_id=p.knowledge_id AND user_email=%(owner)s OFFSET 0
+            ) k
+            ORDER BY p.score DESC,p.manual DESC,p.importance DESC,p.updated_at DESC,p.knowledge_id
+            """,
+            {
+                "owner": owner,
+                "include_deleted": include_deleted,
+                "profile": profile,
+                "subject": subject,
+                "query": query,
+                "words": words,
+                "vector": vector,
+                "limit": limit,
+                "offset": offset,
+            },
         )
         rows = [dict(r) for r in cur.fetchall()]
         for row in rows:

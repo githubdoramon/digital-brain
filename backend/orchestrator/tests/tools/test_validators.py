@@ -448,6 +448,23 @@ class TestFactExtraction:
         assert "2 rows" in facts[0]
 
 
+def test_query_goal_accepts_paginated_graph_results_after_an_invalid_attempt():
+    args = {"kind": "contact", "predicate": "PARENT_OF", "role": "mother", "side": "subject"}
+    calls = [
+        ToolCallRecord("search_graph", args, {"results": [{"id": "person-a"}], "has_more": True}, 0, True),
+        ToolCallRecord("search_graph", {"predicate": "MOTHER_OF"}, {"error": "Invalid predicate"}, 0, False),
+        ToolCallRecord("search_graph", {**args, "offset": 1}, {"results": [{"id": "person-b"}], "has_more": False}, 0, True),
+    ]
+    validator = GoalCompletionValidator()
+    goal = "Which mothers do I know?"
+    assert validator.check_goal_achieved(
+        goal, calls, [], "Anna and Beth.", intent="data_query",
+    )[0]
+    assert not validator.check_goal_achieved(
+        goal, calls[1:2], [], "Anna and Beth.", intent="data_query",
+    )[0]
+
+
 class TestGoalCompletionValidatorTemporal:
     """Tests for temporal-goal completion guardrails."""
 

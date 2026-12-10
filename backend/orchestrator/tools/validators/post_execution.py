@@ -1112,6 +1112,7 @@ class GoalCompletionValidator:
             if tc.tool_name
             in (
                 "get_project",
+                "search_graph",
                 "search_memories",
                 "get_events",
                 "get_document",

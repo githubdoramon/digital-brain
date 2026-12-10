@@ -282,7 +282,7 @@ def run(empty, restore, followups=False, wal=False, providers=False):
                     raise AssertionError("unadmitted writer")
         db.verify_graph_release()
         applied = db_migrations.run_pending_migrations()
-        if applied not in ([], ["0103_graph_search.sql"]):
+        if applied != ["0103_graph_search.sql", "0104_graph_read_dependencies.sql"]:
             raise AssertionError("Unexpected post-cutover migration")
         if db_migrations.run_pending_migrations():
             raise AssertionError("Migration was reapplied on startup")
@@ -329,6 +329,21 @@ def run(empty, restore, followups=False, wal=False, providers=False):
                     replay.run_case(case, order, index)
             counts.update({"followup_" + k: v for k, v in replay.counts.items()})
             counts["followup_cases"] = len(cases)
+        if empty:
+            with db.get_conn() as conn:
+                mismatch = conn.execute("""WITH
+                    prior AS MATERIALIZED (SELECT DISTINCT * FROM graph_direct_inputs),
+                    scoped AS MATERIALIZED (
+                        SELECT DISTINCT n.node_id AS dependent_id,d.input_id
+                        FROM graph_nodes n CROSS JOIN LATERAL graph_inputs_for(n.node_id) d
+                    )
+                    SELECT EXISTS(
+                        (TABLE prior EXCEPT TABLE scoped)
+                        UNION ALL (TABLE scoped EXCEPT TABLE prior)
+                    ) AS mismatch""").fetchone()["mismatch"]
+            if mismatch:
+                raise AssertionError("Scoped graph traversal changed its dependency set")
+            counts["dependency_parity_checks"] = 1
         if wal:
             from graph_wal_rehearsal import recover
 

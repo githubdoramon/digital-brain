@@ -335,12 +335,15 @@ def exercise_native_records():
 
 
 def exercise_claims():
+    from unittest.mock import patch
+
     from psycopg.errors import CheckViolation
 
     import db
     import graph_knowledge as claims
     import graph_projects
     import intelligence
+    import knowledge
 
     with db.get_conn() as conn, conn.cursor() as cur:
         graph_projects.bind(cur, OWNER)
@@ -411,7 +414,24 @@ def exercise_claims():
             "SELECT count(*) AS n FROM graph_knowledge_items WHERE assertion_id=%s", (first[0],)
         )
         check("concept_scope_checks", cur.fetchone()["n"] == 0)
+        claims.label(cur, OWNER, concept, "software", "Violet", rename=True)
+        current_id, current_version = pin("engine")
+        cur.execute(
+            "UPDATE graph_claim_keys SET embedding=ARRAY[1.0,0.0],embedding_version=%s WHERE assertion_id=%s",
+            (current_version, current_id),
+        )
         conn.commit()
+
+    with patch.object(knowledge, "vector_for", return_value=None):
+        lexical = knowledge.list_items(OWNER, query="corrected", subject=concept)
+        matching_label = knowledge.list_items(OWNER, query="violet")
+        denied = knowledge.list_items(OTHER, query="corrected")
+        check("claim_search_checks", [row["assertion_id"] for row in lexical] == [first[0]])
+        check("claim_search_checks", [row["assertion_id"] for row in matching_label] == [first[0]])
+        check("claim_search_checks", not denied)
+    with patch.object(knowledge, "vector_for", return_value=(1.0, 0.0)):
+        semantic = knowledge.list_items(OWNER, query="ultramarine")
+        check("claim_search_checks", [row["assertion_id"] for row in semantic] == [first[0]])
 
 
 def exercise_delivery():

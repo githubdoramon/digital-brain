@@ -56,6 +56,7 @@ def run(populated, prior_output=None, startup=False):
                     assert run_pending_migrations(graph_startup=start_graph_release) == [
                         "0102_graph_authority.sql",
                         "0103_graph_search.sql",
+                        "0104_graph_read_dependencies.sql",
                     ]
                     verify_graph_release()
                     with psycopg.connect(**info) as conn:
@@ -133,6 +134,7 @@ def run(populated, prior_output=None, startup=False):
             assert run_pending_migrations(graph_startup=start_graph_release) == [
                 "0102_graph_authority.sql",
                 "0103_graph_search.sql",
+                "0104_graph_read_dependencies.sql",
             ]
             verify_graph_release()
             backups = list(result.glob("before-0102.dump"))
