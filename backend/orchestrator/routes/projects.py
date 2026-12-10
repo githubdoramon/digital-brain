@@ -38,9 +38,12 @@ def create_projects_router():
             if offset >= graph_search.MAX_RANKED:
                 return {"projects": [], "has_more": False, "truncated": True}
             owner = user["email"]
-            result = graph_search.search(owner, graph_search.SearchRequest(
-                kind="project", query=q, archived=archived, limit=100, offset=offset
-            ), owned_projects_only=True)
+            try:
+                result = graph_search.search(owner, graph_search.SearchRequest(
+                    kind="project", query=q, archived=archived, limit=100, offset=offset
+                ), owned_projects_only=True)
+            except graph_search.SearchUnavailable as exc:
+                raise HTTPException(503, str(exc)) from exc
             keys = [row["record_id"] for row in result["results"]]
             with get_conn() as conn, conn.cursor() as cur:
                 graph_projects.bind(cur, owner)

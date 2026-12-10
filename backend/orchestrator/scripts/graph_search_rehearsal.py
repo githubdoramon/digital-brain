@@ -467,6 +467,39 @@ def exercise():
         )
 
 
+def exercise_search_deadlines():
+    import db
+    import graph_search
+    from tools.handlers import HANDLERS
+
+    exact = {"kind": "contact", "predicate": "PARENT_OF", "role": "mother"}
+    topic = {"query": "dogs", "sources": ["task"]}
+    graph_tool = HANDLERS["search_graph"]
+    memory_tool = HANDLERS["search_memories"]
+    expected_error = {"error": str(graph_search.SearchUnavailable())}
+
+    with (
+        patch.object(graph_search, "SEARCH_LOCK_TIMEOUT_MS", 50),
+        patch("conversation_search.query_embedding", return_value=None),
+        db.get_conn() as writer,
+    ):
+        writer.execute("LOCK TABLE graph_assertion_versions, graph_search_documents IN ACCESS EXCLUSIVE MODE")
+        check("search_deadline_checks", graph_tool(exact, user_email=OWNER) == expected_error)
+        check("search_deadline_checks", memory_tool(topic, user_email=OWNER) == expected_error)
+        writer.rollback()
+        check("search_deadline_checks", bool(graph_tool(exact, user_email=OWNER)["results"]))
+        check("search_deadline_checks", bool(memory_tool(topic, user_email=OWNER)["results"]))
+
+    def slow_exact_lookup(cur, _request):
+        cur.execute("SELECT pg_sleep(1)")
+
+    with (
+        patch.object(graph_search, "SEARCH_STATEMENT_TIMEOUT_MS", 50),
+        patch.object(graph_search, "exact_matches", slow_exact_lookup),
+    ):
+        check("search_deadline_checks", graph_tool(exact, user_email=OWNER) == expected_error)
+
+
 def run():
     with local_rehearsal(
         "graph_release_fixture_", (OWNER, OTHER), empty=True, graph_schema="brain_graph"
@@ -477,6 +510,7 @@ def run():
         applied = run_pending_migrations(graph_startup=lambda _conn, _migration: None)
         check("migration_checks", applied == ["0102_graph_authority.sql", "0103_graph_search.sql"])
         exercise()
+        exercise_search_deadlines()
 
 
 if __name__ == "__main__":

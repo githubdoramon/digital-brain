@@ -13,7 +13,7 @@ def handle_search_graph(args, state=None, *, user_email=None, **kwargs):
         result = graph_search.search(user_email, request)
     except ValidationError as exc:
         return {"error": ". ".join(issue["msg"] for issue in exc.errors())}
-    except ValueError as exc:
+    except (ValueError, graph_search.SearchUnavailable) as exc:
         return {"error": str(exc)}
     for row in result["results"]:
         row["kind"] = request.kind

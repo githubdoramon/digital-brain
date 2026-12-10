@@ -16,9 +16,12 @@ def _list_tasks(owner, *, open_only, order, query, offset):
     if query.strip() and graph_search.enabled():
         if offset >= graph_search.MAX_RANKED:
             return {"todos": [], "has_more": False, "truncated": True}
-        result = graph_search.search(owner, graph_search.SearchRequest(
-            kind="task", query=query, status="pending" if open_only else None, limit=100, offset=offset
-        ))
+        try:
+            result = graph_search.search(owner, graph_search.SearchRequest(
+                kind="task", query=query, status="pending" if open_only else None, limit=100, offset=offset
+            ))
+        except graph_search.SearchUnavailable as exc:
+            raise HTTPException(503, str(exc)) from exc
         keys = [row["record_id"] for row in result["results"]]
         rows = todos_service.list_todos(open_only=open_only, user_email=owner, ranked_ids=keys)
         return {"todos": rows, "has_more": result["has_more"], "truncated": result["truncated"]}

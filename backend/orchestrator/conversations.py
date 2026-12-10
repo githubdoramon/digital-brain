@@ -6,7 +6,7 @@ from typing import Any
 from uuid import uuid4
 
 from psycopg.rows import dict_row
-from psycopg.types.json import Json
+from psycopg.types.json import Json, Jsonb
 
 import db
 from db import CHAT_MESSAGES, get_conn
@@ -603,15 +603,17 @@ def record_exchange(
             from conversation_workspace import advance
 
             user_id = next(item["message_id"] for item in inserted if item["role"] == "user")
-            saved=row["active_workspace"]
+            saved = row["active_workspace"]
             if db.GRAPH_TASK_SCHEMA:
-                bind(cur,user_email)
-                cur.execute("SELECT graph_read_workspace(%s,%s) AS checkpoint",(thread_id,Json(saved)))
-                saved=cur.fetchone()["checkpoint"]
+                bind(cur, user_email)
+                cur.execute(
+                    "SELECT graph_read_workspace(%s,%s) AS checkpoint", (thread_id, Jsonb(saved))
+                )
+                saved = cur.fetchone()["checkpoint"]
             checkpoint = advance(saved, workspace_change, user_id, user_message)
             if checkpoint is not None:
                 if db.GRAPH_TASK_SCHEMA:
-                    cur.execute("SELECT graph_write_workspace(%s,%s)",(thread_id,Json(checkpoint)))
+                    cur.execute("SELECT graph_write_workspace(%s,%s)", (thread_id, Jsonb(checkpoint)))
                 else:
                     cur.execute("UPDATE conversation_threads SET active_workspace=%s WHERE id=%s",
                                 (Json(checkpoint), thread_id))

@@ -123,6 +123,7 @@ def exercise_briefing_tasks():
     from zoneinfo import ZoneInfo
 
     import db
+    import graph_tasks
     import todos
     from agents.daily_briefing.executor import _build_event_contexts_parallel
     from routes.todos import create_todos_router
@@ -133,12 +134,25 @@ def exercise_briefing_tasks():
         for event_id in ("briefing-current", "briefing-related"):
             conn.execute("INSERT INTO events(id,start_date,title) VALUES(%s,now(),'fixture')", (event_id,))
         conn.commit()
-    for task, event_ids in (
-        ("briefing-direct-task", ["briefing-current"]),
-        ("briefing-related-task", ["briefing-related"]),
-        ("briefing-unlinked-task", []),
-    ):
-        ingest(TodoIn(todo_id=task, description="fixture", event_ids=event_ids), {"email": OWNER})
+    # Manual tasks are shared by design. Seed private tasks with the same
+    # analysis owner used by the accepted proposal writer.
+    with db.get_conn() as conn, conn.cursor() as cur:
+        graph_tasks.bind(cur, OWNER)
+        for task, event_id in (
+            ("briefing-direct-task", "briefing-current"),
+            ("briefing-related-task", "briefing-related"),
+            ("briefing-unlinked-task", None),
+        ):
+            cur.execute(
+                "INSERT INTO todos(todo_id,description,analysis_owner) VALUES(%s,'fixture',%s)",
+                (task, OWNER),
+            )
+            if event_id:
+                graph_tasks.change_link(cur, task, "TASK_EVENT", event_id, True)
+        graph_tasks.bind(cur, OTHER)
+        cur.execute("SELECT graph_task_actor()")
+        conn.commit()
+    ingest(TodoIn(todo_id="briefing-shared-task", description="fixture"), {"email": OWNER})
 
     def task_ids(items):
         return {item["todo_id"] for item in items}
@@ -160,7 +174,44 @@ def exercise_briefing_tasks():
     assert "briefing-unlinked-task" not in task_ids(todos.list_unlinked_relevant_todos(
         pending_only=True, user_email=OTHER
     ))
-    counts["briefing_task_scope_checks"] = 5
+    assert "briefing-shared-task" in task_ids(todos.list_unlinked_relevant_todos(
+        pending_only=True, user_email=OTHER
+    ))
+    counts["briefing_task_scope_checks"] = 6
+
+
+def exercise_chat_workspace():
+    from conversations import ensure_thread, load_working_context, record_exchange
+
+    thread_id = ensure_thread(None, OWNER)["id"]
+    _, initial, _ = load_working_context(thread_id, OWNER)
+    goal = record_exchange(
+        thread_id,
+        OWNER,
+        "Prepare the synthetic handover.",
+        "I can help.",
+        workspace_change={**initial, "relation": "replace", "references": [], "pending": []},
+    )
+    _, saved, _ = load_working_context(thread_id, OWNER)
+    quote = "Use the blue revision."
+    turn = record_exchange(
+        thread_id,
+        OWNER,
+        quote,
+        "Understood.",
+        workspace_change={
+            **saved,
+            "relation": "continue",
+            "note_kind": "correction",
+            "note_quote": quote,
+        },
+    )
+    history, reloaded, _ = load_working_context(thread_id, OWNER)
+    assert history[-1]["role"] == "assistant" and history[-1]["content"].endswith("Understood.")
+    assert reloaded["goal_message_id"] == goal["user_message_id"]
+    assert reloaded["notes"][-1]["message_id"] == turn["user_message_id"]
+    assert reloaded["notes"][-1]["text"] == quote
+    counts["chat_workspace_round_trip_checks"] = 4
 
 
 def run(empty, restore, followups=False, wal=False, providers=False):
@@ -237,6 +288,7 @@ def run(empty, restore, followups=False, wal=False, providers=False):
             raise AssertionError("Migration was reapplied on startup")
         counts["startup_checks"] += 2
         if empty:
+            exercise_chat_workspace()
             from proposed_events import get_owned_proposal
 
             draft = get_owned_proposal(OWNER, "legacy-event-draft")

@@ -3,24 +3,53 @@
 from __future__ import annotations
 
 import hashlib
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Literal
 
+from psycopg.errors import LockNotAvailable, QueryCanceled
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 import conversation_search
 import db
 import embeddings
 from graph_projects import bind
+from observability.logger import get_runtime_logger
 from todos import LEGACY_COMPLETED_STATUSES
 
 MIN_SIMILARITY = 0.55
 MAX_RANKED = 500
 MAX_LINKED_PROJECTS = 40
+SEARCH_STATEMENT_TIMEOUT_MS = 10_000
+SEARCH_LOCK_TIMEOUT_MS = 2_000
+logger = get_runtime_logger(__name__)
 WORK_STATUSES = {
     "task": {"pending", "completed", "cancelled"},
     "project": {"planned", "ongoing", "done", "cancelled"},
 }
+
+
+class SearchUnavailable(RuntimeError):
+    """The database could not complete an interactive graph search in time."""
+
+    def __init__(self):
+        super().__init__("Graph search is temporarily unavailable. Try again shortly.")
+
+
+@contextmanager
+def _search_snapshot(owner):
+    try:
+        with db.get_conn() as conn, conn.cursor() as cur:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            cur.execute(
+                "SELECT set_config('statement_timeout',%s,true), set_config('lock_timeout',%s,true)",
+                (str(SEARCH_STATEMENT_TIMEOUT_MS), str(SEARCH_LOCK_TIMEOUT_MS)),
+            )
+            bind(cur, owner)
+            yield cur
+    except (LockNotAvailable, QueryCanceled) as exc:
+        logger.warning("[graph_search] Interactive SQL interrupted (%s)", exc.sqlstate)
+        raise SearchUnavailable() from None
 
 
 class _DocumentQuery(BaseModel):
@@ -408,9 +437,7 @@ def search(owner: str, request: SearchRequest, *, owned_projects_only=False):
     )
     vector = conversation_search.query_embedding(request.query) if request.query else None
     encoded_vector = encode_embedding(vector) if vector is not None else None
-    with db.get_conn() as conn, conn.cursor() as cur:
-        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        bind(cur, owner)
+    with _search_snapshot(owner) as cur:
         relationships = exact_matches(cur, request) if request.predicate else None
         if not request.query:
             rows = _exact_rows(cur, request, relationships, date_scope)
@@ -462,9 +489,7 @@ def memory_topics(
     encoded = encode_embedding(vector) if vector is not None else None
     lanes = []
     bounded = []
-    with db.get_conn() as conn, conn.cursor() as cur:
-        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        bind(cur, owner)
+    with _search_snapshot(owner) as cur:
         scope = (
             {**date_scope, "contacts": contact_ids or None} if date_scope or contact_ids else None
         )

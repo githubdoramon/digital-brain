@@ -187,11 +187,14 @@ def handle_search_memories(
         other_lanes.append(knowledge_results)
 
     if work_kinds and not tags and owner and graph_search.enabled():
-        lanes, bounded_sources = graph_search.memory_topics(
-            owner, query, work_kinds, contact_ids=work_contact_ids, date_scope=date_scope,
-            status=status, archived=archived, thread=thread,
-            project_listing=(limit, offset, sort_order) if listing else None,
-        )
+        try:
+            lanes, bounded_sources = graph_search.memory_topics(
+                owner, query, work_kinds, contact_ids=work_contact_ids, date_scope=date_scope,
+                status=status, archived=archived, thread=thread,
+                project_listing=(limit, offset, sort_order) if listing else None,
+            )
+        except graph_search.SearchUnavailable as exc:
+            return {"error": str(exc)}
         other_lanes.extend(lanes)
     elif project_only and not tags and not work_contact_ids:
         from db import get_conn
