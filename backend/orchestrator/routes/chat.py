@@ -323,6 +323,8 @@ async def ask(
         )
     except LLMUnavailableError as exc:
         _raise_http_for_llm_unavailable(exc)
+    except llm.ChatContextUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     finally:
         delete_staged_chat_media_attachments(staged_media_attachments)
     bundle["thread_id"] = ctx.session_id
@@ -784,6 +786,8 @@ def create_chat_router() -> APIRouter:
                 except Exception as exc:
                     if isinstance(exc, LLMUnavailableError):
                         error_payload = _llm_unavailable_error_payload()
+                    elif isinstance(exc, llm.ChatContextUnavailable):
+                        error_payload = {"code": "chat_context_unavailable", "message": str(exc)}
                     else:
                         logger.exception("[ask/stream] error session=%s", ctx.session_id)
                         error_payload = _ask_run_error_payload({"message": str(exc)})

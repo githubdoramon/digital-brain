@@ -1,6 +1,7 @@
+from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 
 import intelligence
 import intelligence_jobs
@@ -28,12 +29,16 @@ def create_intelligence_router():
     def run_top_of_mind(
         timezone: str = Query(default="Europe/Lisbon", max_length=100),
         user=Depends(get_current_user),
+        snapshot_id: UUID | None = Header(default=None, alias="x-brain-snapshot-id"),
     ):
         try:
             zone = ZoneInfo(timezone)
         except (ValueError, ZoneInfoNotFoundError):
             raise HTTPException(422, "Unknown timezone")
-        return top_of_mind.snapshot(user["email"], zone)
+        try:
+            return top_of_mind.snapshot(user["email"], zone, request_id=snapshot_id)
+        except top_of_mind.SnapshotUnavailable as exc:
+            raise HTTPException(503, str(exc)) from exc
 
     @router.get("/sources/{source_id}")
     def source(

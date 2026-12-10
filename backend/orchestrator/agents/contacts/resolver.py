@@ -57,6 +57,7 @@ from llm_json_schemas import (
     RELATIONSHIP_TYPES_RESPONSE_SCHEMA,
 )
 from observability import trace
+from observability.chat_timing import chat_stage
 from observability.instrumentation import timed_workflow_stage
 from observability.logger import get_runtime_logger
 from search_normalization import normalize_search_text
@@ -281,6 +282,7 @@ def use_contact_resolution_request_options(options: dict[str, Any] | None):
         _CONTACT_RESOLUTION_REQUEST_OPTIONS_OVERRIDE.reset(token)
 
 
+@chat_stage("contact_model")
 def _call_contact_resolution_llm_json(prompt: str, **kwargs: Any) -> dict[str, Any]:
     model_override = _CONTACT_RESOLUTION_MODEL_OVERRIDE.get()
     timeout_override = _CONTACT_RESOLUTION_TIMEOUT_OVERRIDE.get()

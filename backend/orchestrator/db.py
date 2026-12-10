@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, cast
 
 import psycopg
@@ -10,9 +11,12 @@ from psycopg.rows import dict_row
 
 import graph_associations as graph_assoc
 from graph_request_context import request_viewer
+from observability.chat_timing import chat_stage
 from observability.logger import get_runtime_logger
 
 logger = get_runtime_logger(__name__)
+_bounded_graph_reads = ContextVar("bounded_graph_reads", default=False)
+GRAPH_READ_OPTIONS = "-c statement_timeout=10000 -c lock_timeout=2000 -c jit=off"
 
 # Construct DB connection string from environment variables
 POSTGRES_USER = os.getenv("POSTGRES_USER")
@@ -46,10 +50,23 @@ def _set_search_path(conn: psycopg.Connection) -> None:
 
 
 @contextmanager
-def get_conn():
+def bounded_graph_reads():
+    token = _bounded_graph_reads.set(True)
+    try:
+        yield
+    finally:
+        _bounded_graph_reads.reset(token)
+
+
+@contextmanager
+def get_conn(**connection_options):
     if not POSTGRES_PASSWORD:
         raise RuntimeError("POSTGRES_PASSWORD environment variable is not set")
-    conn = psycopg.connect(DB_DSN, row_factory=cast(Any, dict_row))  # type: ignore[arg-type]
+    if GRAPH_TASK_SCHEMA and _bounded_graph_reads.get():
+        connection_options.setdefault("connect_timeout", 5)
+        connection_options.setdefault("options", GRAPH_READ_OPTIONS)
+    with chat_stage("database_connect"):
+        conn = psycopg.connect(DB_DSN, row_factory=cast(Any, dict_row), **connection_options)  # type: ignore[arg-type]
     try:
         _set_search_path(conn)
         if GRAPH_TASK_SCHEMA:

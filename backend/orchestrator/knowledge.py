@@ -12,6 +12,7 @@ import graph_knowledge
 from db import CHAT_MESSAGES, get_conn
 from knowledge_references import contact_ref, normalize_finding
 from learning_validation import reject
+from observability.chat_timing import chat_stage
 
 KINDS = {
     "person",
@@ -220,8 +221,9 @@ def list_items(
     import intelligence
 
     words = intelligence._query(query or "")
-    vector = list(vector_for(query) or []) if query else []
-    with get_conn() as conn, conn.cursor() as cur:
+    with chat_stage("knowledge_embedding"):
+        vector = list(vector_for(query) or []) if query else []
+    with chat_stage("knowledge_database_read"), get_conn() as conn, conn.cursor() as cur:
         graph_knowledge.bind(cur, owner)
         manifest = ",graph_packet_manifest(ARRAY[k.assertion_id]) AS graph_manifest" if include_manifest and graph_knowledge.db.GRAPH_TASK_SCHEMA else ""
         cur.execute(

@@ -42,7 +42,17 @@ export async function handler(
   const headers = new Headers(request.headers);
   headers.delete("host");
 
+  const snapshotStartedAt = performance.now();
+  const snapshotId = request.method === "POST" && targetPath === "mobile/intelligence/top-of-mind"
+    ? crypto.randomUUID()
+    : null;
+  if (snapshotId) {
+    headers.set("x-brain-snapshot-id", snapshotId);
+    console.info("[top_of_mind proxy] Request started", { request_id: snapshotId });
+  }
+
   const auth = await buildAuthorizationHeader(request);
+  const authMs = Math.round(performance.now() - snapshotStartedAt);
   if (auth.header) {
     headers.set("authorization", auth.header);
   } else {
@@ -52,7 +62,7 @@ export async function handler(
   console.info("[orchestrator-proxy] request", {
     method: request.method,
     path: targetPath,
-    url: url.toString(),
+    ...(snapshotId ? { request_id: snapshotId, auth_ms: authMs } : { url: url.toString() }),
     auth_source: auth.source,
     has_authorization: !!auth.header,
   });
@@ -69,12 +79,14 @@ export async function handler(
     const responseHeaders = new Headers(backendResponse.headers);
     responseHeaders.delete("content-encoding");
     responseHeaders.delete("transfer-encoding");
+    if (snapshotId) responseHeaders.set("x-brain-snapshot-id", snapshotId);
 
     console.info("[orchestrator-proxy] response", {
       method: request.method,
       path: targetPath,
       status: backendResponse.status,
       ok: backendResponse.ok,
+      ...(snapshotId ? { request_id: snapshotId, duration_ms: Math.round(performance.now() - snapshotStartedAt) } : {}),
     });
 
     return new Response(backendResponse.body, {
@@ -83,14 +95,25 @@ export async function handler(
       headers: responseHeaders,
     });
   } catch (error) {
-    console.error("Orchestrator proxy error", error);
+    if (snapshotId) {
+      console.error("[top_of_mind proxy] Upstream request failed", {
+        request_id: snapshotId,
+        error_type: error instanceof Error ? error.name : typeof error,
+        duration_ms: Math.round(performance.now() - snapshotStartedAt),
+      });
+    } else {
+      console.error("Orchestrator proxy error", error);
+    }
     return new Response(
       JSON.stringify({
         detail: "Failed to reach orchestrator service",
       }),
       {
         status: 502,
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          ...(snapshotId ? { "x-brain-snapshot-id": snapshotId } : {}),
+        },
       }
     );
   }

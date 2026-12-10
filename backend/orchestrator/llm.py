@@ -9,7 +9,11 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import AsyncGenerator
+from time import monotonic
 from typing import Any
+
+from psycopg import OperationalError
+from psycopg.errors import LockNotAvailable, QueryCanceled
 
 import conversations
 from llm_admission import interactive_request
@@ -113,13 +117,30 @@ def _get_main_controller():
     return _main_controller
 
 
-def _load_chat_context(session_id, user_email, client_context):
+class ChatContextUnavailable(RuntimeError):
+    def __init__(self):
+        super().__init__("I couldn’t load this chat right now. Please try again.")
+
+
+async def _load_chat_context(session_id, user_email, client_context):
     context = dict(client_context or {})
     context.pop("_thread_workspace", None)
     context.pop("_attachment_pdf_id", None)
     if not session_id or not user_email:
         return [], context, None
-    history, workspace, metadata = conversations.load_working_context(session_id, user_email)
+    started = monotonic()
+    logger.info("[chat_context] Loading conversation context")
+    try:
+        history, workspace, metadata = await asyncio.to_thread(
+            conversations.load_working_context, session_id, user_email
+        )
+    except (LockNotAvailable, QueryCanceled, OperationalError) as exc:
+        logger.warning(
+            "[chat_context] Database load failed seconds=%.2f error=%s sqlstate=%s",
+            monotonic() - started, type(exc).__name__, exc.sqlstate,
+        )
+        raise ChatContextUnavailable() from None
+    logger.info("[chat_context] Conversation context loaded seconds=%.2f", monotonic() - started)
     context = _merge_client_context_with_recent_place(
         client_context=context, latest_assistant_metadata=metadata,
     )
@@ -223,7 +244,7 @@ async def answer_question(
     Returns:
         Response bundle with answer and metadata
     """
-    conversation_history, effective_client_context, workspace = _load_chat_context(
+    conversation_history, effective_client_context, workspace = await _load_chat_context(
         session_id, user_email, client_context,
     )
     controller = _get_main_controller()
@@ -280,7 +301,7 @@ async def answer_question_stream(
         client_context: Context from client (timezone/locale/location)
         ui_submission: Optional structured UI action or fallback text from client
     """
-    conversation_history, effective_client_context, workspace = _load_chat_context(
+    conversation_history, effective_client_context, workspace = await _load_chat_context(
         session_id, user_email, client_context,
     )
     controller = _get_main_controller()

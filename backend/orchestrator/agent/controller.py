@@ -35,6 +35,7 @@ from llm_helpers import LLMStreamInterrupted, LLMUnavailableError
 from llm_policy import LLMRequestRejected, request_timeout
 from location_inference import infer_current_place
 from observability import trace
+from observability.chat_timing import chat_preparation, chat_stage
 from observability.instrumentation import (
     record_agent_run_metrics,
     timed_workflow_stage,
@@ -271,6 +272,7 @@ class AgentController:
         Optional[IntentClassification], Optional[str], list[dict[str, Any]], list[dict[str, Any]]
     ]:
         """Prepare routing, pre-resolution, messages, and initial tool visibility."""
+        from db import bounded_graph_reads
         from time_context import current_context
 
         from .evidence_requirements import evidence_goal, message_body
@@ -341,12 +343,14 @@ class AgentController:
             contact_history = conversation_history
             if workspace and state.workspace_relation == "continue":
                 contact_history = [*workspace_user_history(workspace), *(conversation_history or [])]
-            clarification_prompt = self._prime_contact_scope_for_question(
-                state=state,
-                question=question,
-                user_email=user_email,
-                conversation_history=contact_history,
-            )
+            with chat_preparation(run_id), chat_stage("contact_pre_resolution"), bounded_graph_reads():
+                clarification_prompt = await asyncio.to_thread(
+                    self._prime_contact_scope_for_question,
+                    state=state,
+                    question=question,
+                    user_email=user_email,
+                    conversation_history=contact_history,
+                )
         if clarification_prompt:
             state.add_question(clarification_prompt)
             return classification, clarification_prompt, [], []
@@ -354,14 +358,11 @@ class AgentController:
         tools, visibility_mode, selected_groups = self._resolve_tool_visibility(classification)
         state.tool_visibility_mode = visibility_mode.value
         state.allowed_tool_groups = selected_groups
-        messages = self._build_messages(
-            question,
-            state,
-            conversation_history,
-            user_email,
-            search_limit,
-            state.request_context,
-        )
+        with chat_preparation(run_id), chat_stage("build_agent_messages"), bounded_graph_reads():
+            messages = await asyncio.to_thread(
+                self._build_messages, question, state, conversation_history,
+                user_email, search_limit, state.request_context,
+            )
         if pdf_composition:
             messages.append({"role": "system", "content": (
                 "For a PDF that includes the attached images, use create_pdf with blocks in the requested order. "

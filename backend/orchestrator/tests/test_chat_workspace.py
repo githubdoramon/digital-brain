@@ -1,4 +1,7 @@
+import asyncio
+import logging
 import os
+from threading import get_ident
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -9,6 +12,41 @@ os.environ.setdefault("LLM_CHAT_MODEL_FAST", "test-fast")
 os.environ.setdefault("LLM_CHAT_MODEL_SMART", "test-smart")
 
 import llm
+from observability.chat_timing import chat_preparation, chat_stage
+
+
+@pytest.mark.asyncio
+async def test_chat_timing_propagates_to_worker_without_logging_exception_text(caplog):
+    def blocked_read():
+        with chat_stage("knowledge_database_read"):
+            raise RuntimeError("private synthetic query")
+
+    with caplog.at_level(logging.INFO, logger="observability.chat_timing"):
+        with chat_preparation("synthetic-run"), pytest.raises(RuntimeError):
+            await asyncio.to_thread(blocked_read)
+        with chat_stage("outside_chat"):
+            pass
+
+    assert "run=synthetic-run stage=knowledge_database_read status=started" in caplog.text
+    assert "run=synthetic-run stage=knowledge_database_read status=RuntimeError" in caplog.text
+    assert "private synthetic query" not in caplog.text
+    assert "outside_chat" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_context_database_timeout_is_reported_from_a_worker_thread(monkeypatch):
+    from psycopg.errors import LockNotAvailable
+
+    event_loop_thread = get_ident()
+
+    def blocked_context(*_args):
+        assert get_ident() != event_loop_thread
+        raise LockNotAvailable("synthetic blocked context")
+
+    monkeypatch.setattr(llm.conversations, "load_working_context", blocked_context)
+
+    with pytest.raises(llm.ChatContextUnavailable, match="couldn’t load this chat"):
+        await llm._load_chat_context("test", "user@example.com", {})
 
 
 @pytest.mark.asyncio

@@ -132,6 +132,11 @@ def exact_matches(cur, request):
         (request.predicate,),
     )
     if not cur.fetchone()["known"]:
+        if request.predicate in {"MOTHER", "MOTHER_OF", "FATHER", "FATHER_OF", "CHILD_OF"}:
+            raise ValueError(
+                "Use the canonical PARENT_OF predicate. Return a parent with side=subject "
+                "and role=mother or role=father, or return a child with side=object."
+            )
         raise ValueError("Unknown relationship predicate")
     cur.execute(
         """

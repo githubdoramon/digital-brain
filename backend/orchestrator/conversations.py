@@ -346,7 +346,11 @@ def load_working_context(thread_id: str, user_email: str) -> tuple[list[dict], d
     """Capture a bounded dialogue and its checkpoint at the same thread revision."""
     import conversation_workspace as workspace
 
-    with get_conn() as conn, conn.cursor(row_factory=dict_row) as cur:
+    connection = get_conn(
+        connect_timeout=5,
+        options=db.GRAPH_READ_OPTIONS,
+    ) if db.GRAPH_TASK_SCHEMA else get_conn()
+    with connection as conn, conn.cursor(row_factory=dict_row) as cur:
         bind(cur,user_email)
         checkpoint="active_workspace"
         if db.GRAPH_TASK_SCHEMA:

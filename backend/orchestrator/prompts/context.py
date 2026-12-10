@@ -11,6 +11,7 @@ import contextlib
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from observability.chat_timing import chat_stage
 from observability.logger import get_runtime_logger
 from user_rules import RuleScope
 
@@ -114,7 +115,8 @@ def get_user_context(
     try:
         import user_rules
 
-        hard_rules = user_rules.get_rules_context(email, scope=scope)
+        with chat_stage("user_rules"):
+            hard_rules = user_rules.get_rules_context(email, scope=scope)
         if hard_rules:
             sections.append(hard_rules)
     except Exception as exc:
@@ -136,7 +138,8 @@ def get_knowledge_context(email: str, query: str, *, subject: str | None = None,
 
         import knowledge
 
-        rows = knowledge.list_items(email, query=query, subject=subject, limit=limit)
+        with chat_stage("archive_knowledge"):
+            rows = knowledge.list_items(email, query=query, subject=subject, limit=limit)
         from llm_context import estimate_input
 
         # Prompt excerpts are not the archive API. Preserve whole statements and

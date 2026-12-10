@@ -1,7 +1,12 @@
 """Build an on-demand working snapshot from records and accepted extraction outputs."""
 
 from datetime import timedelta
+from time import monotonic
+from uuid import uuid4
 from zoneinfo import ZoneInfo
+
+from psycopg import OperationalError
+from psycopg.errors import LockNotAvailable, QueryCanceled
 
 import db
 import graph_associations as graph_assoc
@@ -13,7 +18,16 @@ import graph_task_link_reads as task_links
 import intelligence
 import learning_progress
 from db import get_conn
+from observability.logger import get_runtime_logger
 from todos import LEGACY_COMPLETED_STATUSES, TODO_STATUS_COMPLETED
+
+logger = get_runtime_logger(__name__)
+SNAPSHOT_TIMEOUT_SECONDS = 20
+
+
+class SnapshotUnavailable(RuntimeError):
+    def __init__(self):
+        super().__init__("Top of Mind couldn’t finish loading. Please try again.")
 
 WINDOW_DAYS = 15
 RECENT_EVIDENCE_DAYS = 30
@@ -241,12 +255,24 @@ def _current_citations(cur, owner, records):
     }
 
 
-def _read_dated(conn, cur, kind, query, params, sources):
+def _set_remaining_timeout(cur, deadline):
+    remaining_ms = int((deadline - monotonic()) * 1_000)
+    if remaining_ms <= 0:
+        raise SnapshotUnavailable()
+    cur.execute("SELECT set_config('statement_timeout',%s,true)", (str(min(10_000, remaining_ms)),))
+
+
+def _read_dated(conn, cur, kind, query, params, sources, deadline):
     """Apply the per-kind limit to eligible findings, including after a source edit."""
     eligible = []
     with conn.cursor(name=f"mind_{kind}") as scan:
         scan.execute(_dated_candidates(query), params)
-        while batch := scan.fetchmany(PER_KIND + 1):
+        while True:
+            _set_remaining_timeout(cur, deadline)
+            batch = scan.fetchmany(PER_KIND + 1)
+            if not batch:
+                break
+            _set_remaining_timeout(cur, deadline)
             current = _current_citations(cur, params["owner"], batch)
             sources.update(current)
             for row in batch:
@@ -374,8 +400,32 @@ def _assemble(records, current_sources, today):
     return result
 
 
-def snapshot(owner, zone: ZoneInfo):
+def snapshot(owner, zone: ZoneInfo, *, request_id=None):
+    request_id = request_id or uuid4()
+    started = monotonic()
+    logger.info("[top_of_mind] Starting snapshot request_id=%s", request_id)
+    try:
+        with db.bounded_graph_reads():
+            result = _snapshot(owner, zone, started + SNAPSHOT_TIMEOUT_SECONDS, request_id)
+    except (LockNotAvailable, QueryCanceled, OperationalError) as exc:
+        logger.warning(
+            "[top_of_mind] Database read failed request_id=%s error=%s sqlstate=%s seconds=%.2f",
+            request_id, type(exc).__name__, exc.sqlstate, monotonic() - started,
+        )
+        raise SnapshotUnavailable() from None
+    except Exception as exc:
+        logger.error(
+            "[top_of_mind] Snapshot failed request_id=%s error=%s sqlstate=%s seconds=%.2f",
+            request_id, type(exc).__name__, getattr(exc, "sqlstate", None), monotonic() - started,
+        )
+        raise
+    logger.info("[top_of_mind] Snapshot finished request_id=%s seconds=%.2f", request_id, monotonic() - started)
+    return result
+
+
+def _snapshot(owner, zone: ZoneInfo, deadline, request_id):
     with get_conn() as conn, conn.cursor() as cur:
+        logger.info("[top_of_mind] Database connected request_id=%s", request_id)
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         cur.execute("SELECT NOW() AS captured_at")
         captured_at = cur.fetchone()["captured_at"]
@@ -425,20 +475,30 @@ def snapshot(owner, zone: ZoneInfo):
         if db.GRAPH_TASK_SCHEMA:
             graph_saved_waits.viewer(cur, owner)
         for kind, query in READERS.items():
+            started = monotonic()
+            logger.info("[top_of_mind] Starting %s reader request_id=%s", kind, request_id)
+            _set_remaining_timeout(cur, deadline)
             if kind == "knowledge":
                 if db.GRAPH_TASK_SCHEMA:
                     query = _knowledge_query(graph=True)
                 params["event_ids"] = [r["id"] for r in records if r["kind"] == "event"]
             if kind in {"proposal", "knowledge"}:
-                rows = _read_dated(conn, cur, kind, query, params, current_sources)
+                rows = _read_dated(conn, cur, kind, query, params, current_sources, deadline)
             else:
                 cur.execute(query + " LIMIT %(limit)s", params)
                 rows = cur.fetchall()
+                _set_remaining_timeout(cur, deadline)
                 current_sources.update(_current_citations(cur, owner, rows[:PER_KIND]))
             if len(rows) > PER_KIND:
                 limited.append(kind)
             records.extend({**r, "kind": kind} for r in rows[:PER_KIND])
+            logger.info(
+                "[top_of_mind] %s reader finished request_id=%s seconds=%.2f",
+                kind, request_id, monotonic() - started,
+            )
         groups = _assemble(records, current_sources, today)
+        _set_remaining_timeout(cur, deadline)
+        logger.info("[top_of_mind] Starting coverage reader request_id=%s", request_id)
         coverage = learning_progress.capture_coverage(cur, owner)
     return {
         "captured_at": captured_at,

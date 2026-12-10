@@ -9,6 +9,7 @@ from agent.guardrails import build_contact_scope_context
 from agents.main.prompts import get_main_bounded_protocol_prompt, get_main_system_prompt
 from agents.memory_expert.profile import SUPPORTED_INTENTS as MEMORY_INTENTS
 from agents.memory_expert.prompts import get_memory_expert_protocol_prompt
+from observability.chat_timing import chat_stage
 from observability.logger import get_runtime_logger
 from prompts.context import (
     get_location_context,
@@ -96,7 +97,8 @@ def build_main_messages(
 
     messages.append({"role": "system", "content": _cached_system_prompt(search_limit)})
 
-    tags_context = "" if conversational else _cached_tag_context()
+    with chat_stage("tag_context"):
+        tags_context = "" if conversational else _cached_tag_context()
     if tags_context:
         messages.append({"role": "system", "content": tags_context})
 
@@ -120,7 +122,8 @@ def build_main_messages(
         )
     messages.append({"role": "system", "content": protocol})
     if user_email:
-        self_context = get_self_context(user_email)
+        with chat_stage("self_contact"):
+            self_context = get_self_context(user_email)
         if self_context:
             messages.append({"role": "system", "content": self_context})
 
@@ -132,12 +135,14 @@ def build_main_messages(
         messages.append({"role": "system", "content": KNOWLEDGE_LEARNING_SYSTEM_PROMPT})
     messages.append({"role": "system", "content": get_time_context()})
 
-    location_context = get_location_context(client_context)
+    with chat_stage("location_context"):
+        location_context = get_location_context(client_context)
     if location_context:
         messages.append({"role": "system", "content": location_context})
 
     if not conversational:
-        skill_injector(messages, question, conversation_history, state)
+        with chat_stage("skill_matching"):
+            skill_injector(messages, question, conversation_history, state)
 
     messages.append(build_state_message(state))
 
