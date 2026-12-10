@@ -12,6 +12,16 @@ import requests
 
 _CONSTRAINTS = {}
 _LOCK = threading.Lock()
+_QWEN4_MODEL = re.compile(r"^qwen4(?:$|[-_.:])")
+_QWEN4_EFFORT = {"minimal": "low", "medium": "high", "max": "xhigh"}
+
+
+def normalize_reasoning_effort(model: str | None, effort: str | None) -> str:
+    level = str(effort or "").strip().lower()
+    model_name = (model or "").rsplit("/", 1)[-1].strip().lower()
+    if _QWEN4_MODEL.match(model_name):
+        return _QWEN4_EFFORT.get(level, level)
+    return level
 
 
 def _key(model):

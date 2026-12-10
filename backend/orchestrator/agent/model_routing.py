@@ -6,7 +6,7 @@ import os
 from dataclasses import dataclass
 from typing import Any
 
-from llm_policy import request_timeout
+from llm_policy import normalize_reasoning_effort, request_timeout
 
 
 @dataclass(frozen=True)
@@ -82,6 +82,7 @@ def select_llm_call_policy(
     if reasoning_effort == "xhigh":
         timeout = max(timeout, default_timeout + (timeout_boost_seconds * 2))
 
+    reasoning_effort = normalize_reasoning_effort(smart_model, reasoning_effort)
     return LLMCallPolicy(
         model=smart_model,
         timeout=request_timeout({"reasoning_effort": reasoning_effort}, timeout),

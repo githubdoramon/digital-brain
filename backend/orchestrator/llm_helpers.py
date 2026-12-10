@@ -29,6 +29,7 @@ from llm_context import CompactionPolicy, prepare_request
 from llm_policy import (
     LLMRequestRejected,
     apply_constraints,
+    normalize_reasoning_effort,
     remember_constraint,
     request_rejection,
     request_timeout,
@@ -39,8 +40,6 @@ from observability.logger import get_runtime_logger
 from time_context import model_time_message
 
 logger = get_runtime_logger(__name__)
-
-_REASONING_EFFORT_ALIASES = {}
 
 # LLM Configuration
 LLM_BASE_URL = os.getenv("LLM_BASE_URL")
@@ -291,22 +290,6 @@ def build_chat_payload(
     if top_p is not None:
         payload["top_p"] = top_p
 
-    normalized_reasoning_effort = (
-        str(
-            reasoning_effort
-            if reasoning_effort is not None
-            else _default_reasoning_effort(resolved_model) or ""
-        )
-        .strip()
-        .lower()
-    )
-    normalized_reasoning_effort = _REASONING_EFFORT_ALIASES.get(
-        normalized_reasoning_effort,
-        normalized_reasoning_effort,
-    )
-    if normalized_reasoning_effort:
-        payload["reasoning_effort"] = normalized_reasoning_effort
-
     if response_format:
         payload["response_format"] = response_format
 
@@ -315,8 +298,15 @@ def build_chat_payload(
         if tool_choice is not None:
             payload["tool_choice"] = tool_choice
 
+    if reasoning_effort is None:
+        reasoning_effort = _default_reasoning_effort(resolved_model)
     if extra_body:
         payload.update(extra_body)
+    effort = normalize_reasoning_effort(payload["model"], payload.get("reasoning_effort", reasoning_effort))
+    if effort:
+        payload["reasoning_effort"] = effort
+    else:
+        payload.pop("reasoning_effort", None)
 
     payload["messages"] = _merge_system_messages([model_time_message(), *payload["messages"]])
     _maybe_attach_keep_alive(payload)

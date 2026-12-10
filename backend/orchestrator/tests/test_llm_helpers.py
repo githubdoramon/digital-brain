@@ -150,6 +150,29 @@ def test_build_chat_payload_uses_flat_reasoning_effort(monkeypatch, effort):
     assert "reasoning" not in payload
 
 
+@pytest.mark.parametrize(
+    ("model", "effort", "expected"),
+    [
+        ("qwen4-35b-a3b", "medium", "high"),
+        ("litellm/qwen4-35b-a3b", "minimal", "low"),
+        ("qwen4-35b-a3b", "max", "xhigh"),
+        ("qwen4-35b-a3b", "high", "high"),
+        ("qwen4-35b-a3b", "xhigh", "xhigh"),
+        ("qwen4-35b-a3b", "none", "none"),
+        ("qwen3-32b", "medium", "medium"),
+    ],
+)
+def test_build_chat_payload_converts_qwen4_effort_after_overrides(monkeypatch, model, effort, expected):
+    monkeypatch.setenv("LLM_BASE_URL", "https://models.example/v1")
+    messages = [{"role": "user", "content": "hi"}]
+    assert llm_helpers.build_chat_payload(
+        messages, model=model, reasoning_effort=effort,
+    )["reasoning_effort"] == expected
+    assert llm_helpers.build_chat_payload(
+        messages, model=model, reasoning_effort="low", extra_body={"reasoning_effort": effort},
+    )["reasoning_effort"] == expected
+
+
 def test_warm_fast_model_uses_ollama_chat_endpoint(monkeypatch):
     monkeypatch.setenv("LLM_BASE_URL", "http://localhost:11434/v1")
     monkeypatch.setenv("LLM_CHAT_MODEL_FAST", "fast-model")

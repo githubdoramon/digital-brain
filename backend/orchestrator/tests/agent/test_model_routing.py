@@ -53,3 +53,17 @@ def test_select_llm_call_policy_starts_smart_at_low_effort(monkeypatch):
     assert policy.model == "smart-model"
     assert policy.reasoning_effort == "low"
     assert policy.timeout == 60
+
+
+def test_qwen4_medium_complexity_uses_supported_effort_and_its_timeout(monkeypatch):
+    monkeypatch.setenv("LLM_CHAT_MODEL_SMART", "qwen4-35b-a3b")
+    monkeypatch.setenv("AGENT_MODEL_ROUTING_COMPLEXITY_THRESHOLD", "3")
+    monkeypatch.setenv("LLM_HIGH_REASONING_TIMEOUT", "420")
+    state = AgentState(goal="Compare plans")
+    state.route_confidence_tier = "low"
+    policy = select_llm_call_policy(
+        question="Compare plans", state=state, tools_count=8,
+        default_model=None, default_timeout=60,
+    )
+    assert policy.reasoning_effort == "high"
+    assert policy.timeout == 420
