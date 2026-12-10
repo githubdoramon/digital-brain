@@ -3,6 +3,8 @@ from __future__ import annotations
 import io
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from psycopg import OperationalError
+from psycopg.errors import LockNotAvailable, QueryCanceled
 from pydantic import BaseModel, Field, SecretStr
 
 import messaging_archive as archive
@@ -152,13 +154,17 @@ def create_messaging_router() -> APIRouter:
         response.headers["Cache-Control"] = "no-store"
         owner = _owner(user)
         row = archive.account(owner, provider)
+        try:
+            totals = archive.counts(owner, provider)
+        except (LockNotAvailable, QueryCanceled, OperationalError):
+            raise HTTPException(503, "Could not load archive status. Please try again.") from None
         return {
             "enabled": row["enabled"],
             "state": row["state"],
             "context": row["context"],
             "error_code": row.get("error_code"),
             "last_capture_at": row.get("last_capture_at"),
-            **archive.counts(owner, provider),
+            **totals,
             **(
                 whatsapp_history.counts(owner)
                 if provider == Provider.WHATSAPP
@@ -274,9 +280,15 @@ def create_messaging_router() -> APIRouter:
 
     @router.get("/conversations")
     def conversations(
-        provider: Provider = Provider.WHATSAPP, user: dict = Depends(get_current_user)
+        provider: Provider = Provider.WHATSAPP,
+        include_message_counts: bool = True,
+        user: dict = Depends(get_current_user),
     ):
-        return {"conversations": archive.conversations(_owner(user), provider)}
+        try:
+            rows = archive.conversations(_owner(user), provider, include_message_counts=include_message_counts)
+        except (LockNotAvailable, QueryCanceled, OperationalError):
+            raise HTTPException(503, "Could not load conversations. Please try again.") from None
+        return {"conversations": rows}
 
     @router.post("/retry")
     def retry(provider: Provider = Provider.WHATSAPP, user: dict = Depends(get_current_user)):
@@ -296,8 +308,8 @@ def create_messaging_router() -> APIRouter:
     ):
         if before_id and (q or not conversation_id):
             raise HTTPException(422, "Choose a conversation to browse older messages.")
-        return {
-            "messages": archive.search(
+        try:
+            rows = archive.search(
                 _owner(user),
                 q,
                 conversation_id=conversation_id,
@@ -305,7 +317,9 @@ def create_messaging_router() -> APIRouter:
                 before_id=before_id,
                 provider=provider,
             )
-        }
+        except (LockNotAvailable, QueryCanceled, OperationalError):
+            raise HTTPException(503, "Could not load messages. Please try again.") from None
+        return {"messages": rows}
 
     @router.get("/messages/{message_id}")
     def message(

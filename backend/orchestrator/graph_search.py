@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 import conversation_search
 import db
 import embeddings
-from graph_projects import bind
+from graph_projects import bind, scoped_members
 from observability.logger import get_runtime_logger
 from todos import LEGACY_COMPLETED_STATUSES
 
@@ -297,15 +297,19 @@ def _expand_projects(cur, request, vector, allowed, direct_rows, projects=None, 
     by_project = {row["record_id"]: row for row in projects[:MAX_LINKED_PROJECTS]}
     if not by_project:
         return False
+    members = scoped_members("unnest(%(projects)s::text[])")
     cur.execute(
         f"""
-        WITH eligible AS MATERIALIZED ({ELIGIBLE}), linked AS (
+        WITH members AS MATERIALIZED (
+            SELECT * FROM ({members}) membership WHERE kind='task'
+        ), linked AS (
             SELECT DISTINCT ON(d.node_id) d.node_id,d.record_id,left(d.title,500) AS title,
                 left(d.body,500) AS snippet,d.task_status,d.due_date,d.created_at,d.record_date,
                 m.project_id,m.membership_id AS basis_id,m.membership_version AS basis_version,
                 array_position(%(projects)s::text[],m.project_id) AS project_rank
-            FROM graph_project_memberships m JOIN eligible d ON d.record_id=m.record_id
-            WHERE m.kind='task' AND m.project_id=ANY(%(projects)s)
+            FROM members m CROSS JOIN LATERAL (
+                SELECT * FROM ({ELIGIBLE}) eligible WHERE eligible.node_id=m.record_node_id OFFSET 0
+            ) d
             ORDER BY d.node_id,project_rank,m.membership_id
         )
         SELECT * FROM linked ORDER BY project_rank,node_id LIMIT %(cap)s

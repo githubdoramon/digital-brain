@@ -311,6 +311,21 @@ export default function MessagingManager({
   useEffect(() => {
     if (tab !== "archive") return;
     let active = true;
+    void providerApi
+      .get<{ conversations: Conversation[] }>(`${base}/conversations?include_message_counts=false`)
+      .then(({ conversations }) => {
+        if (active) setConversations(conversations);
+      })
+      .catch(() => {
+        if (active) setError("Could not load your conversations. Reopen the archive to retry.");
+      });
+    return () => {
+      active = false;
+    };
+  }, [tab, providerApi]);
+  useEffect(() => {
+    if (tab !== "archive") return;
+    let active = true;
     version.current += 1;
     setDetail(null);
     setMessages([]);
@@ -321,15 +336,9 @@ export default function MessagingManager({
         q: query,
         ...(conversationId ? { conversation_id: conversationId } : {}),
       });
-      void Promise.all([
-        providerApi.get<{ conversations: Conversation[] }>(
-          `${base}/conversations`,
-        ),
-        providerApi.get<{ messages: Message[] }>(`${base}/messages?${params}`),
-      ])
-        .then(([c, m]) => {
+      void providerApi.get<{ messages: Message[] }>(`${base}/messages?${params}`)
+        .then((m) => {
           if (active) {
-            setConversations(c.conversations);
             setMessages(m.messages);
             setHasOlder(m.messages.length === 30);
           }

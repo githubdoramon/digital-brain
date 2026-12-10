@@ -510,6 +510,36 @@ def exercise():
     send("teams", teams("pending", "fresh", "p"), version=3)
     check("permission_checks", row("teams", tc, "pending", "p")["body"] == "fresh")
     if db.GRAPH_TASK_SCHEMA == "brain_graph":
+        with db.get_conn() as conn:
+            conn.execute("INSERT INTO contacts(contact_id,display_name) VALUES('archive-sender','Fixture sender')")
+            conn.commit()
+        sender = row("teams", tc, "pending", "p")
+        archive.link_identity(OWNER, sender["sender_identity_id"], "archive-sender", Provider.TEAMS)
+        check("reader_checks", any(
+            r["message_id"] == sender["message_id"]
+            for r in archive.search(OWNER, contact_ids=["archive-sender"], provider=Provider.TEAMS)
+        ))
+        check("reader_checks", not archive.search(OTHER, contact_ids=["archive-sender"], provider=Provider.TEAMS))
+        visible = archive.search(OWNER, provider=Provider.TEAMS)
+        total = archive.counts(OWNER, Provider.TEAMS)["messages"]
+        newest = visible[0]["message_id"]
+        with db.get_conn() as conn:
+            removed = conn.execute("""DELETE FROM graph_read_grants WHERE node_id=(
+                SELECT node_id FROM graph_node_origins
+                WHERE relation='messaging_messages' AND row_key=jsonb_build_array(%s::text))
+                RETURNING node_id,audience_scope""", (newest,)).fetchall()
+            conn.commit()
+        check("reader_checks", archive.counts(OWNER, Provider.TEAMS)["messages"] == total - 1)
+        check("reader_checks", sum(
+            r["message_count"] for r in archive.conversations(OWNER, Provider.TEAMS)
+        ) == total - 1)
+        check("reader_checks", archive.search(OWNER, provider=Provider.TEAMS, limit=1) == visible[1:2])
+        check("reader_checks", all(
+            "message_count" not in r for r in archive.conversations(OWNER, Provider.TEAMS, include_message_counts=False)
+        ))
+        with db.get_conn() as conn, conn.cursor() as cur:
+            cur.executemany("INSERT INTO graph_read_grants VALUES(%(node_id)s,%(audience_scope)s)", removed)
+            conn.commit()
         first = teams("erasable", "synthetic original", "p")
         send("teams", first, version=3)
         stored = row("teams", tc, "erasable", "p")

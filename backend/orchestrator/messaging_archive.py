@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 from datetime import datetime
 from enum import Enum
+from time import monotonic
 
+from psycopg.errors import QueryCanceled
 from psycopg.types.json import Jsonb
 
 import db
@@ -627,16 +629,26 @@ def retry_pending(owner: str, provider: Provider = Provider.WHATSAPP):
         conn.commit()
 
 
-def conversations(owner: str, provider: Provider = Provider.WHATSAPP) -> list[dict]:
-    with get_conn() as conn, conn.cursor() as cur:
+def conversations(
+    owner: str, provider: Provider = Provider.WHATSAPP, *, include_message_counts: bool = True
+) -> list[dict]:
+    totals = (
+        ", (SELECT count(*) FROM @messages m WHERE m.conversation_id = c.conversation_id) AS message_count"
+        if include_message_counts and not db.GRAPH_TASK_SCHEMA else ""
+    )
+    with db.bounded_graph_reads(), get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            messenger_reads.query(cur,owner,"""SELECT c.*, COALESCE(c.context, a.context) AS effective_context,
-            (SELECT count(*) FROM @messages m WHERE m.conversation_id = c.conversation_id) AS message_count
+            messenger_reads.query(cur,owner,f"""SELECT c.*, COALESCE(c.context, a.context) AS effective_context{totals}
             FROM messaging_conversations c JOIN messaging_accounts a USING(account_id)
             WHERE a.user_email = %s AND a.provider = %s ORDER BY c.title, c.external_id LIMIT 500"""),
             (owner, provider.value),
         )
-        return cur.fetchall()
+        rows = cur.fetchall()
+        if db.GRAPH_TASK_SCHEMA and include_message_counts and rows:
+            totals = messenger_reads.message_counts(cur, owner, provider.value, [r["conversation_id"] for r in rows])
+            for row in rows:
+                row["message_count"] = totals.get(row["conversation_id"], 0)
+        return rows
 
 
 def search(
@@ -651,60 +663,111 @@ def search(
     before_id: str | None = None,
     provider: Provider | None = None,
 ) -> list[dict]:
-    with get_conn() as conn, conn.cursor() as cur:
+    with db.bounded_graph_reads(), get_conn() as conn, conn.cursor() as cur:
+        deadline = monotonic() + 10
+        if db.GRAPH_TASK_SCHEMA:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         before_id = messenger_reads.canonical_id(cur,before_id)
-        cur.execute(
-            messenger_reads.query(cur,owner,f"""SELECT m.message_id, m.conversation_id, m.sent_at,
+        message_source = "messaging_current_messages" if db.GRAPH_TASK_SCHEMA else "messaging_messages"
+        sender_filter = "AND NOT m.provisional_sender" if db.GRAPH_TASK_SCHEMA else ""
+        sender_columns = (
+            "m.sender_identity_id AS _sender_identity" if db.GRAPH_TASK_SCHEMA
+            else "i.display_name AS sender_name,i.external_id AS sender_external_id,i.contact_id"
+        )
+        sender_join = (
+            "JOIN messaging_identities i ON i.identity_id=m.sender_identity_id"
+            if not db.GRAPH_TASK_SCHEMA else ""
+        )
+        contact_filter = """AND (i.contact_id = ANY(%s)
+                OR (c.kind = 'direct' AND EXISTS (
+                    SELECT 1 FROM messaging_identities peer
+                    WHERE peer.account_id=m.account_id AND peer.external_id=c.external_id
+                      AND peer.contact_id=ANY(%s))))""" if contact_ids else ""
+        contact_params = (contact_ids, contact_ids) if contact_ids else ()
+        if db.GRAPH_TASK_SCHEMA and contact_ids:
+            senders, chats = messenger_reads.contact_scope(cur, owner, contact_ids)
+            if not senders and not chats:
+                return []
+            contact_filter = "AND (m.sender_identity_id=ANY(%s) OR m.conversation_id=ANY(%s))"
+            contact_params = (senders, chats)
+        candidates = f"""SELECT m.message_id, m.conversation_id, m.sent_at,
             m.body, m.deleted, m.outgoing, m.attachments, m.reply_id, m.external_id,
             c.source_username, c.source_phone,
-            i.display_name AS sender_name, i.external_id AS sender_external_id,
-            i.contact_id, c.title AS conversation_title, c.external_id AS conversation_external_id, a.provider,
+            {sender_columns},
+            c.title AS conversation_title, c.external_id AS conversation_external_id, a.provider,
             COALESCE(c.context, a.context) AS context,
             CASE WHEN %s = '' THEN 0 ELSE
                 ts_rank(m.body_tsv, websearch_to_tsquery('simple', %s)) END AS score
-            FROM @messages m JOIN messaging_accounts a USING(account_id)
-            JOIN {graph_archive.IDENTITIES} i ON i.identity_id = m.sender_identity_id
+            FROM {message_source} m JOIN messaging_accounts a USING(account_id)
+            {sender_join}
             JOIN messaging_conversations c ON c.conversation_id = m.conversation_id
             WHERE a.user_email = %s AND (%s::text IS NULL OR a.provider = %s)
+              {sender_filter}
               AND (%s = '' OR m.body_tsv @@ websearch_to_tsquery('simple', %s))
               AND (%s::text IS NULL OR m.conversation_id = %s)
-              AND (%s::text[] = '{{}}'::text[] OR i.contact_id = ANY(%s)
-                OR (c.kind = 'direct' AND EXISTS (
-                    SELECT 1 FROM {graph_archive.IDENTITIES} peer
-                    WHERE peer.account_id = m.account_id AND peer.external_id = c.external_id
-                      AND peer.contact_id = ANY(%s))))
+              {contact_filter}
               AND (%s::timestamptz IS NULL OR m.sent_at >= %s::timestamptz)
               AND (%s::timestamptz IS NULL OR m.sent_at <= %s::timestamptz)
               AND (%s::text IS NULL OR (m.sent_at, m.message_id) <
                 (SELECT t.sent_at, t.message_id FROM @messages t
                  WHERE t.message_id = %s AND t.account_id = m.account_id
                    AND t.conversation_id = m.conversation_id))
-            ORDER BY score DESC, m.sent_at DESC, m.message_id DESC LIMIT %s"""),
-            (
-                query,
-                query,
-                owner,
-                provider.value if provider else None,
-                provider.value if provider else None,
-                query,
-                query,
-                conversation_id,
-                conversation_id,
-                contact_ids or [],
-                contact_ids or [],
-                contact_ids or [],
-                time_start,
-                time_start,
-                time_end,
-                time_end,
-                before_id,
-                before_id,
-                max(1, min(limit, 100)),
-            ),
+            ORDER BY score DESC, m.sent_at DESC, m.message_id DESC"""
+        args = (
+            query, query, owner,
+            provider.value if provider else None, provider.value if provider else None,
+            query, query, conversation_id, conversation_id,
+            *contact_params,
+            time_start, time_start, time_end, time_end, before_id, before_id,
         )
+        limit = max(1, min(limit, 100))
+        if db.GRAPH_TASK_SCHEMA:
+            # Bound the amount of graph authorization per query without letting
+            # hidden candidates shorten the page of visible results.
+            statement = messenger_reads.query(cur, owner, f"""WITH candidates_batch AS MATERIALIZED (
+                {candidates} LIMIT %s OFFSET %s
+            )
+            SELECT page.*,batch.scanned FROM (SELECT count(*) AS scanned FROM candidates_batch) batch
+            LEFT JOIN LATERAL (
+                SELECT m.*,i.display_name AS sender_name,i.external_id AS sender_external_id,i.contact_id
+                FROM candidates_batch m
+                CROSS JOIN LATERAL (
+                    SELECT 1 FROM graph_node_origins o
+                    WHERE o.relation='messaging_messages' AND o.row_key=jsonb_build_array(m.message_id)
+                      AND graph_can_read_nodes(ARRAY[o.node_id]) OFFSET 0
+                ) readable
+                CROSS JOIN LATERAL (
+                    {graph_archive.IDENTITY_LOOKUP}
+                    WHERE i.identity_id=m._sender_identity OFFSET 0
+                ) i
+                ORDER BY m.score DESC, m.sent_at DESC, m.message_id DESC LIMIT %s
+            ) page ON true
+            ORDER BY page.score DESC,page.sent_at DESC,page.message_id DESC""")
+            rows = []
+            offset = 0
+            batch_size = 128
+            while len(rows) < limit:
+                timeout_ms = int((deadline - monotonic()) * 1000)
+                if timeout_ms <= 0:
+                    raise QueryCanceled("Message search timed out")
+                cur.execute("SELECT set_config('statement_timeout',%s,true)", (str(timeout_ms),))
+                cur.execute(statement, (*args, batch_size, offset, limit - len(rows)))
+                batch = cur.fetchall()
+                scanned = batch[0]["scanned"]
+                for row in batch:
+                    if row["message_id"] is not None:
+                        row.pop("_sender_identity")
+                        row.pop("scanned")
+                        rows.append(row)
+                if scanned < batch_size:
+                    break
+                offset += batch_size
+        else:
+            cur.execute(messenger_reads.query(cur, owner, candidates + " LIMIT %s"), (*args, limit))
+            rows = cur.fetchall()
         from messaging_links import enrich
 
-        return [enrich(row) for row in cur.fetchall()]
+        return [enrich(row) for row in rows]
 
 
 def message_link(owner: str, message_id: str):
@@ -771,13 +834,21 @@ def message_context(owner: str, message_id: str, provider: Provider | None = Non
 
 
 def counts(owner: str, provider: Provider = Provider.WHATSAPP) -> dict:
-    with get_conn() as conn, conn.cursor() as cur:
+    message_count = (
+        "0" if db.GRAPH_TASK_SCHEMA else "(SELECT count(*) FROM @messages m WHERE m.account_id = a.account_id)"
+    )
+    with db.bounded_graph_reads(), get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            messenger_reads.query(cur,owner,"""SELECT
-            (SELECT count(*) FROM @messages m WHERE m.account_id = a.account_id) AS messages,
+            messenger_reads.query(cur,owner,f"""SELECT
+            {message_count} AS messages,
             (SELECT count(*) FROM messaging_inbox i WHERE i.account_id = a.account_id AND processed_at IS NULL) AS pending,
             (SELECT count(*) FROM messaging_inbox i WHERE i.account_id = a.account_id AND processed_at IS NULL AND attempts >= 5) AS failed
             FROM messaging_accounts a WHERE a.user_email = %s AND a.provider = %s"""),
             (owner, provider.value),
         )
-        return cur.fetchone() or {"messages": 0, "pending": 0, "failed": 0}
+        row = cur.fetchone()
+        if row is None:
+            return {"messages": 0, "pending": 0, "failed": 0}
+        if db.GRAPH_TASK_SCHEMA:
+            row["messages"] = sum(messenger_reads.message_counts(cur, owner, provider.value).values())
+        return row

@@ -23,7 +23,9 @@ LINK_COLUMNS = {
 
 
 # Parameters for these entity-filter subqueries are the signed-in owner and selected project IDs.
-_SELECTED_MEMBERS = f"""
+_SELECTED_MEMBERS = graph_projects.scoped_members(
+    "(SELECT project_id FROM intelligence_projects WHERE user_email=%s AND project_id=ANY(%s))"
+) if graph_projects.enabled() else f"""
     SELECT m.kind, m.record_id FROM {graph_projects.MEMBERS} m
     JOIN intelligence_projects p USING (project_id)
     WHERE p.user_email = %s AND p.project_id = ANY(%s)

@@ -19,10 +19,11 @@ PROPOSALS = "graph_proposals" if db.GRAPH_TASK_SCHEMA else "intelligence_proposa
 MESSAGES = "graph_reader_messages" if db.GRAPH_TASK_SCHEMA else "messaging_messages"
 
 # Resolve exact project endpoints before reading memberships or claim participants.
-SCOPED_MEMBERS = """
-    SELECT p.project_id,n.kind,r.row_key->>0 AS record_id,s.owner_email,
+def scoped_members(project_keys):
+    return f"""
+    SELECT p.project_id,n.kind,r.row_key->>0 AS record_id,s.owner_email,n.node_id AS record_node_id,
         member.basis_id AS membership_id,member.basis_version AS membership_version
-    FROM unnest(%s::text[]) p(project_id)
+    FROM {project_keys} p(project_id)
     JOIN graph_node_origins project_origin
       ON project_origin.relation='intelligence_projects' AND project_origin.row_key=jsonb_build_array(p.project_id)
     CROSS JOIN LATERAL (
@@ -36,6 +37,9 @@ SCOPED_MEMBERS = """
         WHEN 'contact' THEN 'contacts' WHEN 'thread' THEN 'conversation_threads'
         WHEN 'conversation' THEN 'messaging_conversations' WHEN 'identity' THEN 'messaging_identities' END
 """
+
+
+SCOPED_MEMBERS = scoped_members("unnest(%s::text[])")
 
 SCOPED_CLAIMS = """
     SELECT c.knowledge_id

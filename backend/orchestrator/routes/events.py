@@ -267,7 +267,21 @@ def create_events_router(
             where_clauses.append(f"e.id IN ({PROJECT_EVENT_IDS})")
             params.extend([user["email"], project_ids])
 
-        if clean_contact_ids:
+        if clean_contact_ids and graph_assoc.ENABLED:
+            where_clauses.append("""e.id IN (
+                SELECT origin.row_key->>0
+                FROM unnest(%s::text[]) requested(contact_id)
+                JOIN graph_node_origins contact
+                  ON contact.relation='contacts' AND contact.row_key=jsonb_build_array(requested.contact_id)
+                CROSS JOIN LATERAL (
+                    SELECT subject_id FROM graph_readable_binary
+                    WHERE object_id=contact.node_id AND predicate='EVENT_CONTACT' OFFSET 0
+                ) link
+                JOIN graph_node_origins origin ON origin.node_id=link.subject_id AND origin.relation='events'
+                GROUP BY origin.row_key HAVING count(DISTINCT requested.contact_id)=%s
+            )""")
+            params.extend([clean_contact_ids, len(clean_contact_ids)])
+        elif clean_contact_ids:
             where_clauses.append(
                 f"""
                 (
@@ -289,6 +303,7 @@ def create_events_router(
             params.append(clean_event_ids)
 
         where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+        event_records = graph_assoc.EVENTS if clean_place_ids else "events"
         with get_conn() as conn, conn.cursor() as cur:
             graph_projects.bind(cur,user["email"])
             cur.execute(
@@ -299,7 +314,7 @@ def create_events_router(
                        e.start_date,
                        e.end_date,
                        e.is_cancelled
-                FROM {graph_assoc.EVENTS} e
+                FROM {event_records} e
                 {where_sql}
                 ORDER BY e.start_date DESC NULLS LAST, e.id DESC
                 LIMIT %s OFFSET %s

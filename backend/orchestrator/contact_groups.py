@@ -112,52 +112,48 @@ def _find_existing_group(
     return _row_to_dict(row)
 
 
-def _serialize_group_for_owner(owner_contact_id: str, group_row: dict[str, Any]) -> dict[str, Any]:
-    group_id = str(group_row.get("group_id") or "").strip()
-    if not group_id:
-        return {}
-
-    with get_conn() as conn, conn.cursor() as cur:
-        cur.execute(
-            f"""
-            SELECT c.contact_id, c.display_name
-            FROM {graph_assoc.GROUP_MEMBERS} gm
-            JOIN contacts c ON c.contact_id = gm.contact_id
-            JOIN contact_groups cg ON cg.group_id = gm.group_id
-            WHERE gm.group_id = %s
-              AND cg.owner_contact_id = %s
-            ORDER BY c.display_name ASC
-            """,
-            (group_id, owner_contact_id),
-        )
-        member_rows = cur.fetchall() or []
-
-    members: list[dict[str, str]] = []
-    for member_row in member_rows:
-        member = _row_to_dict(member_row)
-        contact_id = str(member.get("contact_id") or "").strip()
-        display_name = str(member.get("display_name") or "").strip()
-        if not contact_id:
-            continue
-        members.append(
-            {
+def _serialize_groups(cur, owner_contact_id, rows):
+    groups = {}
+    for row in rows:
+        group_id = str(row["group_id"]).strip()
+        groups[group_id] = {
+            "group_id": group_id,
+            "owner_contact_id": owner_contact_id,
+            "name": str(row["name"] or "").strip(),
+            "description": str(row["description"] or "").strip() or None,
+            "status": str(row["status"] or "active").strip() or "active",
+            "source": str(row["source"] or "manual").strip() or "manual",
+            "confirmed": bool(row["confirmed"]),
+            "aliases": [],
+            "members": [],
+        }
+    if not groups:
+        return []
+    ids = list(groups)
+    cur.execute(
+        "SELECT group_id,alias FROM group_aliases WHERE group_id=ANY(%s) ORDER BY alias ASC",
+        (ids,),
+    )
+    for row in cur.fetchall():
+        alias = str(row["alias"] or "").strip()
+        if alias:
+            groups[row["group_id"]]["aliases"].append(alias)
+    cur.execute(
+        f"""SELECT gm.group_id,c.contact_id,c.display_name
+        FROM {graph_assoc.GROUP_MEMBERS} gm JOIN contacts c ON c.contact_id=gm.contact_id
+        WHERE gm.group_id=ANY(%s) ORDER BY c.display_name ASC""",
+        (ids,),
+    )
+    for row in cur.fetchall():
+        contact_id = str(row["contact_id"] or "").strip()
+        if contact_id:
+            groups[row["group_id"]]["members"].append({
                 "contact_id": contact_id,
-                "display_name": display_name,
-            }
-        )
-
-    return {
-        "group_id": group_id,
-        "owner_contact_id": owner_contact_id,
-        "name": str(group_row.get("name") or "").strip(),
-        "description": str(group_row.get("description") or "").strip() or None,
-        "status": str(group_row.get("status") or "active").strip() or "active",
-        "source": str(group_row.get("source") or "manual").strip() or "manual",
-        "confirmed": bool(group_row.get("confirmed")),
-        "aliases": _list_group_aliases(group_id),
-        "members": members,
-        "member_count": len(members),
-    }
+                "display_name": str(row["display_name"] or "").strip(),
+            })
+    for group in groups.values():
+        group["member_count"] = len(group["members"])
+    return list(groups.values())
 
 
 def upsert_group_from_selector(
@@ -381,15 +377,7 @@ def list_contact_groups(user_email: str) -> list[dict[str, Any]]:
             """,
             (owner_contact_id,),
         )
-        rows = cur.fetchall() or []
-
-    groups: list[dict[str, Any]] = []
-    for row in rows:
-        serialized = _serialize_group_for_owner(owner_contact_id, _row_to_dict(row))
-        if serialized:
-            groups.append(serialized)
-    return groups
-
+        return _serialize_groups(cur, owner_contact_id, cur.fetchall())
 
 def get_contact_group(user_email: str, group_id: str) -> dict[str, Any] | None:
     owner_contact_id = contacts.get_self_contact_id(user_email)
@@ -407,13 +395,8 @@ def get_contact_group(user_email: str, group_id: str) -> dict[str, Any] | None:
             """,
             (owner_contact_id, group_id),
         )
-        row = cur.fetchone()
-
-    if not row:
-        return None
-    serialized = _serialize_group_for_owner(owner_contact_id, _row_to_dict(row))
-    return serialized or None
-
+        rows = _serialize_groups(cur, owner_contact_id, cur.fetchall())
+        return rows[0] if rows else None
 
 def update_contact_group(
     *, user_email: str, group_id: str, name: str, member_contact_ids: list[str]
