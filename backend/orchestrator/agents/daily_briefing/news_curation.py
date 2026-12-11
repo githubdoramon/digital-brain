@@ -6,6 +6,7 @@ import json
 import logging
 from typing import Any
 
+import llm_admission
 import news_feeds
 from llm_helpers import build_json_schema_response_format, call_llm_json_agentic
 from llm_json_schemas import DAILY_BRIEFING_NEWS_CURATION_RESPONSE_SCHEMA
@@ -253,6 +254,8 @@ def _curate_news_bucket(
             max_turns=2,
             result_validator=lambda value: _validate_news_curation_result(value, set(candidate_ids)),
         )
+    except llm_admission.BackgroundDeferred:
+        return None
     except Exception:
         logger.warning(
             "[briefing.news] Curation bucket=%s failed candidates=%d overflow_dropped=%d",

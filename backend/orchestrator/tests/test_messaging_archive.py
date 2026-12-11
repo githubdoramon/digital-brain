@@ -538,7 +538,8 @@ def test_memory_tools_search_and_inspect_the_same_owner_scoped_message(database,
     from agent.state import AgentState
     from tools.handlers.memory import handle_get_message, handle_search_memories
 
-    ingest()
+    body = "The sample quote " + "some additional detail " * 120
+    ingest(body=body)
     monkeypatch.setitem(sys.modules, "retrieval", SimpleNamespace())
     result = handle_search_memories({"sources": ["message"], "query": "quote"}, user_email=OWNER)
     assert len(result["results"]) == 1
@@ -547,7 +548,9 @@ def test_memory_tools_search_and_inspect_the_same_owner_scoped_message(database,
     state = AgentState(goal="Find the quote")
     detail = handle_get_message({"message_id": hit["message_id"]}, state=state, user_email=OWNER)
     assert detail["conversation"]["message_id"] == hit["message_id"]
-    assert detail["conversation"]["messages"][0]["body"] == hit["snippet"]
+    assert hit["snippet"] == body[:1200]
+    assert "body" not in hit and "attachments" not in hit
+    assert detail["conversation"]["messages"][0]["body"] == body
     assert state.information_candidates[0]["inspected"] is True
 
 

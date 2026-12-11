@@ -19,6 +19,12 @@ discussion. A linked group can contain unrelated exchanges.
 
 ## Contact-Aware Retrieval
 
+Use `lookup_contact` for directory details. Request recorded relationships with its
+relationship actions. When the request needs learned facts, pass one resolved contact
+ID and `sources=["knowledge"]` to `search_memories`. A topic retrieves matching facts
+and evidence. A queryless search lists statements with attribution and validity.
+Continue from `next_offset` when the user asks for the complete list.
+
 When a query is person-referential and memory search lacks `contact_ids`:
 
 1. Resolve contacts first.

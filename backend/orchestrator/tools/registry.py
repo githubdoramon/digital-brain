@@ -30,6 +30,12 @@ def memory_sources() -> list[str]:
     return sources
 
 
+def is_contact_knowledge_search(args: dict[str, Any]) -> bool:
+    ids = args.get("contact_ids")
+    return (args.get("sources") == ["knowledge"] and isinstance(ids, list) and len(ids) == 1
+            and isinstance(ids[0], str) and bool(ids[0].strip()))
+
+
 def is_project_memory_search(args: dict[str, Any]) -> bool:
     sources = args.get("sources")
     return sources == ["project"] or (not sources and bool(args.get("current_thread_only")))
@@ -262,7 +268,7 @@ def _register_all_tools(registry: ToolRegistry) -> None:
             description=(
                 "Find records by topic across searchable sources. Narrow by sources and use status, archive and date filters for topic searches. "
                 "Find projects by title, goal or description using sources=[project]. Omit query to list projects. Set current_thread_only for projects linked to this chat. "
-                "Use search_graph to test other required relationships. "
+                "For learned facts about one person use sources=[knowledge] and one resolved contact_id in contact_ids. Supply a topic or omit query to page through all their facts using next_offset. Use search_graph to test other required relationships. "
                 "Search learned facts and entity relationships with original evidence, personal events, notes, documents, past assistant conversations, and archived WhatsApp and Telegram messages. "
                 "External message retrieval is keyword-based: use concise topic words. Inspect message hits with get_message. "
                 "Conversation results exclude the current chat; inspect them with get_conversation. For this chat use search_current_chat. "
@@ -288,7 +294,7 @@ def _register_all_tools(registry: ToolRegistry) -> None:
                     name="query",
                     type="string",
                     description=(
-                        "Required retrieval topic except for project-only listing. Prefer semantic intent terms (for example interactions, calls, 1:1, lunch, "
+                        "Required retrieval topic except for listing projects or one contact’s learned facts. Prefer semantic intent terms (for example interactions, calls, 1:1, lunch, "
                         "conversation) over narrow single labels. Avoid stuffing person names when `contact_ids` are provided."
                     ),
                     min_length=1,
@@ -299,7 +305,7 @@ def _register_all_tools(registry: ToolRegistry) -> None:
                 ),
                 ToolParameter(
                     name="offset", type="integer", minimum=0,
-                    description="Project-only searches can resume from next_offset in the previous page.",
+                    description="Project-only and single-contact knowledge searches can resume from next_offset in the previous page.",
                 ),
                 ToolParameter(
                     name="limit",
@@ -490,6 +496,10 @@ def _register_all_tools(registry: ToolRegistry) -> None:
                     ),
                     required=False,
                     enum=["by_ids", "by_time_span"],
+                ),
+                ToolParameter(
+                    name="include_photos", type="boolean", default=False,
+                    description="Include linked photo details when the question asks about event photos.",
                 ),
                 ToolParameter(
                     name="event_ids",
@@ -1337,7 +1347,7 @@ def _register_all_tools(registry: ToolRegistry) -> None:
         ToolContract(
             name="lookup_contact",
             description=(
-                "Contact directory and relationship lookup tool. Use for contact profiles, fuzzy identity search, "
+                "Contact directory and relationship lookup. Search returns directory fields. Use get_relationships for links and search_memories with sources=[knowledge] for learned facts. Use for contact profiles, fuzzy identity search, "
                 "and relationship traversal. Prefer this over generic memory search when the request is primarily about contact profiles/"
                 "relationships (who someone is, how people are connected), not event-frequency ranking."
             ),
@@ -1367,6 +1377,10 @@ def _register_all_tools(registry: ToolRegistry) -> None:
                     description="Field preference for `search`; default `any`.",
                     required=False,
                     enum=["name", "email", "phone", "any"],
+                ),
+                ToolParameter(
+                    name="include_contact_details", type="boolean", default=False,
+                    description="Include related people's emails, phones and tags when the request needs their directory details.",
                 ),
                 ToolParameter(
                     name="relationship_types",

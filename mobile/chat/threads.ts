@@ -10,15 +10,21 @@ export type CommandResult = {
   [key: string]: unknown;
 };
 
+export type ChatReplyError = {
+  code: string;
+  run_id?: string;
+};
+
 export type ThreadMessage = {
   message_id: number;
-  role: 'user' | 'assistant';
+  role: 'user' | 'assistant' | 'system';
   content: string;
   metadata?: {
     command_result?: CommandResult;
     ui_directives?: UiDirectives;
     linked_items?: LinkedItem[];
     generated_files?: GeneratedFile[];
+    chat_error?: ChatReplyError;
     [key: string]: unknown;
   } | null;
   created_at: string;
@@ -76,6 +82,7 @@ export type ChatMessage = {
     generated_files?: GeneratedFile[];
     command_resolved?: CommandResolvedMeta;
     media_attachments?: MessageMediaAttachment[];
+    chat_error?: ChatReplyError;
   };
 };
 
@@ -92,7 +99,7 @@ function mapThreadMessage(msg: ThreadMessage): ChatMessage {
   const meta = msg.metadata ?? undefined;
   return {
     id: `${msg.message_id}`,
-    role: msg.role,
+    role: msg.role === 'system' ? 'assistant' : msg.role,
     content: msg.content,
     metadata: meta
       ? {
@@ -105,12 +112,19 @@ function mapThreadMessage(msg: ThreadMessage): ChatMessage {
             ? (meta.generated_files as GeneratedFile[])
             : undefined,
           command_resolved: meta.command_resolved as CommandResolvedMeta | undefined,
+          chat_error: meta.chat_error,
           media_attachments: Array.isArray(meta.media_attachments)
             ? (meta.media_attachments as MessageMediaAttachment[])
             : undefined,
         }
       : undefined,
   };
+}
+
+function visibleThreadMessages(messages: ThreadMessage[] | null | undefined): ChatMessage[] {
+  return (messages ?? [])
+    .filter((message) => message.role !== 'system' || message.metadata?.chat_error)
+    .map(mapThreadMessage);
 }
 
 function sortThreadsByUpdatedAtDesc<T extends { updated_at: string; created_at: string }>(
@@ -171,7 +185,7 @@ export async function loadThreadHistory(
     threadId: thread.id,
     threadTitle: thread.title ?? null,
     pendingEventId: thread.pending_event_id ?? null,
-    messages: (thread.messages || []).map(mapThreadMessage),
+    messages: visibleThreadMessages(thread.messages),
   };
 }
 
@@ -206,7 +220,7 @@ export async function restoreChatHistory(
   const threadId = mainSession.thread_id ?? null;
   const resolvedPendingEventId = mainSession.pending_event_id ?? null;
 
-  const messages = (mainSession.messages || []).map(mapThreadMessage);
+  const messages = visibleThreadMessages(mainSession.messages);
 
   return {
     threadId,

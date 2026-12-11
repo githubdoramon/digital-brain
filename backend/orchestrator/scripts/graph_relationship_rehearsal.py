@@ -412,7 +412,10 @@ def exercise_claims():
     import graph_projects
     import intelligence
     import knowledge
+    from messaging_archive import set_connection
+    from messaging_normalization import Provider
 
+    account = set_connection(OWNER, True, Provider.TELEGRAM)
     with db.get_conn() as conn, conn.cursor() as cur:
         graph_projects.bind(cur, OWNER)
         cur.execute("""SELECT source_id FROM intelligence_sources WHERE kind='event' AND entity_id='release-event'
@@ -488,6 +491,30 @@ def exercise_claims():
             "UPDATE graph_claim_keys SET embedding=ARRAY[1.0,0.0],embedding_version=%s WHERE assertion_id=%s",
             (current_version, current_id),
         )
+        check("contact_knowledge_search_checks", intelligence._save_knowledge(cur, OWNER, {
+            **fact,
+            "subject_ref": "contact:release-child",
+            "predicate": "occupation",
+            "statement": "Fixture ceramicist",
+            "related_subjects": [],
+            "entity_records": [],
+        }) == "facts_created")
+        cur.execute("""UPDATE graph_claim_keys k SET embedding=ARRAY[0.0,1.0],embedding_version=v.graph_version
+            FROM graph_claim_rows v WHERE k.knowledge_id=v.knowledge_id
+              AND v.user_email=%s AND v.subject_ref='contact:release-child' AND v.predicate='occupation'""",
+            (OWNER,),
+        )
+        cur.execute("""INSERT INTO messaging_identities(identity_id,account_id,external_id)
+            VALUES('release-lookup-identity',%s,'fixture')""", (account["account_id"],))
+        cur.execute("SELECT graph_link_identity('release-lookup-identity','release-child','manual')")
+        check("contact_knowledge_search_checks", intelligence._save_knowledge(cur, OWNER, {
+            **fact,
+            "subject_ref": "identity:release-lookup-identity",
+            "predicate": "occupation",
+            "statement": "Fixture silversmith",
+            "related_subjects": [],
+            "entity_records": [],
+        }) == "facts_created")
         conn.commit()
 
     with patch.object(knowledge, "vector_for", return_value=None):
@@ -500,6 +527,20 @@ def exercise_claims():
     with patch.object(knowledge, "vector_for", return_value=(1.0, 0.0)):
         semantic = knowledge.list_items(OWNER, query="ultramarine")
         check("claim_search_checks", [row["assertion_id"] for row in semantic] == [first[0]])
+        check(
+            "contact_knowledge_search_checks",
+            list(knowledge.contact_matches(OWNER, "ceramicist", limit=1)) == ["release-child"],
+        )
+        check(
+            "contact_knowledge_search_checks",
+            list(knowledge.contact_matches(OWNER, "silversmith", limit=1)) == ["release-child"],
+        )
+    with patch.object(knowledge, "vector_for", return_value=(0.0, 1.0)):
+        check(
+            "contact_knowledge_search_checks",
+            list(knowledge.contact_matches(OWNER, "pottery specialist", limit=1)) == ["release-child"],
+        )
+        check("contact_knowledge_search_checks", not knowledge.contact_matches(OTHER, "pottery specialist"))
 
 
 def exercise_delivery():

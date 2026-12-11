@@ -65,7 +65,7 @@ def test_ingest_contact_route_can_ensure_contact_id_from_email(monkeypatch):
     assert calls == [("alex@example.test", "Alex Example")]
 
 
-def test_contact_detail_can_skip_knowledge_without_changing_default(monkeypatch):
+def test_contact_detail_only_loads_knowledge_when_requested(monkeypatch):
     calls = []
     monkeypatch.setattr(
         "routes.contacts.contacts_service.get_contact",
@@ -77,12 +77,12 @@ def test_contact_detail_can_skip_knowledge_without_changing_default(monkeypatch)
     )
     client = _client()
 
-    lightweight = client.get("/mobile/contacts/alex?include_knowledge=false")
+    lightweight = client.get("/mobile/contacts/alex")
     assert lightweight.status_code == 200
     assert "knowledge" not in lightweight.json()
     assert calls == []
 
-    standard = client.get("/mobile/contacts/alex")
+    standard = client.get("/mobile/contacts/alex?include_knowledge=true")
     assert standard.json()["knowledge"] == [{"statement": "A fact"}]
     assert calls == [("user@example.test", {"contact_id": "alex"})]
 

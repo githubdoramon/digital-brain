@@ -139,7 +139,8 @@ def build_contact_scope_context(
                 "- Always pass the mapped IDs via `contact_ids`.",
                 "- Use `query` only for extra semantic topic terms (for example, 'birds').",
                 "- Do not repeat resolved person names in `query` unless the name itself is the topic.",
-                "- If no extra semantic topic exists, set query to 'events'.",
+                "- For a list of one person's learned facts, use sources=['knowledge'] and omit query.",
+                "- For an event search with no additional topic, set query to 'events'.",
             ]
         )
         return "\n".join(lines)

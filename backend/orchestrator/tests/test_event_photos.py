@@ -90,5 +90,10 @@ def test_get_events_includes_linked_photos(monkeypatch):
 
     result = events.get_events(["event:1"])
 
+    def unexpected_photos(_ids):
+        raise AssertionError("event lookup requested photos")
+
+    monkeypatch.setattr(events.event_photos_service, "list_event_photos_for_events", unexpected_photos)
+    assert "photos" not in events.get_events(["event:1"], include_photos=False)[0]
     assert result[0]["photos"][0]["asset_id"] == "asset:1"
     assert result[0]["photos"][0]["tagged_contacts"][0]["contact_id"] == "contact:alex"

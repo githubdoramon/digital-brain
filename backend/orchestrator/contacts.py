@@ -1312,6 +1312,15 @@ def delete_contact_relationship(relationship_id: str, contact_id: str) -> bool:
         return deleted
 
 
+def get_self_identity(email: str) -> dict[str, Any] | None:
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT contact_id, display_name, aliases, emails FROM contacts WHERE %s = ANY(emails) LIMIT 1",
+            (normalize_email(email),),
+        )
+        return cur.fetchone()
+
+
 def find_self_contact(email: str) -> dict[str, Any] | None:
     """
     Find the user's own contact record by email.
@@ -1329,7 +1338,7 @@ def find_self_contact(email: str) -> dict[str, Any] | None:
 
 def get_self_contact_id(email: str) -> str | None:
     """Return the current user's self-contact ID resolved by email."""
-    contact = find_self_contact(email)
+    contact = get_self_identity(email)
     if not contact:
         return None
     contact_id = str(contact.get("contact_id") or "").strip()
@@ -1384,7 +1393,7 @@ def search_contacts(
     search_by: str = "any",
     fuzzy_threshold: int = 75,
     limit: int | None = 10,
-    user_email: str | None = None,
+    include_relationships: bool = True,
 ) -> list[dict[str, Any]]:
     """
     Smart contact search with fuzzy matching and multiple search modes.
@@ -1451,12 +1460,11 @@ def search_contacts(
         vector_scores = _vector_candidate_contact_scores(query_lower, limit=candidate_limit)
         _append_candidates(vector_scores.keys())
 
-    used_prefilter = bool(candidate_ids)
-    if parsed_limit is None:
-        used_prefilter = False
-        all_contacts = list_contacts()
+    used_prefilter = parsed_limit is not None and bool(candidate_ids)
+    if used_prefilter:
+        all_contacts = _load_contacts(candidate_ids, include_relationships=include_relationships)
     else:
-        all_contacts = _load_contacts(candidate_ids) if candidate_ids else list_contacts()
+        all_contacts = list_contacts(include_relationships=include_relationships)
     minimum_match_score = max(float(fuzzy_threshold), MIN_CONTACT_MATCH_SCORE)
 
     matches = _score_contacts(
@@ -1473,7 +1481,7 @@ def search_contacts(
     # Fallback to full fuzzy scan only when candidate pre-filtering missed everything.
     if not matches and used_prefilter:
         matches = _score_contacts(
-            list_contacts(),
+            list_contacts(include_relationships=include_relationships),
             query_lower=query_lower,
             query_digits=query_digits,
             search_mode=search_mode,
@@ -1491,26 +1499,12 @@ def search_contacts(
     selected_matches = matches if parsed_limit is None else matches[:parsed_limit]
     for contact, score, reason in selected_matches:
         result = dict(contact)
+        if not include_relationships:
+            result.pop("relationships", None)
         result["match_score"] = score
         result["match_reason"] = reason
         results.append(result)
 
-    if user_email and search_mode == "any":
-        import knowledge
-
-        matches_by_id = {r["contact_id"]: r for r in results}
-        for ident in knowledge.contact_matches(user_email, query):
-            if ident not in matches_by_id:
-                contact = get_contact(ident)
-                if contact:
-                    matches_by_id[ident] = {
-                        **contact,
-                        "match_score": 85,
-                        "match_reason": "Relevant linked knowledge",
-                    }
-        results = list(matches_by_id.values())
-        results.sort(key=lambda r: -r["match_score"])
-        results = results if parsed_limit is None else results[:parsed_limit]
     return results
 
 
@@ -1731,7 +1725,7 @@ def search_contacts_by_email_domain(
     query_value = f"%@{cleaned}"
     with get_conn() as conn, conn.cursor() as cur:
         base_query = """
-            SELECT contact_id, display_name, aliases, birthday, birthday_month, birthday_day, emails, phones, links, tags, comments, external_id
+            SELECT contact_id, display_name, emails
             FROM contacts
             WHERE (display_name IS NULL OR LOWER(display_name) NOT LIKE %s)
               AND EXISTS (
@@ -1750,21 +1744,7 @@ def search_contacts_by_email_domain(
             cur.execute(base_query + "\n            LIMIT %s", params)
         rows_dict: list[dict[str, Any]] = [dict(row) for row in cur.fetchall()]
 
-    return [
-        {
-            "contact_id": row["contact_id"],
-            "display_name": row["display_name"],
-            "aliases": row["aliases"] or [],
-            "birthday": birthday_value(row),
-            "emails": row["emails"] or [],
-            "phones": row["phones"] or [],
-            "links": row["links"] or [],
-            "tags": row["tags"] or [],
-            "comments": row["comments"],
-            "external_id": row["external_id"],
-        }
-        for row in rows_dict
-    ]
+    return rows_dict
 
 
 def search_contacts_by_company(company: str, *, limit: int | None = 200) -> list[dict[str, Any]]:
@@ -1784,7 +1764,7 @@ def search_contacts_by_company(company: str, *, limit: int | None = 200) -> list
     query_like = f"%{company_query}%"
     with get_conn() as conn, conn.cursor() as cur:
         base_query = """
-            SELECT contact_id, display_name, aliases, birthday, birthday_month, birthday_day, emails, phones, links, tags, comments, external_id
+            SELECT contact_id, display_name, emails
             FROM contacts
             WHERE (display_name IS NULL OR LOWER(display_name) NOT LIKE %s)
               AND (
@@ -1825,21 +1805,7 @@ def search_contacts_by_company(company: str, *, limit: int | None = 200) -> list
             )
         rows_dict: list[dict[str, Any]] = [dict(row) for row in cur.fetchall()]
 
-    return [
-        {
-            "contact_id": row["contact_id"],
-            "display_name": row["display_name"],
-            "aliases": row["aliases"] or [],
-            "birthday": birthday_value(row),
-            "emails": row["emails"] or [],
-            "phones": row["phones"] or [],
-            "links": row["links"] or [],
-            "tags": row["tags"] or [],
-            "comments": row["comments"],
-            "external_id": row["external_id"],
-        }
-        for row in rows_dict
-    ]
+    return rows_dict
 
 
 def search_contacts_by_group_hint(
@@ -1876,14 +1842,6 @@ def search_contacts_by_group_hint(
             SELECT
               c.contact_id,
               c.display_name,
-              c.aliases,
-              c.birthday, c.birthday_month, c.birthday_day,
-              c.emails,
-              c.phones,
-              c.links,
-              c.tags,
-              c.comments,
-              c.external_id,
               (
                 CASE WHEN unaccent(LOWER(COALESCE(c.display_name, ''))) LIKE %s THEN 3 ELSE 0 END
                 + CASE WHEN EXISTS (
@@ -1936,20 +1894,8 @@ def search_contacts_by_group_hint(
         rows_dict: list[dict[str, Any]] = [dict(row) for row in cur.fetchall()]
 
     return [
-        {
-            "contact_id": row["contact_id"],
-            "display_name": row["display_name"],
-            "aliases": row["aliases"] or [],
-            "birthday": birthday_value(row),
-            "emails": row["emails"] or [],
-            "phones": row["phones"] or [],
-            "links": row["links"] or [],
-            "tags": row["tags"] or [],
-            "comments": row["comments"],
-            "external_id": row["external_id"],
-            "match_score": row.get("score", 0),
-            "match_reason": "group_hint",
-        }
+        {"contact_id": row["contact_id"], "display_name": row["display_name"],
+         "match_score": row["score"], "match_reason": "group_hint"}
         for row in rows_dict
     ]
 
@@ -2073,22 +2019,25 @@ def get_contact_relationships(
             if rel_type not in allowed_types and other_type not in allowed_types:
                 continue
 
-        filtered_rel = dict(rel)
+        result_relationships.append(dict(rel))
 
-        # Include related contact details if requested
-        if include_contact_details:
-            related_contact_id = rel.get("contact_id")
-            if related_contact_id:
-                related_contact = get_contact(related_contact_id)
-                if related_contact:
-                    filtered_rel["related_contact"] = {
-                        "display_name": related_contact.get("display_name"),
-                        "emails": related_contact.get("emails"),
-                        "phones": related_contact.get("phones"),
-                        "tags": related_contact.get("tags"),
-                    }
-
-        result_relationships.append(filtered_rel)
+    related_ids = {row["contact_id"] for row in result_relationships if row.get("contact_id")}
+    if include_contact_details and related_ids:
+        with get_conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT contact_id, display_name, emails, phones, tags FROM contacts WHERE contact_id = ANY(%s)",
+                (list(related_ids),),
+            )
+            details = {
+                row["contact_id"]: {
+                    "display_name": row["display_name"], "emails": row["emails"] or [],
+                    "phones": row["phones"] or [], "tags": row["tags"] or [],
+                }
+                for row in cur.fetchall()
+            }
+        for row in result_relationships:
+            if row.get("contact_id") in details:
+                row["related_contact"] = details[row["contact_id"]]
 
     return {
         "found": True,
@@ -2112,6 +2061,7 @@ def find_related_contacts(
     *,
     relationship_types: list[str] | None = None,
     fuzzy_threshold: int = 75,
+    include_contact_details: bool = True,
 ) -> dict[str, Any]:
     """
     Find a contact by query and return their related contacts.
@@ -2130,7 +2080,7 @@ def find_related_contacts(
         Dict with primary contact and their related contacts
     """
     # First, find the primary contact
-    matches = search_contacts(query, fuzzy_threshold=fuzzy_threshold, limit=1)
+    matches = search_contacts(query, fuzzy_threshold=fuzzy_threshold, limit=1, include_relationships=False)
 
     if not matches:
         return {
@@ -2146,7 +2096,7 @@ def find_related_contacts(
     relationships_result = get_contact_relationships(
         contact_id,
         relationship_types=relationship_types,
-        include_contact_details=True,
+        include_contact_details=include_contact_details,
     )
 
     return {
@@ -2166,7 +2116,7 @@ def find_related_contacts(
 def _get_search_suggestions(query: str) -> list[str]:
     """Generate suggestions when no contacts match."""
     query_norm = normalize_search_text(query)
-    all_contacts = list_contacts()
+    all_contacts = list_contacts(include_relationships=False)
 
     # Get contacts that partially match
     partial_matches = []

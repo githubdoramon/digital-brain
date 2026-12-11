@@ -86,7 +86,7 @@ def build_memory_expert_messages(
     messages: list[dict[str, Any]] = []
 
     messages.append({"role": "system", "content": _cached_system_prompt(search_limit)})
-    tags_context = _cached_tag_context()
+    tags_context = _cached_tag_context() if state.intent in {"memory_search", "data_query"} else ""
     if tags_context:
         messages.append({"role": "system", "content": tags_context})
     messages.append({"role": "system", "content": _cached_protocol_prompt()})
@@ -95,7 +95,7 @@ def build_memory_expert_messages(
         if self_context:
             messages.append({"role": "system", "content": self_context})
 
-        user_facts_ctx = get_user_context(user_email, question)
+        user_facts_ctx = get_user_context(user_email, question, include_knowledge=state.intent == "memory_search")
         if user_facts_ctx:
             messages.append({"role": "system", "content": user_facts_ctx})
 

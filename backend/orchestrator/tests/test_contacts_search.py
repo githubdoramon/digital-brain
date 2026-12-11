@@ -34,7 +34,7 @@ def test_search_contacts_prefiltered_candidates_without_full_fallback(monkeypatc
         calls["vector_called"] = True
         return {"contact-2": 0.2}
 
-    def fake_load(contact_ids=None):
+    def fake_load(contact_ids=None, **_kwargs):
         calls["loaded_ids"] = contact_ids
         return [
             _contact("contact-1", "John Smith"),
@@ -68,7 +68,7 @@ def test_search_contacts_falls_back_to_full_scan_when_prefilter_misses(monkeypat
         lambda *_a, **_k: [_contact("contact-1", "Alice Doe")],
     )
 
-    def fake_full_scan():
+    def fake_full_scan(**_kwargs):
         calls["full_scan_count"] += 1
         return [_contact("contact-9", "John Smith")]
 
@@ -88,7 +88,7 @@ def test_search_contacts_email_mode_skips_vector_candidates(monkeypatch):
     monkeypatch.setattr(
         contacts, "_load_contacts", lambda *_a, **_k: [_contact("contact-1", "Jane")]
     )
-    monkeypatch.setattr(contacts, "list_contacts", list)
+    monkeypatch.setattr(contacts, "list_contacts", lambda **_kwargs: [])
 
     def fake_vector(*_args, **_kwargs):
         calls["vector_called"] += 1
@@ -109,7 +109,7 @@ def test_search_contacts_any_non_email_query_ignores_email_domain_noise(monkeypa
         # Vector picks the role-based contact as semantically relevant.
         return {"contact-role": 0.9}
 
-    def fake_load(contact_ids=None):
+    def fake_load(contact_ids=None, **_kwargs):
         assert contact_ids == ["contact-email", "contact-role"]
         return [
             _contact("contact-email", "Alice Example", emails=["alice@acme.example"]),
@@ -123,7 +123,7 @@ def test_search_contacts_any_non_email_query_ignores_email_domain_noise(monkeypa
     monkeypatch.setattr(contacts, "_lexical_candidate_contact_ids", fake_lexical)
     monkeypatch.setattr(contacts, "_vector_candidate_contact_scores", fake_vector)
     monkeypatch.setattr(contacts, "_load_contacts", fake_load)
-    monkeypatch.setattr(contacts, "list_contacts", list)
+    monkeypatch.setattr(contacts, "list_contacts", lambda **_kwargs: [])
 
     results = contacts.search_contacts("acme's ceo", search_by="any", limit=5)
 
@@ -146,7 +146,7 @@ def test_search_contacts_enforces_minimum_confidence_floor(monkeypatch):
         "_load_contacts",
         lambda *_a, **_k: [_contact("contact-1", "John Smith")],
     )
-    monkeypatch.setattr(contacts, "list_contacts", list)
+    monkeypatch.setattr(contacts, "list_contacts", lambda **_kwargs: [])
 
     # Force fuzzy score below 0.6 confidence (score < 60).
     from rapidfuzz import fuzz
@@ -167,7 +167,7 @@ def test_search_contacts_rejects_low_vector_confidence(monkeypatch):
             _contact("c1", "Low Vector", comments="Chief Executive Officer at Acme")
         ],
     )
-    monkeypatch.setattr(contacts, "list_contacts", list)
+    monkeypatch.setattr(contacts, "list_contacts", lambda **_kwargs: [])
 
     results = contacts.search_contacts("CEO at Acme", search_by="name", limit=5)
     assert results == []
@@ -198,7 +198,7 @@ def test_search_contacts_comment_weight_can_beat_email_match(monkeypatch):
             ),
         ],
     )
-    monkeypatch.setattr(contacts, "list_contacts", list)
+    monkeypatch.setattr(contacts, "list_contacts", lambda **_kwargs: [])
 
     # Includes "@" to activate email-intent scoring in "any" mode.
     results = contacts.search_contacts("@acme.com", search_by="any", limit=5)
@@ -213,7 +213,7 @@ def test_search_contacts_with_none_limit_returns_all_matches(monkeypatch):
     monkeypatch.setattr(
         contacts,
         "list_contacts",
-        lambda: [
+        lambda **_kwargs: [
             _contact("c1", "Ana", emails=["ana@example.com"]),
             _contact("c2", "Bruno", emails=["bruno@example.com"]),
             _contact("c3", "Carla", emails=["carla@example.com"]),
@@ -241,7 +241,7 @@ def test_search_contacts_prioritizes_all_query_name_parts(monkeypatch):
             _contact("contact:alice-brooks", "Alice Brooks"),
         ],
     )
-    monkeypatch.setattr(contacts, "list_contacts", list)
+    monkeypatch.setattr(contacts, "list_contacts", lambda **_kwargs: [])
 
     results = contacts.search_contacts("Morgan Brooks", search_by="name", limit=5)
 

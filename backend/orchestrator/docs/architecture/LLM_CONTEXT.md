@@ -106,11 +106,13 @@ untrusted working context that can omit details. Retrieve original sources befor
 exact quotations or decisions that require omitted details. A summary does not
 establish a fact or prove a mutation succeeded.
 
-`get_document` returns up to 4,000 Unicode characters from the document with
-its ID, revision timestamp when available, offset, total length and next offset.
-Pass `find_text` to locate a literal phrase without reading intervening pages.
-Offsets refer to the returned text source. The tool prefers stored original
-text and labels translated or preview fallbacks. Metadata excerpts have separate
+`get_document` reads a passage of up to 4,000 Unicode characters from PostgreSQL.
+It returns the document ID, revision timestamp when available, offset, total length
+and next offset. PostgreSQL resolves the original or fallback text and uses
+`find_text` to locate a literal phrase without sending intervening pages to the
+orchestrator. Offsets refer to the labeled text source. Recaps batch-read
+stored-language excerpts for synthesis and return a preview of up to 240
+characters per inspected document. Metadata excerpts have separate
 limits. A partial tag/contact list reports its original count, and shortened
 descriptive fields are marked. The validator retains page coordinates and exact
 text ahead of this metadata. Older pages that undergo compaction retain their

@@ -77,6 +77,7 @@ import { getUnreadThreadIds, markThreadRead } from '@/chat/threadNotifications';
 import type { GeneratedFile } from '@/chat/generatedFiles';
 import { externalMessageUrl, routeForLinkedItem, type LinkedItem } from '@/chat/linkedItems';
 import type {
+  ChatReplyError,
   CommandResolvedMeta,
   CommandResult as ThreadCommandResult,
   MessageMediaAttachment,
@@ -121,6 +122,7 @@ type Message = {
     command_resolved?: CommandResolvedMeta;
     media_attachments?: MessageMediaAttachment[];
     request_error?: RequestErrorMetadata;
+    chat_error?: ChatReplyError;
     progress_chip?: string;
   };
 };
@@ -131,7 +133,11 @@ function mergePendingTurn(
   question: string,
   previousMessages: Message[] = [],
   userMessageId?: string,
+  runId?: string,
 ): Message[] {
+  if (runId && history.some((message) => message.metadata?.chat_error?.run_id === runId)) {
+    return history;
+  }
   const pendingIndex = previousMessages.findIndex((message) => message.id === pendingMessageId);
   const previousPending = pendingIndex >= 0 ? previousMessages[pendingIndex] : undefined;
   const previousUser =
@@ -1500,6 +1506,7 @@ export function ChatConversationScreen({
         pendingRun.question,
         prev,
         pendingRun.userMessageId,
+        pendingRun.runId,
       ),
     );
 
@@ -1656,6 +1663,7 @@ export function ChatConversationScreen({
               relevantPendingRun.question,
               prev,
               relevantPendingRun.userMessageId,
+              relevantPendingRun.runId,
             );
           }
 
@@ -3047,6 +3055,9 @@ export function ChatConversationScreen({
                 ) : null}
                 {item.role === 'assistant' ? (
                   <View style={styles.markdownContainer}>
+                    {item.metadata?.chat_error ? (
+                      <Text style={styles.errorSummary}>Reply failed</Text>
+                    ) : null}
                     {renderAssistantMarkdown(item.content, item.id)}
                   </View>
                 ) : (

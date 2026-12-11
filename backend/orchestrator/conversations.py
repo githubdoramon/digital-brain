@@ -330,7 +330,10 @@ def get_conversation_history(thread_id: str, user_email: str) -> list[dict[str, 
         content = message.get("content")
         if not role or not content:
             continue
-        clock = (message.get("metadata") or {}).get("request_time") or {}
+        metadata = message.get("metadata") or {}
+        if role == "system" and metadata.get("chat_error"):
+            continue
+        clock = metadata.get("request_time") or {}
         sent_at = clock.get("sent_at") or message.get("created_at")
         if sent_at:
             content = f"[Message sent at {sent_at}; timezone: {clock.get('timezone', 'unknown')}]\n{content}"
@@ -539,6 +542,7 @@ def record_exchange(
     *,
     defer_title: bool = False,
     workspace_change: dict[str, Any] | None = None,
+    reply_error: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     if not thread_id or not user_email:
         raise ValueError("thread_id and user_email are required")
@@ -547,6 +551,9 @@ def record_exchange(
 
     user_metadata = dict(user_metadata or {})
     user_metadata.setdefault("request_time", current_context() or snapshot())
+    if reply_error is not None:
+        # A failed reply is visible in the transcript as an app status.
+        assistant_metadata = {**(assistant_metadata or {}), "chat_error": reply_error}
     result = (assistant_metadata or {}).get("command_result") or {}
     state = result.get("command_state") or {}
     owner = state.get("command_name")
@@ -589,7 +596,7 @@ def record_exchange(
             INSERT INTO conversation_messages (thread_id, role, content, metadata)
             VALUES
                 (%s, 'user', %s, %s),
-                (%s, 'assistant', %s, %s)
+                (%s, %s, %s, %s)
             RETURNING message_id, role
             """,
             (
@@ -597,6 +604,7 @@ def record_exchange(
                 user_message,
                 Json(user_metadata or {}),
                 thread_id,
+                "system" if reply_error is not None else "assistant",
                 assistant_message,
                 Json(assistant_metadata or {}),
             ),
@@ -652,7 +660,7 @@ def record_exchange(
     for row in inserted:
         if row["role"] == "user":
             user_id = row["message_id"]
-        elif row["role"] == "assistant":
+        else:
             assistant_id = row["message_id"]
     return {
         "user_message_id": user_id,

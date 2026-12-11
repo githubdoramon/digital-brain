@@ -142,10 +142,13 @@ becoming new work after it has already been accomplished.
 
 ## Retrieval and UI
 
-- Contact detail APIs include owner-scoped knowledge. Mobile contact pages display
+- Contact detail APIs include owner-scoped knowledge when requested with `include_knowledge=true`. Mobile contact pages display
   statements, uncertainty/history, source inspection and manual corrections.
-- `lookup_contact` includes linked knowledge; normal agent/briefing context includes
-  relevant attributed knowledge separately from user-authored hard rules.
+- Directory searches read contact fields. For learned facts use `search_memories` with
+  `sources=["knowledge"]` and one resolved contact ID. Supply a topic for matching
+  facts and their evidence, or omit the query and follow `next_offset` to browse facts.
+- User-authored rules apply independently. Personal recall, briefing generation and
+  initial event interpretation can request attributed knowledge excerpts.
 - Existing mobile Proposed items includes task/project/change suggestions with
   reasons, assignees, dates and inspectable evidence, alongside contact suggestions.
 - Mobile Entities → Projects manages manual projects and membership. Acceptance attaches

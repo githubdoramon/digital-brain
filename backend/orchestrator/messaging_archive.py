@@ -662,6 +662,7 @@ def search(
     time_end: str | None = None,
     before_id: str | None = None,
     provider: Provider | None = None,
+    preview_only: bool = False,
 ) -> list[dict]:
     with db.bounded_graph_reads(), get_conn() as conn, conn.cursor() as cur:
         deadline = monotonic() + 10
@@ -690,8 +691,9 @@ def search(
                 return []
             contact_filter = "AND (m.sender_identity_id=ANY(%s) OR m.conversation_id=ANY(%s))"
             contact_params = (senders, chats)
+        content_columns = "left(m.body,1200) AS snippet" if preview_only else "m.body,m.attachments,m.reply_id"
         candidates = f"""SELECT m.message_id, m.conversation_id, m.sent_at,
-            m.body, m.deleted, m.outgoing, m.attachments, m.reply_id, m.external_id,
+            {content_columns}, m.deleted, m.outgoing, m.external_id,
             c.source_username, c.source_phone,
             {sender_columns},
             c.title AS conversation_title, c.external_id AS conversation_external_id, a.provider,

@@ -12,7 +12,6 @@ trace module. Handlers focus purely on execution logic.
 """
 
 import json
-import re
 from collections import Counter
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -40,23 +39,28 @@ def handle_search_memories(
     search_limit: int = 30,
     **kwargs,
 ) -> dict[str, Any]:
-    """Run topic search or list projects within the requested scope."""
-    from tools.registry import is_project_memory_search, memory_sources
+    """Search selected sources or page through projects and a contact’s learned facts."""
+    from tools.registry import is_contact_knowledge_search, is_project_memory_search, memory_sources
 
     project_only = is_project_memory_search(args)
+    person_facts = is_contact_knowledge_search(args)
     current_thread_only = args.get("current_thread_only", False)
     offset = args.get("offset", 0)
-    if (current_thread_only or offset) and not project_only:
-        return {"error": "Use sources=['project'] with current_thread_only or offset."}
-    query = str(args.get("query", "" if project_only else question) or "").strip()
-    if not query and not project_only:
-        return {"error": "Provide a retrieval topic, or select only the project source to list projects."}
+    if (current_thread_only and not project_only) or (offset and not (project_only or person_facts)):
+        return {"error": "Use current_thread_only for projects. Offset supports projects or learned facts for one contact."}
+    query = str(args.get("query", "" if project_only or person_facts else question) or "").strip()
+    if not query and not (project_only or person_facts):
+        return {"error": "Provide a retrieval topic, or list projects or one contact’s learned facts."}
     owner = kwargs.get("user_email")
     thread = getattr(state, "current_thread_id", None) if current_thread_only else None
     if project_only and (not owner or (current_thread_only and not thread)):
         return {"results": [], "count": 0, "has_more": False}
     listing = project_only and not query
-    if project_only:
+    if person_facts and any(args.get(key) for key in ("time_start", "time_end", "tags")):
+        return {"error": "Contact fact searches support a topic, sort order, limit and offset."}
+    if person_facts:
+        limit = min(args.get("limit", 10), 50)
+    elif project_only:
         limit = args.get("limit", 10)
     else:
         limit = None if wants_all_results(question) else args.get("limit", search_limit)
@@ -71,7 +75,7 @@ def handle_search_memories(
     tags = args.get("tags")
     salience_hints = state.get_episodic_hints() if state is not None else []
 
-    if contact_ids and contains_personal_document_term(query):
+    if contact_ids and (not args.get("sources") or "document" in args["sources"]) and contains_personal_document_term(query):
         runtime_email = str(kwargs.get("user_email") or "").strip()
         if runtime_email:
             try:
@@ -124,7 +128,8 @@ def handle_search_memories(
             people=contact_ids,
             time_start=time_start,
             time_end=time_end,
-            limit=limit if sources & {"event", "document"} == {"event", "document"} else None,
+            limit=limit,
+            sources=sources & {"event", "document"},
             sort_order=sort_order,
             tags=tags,
             salience_hints=salience_hints,
@@ -160,12 +165,15 @@ def handle_search_memories(
 
         matches = messaging_archive.search(
             kwargs["user_email"], query, contact_ids=contact_ids,
-            limit=min(limit or 100, 100), time_start=time_start, time_end=time_end,
+            limit=min(limit or 100, 100), time_start=time_start, time_end=time_end, preview_only=True,
         )
         message_results = [{
-            **row, "id": row["message_id"], "kind": "message",
+            **{key: row.get(key) for key in (
+                "message_id", "conversation_id", "sender_name", "contact_id", "provider", "outgoing",
+                "deleted", "context", "score", "source_link",
+            )}, "id": row["message_id"], "kind": "message",
             "title": row["conversation_title"] or f"{row['provider'].title()} conversation",
-            "snippet": row["body"][:1200], "created_at": row["sent_at"].isoformat(),
+            "snippet": row["snippet"], "created_at": row["sent_at"].isoformat(),
         } for row in matches]
         other_lanes.append(message_results)
 
@@ -178,12 +186,25 @@ def handle_search_memories(
         subjects = [contact_ref(cid) for cid in contact_ids] or [None]
         facts = {}
         for subject in subjects:
-            for fact in knowledge.list_items(owner, query=query, subject=subject, limit=min(limit or 100, 100)):
+            options = {"offset": offset, "include_evidence": bool(query) and sources == {"knowledge"}}
+            if person_facts:
+                options["sort_order"] = sort_order
+            for fact in knowledge.list_items(
+                owner, query=query or None, subject=subject,
+                limit=limit + 1 if person_facts else min(limit or 100, 100), **options,
+            ):
                 facts[fact["knowledge_id"]] = fact
-        knowledge_results = [{**fact, "id": fact["knowledge_id"], "kind": "knowledge",
-                              "title": fact["statement"], "snippet": fact["statement"],
-                              "created_at": str(fact.get("updated_at") or "")}
-                             for fact in facts.values()]
+        knowledge_results = [
+            {
+                **{key: fact[key] for key in (
+                    "knowledge_id", "statement", "subject_ref", "subjects", "predicate", "category",
+                    "status", "applicable_at", "valid_from", "valid_until", "inferred", "inference_reason",
+                    "context", "revision", "updated_at", "evidence",
+                ) if key in fact},
+                "id": fact["knowledge_id"], "kind": "knowledge",
+            }
+            for fact in facts.values()
+        ]
         other_lanes.append(knowledge_results)
 
     if work_kinds and not tags and owner and graph_search.enabled():
@@ -207,7 +228,7 @@ def handle_search_memories(
             )
         project_page_in_db = True
 
-    if project_page_in_db and other_lanes:
+    if (project_page_in_db or person_facts) and other_lanes:
         results = other_lanes[0]
     elif any(other_lanes):
         from conversation_search import merge_memory_results
@@ -223,11 +244,11 @@ def handle_search_memories(
     _queue_retrieved_knowledge(kwargs.get("user_email"), results)
     # Update state if provided
     if state is not None and results:
-        state.add_fact(f"Found {len(results)} project results" if not query else
+        state.add_fact(f"Found {len(results)} project results" if listing else
                        f"Found {len(results)} memory candidates for '{query}'")
 
     output = {"results": results, "count": len(results)}
-    if project_only:
+    if project_only or person_facts:
         output["has_more"] = has_more
         output["offset"] = offset
         if has_more:
@@ -375,7 +396,7 @@ def handle_get_events(
                 "events": [],
                 "count": 0,
             }
-        events = events_service.get_events(event_ids)
+        events = events_service.get_events(event_ids, include_photos=args.get("include_photos", False))
     elif action == "by_time_span":
         time_start = str(args.get("time_start") or "").strip()
         time_end = str(args.get("time_end") or "").strip()
@@ -494,6 +515,12 @@ def handle_get_events(
             }
             for row in rows
         ]
+        if args.get("include_photos") and events:
+            from event_photos import list_event_photos_for_events
+
+            photos = list_event_photos_for_events(event_ids_list)
+            for event in events:
+                event["photos"] = photos.get(event["id"], [])
     else:
         return {
             "error": "action must be one of: by_ids, by_time_span",
@@ -533,9 +560,12 @@ def _document_page_metadata(document: dict[str, Any]) -> dict[str, Any]:
         ("title", 400), ("snippet", 240), ("description", 800), ("file_name", 300), ("file_mime", 120),
     ):
         if document.get(key):
-            page[key] = _truncate_text(document[key], limit)
-            if len(str(document[key]).strip()) > limit:
+            value = document[key]
+            if len(value) > limit:
+                page[key] = value[:limit - 1].rstrip() + "…"
                 page.setdefault("truncated_fields", []).append(key)
+            else:
+                page[key] = value
     if document.get("download_url") and len(document["download_url"]) <= 512:
         page["download_url"] = document["download_url"]
     # Omit whole excess entries so an abbreviated contact ID or tag is never
@@ -551,8 +581,9 @@ def _document_page_metadata(document: dict[str, Any]) -> dict[str, Any]:
                 selected.append(item)
                 allowance -= cost
         page[key] = selected
-        if len(selected) < len(items):
-            page[f"{key}_total"] = len(items)
+        total = document.get(f"{key}_total", len(items))
+        if len(selected) < total:
+            page[f"{key}_total"] = total
     return page
 
 
@@ -563,7 +594,7 @@ def handle_get_document(
 ) -> dict[str, Any]:
     """Return a bounded original passage, with character offsets for subsequent reads."""
     # Lazy import to avoid circular dependencies
-    import documents as documents_service
+    import document_passages
 
     document_id = str(args.get("document_id") or "").strip()
 
@@ -578,7 +609,7 @@ def handle_get_document(
     ):
         return {"error": "find_text must contain 1 to 240 characters"}
 
-    document = documents_service.get_document(document_id)
+    document = document_passages.get_document_passage(document_id, offset=offset, find_text=find_text)
 
     if not document:
         return {"error": f"Document not found: {document_id}"}
@@ -586,37 +617,17 @@ def handle_get_document(
     if state is not None:
         state.add_fact(f"Retrieved document: {document.get('title', document_id)}")
 
-    raw = document.get("raw_metadata")
-    raw = raw if isinstance(raw, dict) else {}
-    source_options = (
-        ("original", raw.get("original_content")),
-        ("original", raw.get("raw_extracted_text")),
-        ("translated" if raw.get("content_translated_for_storage") else "stored", document.get("content")),
-        ("stored", raw.get("content")),
-        ("translated", raw.get("content_english_for_embedding")),
-        ("preview", document.get("content_preview")),
-    )
-    text_source, content = next(
-        ((kind, text) for kind, text in source_options if isinstance(text, str) and text),
-        ("stored", ""),
-    )
     page = _document_page_metadata(document)
-    page["total_chars"] = len(content)
-    page["text_source"] = text_source
-    offset = min(offset, len(content))
-    if find_text:
-        match = re.compile(re.escape(find_text), re.IGNORECASE).search(content, offset)
-        page["match_found"] = match is not None
-        if match is None:
-            return {"document": {**page, "content": "", "offset": offset, "next_offset": None}}
-        page["match_offset"] = match.start()
-        offset = max(offset, match.start() - 600)
-    passage = content[offset:offset + 4000]
+    for key in ("total_chars", "text_source", "offset", "match_found", "match_offset"):
+        if key in document:
+            page[key] = document[key]
+    offset = page["offset"]
+    passage = document["content"]
     if len(json.dumps(passage, ensure_ascii=False)) > 8000:
         # Control characters can occupy six characters each on the JSON wire.
         passage = passage[:1300]
     end = offset + len(passage)
-    page.update(content=passage, offset=offset, next_offset=end if end < len(content) else None)
+    page.update(content=passage, next_offset=end if passage and end < page["total_chars"] else None)
     return {"document": page}
 
 
@@ -624,7 +635,7 @@ def _truncate_text(value: Any, limit: int) -> str:
     text = str(value or "").strip()
     if len(text) <= limit:
         return text
-    return text[: max(0, limit - 1)].rstrip() + "..."
+    return text[:limit - 1].rstrip() + "…"
 
 
 def _normalize_focus(value: Any) -> str:
@@ -632,21 +643,6 @@ def _normalize_focus(value: Any) -> str:
     if normalized not in {"summary", "topics", "decisions", "outcomes", "follow_ups"}:
         return "summary"
     return normalized
-
-
-def _build_document_summary_text(document: dict[str, Any]) -> str:
-    raw_metadata = document.get("raw_metadata") or {}
-    preview_source = (
-        document.get("content")
-        or document.get("content_preview")
-        or raw_metadata.get("content_english_for_embedding")
-        or raw_metadata.get("content")
-        or raw_metadata.get("original_content")
-        or document.get("description")
-        or document.get("snippet")
-        or ""
-    )
-    return str(preview_source or "").strip()
 
 
 def _format_event_people(people: list[Any]) -> str:
@@ -758,7 +754,7 @@ def _synthesize_memory_summary(
         ]
         if document.get("tags"):
             parts.append("tags=" + ", ".join(str(value) for value in document.get("tags") or []))
-        preview = _truncate_text(_build_document_summary_text(document), 8000)
+        preview = _truncate_text(document.get("content"), 8000)
         if preview:
             parts.append(f"content={preview}")
         current_chars = _append_bounded_lines(
@@ -830,7 +826,7 @@ def handle_summarize_memories(
     **kwargs,
 ) -> dict[str, Any]:
     """Execute summarize_memories tool for bounded event+document recaps."""
-    import documents as documents_service
+    import document_passages
     import retrieval
 
     time_start = str(args.get("time_start") or "").strip()
@@ -878,6 +874,8 @@ def handle_summarize_memories(
         semantic_query = ""
     document_search = retrieval.search_memories(
         semantic_query,
+        sources={"document"},
+        people=contact_ids,
         time_start=time_start,
         time_end=time_end,
         tags=tags,
@@ -890,14 +888,9 @@ def handle_summarize_memories(
         if isinstance(row, dict) and str(row.get("kind") or "").strip().lower() == "document"
     ]
 
-    inspected_documents: list[dict[str, Any]] = []
-    for row in matched_documents[: min(len(matched_documents), result_limit)]:
-        document_id = str(row.get("id") or "").strip()
-        if not document_id:
-            continue
-        document = documents_service.get_document(document_id)
-        if isinstance(document, dict) and document:
-            inspected_documents.append(document)
+    inspected_documents = document_passages.get_document_recap_excerpts([
+        row["id"] for row in matched_documents[:result_limit] if row.get("id")
+    ])
 
     if not events and not matched_documents:
         return {
@@ -969,7 +962,7 @@ def handle_summarize_memories(
                 "tags": document.get("tags") or [],
                 "document_date": document.get("document_date"),
                 "created_at": document.get("created_at"),
-                "snippet": _build_document_summary_text(document),
+                "snippet": _truncate_text(document.get("content"), 240),
             }
             for document in inspected_documents
         ],

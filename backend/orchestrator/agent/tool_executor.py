@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import secrets
+from datetime import date
 from time import perf_counter
 from typing import Any, cast
 
@@ -69,6 +70,7 @@ ESTIMATED_PROMPT_CHAR_BUDGET = 120_000
 ESTIMATED_RESPONSE_CHAR_RESERVE = 12_000
 MAX_RAW_TOOL_PAYLOAD_CHARS = 36_000
 MAX_COMPACT_TOOL_PAYLOAD_CHARS = 18_000
+CONTACT_LOOKUP_PAYLOAD_BYTES = 14_000
 
 SEARCH_RESULT_ITEM_LIMIT = 10
 COMPACT_SEARCH_RESULT_ITEM_LIMIT = 6
@@ -1028,6 +1030,9 @@ class ToolExecutionCoordinator:
         sanitized_result = dict(result)
         sanitized_result.pop("_executed_args", None)
 
+        if tool_name == "lookup_contact" and sanitized_result.get("found"):
+            return self._bound_contact_lookup(sanitized_result)
+
         if self._should_preserve_raw_tool_result(sanitized_result):
             return sanitized_result
 
@@ -1060,6 +1065,83 @@ class ToolExecutionCoordinator:
         from llm_context import has_protected_tool_feedback
 
         return has_protected_tool_feedback(result)
+
+    @staticmethod
+    def _bound_contact_lookup(result: dict[str, Any]) -> dict[str, Any]:
+        """Bound contact evidence before it reaches the next model request."""
+        def fields(row, names, text_limit=300):
+            return {
+                name: value.isoformat() if isinstance(value, date) else (
+                    value[:text_limit] if isinstance(value, str) else value
+                )
+                for name in names
+                if isinstance(value := row.get(name), (str, bool, int, float, date))
+            }
+
+        def profile(row):
+            projected = fields(row, (
+                "contact_id", "display_name", "birthday", "comments", "match_score", "match_reason",
+            ), text_limit=600)
+            for key in ("aliases", "emails", "phones", "tags", "links"):
+                if values := row.get(key):
+                    projected[key] = [value[:300] for value in values[:5] if isinstance(value, str)]
+            return projected
+
+        def relationship(row):
+            edge = fields(row, (
+                "contact_id", "contact_name", "type", "other_type", "relationship_id", "direction",
+            ))
+            if isinstance(related := row.get("related_contact"), dict):
+                edge["related_contact"] = profile(related)
+            return edge
+
+        def contact(row):
+            projected = profile(row)
+            if edges := row.get("relationships"):
+                projected["relationships"] = [relationship(edge) for edge in edges[:8]]
+                projected["relationship_count"] = len(edges)
+            return projected
+
+        payload = fields(result, ("action", "query", "found", "count", "relationship_count"))
+        for key in ("contact", "primary_contact"):
+            if isinstance(row := result.get(key), dict):
+                projected = contact(row)
+                if len(json.dumps(projected, ensure_ascii=False).encode()) > CONTACT_LOOKUP_PAYLOAD_BYTES // 2:
+                    projected = fields(projected, ("contact_id", "display_name", "match_score", "birthday"))
+                payload[key] = projected
+        if filters := result.get("filter_applied"):
+            payload["filter_applied"] = [value[:80] for value in filters[:10]]
+        if result.get("_validation"):
+            payload["_validation"] = result["_validation"]
+
+        for key, project in (("contacts", contact), ("relationships", relationship), ("related_contacts", relationship)):
+            if not isinstance(rows := result.get(key), list):
+                continue
+            projected_rows = []
+            payload[key] = projected_rows
+            remaining = CONTACT_LOOKUP_PAYLOAD_BYTES - len(json.dumps(payload, ensure_ascii=False).encode()) - 32
+            for index, row in enumerate(rows):
+                # Reserve room for identities and relationship labels later in the result.
+                projected = project(row)
+                size = len(json.dumps(projected, ensure_ascii=False).encode())
+                if size > remaining // min(len(rows) - index, 30):
+                    brief = fields(projected, (
+                        "contact_id", "display_name", "match_score", "contact_name", "type", "other_type",
+                        "relationship_count",
+                    ))
+                    if edges := projected.get("relationships"):
+                        brief["relationships"] = [
+                            fields(edge, ("contact_id", "contact_name", "type", "other_type"))
+                            for edge in edges[:3]
+                        ]
+                    projected = brief
+                    size = len(json.dumps(projected, ensure_ascii=False).encode())
+                if size + 2 > remaining:
+                    payload["has_more"] = True
+                    break
+                projected_rows.append(projected)
+                remaining -= size + 2
+        return payload
 
     def _compact_search_memories_result(
         self,
@@ -1097,7 +1179,7 @@ class ToolExecutionCoordinator:
                         compact_row[key] = row[key]
             if row.get("kind") == "knowledge":
                 for key in ("knowledge_id", "statement", "subject_ref", "subjects", "category",
-                            "status", "inferred", "inference_reason", "confidence", "valid_from",
+                            "status", "inferred", "inference_reason", "confidence", "applicable_at", "valid_from",
                             "valid_until", "evidence", "context", "updated_at", "revision"):
                     if key in row:
                         compact_row[key] = row[key]
@@ -1499,6 +1581,7 @@ class ToolExecutionCoordinator:
             kind = self._infer_candidate_kind(row, candidate_id)
             label = (
                 str(row.get("title") or "").strip()
+                or self._truncate_text(row.get("statement"), 80)
                 or self._truncate_text(row.get("summary"), 80)
                 or self._truncate_text(row.get("snippet"), 80)
                 or candidate_id

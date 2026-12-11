@@ -26,6 +26,7 @@ from commands.event import (
 )
 from db import get_conn
 from llm_helpers import LLMUnavailableError
+from llm_policy import LLMRequestRejected
 from notifications.chat_replies import send_chat_reply_notification
 from observability.logger import get_runtime_logger
 from schemas import (
@@ -304,6 +305,11 @@ async def ask(
     def _schedule_thread_title(**kwargs):
         background_tasks.add_task(llm.generate_and_update_thread_title, **kwargs)
 
+    client_context = payload.client_context.model_dump(exclude_none=True) if payload.client_context else None
+    failure_metadata = {
+        **(command_user_metadata or {}),
+        "request_time": current_context() or snapshot(client_context),
+    }
     try:
         bundle = await llm.answer_question(
             ctx.question,
@@ -311,9 +317,7 @@ async def ask(
             user_id=user_email,
             session_id=ctx.session_id,
             user_email=user_email,
-            client_context=payload.client_context.model_dump(exclude_none=True)
-            if payload.client_context
-            else None,
+            client_context=client_context,
             ui_submission=payload.ui_submission.model_dump(exclude_none=True)
             if payload.ui_submission
             else None,
@@ -321,10 +325,14 @@ async def ask(
             on_exchange_persisted=_schedule_explicit_rules,
             on_thread_title_needed=_schedule_thread_title,
         )
-    except LLMUnavailableError as exc:
-        _raise_http_for_llm_unavailable(exc)
-    except llm.ChatContextUnavailable as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        error = _ask_exception_payload(exc)
+        await _store_failed_chat(ctx, failure_metadata, error)
+        if isinstance(exc, (LLMUnavailableError, llm.ChatContextUnavailable)):
+            raise HTTPException(status_code=503, detail=error["message"]) from exc
+        if error["code"] == "context_length_exceeded":
+            raise HTTPException(status_code=422, detail=error["message"]) from exc
+        raise
     finally:
         delete_staged_chat_media_attachments(staged_media_attachments)
     bundle["thread_id"] = ctx.session_id
@@ -675,6 +683,11 @@ def create_chat_router() -> APIRouter:
 
         limit = payload.limit or 30
         _touch_ask_run(run_id, thread_id=ctx.session_id)
+        client_context = payload.client_context.model_dump(exclude_none=True) if payload.client_context else None
+        failure_metadata = {
+            **(command_user_metadata or {}),
+            "request_time": current_context() or snapshot(client_context),
+        }
 
         preview = ctx.question.strip().replace("\n", " ")
         if len(preview) > 120:
@@ -714,32 +727,56 @@ def create_chat_router() -> APIRouter:
                     )
 
             async def _stream_events(queue: asyncio.Queue[dict[str, Any] | None]) -> None:
+                terminal_started = False
+
+                async def fail(error: dict[str, str], *, cancelled: bool = False) -> None:
+                    nonlocal terminal_started
+                    if terminal_started:
+                        return
+                    terminal_started = True
+                    await _store_failed_chat(ctx, failure_metadata, error, run_id=run_id)
+                    _touch_ask_run(
+                        run_id, status="cancelled" if cancelled else "failed",
+                        status_message=None, result=None, error=error,
+                    )
+                    await notify_if_requested({"outcome": "failed", "answer": error["message"]})
+                    if not disconnect_event.is_set():
+                        await queue.put({"type": "error", **error})
+
+                stream = llm.answer_question_stream(
+                    ctx.question,
+                    search_limit=limit,
+                    user_id=user_email,
+                    session_id=ctx.session_id,
+                    user_email=user_email,
+                    client_context=client_context,
+                    ui_submission=payload.ui_submission.model_dump(exclude_none=True)
+                    if payload.ui_submission
+                    else None,
+                    visual_attachments=staged_media_attachments,
+                    on_exchange_persisted=_schedule_explicit_rules,
+                )
                 try:
-                    async for event in llm.answer_question_stream(
-                        ctx.question,
-                        search_limit=limit,
-                        user_id=user_email,
-                        session_id=ctx.session_id,
-                        user_email=user_email,
-                        client_context=payload.client_context.model_dump(exclude_none=True)
-                        if payload.client_context
-                        else None,
-                        ui_submission=payload.ui_submission.model_dump(exclude_none=True)
-                        if payload.ui_submission
-                        else None,
-                        visual_attachments=staged_media_attachments,
-                        on_exchange_persisted=_schedule_explicit_rules,
-                    ):
+                    async for event in stream:
                         if event.get("type") == "done":
                             from commands.storage import get_pending_event
 
                             bundle = event.get("bundle", {})
+                            if not bundle.get("answer"):
+                                await fail(_interrupted_chat_error())
+                                return
+                            terminal_started = True
                             bundle["thread_id"] = ctx.session_id
                             bundle["session_id"] = ctx.session_id
                             bundle["is_new_session"] = ctx.is_new_session
-                            bundle["pending_event_id"] = get_pending_event(
-                                event_pending_key(user_email, ctx.session_id)
-                            )
+                            # The exchange is already committed. A pending-event
+                            # lookup failure must never record a second turn.
+                            try:
+                                bundle["pending_event_id"] = get_pending_event(
+                                    event_pending_key(user_email, ctx.session_id)
+                                )
+                            except Exception:
+                                logger.warning("[ask/stream] Could not load pending event")
                             event["bundle"] = bundle
 
                         event_type = event.get("type")
@@ -757,13 +794,8 @@ def create_chat_router() -> APIRouter:
                                 status_message=f"Using {name}...",
                             )
                         elif event_type == "error":
-                            error_payload = _ask_run_error_payload(event)
-                            _touch_ask_run(
-                                run_id, status="failed", status_message=None, result=None,
-                                error=error_payload,
-                            )
-                            event = {"type": "error", **error_payload}
-                            await notify_if_requested({"outcome": "failed", "answer": error_payload["message"]})
+                            await fail(_ask_run_error_payload(event))
+                            return
                         elif event_type == "done":
                             bundle = event.get("bundle") or {}
                             outcome = bundle.get("outcome")
@@ -778,45 +810,34 @@ def create_chat_router() -> APIRouter:
 
                         if not disconnect_event.is_set():
                             await queue.put(event)
-                        if event_type == "error":
+                        if event_type == "done":
                             return
                 except asyncio.CancelledError:
-                    _fail_unfinished_ask_run(run_id, cancelled=True)
+                    if (_ask_runs.get(run_id) or {}).get("status") == "running":
+                        await fail(_interrupted_chat_error(cancelled=True), cancelled=True)
                     raise
                 except Exception as exc:
-                    if isinstance(exc, LLMUnavailableError):
-                        error_payload = _llm_unavailable_error_payload()
-                    elif isinstance(exc, llm.ChatContextUnavailable):
-                        error_payload = {"code": "chat_context_unavailable", "message": str(exc)}
-                    else:
+                    if not isinstance(exc, (LLMUnavailableError, llm.ChatContextUnavailable, LLMRequestRejected)):
                         logger.exception("[ask/stream] error session=%s", ctx.session_id)
-                        error_payload = _ask_run_error_payload({"message": str(exc)})
-                    _touch_ask_run(
-                        run_id, status="failed", status_message=None, result=None,
-                        error=error_payload,
-                    )
-                    await notify_if_requested({"outcome": "failed", "answer": error_payload["message"]})
-                    if not disconnect_event.is_set():
-                        await queue.put({"type": "error", **error_payload})
+                    await fail(_ask_exception_payload(exc))
+                else:
+                    await fail(_interrupted_chat_error())
                 finally:
-                    terminal_error = _fail_unfinished_ask_run(run_id)
                     try:
-                        delete_staged_chat_media_attachments(staged_media_attachments)
-                        if terminal_error:
-                            await notify_if_requested({"outcome": "failed", "answer": terminal_error["message"]})
+                        await stream.aclose()
                     finally:
-                        if not disconnect_event.is_set():
-                            if terminal_error:
-                                await queue.put({"type": "error", **terminal_error})
-                            await queue.put(None)
+                        try:
+                            delete_staged_chat_media_attachments(staged_media_attachments)
+                        finally:
+                            if not disconnect_event.is_set():
+                                await queue.put(None)
 
             try:
-                yield f"data: {json.dumps({'type': 'session_info', 'thread_id': ctx.session_id, 'is_new_session': ctx.is_new_session, 'run_id': run_id}, default=str)}\n\n"
-
                 queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
                 producer_task = asyncio.create_task(_stream_events(queue))
                 try:
                     try:
+                        yield f"data: {json.dumps({'type': 'session_info', 'thread_id': ctx.session_id, 'is_new_session': ctx.is_new_session, 'run_id': run_id}, default=str)}\n\n"
                         while True:
                             try:
                                 event = await asyncio.wait_for(
@@ -839,14 +860,15 @@ def create_chat_router() -> APIRouter:
                                     user_email,
                                     elapsed,
                                 )
-                    except asyncio.CancelledError:
+                    except (asyncio.CancelledError, GeneratorExit):
                         disconnect_event.set()
                         logger.info(
                             "[ask/stream] client disconnected session=%s user=%s",
                             ctx.session_id,
                             user_email,
                         )
-                        _touch_ask_run(run_id, status_message="Disconnected, still processing...")
+                        if (_ask_runs.get(run_id) or {}).get("status") == "running":
+                            _touch_ask_run(run_id, status_message="Disconnected, still processing...")
                         raise
                 finally:
                     if disconnect_event.is_set():
@@ -1050,8 +1072,49 @@ def _ask_run_error_payload(event: dict[str, Any] | None = None) -> dict[str, str
         or event.get("message") == "context_length_exceeded"
     ) else "execution_error"
     if code == "context_length_exceeded":
-        return {"code": code, "message": "I couldn’t fit all the information needed to finish this request. Please try a narrower question or start a new chat."}
+        return {"code": code, "message": "I couldn’t review all the information for this request. Try asking about one part at a time."}
     return {"code": code, "message": "I couldn’t finish this request. Please try again."}
+
+
+def _ask_exception_payload(exc: Exception) -> dict[str, str]:
+    if isinstance(exc, LLMUnavailableError):
+        return _llm_unavailable_error_payload()
+    if isinstance(exc, llm.ChatContextUnavailable):
+        return {"code": "chat_context_unavailable", "message": str(exc)}
+    return _ask_run_error_payload({"code": exc.code} if isinstance(exc, LLMRequestRejected) else None)
+
+
+async def _store_failed_chat(
+    ctx: _SessionContext,
+    user_metadata: dict[str, Any],
+    error: dict[str, str],
+    *,
+    run_id: str | None = None,
+) -> None:
+    reply_error = {"code": error["code"]}
+    if run_id:
+        reply_error["run_id"] = run_id
+    try:
+        await asyncio.to_thread(
+            conversations.record_exchange,
+            thread_id=ctx.session_id,
+            user_email=ctx.user_email,
+            user_message=ctx.original_question,
+            assistant_message=(
+                "I couldn’t reply right now. Please try again shortly."
+                if error["code"] == "llm_unavailable" else error["message"]
+            ),
+            user_metadata=user_metadata,
+            reply_error=reply_error,
+            defer_title=True,
+        )
+    except Exception as exc:
+        logger.error("[ask] Could not store failed chat turn error=%s", type(exc).__name__)
+
+
+def _interrupted_chat_error(*, cancelled: bool = False) -> dict[str, str]:
+    return {"code": "run_cancelled" if cancelled else "stream_incomplete",
+            "message": "This request stopped before finishing. Please try again."}
 
 
 def _fail_unfinished_ask_run(run_id: str, *, cancelled: bool = False) -> dict[str, str] | None:
@@ -1059,8 +1122,7 @@ def _fail_unfinished_ask_run(run_id: str, *, cancelled: bool = False) -> dict[st
     run = _ask_runs.get(run_id)
     if not run or run.get("status") != "running":
         return None
-    error = {"code": "run_cancelled" if cancelled else "stream_incomplete",
-             "message": "This request stopped before finishing. Please try again."}
+    error = _interrupted_chat_error(cancelled=cancelled)
     _touch_ask_run(run_id, status="cancelled" if cancelled else "failed",
                    status_message=None, result=None, error=error)
     return error

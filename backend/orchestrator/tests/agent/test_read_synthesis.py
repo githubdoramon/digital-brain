@@ -1,5 +1,6 @@
 """Regression coverage for bounded recaps and context overflow recovery."""
 
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -8,6 +9,7 @@ from agent.controller import AgentController
 from agent.evidence_requirements import evidence_goal, recap_candidates
 from agent.guardrails import extract_explicit_time_bounds
 from agent.limits import AgentConfig
+from agent.read_synthesis import build_read_synthesis_messages
 from agent.router import IntentClassification, IntentType
 from agent.state import AgentState, ToolCallRecord
 from llm_policy import LLMRequestRejected
@@ -32,6 +34,49 @@ NOTES = {
     "title": "Beacon assignment interview notes",
     "snippet": "The group agreed to test the onboarding checklist with three teams.",
 }
+
+
+def test_two_contact_searches_keep_names_and_relationships_without_full_knowledge_packets():
+    executor = AgentController(config=AgentConfig(enable_intent_routing=False)).tool_executor
+    sources = []
+    for query, count in (("Jo Rivera", 4), ("Sam Cortez", 5)):
+        contacts = [
+            {
+                "contact_id": f"{query}-{index}",
+                "display_name": query if index == 0 else f"{query} match {index}",
+                "match_score": 100 - index,
+                "relationships": [
+                    {"contact_id": "c1", "contact_name": "Avery", "type": "sister", "other_type": "sibling"}
+                ],
+                "knowledge": [
+                    {
+                        "knowledge_id": f"fact-{index}-{fact}",
+                        "statement": "Avery grew up near the coast.",
+                        "evidence": [{"quote": "Sample source passage. " * 400}],
+                    }
+                    for fact in range(20)
+                ],
+            }
+            for index in range(count)
+        ]
+        raw = {"action": "search", "query": query, "found": True, "count": count, "contacts": contacts}
+        assert len(json.dumps(raw)) > 500_000
+        compact = executor.build_tool_message_payload("lookup_contact", raw)
+        assert len(json.dumps(compact, ensure_ascii=False).encode()) < 14_000
+        assert [row["contact_id"] for row in compact["contacts"]] == [
+            row["contact_id"] for row in contacts
+        ]
+        assert compact["contacts"][0]["relationships"][0]["type"] == "sister"
+        assert "knowledge" not in compact["contacts"][0]
+        sources.append(("lookup_contact", compact, True))
+
+    question = "How are Jo Rivera and Sam Cortez related to Avery?"
+    messages = build_read_synthesis_messages(question, question, sources)
+    evidence = messages[-1]["content"]
+    assert '"display_name": "Jo Rivera"' in evidence
+    assert '"display_name": "Sam Cortez"' in evidence
+    assert '"other_type": "sibling"' in evidence
+    assert "Sample source passage" not in evidence
 
 
 def test_month_without_a_day_does_not_inherit_request_day():
@@ -198,3 +243,15 @@ async def test_run_reaches_a_bounded_answer_or_clarification(monkeypatch, stream
         assert executed == (
             ["search_memories"] if scenario == "overflow" else ["get_events", "search_memories"]
         )
+
+
+def test_contact_fact_listing_preserves_scope_topic_and_pending_clarification():
+    controller = AgentController(config=AgentConfig(enable_intent_routing=False))
+    args = {"sources": ["knowledge"], "contact_ids": ["alex"], "offset": 5}
+    state = AgentState(goal="List all facts about Alex")
+    state.resolution["active_contact_scope_ids"] = ["alex"]
+    def prepare():
+        return controller._prepare_memory_search_arguments(args, state, state.goal, "owner@example.com", [])
+    assert prepare() == (args, None)
+    state.resolution["pending_contact_need_user_input"] = {"prompt": "Which Alex?"}
+    assert prepare()[1] is not None

@@ -344,10 +344,10 @@ class PreExecutionValidator:
                 hints.append("Use an object for 'arguments' when calling a Home Assistant MCP tool")
 
         if tool_name == "search_memories" and not str(params.get("query") or "").strip():
-            from tools.registry import is_project_memory_search
+            from tools.registry import is_contact_knowledge_search, is_project_memory_search
 
-            if not is_project_memory_search(params):
-                hints.append("Provide a focused 'query' or use sources=['project'] to list projects")
+            if not (is_project_memory_search(params) or is_contact_knowledge_search(params)):
+                hints.append("Provide a focused 'query', list projects, or select knowledge with one contact ID to list their facts")
 
         if tool_name == "get_events":
             action = GetEventsAction.from_value(params.get("action"))

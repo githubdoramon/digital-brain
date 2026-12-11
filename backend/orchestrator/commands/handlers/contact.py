@@ -246,7 +246,7 @@ def _llm_extract_contact_changes(
     self_context = get_self_context(user_email) if user_email else None
     self_context_block = f"\n{self_context}\n" if self_context else ""
     user_facts_ctx = (
-        get_user_context(user_email, message, scope=RuleScope.CONTACT_RESOLUTION)
+        get_user_context(user_email, message, scope=RuleScope.CONTACT_RESOLUTION, include_knowledge=False)
         if user_email
         else None
     )

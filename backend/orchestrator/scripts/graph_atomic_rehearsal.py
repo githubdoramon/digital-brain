@@ -124,6 +124,7 @@ def exercise_briefing_tasks():
 
     import db
     import graph_tasks
+    import intelligence
     import todos
     from agents.daily_briefing.executor import _build_event_contexts_parallel
     from routes.todos import create_todos_router
@@ -168,16 +169,17 @@ def exercise_briefing_tasks():
     assert task_ids(own["todos"]) == {"briefing-direct-task"}
     assert task_ids(own["related_todos"]) == {"briefing-related-task"}
     assert not other["todos"] and not other["related_todos"]
-    assert "briefing-unlinked-task" in task_ids(todos.list_unlinked_relevant_todos(
-        pending_only=True, user_email=OWNER
-    ))
+    unlinked = task_ids(todos.list_unlinked_relevant_todos(pending_only=True, user_email=OWNER))
+    assert "briefing-unlinked-task" in unlinked
+    assert not {"briefing-direct-task", "briefing-related-task"} & unlinked
     assert "briefing-unlinked-task" not in task_ids(todos.list_unlinked_relevant_todos(
         pending_only=True, user_email=OTHER
     ))
     assert "briefing-shared-task" in task_ids(todos.list_unlinked_relevant_todos(
         pending_only=True, user_email=OTHER
     ))
-    counts["briefing_task_scope_checks"] = 6
+    assert set(intelligence.briefing_digest(OWNER)) == {"waits", "knowledge", "completed"}
+    counts["briefing_task_scope_checks"] = 8
 
 
 def exercise_chat_workspace():

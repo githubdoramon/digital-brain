@@ -320,7 +320,7 @@ def resolve_group_members(
             return {"found": False, "group": None, "contacts": []}
 
         base_query = f"""
-            SELECT c.contact_id, c.display_name, c.aliases, c.emails, c.phones, c.tags, c.comments
+            SELECT c.contact_id, c.display_name
             FROM {graph_assoc.GROUP_MEMBERS} gm
             JOIN contacts c ON c.contact_id = gm.contact_id
             WHERE gm.group_id = %s
@@ -333,21 +333,7 @@ def resolve_group_members(
             cur.execute(base_query + "\n            LIMIT %s", (group_id, limit))
         rows = cur.fetchall() or []
 
-    contacts_payload: list[dict[str, Any]] = []
-    for row_raw in rows:
-        row = _row_to_dict(row_raw)
-        contacts_payload.append(
-            {
-                "contact_id": str(row.get("contact_id") or "").strip(),
-                "display_name": row.get("display_name"),
-                "aliases": row.get("aliases") or [],
-                "emails": row.get("emails") or [],
-                "phones": row.get("phones") or [],
-                "tags": row.get("tags") or [],
-                "comments": row.get("comments"),
-            }
-        )
-
+    contacts_payload = [_row_to_dict(row) for row in rows]
     return {
         "found": bool(contacts_payload),
         "group": {

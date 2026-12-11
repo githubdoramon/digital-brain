@@ -387,7 +387,7 @@ def _classify_follow_up_event_strategy(
     self_context = get_self_context(user_email) if user_email else None
     self_context_block = f"\n{self_context}\n" if self_context else ""
     user_facts_ctx = (
-        get_user_context(user_email, follow_up_message, scope=RuleScope.EVENT_COMMAND)
+        get_user_context(user_email, follow_up_message, scope=RuleScope.EVENT_COMMAND, include_knowledge=False)
         if user_email
         else None
     )
@@ -774,7 +774,7 @@ def _infer_follow_up_target_fields(
     self_context = get_self_context(user_email) if user_email else None
     self_context_block = f"\n{self_context}\n" if self_context else ""
     user_facts_ctx = (
-        get_user_context(user_email, follow_up_message, scope=RuleScope.EVENT_COMMAND)
+        get_user_context(user_email, follow_up_message, scope=RuleScope.EVENT_COMMAND, include_knowledge=False)
         if user_email
         else None
     )
@@ -1282,7 +1282,7 @@ def _extract_event_entities_with_llm(
 
     # Get user facts for personalization (timezone, preferences, common locations, etc.)
     user_facts_ctx = (
-        get_user_context(user_email, message, scope=RuleScope.EVENT_COMMAND)
+        get_user_context(user_email, message, scope=RuleScope.EVENT_COMMAND, include_knowledge=True)
         if user_email
         else None
     )

@@ -10,7 +10,7 @@ from tools.handlers.memory import (
 
 def test_get_events_by_ids_uses_events_service(monkeypatch):
     fake_events_service = SimpleNamespace(
-        get_events=lambda event_ids: [
+        get_events=lambda event_ids, *, include_photos: [
             {
                 "id": event_ids[0],
                 "title": "Sample event",
@@ -292,6 +292,7 @@ def test_get_events_by_time_span_accepts_only_time_end(monkeypatch):
 def test_summarize_memories_combines_events_and_documents(monkeypatch):
     def fake_search_memories(query, **kwargs):
         assert kwargs["tags"] == ["Work"]
+        assert kwargs["sources"] == {"document"}
         return {
             "results": [
                 {
@@ -306,20 +307,19 @@ def test_summarize_memories_combines_events_and_documents(monkeypatch):
             ]
         }
 
-    def fake_get_document(document_id):
-        assert document_id == "doc:1"
-        return {
-            "document_id": document_id,
+    def fake_recap_excerpts(ids):
+        assert ids == ["doc:1"]
+        return [{
+            "document_id": ids[0],
             "title": "Project Apollo notes",
             "tags": ["Work", "Apollo"],
             "document_date": "2026-02-10T10:00:00+00:00",
             "created_at": "2026-02-10T10:00:00+00:00",
-            "content": "Decision: ship phase one. Follow up with design review.",
-            "raw_metadata": {},
-        }
+            "content": "Decision: ship phase one. " * 300,
+        }]
 
     monkeypatch.setitem(sys.modules, "retrieval", SimpleNamespace(search_memories=fake_search_memories))
-    monkeypatch.setitem(sys.modules, "documents", SimpleNamespace(get_document=fake_get_document))
+    monkeypatch.setitem(sys.modules, "document_passages", SimpleNamespace(get_document_recap_excerpts=fake_recap_excerpts))
     monkeypatch.setattr(
         "tools.handlers.memory.handle_get_events",
         lambda *args, **kwargs: {
@@ -357,65 +357,24 @@ def test_summarize_memories_combines_events_and_documents(monkeypatch):
     assert result["count"] == 2
     assert result["events"][0]["id"] == "event:1"
     assert result["documents"][0]["id"] == "doc:1"
+    assert len(result["inspected_documents"][0]["snippet"]) <= 240
     assert {item["kind"] for item in result["source_items"]} == {"event", "document"}
 
 
-def test_get_document_includes_full_content(monkeypatch):
-    fake_document = {
-        "document_id": "doc:1",
-        "title": "Long notes",
-        "content_preview": "preview",
-        "content": "full document body",
-        "raw_metadata": {},
-    }
-
-    monkeypatch.setitem(sys.modules, "documents", SimpleNamespace(get_document=lambda _id: fake_document))
-
-    from tools.handlers.memory import handle_get_document
-
-    result = handle_get_document({"document_id": "doc:1"})
-
-    assert result["document"]["content"] == "full document body"
-
-
-def test_document_passages_preserve_unicode_offsets_and_can_find_late_text(monkeypatch):
+def test_get_document_passes_literal_and_offset_to_storage(monkeypatch):
     from tools.handlers.memory import handle_get_document
     from tools.registry import get_registry
 
-    content = "Text å🚀\n" * 2500 + "WARRANTY. Final clause."
-    source = {"document_id": "doc:1", "content": "English translation of the original",
-              "raw_metadata": {"original_content": content, "content_translated_for_storage": True},
-              "updated_at": "2026-10-12"}
-    monkeypatch.setitem(sys.modules, "documents", SimpleNamespace(get_document=lambda _: source))
+    def read(document_id, *, offset, find_text):
+        assert (document_id, offset, find_text) == ("doc:1", 200, "warranty.")
+        return {"document_id": document_id, "total_chars": 2000, "offset": 200, "text_source": "stored",
+                "content": "", "match_found": False}
+
+    monkeypatch.setitem(sys.modules, "document_passages", SimpleNamespace(get_document_passage=read))
     schema = get_registry().get_contract("get_document").to_json_schema()
     assert {"find_text", "offset"} <= schema["properties"].keys()
-
-    pages = []
-    offset = 0
-    while offset is not None:
-        page = handle_get_document({"document_id": "doc:1", "offset": offset})["document"]
-        assert page["offset"] == offset
-        assert len(page["content"]) <= 4000
-        assert page["updated_at"] == source["updated_at"]
-        assert page["text_source"] == "original"
-        assert page["total_chars"] == len(content)
-        assert "raw_metadata" not in page
-        pages.append(page["content"])
-        offset = page["next_offset"]
-    assert len(pages) > 1 and "".join(pages) == content
-
-    found = handle_get_document({"document_id": "doc:1", "find_text": "warranty."})["document"]
-    assert found["match_found"] and found["match_offset"] == content.index("WARRANTY.")
-    assert found["content"] == content[found["offset"]:]
-    absent = handle_get_document(
-        {"document_id": "doc:1", "find_text": "warranty.", "offset": found["match_offset"] + 1}
-    )["document"]
-    assert absent["match_found"] is False
-    assert absent["content"] == "" and absent["next_offset"] is None
-
-    del source["raw_metadata"]["original_content"]
-    translated = handle_get_document({"document_id": "doc:1"})["document"]
-    assert translated["content"] == source["content"] and translated["text_source"] == "translated"
+    page = handle_get_document({"document_id": "doc:1", "offset": 200, "find_text": "warranty."})["document"]
+    assert page["match_found"] is False and page["next_offset"] is None
 
 
 def test_document_page_and_validation_bound_large_metadata_and_preserve_passage(monkeypatch):
@@ -428,12 +387,13 @@ def test_document_page_and_validation_bound_large_metadata_and_preserve_passage(
     content = "\x01" * 5500 + "end."
     contact = {"contact_id": "contact:1", "display_name": "Alex"}
     source = {
-        "document_id": "doc:1", "content": content, "title": "Title " * 9000,
+        "document_id": "doc:1", "content": content[:4000], "total_chars": len(content),
+        "text_source": "stored", "offset": 0, "title": "Title " * 9000,
         "snippet": "Preview " * 15000, "description": "Notes" * 18000,
         "tags": ["x" * 80000, "real tag"] + ["work"] * 85,
         "linked_contacts": [dict(contact, display_name="A" * 80000), contact] * 100,
     }
-    monkeypatch.setitem(sys.modules, "documents", SimpleNamespace(get_document=lambda _: source))
+    monkeypatch.setitem(sys.modules, "document_passages", SimpleNamespace(get_document_passage=lambda _, **kwargs: source))
     result = handle_get_document({"document_id": "doc:1"})
     assert len(json.dumps(result, ensure_ascii=False)) < 16000
     page = result["document"]

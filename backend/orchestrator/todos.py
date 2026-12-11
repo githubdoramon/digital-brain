@@ -7,7 +7,7 @@ from typing import Any
 import graph_projects
 import graph_task_link_reads as task_links
 import graph_tasks
-from db import get_conn
+from db import bounded_graph_reads, get_conn
 from schemas import TodoIn
 
 __all__ = [
@@ -281,7 +281,18 @@ def list_unlinked_relevant_todos(
             cutoff,
             cutoff,
         )
-    with get_conn() as conn, conn.cursor() as cur:
+    if graph_tasks.enabled():
+        tasks = """todos t JOIN graph_node_origins task
+            ON task.relation='todos' AND task.row_key=jsonb_build_array(t.todo_id)"""
+        visible = "AND graph_can_read_nodes(ARRAY[task.node_id])"
+        event_links = """SELECT 1 FROM graph_readable_binary e
+            JOIN graph_node_origins event ON event.node_id=e.object_id AND event.relation='events'
+            WHERE e.subject_id=task.node_id AND e.predicate='TASK_EVENT' OFFSET 0"""
+    else:
+        tasks = "todos t"
+        visible = ""
+        event_links = "SELECT 1 FROM todo_events te WHERE te.todo_id=t.todo_id"
+    with bounded_graph_reads(), get_conn() as conn, conn.cursor() as cur:
         if user_email:
             graph_projects.bind(cur, user_email)
         cur.execute(
@@ -293,13 +304,10 @@ def list_unlinked_relevant_todos(
               t.due_date,
               t.created_at,
               t.updated_at
-            FROM {graph_projects.TASKS} AS t
-            WHERE NOT EXISTS (
-              SELECT 1
-              FROM {task_links.EVENTS} AS te
-              WHERE te.todo_id = t.todo_id
-            )
+            FROM {tasks}
+            WHERE NOT EXISTS ({event_links})
               {status_filter}
+              {visible}
             ORDER BY
               CASE WHEN t.due_date IS NULL THEN 1 ELSE 0 END,
               t.due_date ASC NULLS LAST,

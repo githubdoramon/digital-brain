@@ -1611,9 +1611,9 @@ def delete_event(event_id: str) -> bool:
         return deleted
 
 
-def get_events(ids: list[str]) -> list[dict[str, Any]]:
+def get_events(ids: list[str], *, include_photos: bool = True) -> list[dict[str, Any]]:
     rows = fetch_events(ids)
-    photos_by_event = event_photos_service.list_event_photos_for_events(ids)
+    photos_by_event = event_photos_service.list_event_photos_for_events(ids) if include_photos else None
     return _event_details(rows, photos_by_event)
 
 
@@ -1630,7 +1630,7 @@ def _event_details(rows, photos_by_event):
             "summary": r.get("summary"),
             "external_id": r.get("external_id"),
             "is_cancelled": bool(r.get("is_cancelled")),
-            "photos": photos_by_event.get(r["id"], []),
+            **({"photos": photos_by_event.get(r["id"], [])} if photos_by_event is not None else {}),
             "place": (
                 {
                     "place_id": r["place_id"],

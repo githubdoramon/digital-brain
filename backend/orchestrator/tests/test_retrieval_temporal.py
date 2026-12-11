@@ -557,3 +557,22 @@ def test_temporal_latest_uses_relevance_gate_before_recency(monkeypatch):
     assert result["results"]
     assert result["results"][0]["id"] == "doc-hemo"
     assert result["results"][0]["kind"] == "document"
+
+
+@pytest.mark.parametrize("source", ["event", "document"])
+def test_scoped_search_queries_only_the_requested_source(monkeypatch, source):
+    calls = []
+
+    def stub(name):
+        def read(*args, **kwargs):
+            calls.append(name)
+            return {}
+        return read
+
+    event_reads = {"vector_search", "bm25_search", "title_token_search", "structured_candidates"}
+    document_reads = {"vector_search_documents", "bm25_search_documents",
+                      "bm25_search_documents_token_fallback", "structured_document_candidates"}
+    for name in event_reads | document_reads:
+        monkeypatch.setattr(retrieval, name, stub(name))
+    retrieval.search_memories("topic", people=["alex"], sources={source})
+    assert set(calls) == (event_reads if source == "event" else document_reads)

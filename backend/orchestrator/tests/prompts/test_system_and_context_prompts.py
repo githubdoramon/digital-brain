@@ -20,7 +20,7 @@ def test_bounded_protocol_includes_self_identity_guardrail():
 def test_self_context_includes_known_aliases_and_emails(monkeypatch):
     class _ContactsModule:
         @staticmethod
-        def find_self_contact(_email):
+        def get_self_identity(_email):
             return {
                 "display_name": "Alex Carter",
                 "emails": ["alex@example.com", "acarter@example.com"],

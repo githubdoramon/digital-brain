@@ -46,7 +46,7 @@ def _search_mobile_contacts(
     project_ids: list[str] | None = None,
     include_voice_profile: bool = False,
     include_relationships: bool = True,
-    include_knowledge: bool = True,
+    include_knowledge: bool = False,
     user_email: str | None = None,
 ) -> list[dict[str, Any]]:
     filters = [
@@ -197,7 +197,7 @@ def create_contacts_router() -> APIRouter:
         request: Request,
         user: dict = Depends(get_current_user),
         query: str | None = Query(default=None),
-        include_knowledge: bool = Query(default=True),
+        include_knowledge: bool = Query(default=False),
         contact_ids: list[str] | None = Query(default=None),
         place_ids: list[str] | None = Query(default=None),
         event_ids: list[str] | None = Query(default=None),
@@ -330,7 +330,7 @@ def create_contacts_router() -> APIRouter:
     def get_contact(
         contact_id: str,
         request: Request,
-        include_knowledge: bool = Query(default=True),
+        include_knowledge: bool = Query(default=False),
         user: dict = Depends(get_current_user),
     ):
         contact = contacts_service.get_contact(

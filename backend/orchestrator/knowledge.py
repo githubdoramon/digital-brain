@@ -215,7 +215,8 @@ def vector_for(text):
 
 
 def list_items(
-    owner, *, query=None, subject=None, limit=40, offset=0, include_deleted=False, profile=False, include_manifest=False
+    owner, *, query=None, subject=None, limit=40, offset=0, include_deleted=False, profile=False, include_manifest=False,
+    contact_only=False, include_evidence=True, sort_order="relevance",
 ):
     """One lexical/entity search with semantic fallback; all paths retain owner boundaries."""
     import intelligence
@@ -233,24 +234,55 @@ def list_items(
         # the visible evidence and subjects only for the selected page.
         candidate_subjects = "graph_claim_subject_rows" if graph else graph_knowledge.SUBJECTS
         graph_fields = ",k.assertion_id,k.graph_version" if graph else ""
+        if graph and 0 < len(vector) <= 16000 and max(map(abs, vector)) <= 3.402823466e38:
+            # The indexer stores finite embeddings. Keep array cosine for older
+            # irregular arrays and use pgvector for the common dense shape.
+            cosine = """
+                CASE WHEN array_ndims(k.embedding)=1
+                          AND array_position(CASE WHEN array_ndims(k.embedding)=1 THEN k.embedding END,NULL) IS NULL
+                          AND NOT k.embedding && ARRAY['NaN','Infinity','-Infinity']::float8[]
+                     THEN NULLIF(1 - (k.embedding::vector <=> %(vector)s::vector),'NaN'::float8)
+                     ELSE knowledge_cosine(k.embedding,%(vector)s::float8[]) END
+            """
+        else:
+            cosine = "knowledge_cosine(k.embedding,%(vector)s::float8[])"
+        contact_subject = """
+            SELECT FROM graph_participants p JOIN graph_nodes n USING(node_id)
+            WHERE p.assertion_id=k.assertion_id AND p.version=k.graph_version
+              AND n.kind IN ('contact','identity')
+        """ if graph else f"""
+            SELECT FROM {candidate_subjects} s WHERE s.knowledge_id=k.knowledge_id
+              AND (s.subject_ref LIKE 'contact:%%' OR s.subject_ref LIKE 'identity:%%')
+        """
+        contact_scope = f"""
+            AND k.status='current' AND (k.valid_until IS NULL OR k.valid_until >= NOW())
+            AND EXISTS ({contact_subject})
+        """ if contact_only else ""
         visibility = """
             WHERE graph_can_read_nodes(ARRAY[assertion_id])
               AND graph_premises_current(assertion_id,graph_version)
         """ if graph else ""
+        # Prompt context and fact listings need readable statements and attribution.
+        # Avoid materializing the citation passages and embedding for those reads.
+        columns = "*" if include_evidence else (
+            "knowledge_id,statement,subject_ref,predicate,status,applicable_at,valid_from,"
+            "valid_until,inferred,inference_reason,category,context,revision,updated_at"
+        )
+        if manifest and not include_evidence:
+            columns += ",assertion_id"
+        rank_fields = {
+            "oldest": ("updated_at ASC", "knowledge_id"),
+            "newest": ("updated_at DESC", "knowledge_id"),
+        }.get(sort_order, ("score DESC", "manual DESC", "importance DESC", "updated_at DESC", "knowledge_id"))
+        order = ", ".join(rank_fields)
+        page_order = ", ".join(f"p.{field}" for field in rank_fields)
         cur.execute(
             f"""
-            WITH matched AS MATERIALIZED (
-                SELECT k.knowledge_id,k.manual,k.importance,k.updated_at{graph_fields},
-                    greatest(coalesce(similarity.score,0),
-                        ts_rank(k.search_text,to_tsquery('simple',%(words)s))) AS score
+            WITH eligible AS (
+                SELECT k.knowledge_id,k.manual,k.importance,k.updated_at,k.embedding,k.search_text{graph_fields}
                 FROM {candidates} k
-                CROSS JOIN LATERAL (
-                    SELECT CASE WHEN cardinality(k.embedding)=cardinality(%(vector)s::float8[])
-                            AND cardinality(%(vector)s::float8[])>0
-                        THEN knowledge_cosine(k.embedding,%(vector)s::float8[]) END AS score
-                    OFFSET 0
-                ) similarity
                 WHERE k.user_email=%(owner)s AND (%(include_deleted)s OR k.deleted_at IS NULL)
+                {contact_scope}
                 AND (NOT %(profile)s OR k.category NOT IN ('experience','observation','compatibility','decision'))
                 AND (%(subject)s::text IS NULL OR k.knowledge_id IN (
                     SELECT s.knowledge_id FROM {candidate_subjects} s
@@ -261,7 +293,18 @@ def list_items(
                     OR (s.subject_ref='self' AND EXISTS(SELECT FROM contacts c,unnest(c.emails) address
                         WHERE %(subject)s LIKE 'contact:%%' AND c.contact_id=substr(%(subject)s,9)
                           AND lower(address)=lower(%(owner)s)))))
-                AND (%(query)s::text IS NULL OR k.search_text @@ to_tsquery('simple',%(words)s)
+                OFFSET 0
+            ), matched AS MATERIALIZED (
+                SELECT k.knowledge_id,k.manual,k.importance,k.updated_at{graph_fields},
+                    greatest(coalesce(similarity.score,0),
+                        ts_rank(k.search_text,to_tsquery('simple',%(words)s))) AS score
+                FROM eligible k CROSS JOIN LATERAL (
+                    SELECT CASE WHEN cardinality(k.embedding)=cardinality(%(vector)s::float8[])
+                            AND cardinality(%(vector)s::float8[])>0
+                        THEN {cosine} END AS score
+                    OFFSET 0
+                ) similarity
+                WHERE (%(query)s::text IS NULL OR k.search_text @@ to_tsquery('simple',%(words)s)
                     OR similarity.score >= 0.65
                     OR k.knowledge_id IN (
                         SELECT s.knowledge_id FROM {candidate_subjects} s JOIN {graph_knowledge.ENTITIES} e
@@ -270,10 +313,10 @@ def list_items(
             ), page AS MATERIALIZED (
                 SELECT * FROM (
                     SELECT * FROM matched
-                    ORDER BY score DESC,manual DESC,importance DESC,updated_at DESC,knowledge_id
+                    ORDER BY {order}
                     OFFSET 0
                 ) ranked {visibility}
-                ORDER BY score DESC,manual DESC,importance DESC,updated_at DESC,knowledge_id
+                ORDER BY {order}
                 LIMIT %(limit)s OFFSET %(offset)s
             )
             SELECT k.*, CASE WHEN k.status='current' AND k.valid_until < NOW()
@@ -281,9 +324,9 @@ def list_items(
             ARRAY(SELECT subject_ref FROM {candidate_subjects}
                   WHERE knowledge_id=k.knowledge_id AND subject_ref IS NOT NULL) AS subjects{manifest}
             FROM page p CROSS JOIN LATERAL (
-                SELECT * FROM {candidates} WHERE knowledge_id=p.knowledge_id AND user_email=%(owner)s OFFSET 0
+                SELECT {columns} FROM {candidates} WHERE knowledge_id=p.knowledge_id AND user_email=%(owner)s OFFSET 0
             ) k
-            ORDER BY p.score DESC,p.manual DESC,p.importance DESC,p.updated_at DESC,p.knowledge_id
+            ORDER BY {page_order}
             """,
             {
                 "owner": owner,
@@ -426,23 +469,41 @@ def ambiguous_contact(finding, context, evidence):
 
 def contact_matches(owner, query, limit=40):
     """Owner-private role/company knowledge augments, never replaces, identity matching."""
+    rows = list_items(owner, query=query, limit=limit, contact_only=True, include_evidence=False)
+    identities = {
+        ref.removeprefix("identity:") for row in rows for ref in row["subjects"]
+        if ref.startswith("identity:")
+    }
+    linked = {}
+    if identities:
+        with get_conn() as conn, conn.cursor() as cur:
+            graph_knowledge.bind(cur, owner)
+            if graph_knowledge.db.GRAPH_TASK_SCHEMA:
+                identity_source = f"""unnest(%s::text[]) requested(identity_id) CROSS JOIN LATERAL (
+                    {graph_archive.IDENTITY_LOOKUP} WHERE i.identity_id=requested.identity_id OFFSET 0
+                ) i"""
+                filter_ids = ""
+                params = (list(identities), owner)
+            else:
+                identity_source = f"{graph_archive.IDENTITIES} i"
+                filter_ids = "AND i.identity_id=ANY(%s)"
+                params = (owner, list(identities))
+            cur.execute(
+                f"""SELECT i.identity_id,i.contact_id FROM {identity_source}
+                JOIN messaging_accounts a USING(account_id)
+                WHERE a.user_email=%s AND i.contact_id IS NOT NULL {filter_ids}""",
+                params,
+            )
+            linked = {row["identity_id"]: row["contact_id"] for row in cur.fetchall()}
     result = {}
-    for row in list_items(owner, query=query, limit=limit):
-        if row["status"] != "current":
-            continue
+    for row in rows:
         for ref in row["subjects"]:
             if ref.startswith("contact:"):
                 result[ref.removeprefix("contact:")] = row
             elif ref.startswith("identity:"):
-                with get_conn() as conn, conn.cursor() as cur:
-                    cur.execute(
-                        f"""SELECT i.contact_id FROM {graph_archive.IDENTITIES} i JOIN messaging_accounts a USING(account_id)
-                        WHERE a.user_email=%s AND i.identity_id=%s AND i.contact_id IS NOT NULL""",
-                        (owner, ref.removeprefix("identity:")),
-                    )
-                    linked = cur.fetchone()
-                    if linked:
-                        result[linked["contact_id"]] = row
+                contact_id = linked.get(ref.removeprefix("identity:"))
+                if contact_id:
+                    result[contact_id] = row
     return result
 
 

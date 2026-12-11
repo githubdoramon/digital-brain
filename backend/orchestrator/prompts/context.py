@@ -66,7 +66,7 @@ def get_self_context(email: str) -> Optional[str]:
     try:
         import contacts
 
-        user_info = contacts.find_self_contact(email)
+        user_info = contacts.get_self_identity(email)
         if user_info:
             name = str(user_info.get("display_name") or user_info.get("name") or "the user").strip()
 
@@ -104,7 +104,7 @@ def get_user_context(
     query: str,
     *,
     scope: RuleScope | str = RuleScope.AGENT_GLOBAL,
-    include_knowledge: bool = True,
+    include_knowledge: bool = False,
 ) -> Optional[str]:
     """Retrieve explicit instructions and attributed shared knowledge for prompt injection."""
     if not email:
@@ -139,7 +139,7 @@ def get_knowledge_context(email: str, query: str, *, subject: str | None = None,
         import knowledge
 
         with chat_stage("archive_knowledge"):
-            rows = knowledge.list_items(email, query=query, subject=subject, limit=limit)
+            rows = knowledge.list_items(email, query=query, subject=subject, limit=limit, include_evidence=False)
         from llm_context import estimate_input
 
         # Prompt excerpts are not the archive API. Preserve whole statements and

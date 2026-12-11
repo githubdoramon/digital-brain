@@ -1033,7 +1033,7 @@ def _resolve_collective_selectors(
                 matches = contacts_service.search_contacts_by_group_hint(value, limit=120)
                 if not matches:
                     matches = contacts_service.search_contacts(
-                        value, search_by="any", fuzzy_threshold=80, limit=60
+                        value, search_by="any", fuzzy_threshold=80, limit=60, include_relationships=False
                     )
             group_name = value
             description = f"Contacts associated with group '{value}'."
@@ -1982,7 +1982,6 @@ def resolve_contact(
         search_by="any",
         fuzzy_threshold=75,
         limit=15,
-        user_email=user_email,
     )
 
     if len(matches) == 0:
@@ -2849,6 +2848,7 @@ def _resolve_contact_via_hard_rules(
     matches = contacts_service.search_contacts(
         target_text,
         search_by="name",
+        include_relationships=False,
         fuzzy_threshold=80,
         limit=10,
     )
@@ -3259,7 +3259,7 @@ def _resolve_nested_relationship(
     # Try fuzzy search among related contacts as fallback
     search_name = second_part
     matches = contacts_service.search_contacts(
-        search_name, search_by="any", fuzzy_threshold=75, limit=3
+        search_name, search_by="any", fuzzy_threshold=75, limit=3, include_relationships=False
     )
 
     if matches:

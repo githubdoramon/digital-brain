@@ -19,6 +19,7 @@ from fastapi import UploadFile
 import graph_associations as graph_assoc
 import graph_projects
 from db import get_conn
+from document_passages import NO_TEXT_WARNINGS
 from document_processing import (
     NormalizedDocument,
     ParsedSection,
@@ -873,9 +874,7 @@ def _page_content(content: str | None, metadata: dict[str, Any]) -> str:
     warnings = metadata.get("parser_warnings") or []
     if metadata.get("text_extracted") is False or (
         not metadata.get("raw_extracted_text")
-        and any(warning in warnings for warning in (
-            "pdf_layout_parser_no_text", "pdfminer_no_text", "low_text_density_pdf_and_ocr_unavailable",
-        ))
+        and any(warning in warnings for warning in NO_TEXT_WARNINGS)
     ):
         return ""
     return (content or "").strip()

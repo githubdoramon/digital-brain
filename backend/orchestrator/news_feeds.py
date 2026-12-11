@@ -196,17 +196,22 @@ def fetch_news(
     # -- 2. Tavily topic searches (one search per topic) ---------------------
     tavily_start = perf_counter()
     tavily_total = 0
-    for topic in topics:
-        for kw in topic["keywords"]:
-            results = _search_tavily_news(kw, max_results=max_tavily_per_topic)
-            for r in results:
-                r["topic_matches"] = [topic["label"]]
-            tavily_total += len(results)
-            articles.extend(results)
+    tavily_searches = 0
+    try:
+        for topic in topics:
+            for kw in topic["keywords"]:
+                tavily_searches += 1
+                results = _search_tavily_news(kw, max_results=max_tavily_per_topic)
+                for r in results:
+                    r["topic_matches"] = [topic["label"]]
+                tavily_total += len(results)
+                articles.extend(results)
+    except _TavilyAccessError as exc:
+        logger.warning("[news.tavily] Skipping remaining searches status=%d", exc.status)
     logger.info(
         "[news] Tavily: %d article(s) from %d keyword search(es) (%.0fms)",
         tavily_total,
-        len(all_keywords),
+        tavily_searches,
         _ms_since(tavily_start),
     )
 
@@ -486,6 +491,11 @@ def _search_newsdata_news(
 # ---------------------------------------------------------------------------
 
 
+class _TavilyAccessError(Exception):
+    def __init__(self, status: int):
+        self.status = status
+
+
 def _search_tavily_news(
     query: str,
     *,
@@ -519,6 +529,8 @@ def _search_tavily_news(
         try:
             response = requests.post(api_url, json=payload, timeout=timeout)
             elapsed_ms = _ms_since(t0)
+            if response.status_code in {401, 403, 432}:
+                raise _TavilyAccessError(response.status_code)
             if response.status_code == 429 or response.status_code >= 500:
                 preview = _preview_response_text(response)
                 if attempt < max_retries:

@@ -32,7 +32,7 @@ def test_memory_expert_includes_tag_context(monkeypatch):
 
     messages = build_memory_expert_messages(
         question="Summarize my work last week",
-        state=AgentState(goal="Summarize my work last week"),
+        state=AgentState(goal="Summarize my work last week", intent="memory_search"),
         conversation_history=None,
         user_email="user@example.com",
         search_limit=30,

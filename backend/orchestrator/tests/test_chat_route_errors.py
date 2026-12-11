@@ -52,6 +52,8 @@ def stream_route(monkeypatch):
         lambda *a, **k: SimpleNamespace(
             session_id="thread:test",
             question="Find the Beacon meeting participants.",
+            original_question="Find the Beacon meeting participants.",
+            user_email="reader@example.com",
             is_new_session=False,
             is_reset_only=False,
         ),
@@ -89,6 +91,8 @@ async def test_stream_and_polling_share_terminal_status(monkeypatch, stream_rout
             yield {"type": "done", "bundle": {"answer": "Here are the meeting participants."}}
 
     monkeypatch.setattr(chat.llm, "answer_question_stream", events)
+    stored = []
+    monkeypatch.setattr(chat.conversations, "record_exchange", lambda **turn: stored.append(turn))
     response = await stream_route()
     run_id = response.headers["x-ask-run-id"]
     output = [
@@ -99,17 +103,24 @@ async def test_stream_and_polling_share_terminal_status(monkeypatch, stream_rout
     assert run["status_message"] is None
     if ending == "completed":
         assert run["result"]["answer"] == "Here are the meeting participants."
+        assert stored == []
     else:
         assert any(event["type"] == "error" for event in output)
         assert run["error"]
         assert "private provider details" not in str(output) + str(run["error"])
+        assert len(stored) == 1
+        assert stored[0]["user_message"] == "Find the Beacon meeting participants."
+        assert stored[0]["thread_id"] == "thread:test"
+        assert stored[0]["reply_error"] == {"code": run["error"]["code"], "run_id": run_id}
+        assert stored[0]["assistant_message"] == run["error"]["message"]
         if ending == "emitted_error":
             assert run["error"]["code"] == "context_length_exceeded"
             assert run["error"]["message"] != "context_length_exceeded"
 
 
 @pytest.mark.asyncio
-async def test_detached_error_stops_the_polling_run(monkeypatch, stream_route):
+@pytest.mark.parametrize("close_early", [False, True])
+async def test_detached_error_stops_the_polling_run(monkeypatch, stream_route, close_early):
     import asyncio
 
     release = asyncio.Event()
@@ -120,16 +131,28 @@ async def test_detached_error_stops_the_polling_run(monkeypatch, stream_route):
         yield {"type": "error", "message": "context_length_exceeded"}
 
     monkeypatch.setattr(chat.llm, "answer_question_stream", events)
+    stored = []
+    notifications = []
+    monkeypatch.setattr(chat.conversations, "record_exchange", lambda **turn: stored.append(turn))
+
+    def notify(**notification):
+        assert len(stored) == 1
+        notifications.append(notification)
+
+    monkeypatch.setattr(chat, "_send_reply_ready_notification", notify)
     response = await stream_route()
     iterator = response.body_iterator
     run_id = response.headers["x-ask-run-id"]
     await iterator.__anext__()  # session info
-    await iterator.__anext__()  # starts producer, delivers status
-    waiting = asyncio.create_task(iterator.__anext__())
-    await asyncio.sleep(0)
-    waiting.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await waiting
+    if close_early:
+        await iterator.aclose()
+    else:
+        await iterator.__anext__()  # delivers status
+        waiting = asyncio.create_task(iterator.__anext__())
+        await asyncio.sleep(0)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
     producers = list(chat._detached_ask_tasks)
     assert producers and chat._ask_runs[run_id]["status"] == "running"
     release.set()
@@ -137,6 +160,10 @@ async def test_detached_error_stops_the_polling_run(monkeypatch, stream_route):
     assert chat._ask_runs[run_id]["status"] == "failed"
     assert chat._ask_runs[run_id]["status_message"] is None
     assert chat._ask_runs[run_id]["error"]["code"] == "context_length_exceeded"
+    assert stored[0]["reply_error"]["run_id"] == run_id
+    assert stored[0]["user_email"] == "reader@example.com"
+    assert stored[0]["user_metadata"]["request_time"]["sent_at"]
+    assert notifications[0]["bundle"]["outcome"] == "failed"
 
 
 def test_unfinished_run_guard_does_not_overwrite_completed_results():

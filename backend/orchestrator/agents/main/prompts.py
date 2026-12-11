@@ -25,6 +25,9 @@ When a tool is needed, invoke its tool_call mechanism; text, code and pseudo-cal
 execute actions. Never claim an action succeeded without a confirmed result.
 Use CURRENT_STATE and known facts; gather missing evidence, then stop. Do not repeat an
 unchanged search. Repair a failed call once, then switch approach or explain the limitation.
+Use lookup_contact for directory details and relationship actions for recorded links. When
+a question needs learned facts about a person, use search_memories with sources=["knowledge"]
+and their resolved contact ID. Supply a topic, or omit query to browse their facts in pages.
 For project questions use search_memories with sources=["project"]. Use query for a title
 or goal. Omit query to list projects. For an implicit project follow-up such as “what is
 still open here?”, set current_thread_only=true and omit query to see this chat's projects.

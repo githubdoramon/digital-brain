@@ -139,6 +139,8 @@ def search_memories(
     time_end: str | None = None,
     limit: int | None = 10,
     sort_order: str = "relevance",
+    *,
+    sources: set[str] | None = None,
 ) -> dict[str, Any]:
     span_start = None
     span_end = None
@@ -181,33 +183,38 @@ def search_memories(
         is_temporal_query,
     )
 
-    vec_events = vector_search(normalized_query, 50) if normalized_query else {}
-    bm_events = bm25_search(normalized_query, 50) if normalized_query else {}
-    title_hits = title_token_search(normalized_query, 50) if normalized_query else {}
-    for event_id, score in title_hits.items():
-        bm_events[event_id] = max(bm_events.get(event_id, 0.0), score)
-    st_events = structured_candidates(
-        span,
-        list(people or []),
-        list(place_ids or []),
-        normalized_tags,
-        200,
-    )
+    selected_sources = {"event", "document"} if sources is None else sources
+    vec_events, bm_events, st_events = {}, {}, {}
+    if "event" in selected_sources:
+        vec_events = vector_search(normalized_query, 50) if normalized_query else {}
+        bm_events = bm25_search(normalized_query, 50) if normalized_query else {}
+        title_hits = title_token_search(normalized_query, 50) if normalized_query else {}
+        for event_id, score in title_hits.items():
+            bm_events[event_id] = max(bm_events.get(event_id, 0.0), score)
+        st_events = structured_candidates(
+            span,
+            list(people or []),
+            list(place_ids or []),
+            normalized_tags,
+            200,
+        )
 
-    vec_docs = vector_search_documents(normalized_query, 50) if normalized_query else {}
-    bm_docs = bm25_search_documents(normalized_query, 50) if normalized_query else {}
-    if normalized_query:
-        try:
-            token_fallback_docs = bm25_search_documents_token_fallback(normalized_query, 50)
-        except Exception:
-            token_fallback_docs = {}
-        for doc_id, fallback_score in token_fallback_docs.items():
-            bm_docs[doc_id] = max(bm_docs.get(doc_id, 0.0), fallback_score * 1.5)
-    st_docs = (
-        structured_document_candidates(span, list(people or []), normalized_tags, 200)
-        if (span or people or normalized_tags)
-        else {}
-    )
+    vec_docs, bm_docs, st_docs = {}, {}, {}
+    if "document" in selected_sources:
+        vec_docs = vector_search_documents(normalized_query, 50) if normalized_query else {}
+        bm_docs = bm25_search_documents(normalized_query, 50) if normalized_query else {}
+        if normalized_query:
+            try:
+                token_fallback_docs = bm25_search_documents_token_fallback(normalized_query, 50)
+            except Exception:
+                token_fallback_docs = {}
+            for doc_id, fallback_score in token_fallback_docs.items():
+                bm_docs[doc_id] = max(bm_docs.get(doc_id, 0.0), fallback_score * 1.5)
+        st_docs = (
+            structured_document_candidates(span, list(people or []), normalized_tags, 200)
+            if (span or people or normalized_tags)
+            else {}
+        )
 
     if sentence_like_query:
         event_semantic_weight = 0.45
@@ -264,7 +271,7 @@ def search_memories(
         }
         doc_scores = {doc_id: score * doc_source_weight for doc_id, score in doc_scores.items()}
 
-    event_rows_all = fetch_events(list(event_ids)) if event_ids else []
+    event_rows_all = fetch_events(list(event_ids)) if event_ids and (use_temporal_ordering or normalized_salience_hints) else []
     event_lookup_all = {row["id"]: row for row in event_rows_all}
     doc_lookup_all = (
         fetch_document_summaries(list(doc_ids)) if (doc_ids and use_temporal_ordering) else {}
@@ -291,7 +298,7 @@ def search_memories(
     combined: list[tuple[str, str, float]] = []
 
     if use_temporal_ordering:
-        shortlist_size = _compute_temporal_shortlist_size(limit)
+        shortlist_size = _compute_temporal_shortlist_size(limit) if len(selected_sources) > 1 else None
         if shortlist_size is None:
             temporal_candidates = combined_by_relevance
         else:
@@ -905,7 +912,9 @@ def fetch_document_summaries(document_ids: Sequence[str]) -> dict[str, dict[str,
                 document_date,
                 created_at,
                 updated_at,
-                content
+                CASE WHEN coalesce(description,'') = '' THEN
+                    left(btrim(regexp_replace(content, '[[:space:]]+', ' ', 'g')), 201)
+                END AS content_preview
             FROM documents
             WHERE document_id = ANY(%s)
             """,
@@ -944,7 +953,10 @@ def fetch_document_summaries(document_ids: Sequence[str]) -> dict[str, dict[str,
 
     summaries: dict[str, dict[str, Any]] = {}
     for row in rows:
-        snippet_source = row.get("description") or row.get("content") or ""
+        preview = row.get("content_preview") or ""
+        snippet = make_snippet(row["description"], length=200) if row.get("description") else (
+            preview[:200] + "…" if len(preview) > 200 else preview
+        )
         summaries[row["document_id"]] = {
             "document_id": row["document_id"],
             "title": row.get("title"),
@@ -957,7 +969,7 @@ def fetch_document_summaries(document_ids: Sequence[str]) -> dict[str, dict[str,
             "created_at": row.get("created_at"),
             "updated_at": row.get("updated_at"),
             "linked_contacts": linked_contacts_map.get(row["document_id"], []),
-            "snippet": make_snippet(snippet_source, length=200),
+            "snippet": snippet,
             "download_url": f"/documents/{row['document_id']}/download",
         }
     return summaries

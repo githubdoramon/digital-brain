@@ -27,7 +27,7 @@ import intelligence_work
 import knowledge_prose
 import messenger_reads
 import projects as project_store
-from db import get_conn
+from db import bounded_graph_reads, get_conn
 from evidence_provenance import is_app_generated
 from intelligence_conversation import (
     actor_matches,
@@ -1507,8 +1507,7 @@ def knowledge_for(owner, *, contact_id=None, query=None, limit=40):
 
 
 def briefing_digest(owner):
-    with get_conn() as conn, conn.cursor() as cur:
-        graph_projects.bind(cur,owner)
+    with bounded_graph_reads(), get_conn() as conn, conn.cursor() as cur:
         graph_enabled = graph_tasks.enabled()
         waits = []
         wait_filter = ""

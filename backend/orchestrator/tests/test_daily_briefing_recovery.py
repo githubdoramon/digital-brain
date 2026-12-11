@@ -201,6 +201,52 @@ def test_provider_deferral_releases_claim_without_publishing_or_notifying(briefi
     notify.assert_not_called()
 
 
+@pytest.mark.parametrize("stage", ["curation", "article_summary"])
+def test_optional_news_deferral_publishes_briefing_with_fallback(briefing_db, monkeypatch, stage):
+    endpoint = "https://briefing-model.example.test"
+    monkeypatch.setenv("LLM_BASE_URL", endpoint)
+    monkeypatch.setattr(gate, "_STATES", {})
+    queued = enqueue()
+    article = {
+        "title": "Fixture headline", "url": "https://news.example.test/fixture",
+        "summary": "The fixture describes a completed update.", "source": "Fixture",
+    }
+
+    def blocked_model(*args, **kwargs):
+        gate._state(endpoint).cooldown_until = gate.time.monotonic() + 60
+        with gate.request_slot(endpoint):
+            pytest.fail("The deferred request reached the provider")
+
+    monkeypatch.setattr(executor, "_fetch_events_for_span", lambda *args: [])
+    monkeypatch.setattr("contacts.get_self_contact_id", lambda *args: None)
+    monkeypatch.setattr(executor, "_fetch_upcoming_birthdays", lambda *args: [])
+    monkeypatch.setattr(executor, "_fetch_news_safely", lambda: [article])
+    monkeypatch.setattr(executor.todos_service, "list_unlinked_relevant_todos", lambda **kw: [])
+    monkeypatch.setattr(executor, "_build_weather_summary", lambda **kw: "")
+    monkeypatch.setattr("intelligence.briefing_digest", lambda *args: {})
+    monkeypatch.setattr(executor.news_feeds, "list_topics", lambda **kw: [])
+    monkeypatch.setattr(executor.news_feeds, "get_cluster_signal_map", lambda *a, **kw: {})
+    enrich = MagicMock(wraps=executor._enrich_selected_news_summaries)
+    if stage == "curation":
+        monkeypatch.setattr("agents.daily_briefing.news_curation.call_llm_json_agentic", blocked_model)
+    else:
+        monkeypatch.setattr(executor, "_curate_collected_news", lambda articles: articles)
+        monkeypatch.setattr(executor, "call_llm", blocked_model)
+    monkeypatch.setattr(executor, "_enrich_selected_news_summaries", enrich)
+    monkeypatch.setattr(daily_briefings, "replace_daily_briefing_news_items", lambda **kw: kw["items"])
+    notify = MagicMock()
+    monkeypatch.setattr(jobs, "_notify_daily_briefing_ready", notify)
+
+    assert jobs.process_due_once()
+    with briefing_db() as conn:
+        job = conn.execute("SELECT status FROM async_jobs WHERE job_id=%s", (queued["job_id"],)).fetchone()
+        stored = conn.execute("SELECT markdown FROM daily_briefings").fetchone()
+    assert job["status"] == "succeeded"
+    assert article["title"] in stored["markdown"] and article["summary"] in stored["markdown"]
+    assert enrich.call_count == (1 if stage == "article_summary" else 0)
+    notify.assert_called_once()
+
+
 @pytest.mark.parametrize(
     ("status", "message"),
     [

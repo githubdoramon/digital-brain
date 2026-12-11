@@ -388,6 +388,16 @@ class TestFetchRssFeed:
 
 class TestFetchNews:
     @patch("news_feeds._fetch_rss_feed")
+    @patch("news_feeds.requests.post")
+    @patch("news_feeds.list_topics", return_value=[_topic("AI", ["ai", "research"])])
+    @patch.dict("os.environ", {"TAVILY_API_KEY": "test-key"}, clear=False)
+    def test_tavily_432_skips_remaining_keywords_and_keeps_other_sources(self, _topics, post, rss):
+        post.return_value = MagicMock(status_code=432)
+        rss.return_value = [_article(title="RSS fallback", url="https://rss.example/1")]
+        assert any(row["title"] == "RSS fallback" for row in fetch_news())
+        post.assert_called_once()
+
+    @patch("news_feeds._fetch_rss_feed")
     @patch("news_feeds._search_tavily_news")
     @patch("news_feeds.list_topics")
     def test_combines_tavily_and_rss(self, mock_topics, mock_tavily, mock_rss):

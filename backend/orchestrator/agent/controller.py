@@ -1086,12 +1086,6 @@ class AgentController:
                             conversation_history=conversation_history,
                         )
 
-                        yield {
-                            "type": "tool_result",
-                            "name": func_name,
-                            "result": result,
-                        }
-
                         function = call.get("function", {})
                         raw_args = function.get("arguments", {}) if isinstance(function, dict) else {}
                         if isinstance(raw_args, str):
@@ -1102,17 +1096,21 @@ class AgentController:
                         else:
                             args = raw_args if isinstance(raw_args, dict) else None
 
+                        model_result = self.tool_executor.build_tool_message_payload(
+                            func_name, result, args=args, messages=messages,
+                        )
+                        yield {
+                            "type": "tool_result",
+                            "name": func_name,
+                            "result": model_result if func_name == "lookup_contact" else result,
+                        }
+
                         messages.append(
                             {
                                 "role": "tool",
                                 "tool_call_id": call.get("id"),
                                 "content": json.dumps(
-                                    self.tool_executor.build_tool_message_payload(
-                                        func_name,
-                                        result,
-                                        args=args if isinstance(args, dict) else None,
-                                        messages=messages,
-                                    ),
+                                    model_result,
                                     ensure_ascii=False,
                                     default=str,
                                 ),
@@ -2148,8 +2146,16 @@ class AgentController:
             - preempt_result is set when we should ask the user for clarification instead
               of running an unfiltered memory search.
         """
-        from tools.registry import is_project_memory_search
+        from tools.registry import is_contact_knowledge_search, is_project_memory_search
 
+        if is_contact_knowledge_search(args):
+            # Preserve the selected subject and optional topic. A pending identity
+            # clarification still takes precedence over browsing that person's facts.
+            _, _, preempt, _ = self._ensure_contact_scope(
+                state=state, text="", user_email=user_email, conversation_history=conversation_history,
+                require_person_query=True,
+            )
+            return dict(args), preempt
         project_only = is_project_memory_search(args)
         if project_only and not str(args.get("query") or "").strip():
             return dict(args), None

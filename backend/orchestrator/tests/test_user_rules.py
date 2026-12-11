@@ -164,7 +164,7 @@ def test_obsolete_fact_and_duplicate_knowledge_routes_are_removed():
 def test_prompt_context_keeps_explicit_rules_separate_from_attributed_knowledge(
     mock_facts, mock_rules
 ):
-    result = get_user_context(OWNER, "schedule meeting", scope=user_rules.RuleScope.EVENT_COMMAND)
+    result = get_user_context(OWNER, "schedule meeting", scope=user_rules.RuleScope.EVENT_COMMAND, include_knowledge=True)
     assert "Deterministic user rules" in result and "Relevant archive knowledge" in result
     assert '"inferred": true' in result
     mock_rules.assert_called_once_with(OWNER, scope=user_rules.RuleScope.EVENT_COMMAND)

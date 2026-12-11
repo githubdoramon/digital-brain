@@ -446,7 +446,7 @@ def merge_memory_results(
                     continue
                 seen_records.add(key)
             else:
-                text_key = normalize_search_text(str(row.get("summary") or row.get("snippet") or ""))
+                text_key = normalize_search_text(str(row.get("summary") or row.get("snippet") or row.get("statement") or ""))
                 if text_key and text_key in seen_text:
                     continue
                 seen_text.add(text_key)
@@ -458,7 +458,7 @@ def merge_memory_results(
         from datetime import datetime, timezone
 
         def date_key(row):
-            raw = row.get("record_date") or row.get("start_date") or row.get("document_date") or row.get("created_at")
+            raw = row.get("record_date") or row.get("start_date") or row.get("document_date") or row.get("created_at") or row.get("updated_at")
             try:
                 parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
                 return (

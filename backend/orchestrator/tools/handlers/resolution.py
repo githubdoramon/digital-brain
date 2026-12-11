@@ -123,7 +123,7 @@ def handle_lookup_contact(
     - Case-insensitive search
     - Email and phone lookup
     - Relationship filtering (family, colleagues, friends)
-    - Automatic relationship expansion
+    - Explicit relationship traversal
 
     Actions:
     - "search": Find contacts matching a query
@@ -154,16 +154,8 @@ def handle_lookup_contact(
             search_by=search_by,
             fuzzy_threshold=fuzzy_threshold,
             limit=limit,
-            **({"user_email": kwargs["user_email"]} if kwargs.get("user_email") else {}),
+            include_relationships=False,
         )
-
-        if kwargs.get("user_email"):
-            import intelligence
-
-            for contact in results:
-                contact["knowledge"] = intelligence.knowledge_for(
-                    kwargs["user_email"], contact_id=contact["contact_id"], limit=20
-                )
 
         # Update state
         if state is not None:
@@ -188,7 +180,7 @@ def handle_lookup_contact(
         if not contact_id:
             # Try to resolve from query
             if query:
-                search_results = contacts.search_contacts(query, limit=1)
+                search_results = contacts.search_contacts(query, limit=1, include_relationships=False)
                 if search_results:
                     contact_id = search_results[0]["contact_id"]
                 else:
@@ -201,7 +193,7 @@ def handle_lookup_contact(
         result = contacts.get_contact_relationships(
             contact_id,
             relationship_types=relationship_types,
-            include_contact_details=True,
+            include_contact_details=args.get("include_contact_details", False),
         )
 
         # Update state
@@ -229,6 +221,7 @@ def handle_lookup_contact(
             query,
             relationship_types=relationship_types,
             fuzzy_threshold=fuzzy_threshold,
+            include_contact_details=args.get("include_contact_details", False),
         )
 
         # Update state
@@ -618,7 +611,7 @@ def handle_lookup_contact_places(
         return {"error": "contact_id, contact_query, or group_query is required"}
 
     if not contact_id and contact_query:
-        contacts_found = contacts.search_contacts(contact_query, limit=3)
+        contacts_found = contacts.search_contacts(contact_query, limit=3, include_relationships=False)
         if not contacts_found:
             if runtime_email:
                 return _resolve_group_places(contact_query)

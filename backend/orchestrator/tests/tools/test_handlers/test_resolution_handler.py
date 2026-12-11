@@ -64,13 +64,18 @@ def test_select_contacts_create_group(monkeypatch):
 def test_lookup_contact_all_query_ignores_limit(monkeypatch):
     calls: dict[str, object] = {}
 
-    def fake_search_contacts(query, search_by="any", fuzzy_threshold=75, limit=10):
+    def fake_search_contacts(query, search_by="any", fuzzy_threshold=75, limit=10, include_relationships=True):
+        assert not include_relationships
         calls["query"] = query
         calls["limit"] = limit
         return [{"contact_id": "c1", "display_name": "Ana"}]
 
     monkeypatch.setattr("contacts.search_contacts", fake_search_contacts)
 
+    def unexpected_facts(*args, **kwargs):
+        raise AssertionError("Directory lookup requested learned facts")
+
+    monkeypatch.setattr("intelligence.knowledge_for", unexpected_facts)
     result = handle_lookup_contact(
         {
             "action": "search",
@@ -79,6 +84,7 @@ def test_lookup_contact_all_query_ignores_limit(monkeypatch):
             "search_by": "email",
         },
         question="list all people with gmail emails",
+        user_email="owner@example.com",
     )
 
     assert result["found"] is True
@@ -147,7 +153,7 @@ def test_lookup_places_returns_ranked_matches(monkeypatch):
 def test_lookup_contact_places_resolves_from_query(monkeypatch):
     monkeypatch.setattr(
         "contacts.search_contacts",
-        lambda query, limit=3: [
+        lambda query, limit=3, **kwargs: [
             {
                 "contact_id": "contact:jose",
                 "display_name": "Jordan",

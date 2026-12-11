@@ -1184,6 +1184,7 @@ class TestContactAwareMemorySearch:
         assert "'Gio' -> 'Giovanni Carter'" in context
         assert "contact:gio-acme-example" in context
         assert "query to 'events'" in context
+        assert "sources=['knowledge'] and omit query" in context
 
     def test_blocks_redundant_equivalent_memory_search(self, controller):
         state = AgentState(goal="When did I last meet Gio?")

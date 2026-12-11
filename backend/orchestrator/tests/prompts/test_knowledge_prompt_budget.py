@@ -56,5 +56,5 @@ def test_explicit_rules_are_not_subject_to_fact_budget(monkeypatch):
     monkeypatch.setattr("user_rules.get_rules_context", lambda *a, **k: rules)
     knowledge = Mock(side_effect=AssertionError("archive lookup"))
     monkeypatch.setattr("prompts.context.get_knowledge_context", knowledge)
-    assert get_user_context("alex@example.com", "Hello", include_knowledge=False) == rules
+    assert get_user_context("alex@example.com", "Hello") == rules
     knowledge.assert_not_called()

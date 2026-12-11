@@ -88,6 +88,21 @@ def test_backfill_semantic_keyword_owner_scope_and_history(database):
     assert all(row["matched_message_id"] for row in history)
 
 
+def test_failed_exchange_is_visible_in_the_thread_and_keeps_user_context(database):
+    error = {"code": "context_length_exceeded", "run_id": "run_example"}
+    conversations.record_exchange(
+        "current", "user@example.com", "Compare the watering schedules.",
+        "Try asking about one part at a time.", reply_error=error,
+    )
+    saved = conversations.get_thread_with_messages("current", "user@example.com")
+    user, status = saved["messages"][-2:]
+    assert user["role"] == "user" and user["content"] == "Compare the watering schedules."
+    assert status["role"] == "system" and status["metadata"]["chat_error"] == error
+    history, _, _ = conversations.load_working_context("current", "user@example.com")
+    assert "Compare the watering schedules." in history[-1]["content"]
+    assert all("Try asking" not in row["content"] for row in history)
+
+
 def test_current_chat_search_and_exact_unicode_paging(database, monkeypatch):
     from agent.state import AgentState
     from tools.handlers import get_handler
@@ -441,14 +456,17 @@ async def test_chat_resumes_persisted_goal_and_correction_after_detours(database
     correction = "Use the revised misting interval."
     resume = "Back to the original handover, which interval should it use?"
 
-    def classify(messages, **kwargs):
+    def classify(messages, *, response_format, **kwargs):
         question = messages[-1]["content"]
-        route = {
-            "intent": "conversational", "confidence": 0.99, "constraints": [],
-            "contact_references": [], "pre_resolve_contacts": False, "should_generate_facts": False,
-            "reasoning": "Synthetic route", "workspace_relation": "continue",
+        answers = {
+            "intent": "conversational",
+            "confidence": 0.99,
+            "pre_resolve_contacts": False,
+            "workspace_relation": "side" if question.startswith("Quick aside") else "continue",
             "workspace_note_kind": "correction" if question == correction else "follow_up",
+            "needs_saved_notes": question == resume,
         }
+        route = {key: answers[key] for key in response_format["json_schema"]["schema"]["required"]}
         return {"choices": [{"message": {"content": json.dumps(route)}}]}
 
     def respond(self, messages, tools):

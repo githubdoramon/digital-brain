@@ -8,6 +8,19 @@ from .evidence_requirements import topic_terms
 _SOURCE_FIELDS = (
     "kind",
     "id",
+    "contact_id",
+    "display_name",
+    "contact_name",
+    "query",
+    "count",
+    "relationship_count",
+    "knowledge_count",
+    "match_score",
+    "match_reason",
+    "birthday",
+    "comments",
+    "type",
+    "other_type",
     "project_id",
     "project_title",
     "goal",
@@ -70,7 +83,17 @@ def meeting_notes_search(event):
     }
 
 
-def _source_rows(payload):
+def _source_rows(payload, tool):
+    if tool == "lookup_contact":
+        scope = {"query": payload.get("query"), "count": payload.get("count"), "has_more": payload.get("has_more")}
+        for row in payload.get("contacts", []):
+            yield {**scope, **row, "kind": "contact"}
+        primary = payload.get("contact") or payload.get("primary_contact")
+        if primary:
+            yield {**primary, "kind": "contact"}
+            for edge in payload.get("relationships", payload.get("related_contacts", [])):
+                yield {**edge, "title": primary.get("display_name"), "kind": "contact_relationship"}
+        return
     if isinstance(project := payload.get("project"), dict):
         scope = {
             "project_id": project["project_id"],
@@ -146,6 +169,8 @@ def _source_excerpt(row):
         ("linked_projects", ("project_id", "title", "predicate", "basis_id", "basis_version")),
         ("evidence", ("source_ref", "source_id", "ref", "quote")),
         ("messages", ("message_id", "role", "created_at", "content", "body")),
+        ("knowledge", ("knowledge_id", "statement", "status", "inferred", "valid_from", "valid_until")),
+        ("relationships", ("contact_id", "contact_name", "type", "other_type")),
     ):
         entries = row.get(key)
         if isinstance(entries, list):
@@ -154,6 +179,9 @@ def _source_excerpt(row):
                 for item in entries[:4]
                 if isinstance(item, dict)
             ]
+    for key in ("aliases", "emails", "phones"):
+        if isinstance(entries := row.get(key), list):
+            excerpt[key] = [item[:300] for item in entries[:5] if isinstance(item, str)]
     return excerpt
 
 
@@ -164,7 +192,7 @@ def build_read_synthesis_messages(
     terms = set(topic_terms(str(meeting["title"]) if meeting else goal))
     candidates = []
     for tool, payload, detailed in sources:
-        for row in _source_rows(payload):
+        for row in _source_rows(payload, tool):
             kind = row.get("kind") or {
                 "get_events": "event", "get_document": "document",
                 "search_current_chat": "current_chat_message", "read_current_chat_message": "current_chat_message",
@@ -177,7 +205,9 @@ def build_read_synthesis_messages(
                 continue
             if kind:
                 excerpt.setdefault("kind", kind)
-            title_matches = len(terms.intersection(topic_terms(str(row.get("title") or ""))))
+            title_matches = len(terms.intersection(
+                topic_terms(str(row.get("title") or row.get("display_name") or ""))
+            ))
             body_matches = len(
                 terms.intersection(
                     topic_terms(

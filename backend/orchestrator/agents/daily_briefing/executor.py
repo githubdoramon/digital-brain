@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 import daily_briefings
 import graph_associations as graph_assoc
+import llm_admission
 import news_feeds
 import news_personalization
 import retrieval
@@ -113,7 +114,7 @@ def _get_daily_briefing_user_context(user_email: str | None, query: str) -> str:
     if self_ctx:
         parts.append(self_ctx)
 
-    facts_ctx = get_user_context(user_email, query)
+    facts_ctx = get_user_context(user_email, query, include_knowledge=True)
     if facts_ctx:
         parts.append(facts_ctx)
 
@@ -206,27 +207,30 @@ def build_daily_briefing(
         len(event_contexts),
         (perf_counter() - t0) * 1000,
     )
+    if deferral := llm_admission.current_deferral():
+        raise deferral
 
     # -- 3-5. Fetch birthdays, news, and unlinked todos in parallel --------------
     t0 = perf_counter()
     with ThreadPoolExecutor(max_workers=3) as pool:
         birthdays_future = submit_with_current_context(
-            pool, _fetch_upcoming_birthdays, local_date
+            pool, _timed_briefing_read, "birthdays", _fetch_upcoming_birthdays, local_date
         )
-        news_future = submit_with_current_context(pool, _fetch_news_safely)
+        news_future = submit_with_current_context(pool, _timed_briefing_read, "news_fetch", _fetch_news_safely)
         todos_future = submit_with_current_context(
-            pool, todos_service.list_unlinked_relevant_todos, pending_only=True, user_email=user_email
+            pool, _timed_briefing_read, "unlinked_tasks", todos_service.list_unlinked_relevant_todos,
+            pending_only=True, user_email=user_email
         )
 
         upcoming_birthdays = birthdays_future.result()
         news_articles = news_future.result()
         all_todos = todos_future.result()
 
-    news_articles = _curate_collected_news(news_articles)
-
     logger.info(
         "[briefing] Parallel background fetches complete (%.0fms)", (perf_counter() - t0) * 1000
     )
+    with llm_admission.optional_background_requests() as curation:
+        news_articles = _timed_briefing_read("news_curation", _curate_collected_news, news_articles)
 
     if upcoming_birthdays:
         bday_parts = []
@@ -275,7 +279,7 @@ def build_daily_briefing(
         try:
             import intelligence
 
-            context["intelligence"] = intelligence.briefing_digest(user_email)
+            context["intelligence"] = _timed_briefing_read("memory_digest", intelligence.briefing_digest, user_email)
         except Exception:
             logger.warning("[briefing] Memory analysis results unavailable")
 
@@ -284,11 +288,15 @@ def build_daily_briefing(
         if news_articles
         else {"topic_articles": [], "general_articles": []}
     )
-    if news_articles:
-        selected_news = _enrich_selected_news_summaries(
-            selected_news,
-            user_email=user_email,
-        )
+    news_deferral = curation["deferral"]
+    if news_articles and news_deferral is None:
+        with llm_admission.optional_background_requests() as enrichment:
+            selected_news = _timed_briefing_read(
+                "news_enrichment", _enrich_selected_news_summaries, selected_news, user_email=user_email
+            )
+        news_deferral = enrichment["deferral"]
+    if news_deferral is not None:
+        logger.info("[briefing] Using news fallback reason=%s", news_deferral.reason)
     context["selected_news"] = selected_news
 
     # -- 6. Assemble final markdown & summary ------------------------------------
@@ -598,6 +606,19 @@ def _summarize_events_parallel(
                 )
                 event_contexts[idx]["event_prep"] = _empty_event_prep()
     return event_contexts
+
+
+def _timed_briefing_read(stage, read, *args, **kwargs):
+    logger.info("[briefing] stage=%s starting", stage)
+    started = perf_counter()
+    try:
+        result = read(*args, **kwargs)
+    except Exception as exc:
+        logger.warning("[briefing] stage=%s elapsed_ms=%.0f error=%s", stage,
+                       (perf_counter() - started) * 1000, type(exc).__name__)
+        raise
+    logger.info("[briefing] stage=%s elapsed_ms=%.0f", stage, (perf_counter() - started) * 1000)
+    return result
 
 
 def _fetch_news_safely() -> list[dict[str, Any]]:
@@ -2640,6 +2661,8 @@ def _generate_article_brief_summary(
             use_fast_model=False,
             reasoning_effort="xhigh",
         )
+    except llm_admission.BackgroundDeferred:
+        return ""
     except Exception:
         logger.warning("[briefing] LLM article summary generation failed for '%s'", title, exc_info=True)
         return ""

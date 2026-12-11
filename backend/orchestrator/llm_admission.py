@@ -21,6 +21,7 @@ from observability.logger import get_runtime_logger
 logger = get_runtime_logger(__name__)
 _BACKGROUND = ContextVar("llm_background", default=False)
 _SESSION = ContextVar("llm_background_session", default=None)
+_OPTIONAL_REQUESTS = ContextVar("llm_optional_requests", default=None)
 _LOCK = threading.RLock()
 _STATES = {}
 RESERVATION_SECONDS = 300
@@ -120,7 +121,22 @@ def current_deferral():
     return session.get("deferred") if session else None
 
 
+@contextmanager
+def optional_background_requests():
+    """Keep a deferral local to a stage that can finish with a fallback."""
+    stage = {"deferral": None}
+    token = _OPTIONAL_REQUESTS.set(stage)
+    try:
+        yield stage
+    finally:
+        _OPTIONAL_REQUESTS.reset(token)
+
+
 def _record_deferral(exc):
+    optional = _OPTIONAL_REQUESTS.get()
+    if optional is not None:
+        optional["deferral"] = exc
+        return exc
     session = _SESSION.get()
     if session is not None:
         session["deferred"] = exc
@@ -171,6 +187,9 @@ def background_ready(*, raise_if_blocked=False):
 
 @contextmanager
 def request_slot(endpoint):
+    optional = _OPTIONAL_REQUESTS.get()
+    if optional is not None and optional["deferral"] is not None:
+        raise optional["deferral"]
     background = is_background()
     session = _SESSION.get()
     if session and session["before_request"]:
@@ -183,6 +202,8 @@ def request_slot(endpoint):
             blocked = _blocked(state, time.monotonic(), lane)
             if blocked:
                 state.deferred += 1
+                if optional is not None:
+                    state.waiting.pop(lane, None)
                 raise _record_deferral(blocked)
             if session is not None:
                 session["foreground_reservation"] = bool(state.foreground or state.foreground_turns)
