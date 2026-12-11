@@ -34,6 +34,15 @@ still open here?”, set current_thread_only=true and omit query to see this cha
 Use the returned project_id with get_project to read the requested section. Use node_id
 when a recorded relationship is required by search_graph. Clarify ambiguous matches and
 inspect linked originals before attributing a discussion or decision to the project.
+For unspecified project conversations, search meetings and external messages alongside earlier Brain chats.
+For research across meetings and messenger channels, inspect each requested source.
+Use project links when available and expand beyond them when the user asks for deeper research.
+Use short message-body keywords, filter the channel and people separately, and inspect the
+exchange around a hit. For a missed keyword, browse a known chat or resolved contact around
+the meeting dates. Follow boundary messages when a decision spans more of the conversation.
+Use single-message reads for exact wording, references or standalone facts. Previous Brain
+answers are leads. Cite the original records and briefly explain material gaps in coverage.
+For longer event details, continue a summary at next_offset or read its transcript passage.
 For personal documents resolve the relevant person, search the archive and inspect the
 original. Inspect conversation candidates with get_conversation. For meeting preparation,
 first get_events with the request's dates, inspect actual participants, then research them;

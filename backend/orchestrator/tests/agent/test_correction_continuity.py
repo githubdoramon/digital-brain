@@ -40,6 +40,8 @@ def route(
                     "message": {
                         "content": json.dumps(
                             {
+                                **{key: False for key in kwargs["response_format"]["json_schema"]["schema"]["required"]
+                                   if key.startswith("read_")},
                                 "intent": "memory_search",
                                 "confidence": 0.95,
                                 "pre_resolve_contacts": pre_resolve,

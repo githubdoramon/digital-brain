@@ -1692,3 +1692,27 @@ def test_old_profile_snapshots_and_cross_provider_observations_are_rejected(data
         archive.stage_records(whatsapp['account_id'], whatsapp['generation'], [bad])
     with database() as conn:
         assert conn.execute('SELECT count(*) AS n FROM messaging_identities WHERE account_id=%s', (whatsapp['account_id'],)).fetchone()['n'] == 0
+
+
+def test_chat_discovers_exchange_without_keywords_and_retains_exact_message_lookup(database, monkeypatch):
+    from tools.handlers.memory import handle_get_message, handle_search_memories
+
+    monkeypatch.setattr("tools.handlers.memory._queue_retrieved_knowledge", lambda *_: None)
+    ingest(body="Shall we move the demo to Thursday?", id="QUESTION")
+    ingest(body="Yes, the new date works.", id="ANSWER", time="2026-01-01T12:05:00+00:00")
+    chat_id = archive.conversations(OWNER)[0]["conversation_id"]
+    filters = {"sources": ["message"], "provider": "whatsapp", "conversation_id": chat_id}
+    miss = handle_search_memories({**filters, "query": "handover"}, user_email=OWNER)
+    assert miss["count"] == 0
+    browsed = handle_search_memories(miss["suggested_browse"], question="Look deeper", user_email=OWNER)
+    assert browsed["count"] == 2
+    assert handle_search_memories({**filters, "provider": "telegram"}, user_email=OWNER)["count"] == 0
+    assert handle_search_memories(filters, user_email=OTHER)["count"] == 0
+
+    hit, = handle_search_memories({**filters, "query": "Thursday"}, user_email=OWNER)["results"]
+    detail = {"message_id": hit["message_id"]}
+    exchange = handle_get_message(detail, user_email=OWNER)["conversation"]
+    assert exchange["provider"] == "whatsapp"
+    assert [row["body"] for row in exchange["messages"]] == ["Shall we move the demo to Thursday?", "Yes, the new date works."]
+    single = handle_get_message({**detail, "view": "single"}, user_email=OWNER)["conversation"]
+    assert [row["message_id"] for row in single["messages"]] == [hit["message_id"]]

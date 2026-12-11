@@ -4,6 +4,7 @@ from typing import Any
 
 from agent.thread_focus import workspace_message
 from decision_adapter import DecisionQuestions
+from messaging_normalization import Provider
 
 ROUTER_QUESTIONS: DecisionQuestions = {
     "intent": {
@@ -44,6 +45,20 @@ ROUTER_QUESTIONS: DecisionQuestions = {
             "system_command": "Request to run a shell command or manage a server.",
             "unknown": "Uncertain or mixed request including creating a document file requiring tools.",
         },
+    },
+    **{
+        f"read_{source}": {
+            "type": "noul",
+            "instructions": (
+                f"Does the user's current research request specifically call for evidence from {label}? "
+                "Carry forward sources still requested on a follow-up. Exclude incidental, hypothetical, "
+                "or dismissed mentions, actions to send messages, and questions answerable from this chat."
+            ),
+        }
+        for source, label in (
+            ("event", "meetings"), ("message", "external messenger conversations, including any named channel"),
+            *((p.value, f"{p.value} messages") for p in Provider),
+        )
     },
     "pre_resolve_contacts": {
         "type": "noul",

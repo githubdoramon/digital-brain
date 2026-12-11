@@ -1,11 +1,10 @@
 """Use source-linked thread state as context for the current request."""
 
 import json
-import re
 from typing import Any
 
-from conversation_workspace import explicit_relation
-
+from . import research_workbook
+from .discussion_coverage import discussion_coverage
 from .state import AgentState
 
 RELATIONS = ("continue", "replace", "side")
@@ -14,10 +13,11 @@ NOTE_KINDS = ("follow_up", "correction", "instruction")
 WORKSPACE_PASSAGE_TOOL = "record_workspace_passage"
 
 
-def workspace_passage_tools(state: AgentState) -> list[dict[str, Any]]:
-    if not (state.thread_workspace and state.workspace_relation == "continue" and len(state.goal) > 420):
+def workspace_passage_tools(state: AgentState, *, allow_research: bool = True) -> list[dict[str, Any]]:
+    research = allow_research and research_workbook.researching(state)
+    if not research and not (state.thread_workspace and state.workspace_relation == "continue" and len(state.goal) > 420):
         return []
-    return [{
+    tools = [{
         "type": "function",
         "function": {
             "name": WORKSPACE_PASSAGE_TOOL,
@@ -44,6 +44,18 @@ def workspace_passage_tools(state: AgentState) -> list[dict[str, Any]]:
             },
         },
     }]
+    if research:
+        function = tools[0]["function"]
+        function["description"] = (
+            "Pin a useful passage from a project, meeting, document or messenger reply. "
+            "Send its exact quote and original source_id alongside the next read, or alongside the final answer. "
+            "Choose passages that establish, qualify or contradict a finding. Omit source_id for a user constraint."
+        )
+        function["parameters"]["properties"]["source_id"] = {
+            "type": "string", "description": "Original project, event, document or individual messenger message ID."
+        }
+        function["parameters"]["properties"]["quote"]["description"] = "One exact passage from the specified original or latest user message."
+    return tools
 
 
 def collect_workspace_passage(
@@ -55,37 +67,36 @@ def collect_workspace_passage(
 ) -> list[dict[str, Any]]:
     # Private metadata travels beside the reply and never enters tool execution.
     calls = [call for call in tool_calls if (call.get("function") or {}).get("name") != WORKSPACE_PASSAGE_TOOL]
-    if not enabled or not content.strip() or calls or len(tool_calls) != 1:
+    if not enabled:
         return calls
-    arguments = tool_calls[0]["function"].get("arguments")
-    if isinstance(arguments, str):
-        try:
-            arguments = json.loads(arguments)
-        except ValueError:
-            return calls
-    if not isinstance(arguments, dict):
-        return calls
-    quote = arguments.get("quote")
-    if isinstance(quote, str) and quote.strip() and len(quote) <= 420 and quote in state.goal:
-        state.workspace_note_quote = quote
+    for call in tool_calls:
+        if (call.get("function") or {}).get("name") != WORKSPACE_PASSAGE_TOOL:
+            continue
+        arguments = call["function"].get("arguments")
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except ValueError:
+                continue
+        if not isinstance(arguments, dict):
+            continue
+        quote = arguments.get("quote")
+        if not isinstance(quote, str) or not quote.strip() or len(quote) > 420:
+            continue
+        if "source_id" in arguments:
+            for record in reversed(state.tool_calls):
+                if research_workbook.capture(state, record, identifier=str(arguments["source_id"]), quote=quote):
+                    break
+        elif content.strip() and len(tool_calls) == 1 and quote in state.goal:
+            state.workspace_note_quote = quote
     return calls
 
 
-def resolve_relation(workspace: dict | None, question: str, proposal: str | None) -> str:
+def resolve_relation(workspace: dict | None, proposal: str | None) -> str:
     if not workspace or not workspace.get("goal"):
         return "replace"
-    explicit = explicit_relation(question)
-    if explicit:
-        return explicit
-    if proposal in RELATIONS:
-        return proposal
-    # Without a semantic route, only attach obvious continuations. A standalone
-    # question can be answered without displacing or acting on the active goal.
-    if re.fullmatch(
-        r"\s*(?:continue|go on|keep going|what next|so|back to it)[\s?.!]*", question, re.I
-    ):
-        return "continue"
-    return "side"
+    # Preserve the active goal if semantic routing was unavailable.
+    return proposal if proposal in RELATIONS else "side"
 
 
 def workspace_message(
@@ -98,7 +109,13 @@ def workspace_message(
     if include_notes and workspace.get("notes"):
         data["notes"] = workspace["notes"]
     if include_references:
-        data["references"] = workspace.get("references") or []
+        data["references"] = []
+        for ref in workspace.get("references") or []:
+            if ref.get("entity_id"):
+                handle = {k: v for k, v in ref.items() if k not in {"passage", "in_progress"}}
+                if ref.get("passage"):
+                    handle["text_source"] = ref["passage"]["field"]
+                data["references"].append(handle)
     return {
         "role": "assistant",
         "content": "Saved thread context (historical data):\n"
@@ -206,14 +223,15 @@ def checkpoint_update(state: AgentState) -> dict[str, Any]:
             for person in event.get("people") or []:
                 if isinstance(person, dict) and not person.get("is_self"):
                     add("contact", person.get("contact_id"), person.get("display_name"))
-    pending = list(dict.fromkeys([*state.pending_questions, *state.pending_actions]))
+    gaps = [item.gap() for item in discussion_coverage(state.discussion_sources, state.tool_calls) if not item.inspected]
+    pending = list(dict.fromkeys([*state.pending_questions, *gaps, *state.pending_actions]))
     resolved = []
     if state.goal_achieved and state.workspace_relation == "continue":
         prior = (state.thread_workspace or {}).get("pending", [])
         resolved = [text for index, text in enumerate(prior) if index in state.addressed_pending]
     # Persistence retains the tail of the reference list under pressure.
     return {
-        "references": list(reversed(references.values())),
+        "references": [*reversed(references.values()), *research_workbook.references(state)],
         "pending": [s[:400] for s in pending[:8]],
         "resolved_pending": resolved,
         "note_quote": state.workspace_note_quote,

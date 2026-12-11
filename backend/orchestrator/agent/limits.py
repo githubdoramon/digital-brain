@@ -171,8 +171,7 @@ class LimitChecker:
         if state.has_empty_result_streak(self.config.empty_results_threshold):
             return LimitViolation(
                 limit_type=LimitType.NO_PROGRESS_EMPTY,
-                message=f"Last {self.config.empty_results_threshold} tool calls returned no results",
-                suggestion="The requested information may not exist in the database",
+                message=f"The last {self.config.empty_results_threshold} attempts yielded no usable results",
             )
 
         return None
@@ -236,9 +235,6 @@ class LimitChecker:
             parts.append(f"Suggestion: {violation.suggestion}")
 
         # Add context about what was accomplished
-        if state.known_facts:
-            parts.append(f"I found {len(state.known_facts)} relevant facts before stopping.")
-
         if state.completed_actions:
             parts.append(f"Completed actions: {', '.join(state.completed_actions[-3:])}")
 

@@ -24,10 +24,11 @@ WORKSPACE = {
 @pytest.mark.parametrize(
     "intent,question,relation,expected",
     [
+        (IntentType.MEMORY_SEARCH, "New task is the heading in the same report. What follows it?", "continue", "continue"),
         (IntentType.MEMORY_SEARCH, "What were the costs?", "continue", "continue"),
         (IntentType.WEB_SEARCH, "Look online for comparison figures.", "continue", "continue"),
-        (IntentType.CONVERSATIONAL, "Quick aside, tell me a joke.", "continue", "side"),
-        (IntentType.MEMORY_SEARCH, "New task, find my trip itinerary.", "continue", "replace"),
+        (IntentType.CONVERSATIONAL, "Quick aside, tell me a joke.", "side", "side"),
+        (IntentType.MEMORY_SEARCH, "New task, find my trip itinerary.", "replace", "replace"),
     ],
 )
 async def test_main_owns_every_turn_and_only_continuations_load_checkpoint(
@@ -83,6 +84,7 @@ async def test_default_router_only_reads_notes_on_request(monkeypatch, needs_not
             "workspace_relation": "continue",
             "workspace_note_kind": "correction",
             "pre_resolve_contacts": True,
+            **{key: False for key in schema["required"] if key.startswith("read_")},
         }
         if len(captured) == 1:
             assert "needs_saved_notes" in schema["required"]
@@ -110,9 +112,8 @@ async def test_default_router_only_reads_notes_on_request(monkeypatch, needs_not
 
 
 def test_unavailable_router_preserves_active_focus_without_applying_it_to_unrelated_request():
-    assert resolve_relation(WORKSPACE, "What is a waltz?", None) == "side"
-    assert resolve_relation(WORKSPACE, "Back to the original report", None) == "continue"
-    assert resolve_relation({}, "Draft my report", "continue") == "replace"
+    assert resolve_relation(WORKSPACE, None) == "side"
+    assert resolve_relation({}, "continue") == "replace"
 
 
 def test_checkpoint_only_contains_inspected_sources_and_observed_participants():

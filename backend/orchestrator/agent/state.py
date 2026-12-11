@@ -86,6 +86,7 @@ class AgentState:
     # Core task tracking
     goal: str
     evidence_goal: str | None = None
+    discussion_sources: tuple[str, ...] = ()
     current_thread_id: str | None = None
     constraints: list[str] = field(default_factory=list)
 
@@ -109,6 +110,13 @@ class AgentState:
     # Private, owner-scoped checkpoint loaded by the chat service. Excluded
     # from diagnostic serializers; only relevant fields enter a model request.
     thread_workspace: dict[str, Any] | None = field(default=None, repr=False)
+    workbook_base: dict = field(default_factory=dict, repr=False)
+    staged_references: list[dict] = field(default_factory=list, repr=False)
+    staged_gaps: list[str] = field(default_factory=list, repr=False)
+    resumed_gaps: list[str] = field(default_factory=list, repr=False)
+    research_passages: list[dict] = field(default_factory=list, repr=False)
+    workbook_unavailable: list[dict] = field(default_factory=list, repr=False)
+    recent_research_dialogue: list[dict[str, str]] = field(default_factory=list, repr=False)
     workspace_relation: str = "replace"
     workspace_note_kind: str = "follow_up"
     addressed_pending: list[int] = field(default_factory=list)
@@ -337,7 +345,10 @@ class AgentState:
 
     def record_tool_call(self, record: ToolCallRecord) -> None:
         """Record a tool call (called by controller after execution)."""
+        from .research_workbook import capture
+
         self.tool_calls.append(record)
+        capture(self, record)
 
     def remember_information_candidate(
         self,

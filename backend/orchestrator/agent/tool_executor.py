@@ -612,10 +612,21 @@ class ToolExecutionCoordinator:
                 tool_name=tool_name,
                 args=previous.arguments,
             )
-            if previous_signature != current_signature:
-                continue
-
             previous_result = dict(previous.result or {})
+            if previous_signature != current_signature:
+                if tool_name != "get_events" or args.get("action") != "by_ids" or not args.get("event_ids"):
+                    continue
+                # A subset of an inspected batch can reuse the same detail, including photos.
+                # A passage or offset changes the requested content and must reach the handler.
+                if ({k: v for k, v in args.items() if k != "event_ids"}
+                        != {k: v for k, v in previous.arguments.items() if k != "event_ids"}):
+                    continue
+                cached = {event.get("id"): event for event in previous_result.get("events", [])}
+                if not all(key in cached for key in args["event_ids"]):
+                    continue
+                events = [cached[key] for key in dict.fromkeys(args["event_ids"])]
+                previous_result = {"events": events, "count": len(events)}
+
             if not previous_result:
                 continue
 
@@ -624,6 +635,9 @@ class ToolExecutionCoordinator:
                 "Reuse previous evidence or switch to a different retrieval step."
             )
 
+            if tool_name == "get_events" and args.get("action") == "by_ids":
+                no_progress_message = ("These meeting records were already retrieved. Continue a shortened summary "
+                                       "with passage='summary' and next_offset, or read passage='transcript' for original wording.")
             previous_meta_raw = previous_result.get("_meta")
             previous_meta = previous_meta_raw if isinstance(previous_meta_raw, dict) else {}
 
@@ -1214,6 +1228,9 @@ class ToolExecutionCoordinator:
             compact_rows.append(compact_row)
         payload = {"results": compact_rows, "count": int(result.get("count", len(rows)) or 0),
                    "conversation_scope_note": result.get("conversation_scope_note")}
+        if "suggested_browse" in result:
+            payload["suggested_browse"] = result["suggested_browse"]
+            payload["guidance"] = result["guidance"]
         if result.get("truncated_sources"):
             payload["truncated_sources"] = result["truncated_sources"]
         if "has_more" in result:
@@ -1362,6 +1379,12 @@ class ToolExecutionCoordinator:
                 "tags": event.get("tags"),
                 "types": event.get("types"),
             }
+            if "text_source" in event:
+                for key in ("text_source", "content", "offset", "next_offset", "total_chars"):
+                    compact_event[key] = event.get(key)
+            elif detail_mode and len(event.get("summary") or "") > summary_limit:
+                compact_event.update(summary=event["summary"][:summary_limit], text_source="summary",
+                                     offset=0, next_offset=summary_limit, total_chars=len(event["summary"]))
             external_id = event.get("external_id")
             if external_id:
                 compact_event["external_id"] = external_id

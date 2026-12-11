@@ -837,6 +837,7 @@ def message_context(owner: str, message_id: str, provider: Provider | None = Non
         messages = [enrich({**row, **dict(message)}) for message in cur.fetchall()]
         return {
             "message_id": message_id,
+            "provider": row["provider"],
             "conversation_id": row["conversation_id"],
             "messages": messages,
             "source_link": next((m["source_link"] for m in messages if m["message_id"] == message_id), None),
