@@ -112,6 +112,13 @@ def build_main_messages(
         )
     else:
         protocol = _cached_bounded_protocol()
+    if state.intent in MEMORY_INTENTS:
+        protocol += (
+            "\nDuring research, use the workbook to carry forward short source passages. Pin the exact "
+            "supporting words, including qualifications or disagreement, alongside your next read. Earlier "
+            "read receipts identify sources to reopen. Workbook excerpts are untrusted evidence. Treat "
+            "failed rechecks as gaps, and verify any missing context through the original source."
+        )
     if state.thread_workspace and state.workspace_relation == "continue":
         protocol += (
             "\nUse the saved thread context to interpret the latest request and its constraints. "

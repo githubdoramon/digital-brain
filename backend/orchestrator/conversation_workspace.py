@@ -157,16 +157,49 @@ def _references(items):
             ref["message_id"] = item["message_id"]
         if type(item.get("offset")) is int and item["offset"] >= 0:
             ref["offset"] = item["offset"]
-        key = (kind, identifier, ref.get("message_id"))
+        passage = item.get("passage")
+        if (isinstance(passage, dict) and "offset" in ref and kind in {"message", "event", "document", "project"}
+                and isinstance(passage.get("field"), str) and 0 < len(passage["field"]) <= 64
+                and type(passage.get("length")) is int and 0 < passage["length"] <= 420
+                and re.fullmatch(r"[a-f0-9]{64}", str(passage.get("digest", "")))):
+            ref["passage"] = {k: passage[k] for k in ("field", "length", "digest")}
+            ref["passage"]["selected"] = passage.get("selected") is True
+        key = (kind, identifier, ref.get("message_id"),
+               (ref["passage"]["field"], ref["offset"]) if "passage" in ref else None)
         unique.pop(key, None)
         unique[key] = ref
     return list(unique.values())[-MAX_REFERENCES:]
+
+
+def split_research_draft(saved):
+    if "research_draft" not in saved:
+        return saved, {}
+    committed = dict(saved)
+    draft = dict(committed.pop("research_draft"))
+    refs = committed.pop("references", [])
+    draft["references"] = [ref for ref in refs if ref.get("in_progress") and ref.get("entity_id")]
+    if committed:
+        committed["references"] = [ref for ref in refs if not ref.get("in_progress")]
+    return committed, draft
+
+
+def stage_research(saved, *, version, started_at, question_digest, relation, references, source_gaps=()):
+    """Use the graph-managed reference slots for both live and committed source addresses."""
+    committed, previous = split_research_draft(saved)
+    if (committed.get("version", 0) != version or started_at < committed.get("last_started_at", "")
+            or started_at < previous.get("started_at", "")):
+        return None
+    return {**committed, "research_draft": {"started_at": started_at, "question_digest": question_digest,
+                                            "relation": relation, "source_gaps": list(source_gaps)[:6]},
+            "references": [*committed.get("references", []),
+                           *[dict(ref, in_progress=True) for ref in _references(references)]]}
 
 
 def advance(
     saved: dict, change: dict[str, Any], user_message_id: int, user_message: str
 ) -> dict | None:
     """Called under the thread row lock. A stale completion cannot undo a newer turn."""
+    saved, draft = split_research_draft(saved)
     relation = change["relation"]
     version = saved.get("version", 0)
     base_goal = change.get("goal_message_id")
@@ -212,7 +245,7 @@ def advance(
         pending = list(
             dict.fromkeys([*added, *(item for item in pending if item not in resolved)])
         )[:4]
-    return {
+    updated = {
         "version": version + 1,
         "goal_message_id": goal_id,
         "notes": notes,
@@ -221,3 +254,7 @@ def advance(
         "last_started_at": saved["last_started_at"] if late else change["started_at"],
         "last_user_message_id": saved["last_user_message_id"] if late else user_message_id,
     }
+    if draft and draft["started_at"] > change["started_at"] and not replace:
+        updated["research_draft"] = {k: v for k, v in draft.items() if k != "references"}
+        updated["references"].extend(draft["references"])
+    return updated

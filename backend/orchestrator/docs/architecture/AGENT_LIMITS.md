@@ -15,6 +15,12 @@ Every model round also passes through the shared complete-request budget and
 working-context compactor. See [LLM_CONTEXT.md](LLM_CONTEXT.md) for reservations,
 protected context, bounded LLM summaries and source-processing behavior.
 
+On a stalled read-only research turn, the controller makes at most one bounded final-answer
+call with tools disabled. The answer uses previously retrieved details and identifies missing
+source coverage. An interrupted search leaves that source unresolved. When a completed search
+finds no match, the answer describes the scope of that search. Meeting titles can still be
+returned if final synthesis is unavailable.
+
 ## Config Surface
 
 ```bash

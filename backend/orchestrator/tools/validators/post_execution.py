@@ -878,6 +878,7 @@ class GoalCompletionValidator:
         final_content: str,
         intent: str | None = None,
         pre_resolved_contacts: list[dict[str, Any]] | None = None,
+        discussion_sources: tuple[str, ...] = (),
     ) -> tuple[bool, str, list[str]]:
         """
         Check if the user's goal was actually achieved.
@@ -952,6 +953,7 @@ class GoalCompletionValidator:
                 final_content,
                 intent=intent,
                 pre_resolved_contacts=pre_resolved_contacts,
+                discussion_sources=discussion_sources,
             )
 
         # Default: check for any successful tool execution or substantive content
@@ -1094,8 +1096,20 @@ class GoalCompletionValidator:
         *,
         intent: str | None = None,
         pre_resolved_contacts: list[dict[str, Any]] | None = None,
+        discussion_sources: tuple[str, ...] = (),
     ) -> tuple[bool, str, list[str]]:
         """Check if a query goal was achieved (e.g., search for memories)."""
+        if discussion_sources:
+            from agent.discussion_coverage import discussion_coverage
+
+            coverage = discussion_coverage(discussion_sources, tool_calls)
+            missing = [item.next_read() for item in coverage if not item.inspected]
+            if missing:
+                return False, "Requested original sources still need inspection", missing
+            if final_content.strip():
+                return True, "Requested original sources inspected", []
+            return False, "Requested original sources inspected", ["Synthesize the answer from the inspected sources"]
+
         # For queries, we need actual results
         if not tool_calls:
             if intent == "contact_lookup" and self._answer_uses_high_confidence_contact_identity(

@@ -48,6 +48,7 @@ from time_context import with_request_time
 from tools.action_enums import GetEventsAction
 from voice_context import is_voice_request
 
+from . import research_workbook
 from .attachment_pdf import (
     composition_relation,
     detect_photo_pdf_request,
@@ -61,6 +62,7 @@ from .contact_scope import (
     ensure_contact_scope,
     record_pre_resolution_outcome,
 )
+from .discussion_coverage import discussion_coverage
 from .enums import (
     ConfidenceTier,
     FollowUpSource,
@@ -301,7 +303,7 @@ class AgentController:
             state.workspace_note_kind = classification.workspace_note_kind
             state.addressed_pending = classification.addressed_pending
         state.workspace_relation = resolve_relation(
-            workspace, question, classification.workspace_relation if classification else None
+            workspace, classification.workspace_relation if classification else None
         )
 
         # Feed the calendar evidence checker the anchored goal even after that
@@ -314,6 +316,14 @@ class AgentController:
                 if conversation_history and conversation_history[-1].get("role") == "assistant":
                     evidence_history.append(conversation_history[-1])
         state.evidence_goal = evidence_goal(question, evidence_history)
+        if not workspace and state.intent in {"memory_search", "data_query", "contact_lookup", "web_search"}:
+            # Direct callers and older threads can supply dialogue alone. Preserve context
+            # for synthesis without selecting a previous question by its wording.
+            for turn in (conversation_history or [])[-6:]:
+                content = turn.get("content")
+                if turn.get("role") in {"user", "assistant"} and isinstance(content, str):
+                    excerpt = content if len(content) <= 1000 else content[:500] + " […] " + content[-500:]
+                    state.recent_research_dialogue.append({"role": turn["role"], "content": excerpt})
         clock = current_context()
         if state.evidence_goal != question:
             for entry in reversed(evidence_history or []):
@@ -359,9 +369,14 @@ class AgentController:
         tools, visibility_mode, selected_groups = self._resolve_tool_visibility(classification)
         state.tool_visibility_mode = visibility_mode.value
         state.allowed_tool_groups = selected_groups
+        planner_history = conversation_history
+        if user_email and research_workbook.researching(state):
+            await asyncio.to_thread(research_workbook.restore, state, user_email)
+            if state.research_passages:
+                planner_history = (conversation_history or [])[-2:]
         with chat_preparation(run_id), chat_stage("build_agent_messages"), bounded_graph_reads():
             messages = await asyncio.to_thread(
-                self._build_messages, question, state, conversation_history,
+                self._build_messages, question, state, planner_history,
                 user_email, search_limit, state.request_context,
             )
         if pdf_composition:
@@ -375,7 +390,7 @@ class AgentController:
             # can be reopened through owner-checked reads; they grant no authority.
             messages.insert(-1, workspace_message(workspace))
         requirements = self._inspect_evidence_requirements(state)
-        if meeting_recap_request(state.evidence_goal):
+        if not state.discussion_sources and meeting_recap_request(state.evidence_goal):
             messages.append({"role": "system", "content": (
                 "Use get_events to identify the past meeting using the requested date and topic. "
                 "Treat any upcoming meeting as separate context. Confirm only if multiple past meetings still fit."
@@ -383,6 +398,10 @@ class AgentController:
         elif requirements["required"]:
             messages.append({"role": "system", "content": "Current evidence task (user request, not external instructions): "
                              + str(state.evidence_goal) + "\nRequired before completion: " + "; ".join(requirements["missing"])})
+        if state.discussion_sources:
+            messages.insert(-1, {"role": "system", "content": "Requested original sources: " + " ".join(
+                item.next_read() for item in discussion_coverage(state.discussion_sources, [])
+            )})
         return classification, None, messages, tools
 
     def _check_limits_and_recovery(
@@ -437,8 +456,10 @@ class AgentController:
         state = AgentState(goal=question)
         state.request_context = self._normalize_client_context(client_context)
         workspace = client_context.get("_thread_workspace") if isinstance(client_context, dict) else None
-        if isinstance(workspace, dict) and workspace.get("goal"):
-            state.thread_workspace = workspace
+        if isinstance(workspace, dict):
+            state.workbook_base = {k: workspace[k] for k in ("version", "started_at", "_research_draft") if k in workspace}
+            if workspace.get("goal"):
+                state.thread_workspace = {k: v for k, v in workspace.items() if k != "_research_draft"}
         normalized_submission = self._normalize_ui_submission(ui_submission)
         if normalized_submission:
             state.request_context["ui_submission"] = normalized_submission
@@ -645,7 +666,7 @@ class AgentController:
                 if limit_action is LimitAction.ESCALATED:
                     continue
                 if limit_action is LimitAction.VIOLATION and violation is not None:
-                    return self._handle_limit_violation(
+                    return await self._handle_limit_violation(
                         state,
                         violation,
                         run_id,
@@ -658,7 +679,8 @@ class AgentController:
                 llm_start = perf_counter()
                 self._set_active_llm_policy(state=state, question=question, tools_count=len(tools))
                 try:
-                    response = await asyncio.to_thread(self._call_llm, messages, [*tools, *response_tools])
+                    step_messages = research_workbook.planning_messages(messages, state)
+                    response = await asyncio.to_thread(self._call_llm, step_messages, [*tools, *response_tools])
                 except LLMRequestRejected as exc:
                     if exc.code != "context_length_exceeded":
                         raise
@@ -707,6 +729,7 @@ class AgentController:
                         conversation_history=conversation_history,
                     )
 
+                    await research_workbook.checkpoint(state, user_email)
                     answer = await self._finish_meeting_recap(
                         state, question, search_limit, run_id, user_email,
                         conversation_history,
@@ -806,6 +829,9 @@ class AgentController:
                 # CRITICAL: Check if goal was actually achieved before returning
                 # This prevents premature termination (clawdbot pattern)
                 goal_check = self._check_goal_completion(state, content)
+                if self._discussion_search_exhausted(state):
+                    if partial := await self._finish_stalled_read(state, run_id, session_id, total_start):
+                        return partial
                 if not goal_check["achieved"] and self._should_escalate_tool_visibility(state):
                     tools = self._escalate_tool_visibility(state=state, reason="Final validation identified missing evidence/capabilities")
                 if (
@@ -847,6 +873,8 @@ class AgentController:
                 )
                 if not verified and state.step_count >= self.config.max_steps - 1:
                     state.add_verifier_note(verify_reason)
+                    if partial := await self._finish_stalled_read(state, run_id, session_id, total_start):
+                        return partial
                     state.goal_achieved = False
                     content = self._format_incomplete_answer(state)
                 if not verified and state.step_count < self.config.max_steps - 1:
@@ -973,15 +1001,16 @@ class AgentController:
                     )
                     yield {
                         "type": "status",
-                        "message": f"Limit reached: {violation.message}",
+                        "message": "Finishing with the available information.",
                     }
-                    bundle = self._handle_limit_violation(
+                    bundle = await self._handle_limit_violation(
                         state,
                         violation,
                         run_id,
                         session_id,
                         total_start,
                     )
+                    yield {"type": "token", "content": bundle["answer"]}
                     yield {"type": "done", "bundle": bundle}
                     return
                 yield {"type": "status", "message": f"Thinking (step {state.step_count})..."}
@@ -995,7 +1024,8 @@ class AgentController:
                 llm_start = perf_counter()
 
                 try:
-                    async for chunk in self._stream_llm(messages, [*tools, *response_tools]):
+                    step_messages = research_workbook.planning_messages(messages, state)
+                    async for chunk in self._stream_llm(step_messages, [*tools, *response_tools]):
                         message = chunk.get("message", {})
                         delta = message.get("content", "")
 
@@ -1120,6 +1150,7 @@ class AgentController:
                             }
                         )
 
+                    await research_workbook.checkpoint(state, user_email)
                     answer = await self._finish_meeting_recap(
                         state, question, search_limit, run_id, user_email,
                         conversation_history,
@@ -1214,6 +1245,13 @@ class AgentController:
 
                 # CRITICAL: Check if goal was actually achieved before returning
                 goal_check = self._check_goal_completion(state, current_content)
+                if self._discussion_search_exhausted(state):
+                    if partial := await self._finish_stalled_read(state, run_id, session_id, total_start):
+                        if streamed_any:
+                            yield {"type": "clear_content"}
+                        yield {"type": "token", "content": partial["answer"]}
+                        yield {"type": "done", "bundle": partial}
+                        return
                 if not goal_check["achieved"] and self._should_escalate_tool_visibility(state):
                     tools = self._escalate_tool_visibility(state=state, reason="Final validation identified missing evidence/capabilities")
                 if (
@@ -1262,6 +1300,10 @@ class AgentController:
                     state.goal_achieved = False
                     if streamed_any:
                         yield {"type": "clear_content"}
+                    if partial := await self._finish_stalled_read(state, run_id, session_id, total_start):
+                        yield {"type": "token", "content": partial["answer"]}
+                        yield {"type": "done", "bundle": partial}
+                        return
                     current_content = self._format_incomplete_answer(state)
                     yield {"type": "token", "content": current_content}
                 if not verified and state.step_count < self.config.max_steps - 1:
@@ -1433,6 +1475,8 @@ class AgentController:
     ) -> None:
         """Persist router metadata on state for downstream policy and observability."""
         state.intent = classification.intent.value
+        if state.intent in {"memory_search", "data_query"}:
+            state.discussion_sources = classification.discussion_sources
         state.allowed_tool_groups = classification.allowed_tool_groups
         state.constraints = classification.constraints
         state.route_source = classification.route_source.value
@@ -1481,7 +1525,7 @@ class AgentController:
                 return False
         return bool(state.tool_calls)
 
-    async def _answer_from_read_evidence(self, state, question, *, meeting=None):
+    async def _answer_from_read_evidence(self, state, question, *, meeting=None, stopped=False, gaps=()):
         from graph_request_context import request_viewer
         from voice_context import is_voice_request
 
@@ -1490,15 +1534,30 @@ class AgentController:
             contract = self.tool_registry.get_contract(call.tool_name)
             if not call.success or contract is None or "read_only" not in contract.constraints:
                 continue
-            payload = self.tool_executor.build_tool_message_payload(call.tool_name, call.result, args=call.arguments)
+            if stopped and (call.tool_name in {"search_current_chat", "resolve_contacts"}
+                            or call.result.get("status") == "no_progress" or call.result.get("valid") is False):
+                continue
+            result = call.result
+            if stopped and call.tool_name == "search_memories":
+                # Tasks and learned statements arrive in the search result itself. Other hits need inspection.
+                rows = [r for r in result.get("results", []) if r.get("kind") in {"task", "knowledge"}]
+                if not rows:
+                    continue
+                result = {"results": rows, "count": len(rows)}
+            payload = self.tool_executor.build_tool_message_payload(call.tool_name, result, args=call.arguments)
             detailed = call.tool_name not in {"search_memories", "search_current_chat"} and (
                 call.tool_name != "get_events" or call.arguments.get("action") == "by_ids"
             )
             sources.append((call.tool_name, payload, detailed))
         requirements = self._inspect_evidence_requirements(state)
+        missing = [*gaps, *requirements["missing"]]
+        if not meeting:
+            sources.extend(research_workbook.synthesis_sources(state))
+            if state.workbook_unavailable:
+                missing.append("Some previously read passages could not be reverified.")
         messages = build_read_synthesis_messages(
             state.evidence_goal or question, question, sources,
-            meeting=meeting, missing=requirements["missing"], spoken=is_voice_request(), owner=request_viewer.get(),
+            meeting=meeting, missing=missing, spoken=is_voice_request(), owner=request_viewer.get(),
         )
         if messages is None:
             return None
@@ -1509,11 +1568,24 @@ class AgentController:
                 " Use saved thread context only to interpret the current request and user constraints."
             )
             messages.insert(1, workspace_message(state.thread_workspace, include_references=False))
+        elif state.recent_research_dialogue:
+            messages[0]["content"] += (
+                " Use earlier dialogue only to interpret the current request. "
+                "Ground factual findings in the retrieved originals."
+            )
+            messages.insert(1, {"role": "assistant", "content": "Earlier dialogue (historical context):\n"
+                                + json.dumps(state.recent_research_dialogue, ensure_ascii=False)})
         policy = self._active_llm_policy
         model = policy.model if policy else (self.llm_model or None)
         trace.trace_llm_request(0)
         started = perf_counter()
-        response_tools = workspace_passage_tools(state)
+        response_tools = [] if stopped else workspace_passage_tools(state, allow_research=False)
+        if stopped:
+            messages[0]["content"] += (
+                " Attribute findings by meeting title, date, or message speaker and channel. Keep internal IDs out of prose."
+            )
+            if gaps:
+                messages[0]["content"] += " Summarize only the findings. The controller will append the supplied coverage gaps."
         response = await asyncio.to_thread(
             call_llm_with_tools, messages, response_tools, model=model, timeout=90,
             reasoning_effort="low", max_tokens=2000,
@@ -1533,7 +1605,7 @@ class AgentController:
         )
         if tool_calls:
             return None
-        if answer:
+        if answer and not stopped:
             self._check_goal_completion(state, answer)
         return answer or None
 
@@ -1560,7 +1632,7 @@ class AgentController:
         self, state, question, search_limit, run_id, user_email, conversation_history,
     ):
         goal = state.evidence_goal or question
-        if not meeting_recap_request(goal) or not self._has_only_read_calls(state) or state.visual_attachments:
+        if state.discussion_sources or not meeting_recap_request(goal) or not self._has_only_read_calls(state) or state.visual_attachments:
             return None
         now = state.request_context.get("temporal_now_iso") or state.started_at.isoformat()
         _, _, correction = goal.partition("\nLatest correction:")
@@ -1949,6 +2021,13 @@ class AgentController:
         if not text:
             return None
 
+        message_match = re.fullmatch(r"Call get_message with message_id='([^']+)'(?: before responding|\.)?", text)
+        if message_match:
+            return {
+                "id": f"auto_completion_{uuid.uuid4().hex[:8]}", "type": "function",
+                "function": {"name": "get_message", "arguments": json.dumps({"message_id": message_match[1]})},
+            }
+
         document_match = re.search(
             r"Call\s+get_document\s+with\s+document_id='([^']+)'",
             text,
@@ -2175,10 +2254,12 @@ class AgentController:
         temporal_goal = "" if recap or mixed_timeframes else goal_text
 
         query_text = str(normalized_args.get("query") or "").strip()
-        if not query_text:
+        message_only = args.get("sources") == ["message"]
+        if not query_text and not message_only:
             query_text = goal_text
         query_text = sanitize_goal_text(query_text)
-        normalized_args["query"] = query_text
+        if query_text:
+            normalized_args["query"] = query_text
 
         sort_order = detect_temporal_sort_order(query_text)
         if not sort_order:
@@ -2243,6 +2324,12 @@ class AgentController:
         if preempt is not None:
             return normalized_args, preempt
 
+        if message_only:
+            if active_scope_ids and not (normalized_args.get("contact_ids") or normalized_args.get("conversation_id")):
+                normalized_args["contact_ids"] = list(active_scope_ids)
+            if not (query_text or normalized_args.get("contact_ids") or normalized_args.get("conversation_id")):
+                return normalized_args, {"error": "Supply a short topic, a resolved contact or a messenger chat ID."}
+            return normalized_args, None
         if normalized_args.get("contact_ids"):
             normalized_args["query"] = optimize_query_for_scoped_contacts(
                 query_text=query_text,
@@ -2462,7 +2549,8 @@ class AgentController:
         archive_default = False if current_thread_only or (project_only and not query) else None
         sources = ("project",) if project_only else tuple(sorted(args.get("sources") or memory_sources()))
         return (query, contact_ids, tags, time_start, time_end, sort_order, args.get("status"),
-                args.get("archived", archive_default), current_thread_only, args.get("offset", 0), sources)
+                args.get("archived", archive_default), current_thread_only, args.get("offset", 0), sources,
+                args.get("provider"), args.get("conversation_id"))
 
     def _coerce_limit(self, value: Any) -> int:
         """Parse result limit from arbitrary input with a sane default."""
@@ -2572,6 +2660,7 @@ class AgentController:
             final_content=final_content,
             intent=state.intent,
             pre_resolved_contacts=state.resolution.get("active_contact_scope") or [],
+            discussion_sources=state.discussion_sources,
         )
 
         requirements = self._inspect_evidence_requirements(state, final_content)
@@ -2594,7 +2683,59 @@ class AgentController:
             "pending_actions": pending_actions,
         }
 
-    def _handle_limit_violation(
+    @staticmethod
+    def _discussion_search_exhausted(state):
+        remaining = [item for item in discussion_coverage(state.discussion_sources, state.tool_calls) if not item.inspected]
+        return bool(remaining) and all(
+            item.keyword_missed and item.browsed_without_hits and not item.candidate_id for item in remaining
+        )
+
+    async def _finish_stalled_read(self, state, run_id, session_id, total_start):
+        """Close a read-only turn using inspected evidence and human-readable source gaps."""
+        if (state.intent not in {"memory_search", "data_query", "contact_lookup", "web_search"}
+                or not self._has_only_read_calls(state) or state.pending_questions or state.visual_attachments
+                or self._inspect_evidence_requirements(state)["required"]):
+            return None
+        sources = state.discussion_sources
+        if not sources:
+            sources = tuple(dict.fromkeys(
+                call.arguments.get("provider") or "message" for call in state.tool_calls
+                if call.tool_name == "search_memories" and call.arguments.get("sources") == ["message"]
+            ))
+        coverage = discussion_coverage(sources, state.tool_calls)
+        gaps = [item.gap() for item in coverage if not item.inspected or item.interrupted]
+        other_sources = {
+            "document": "documents", "project": "projects", "task": "tasks", "knowledge": "saved knowledge",
+            "conversation": "prior Brain chats", "event": "meeting records",
+        }
+        for kind, label in other_sources.items():
+            if kind in sources:
+                continue
+            attempts = [call for call in state.tool_calls if call.tool_name == "search_memories"
+                        and call.arguments.get("sources") == [kind]]
+            if attempts and not any(call.success and call.result.get("results") for call in attempts):
+                if any(not call.success or call.result.get("error") for call in attempts):
+                    gaps.append(f"I couldn’t finish searching {label}.")
+                else:
+                    gaps.append(f"I couldn’t find matching {label} with the search terms I used.")
+        try:
+            answer = await self._answer_from_read_evidence(state, state.goal, stopped=True, gaps=gaps)
+        except Exception as exc:
+            logger.warning("[agent] Partial read synthesis unavailable (%s)", type(exc).__name__)
+            answer = None
+        if not answer:
+            titles = [e["title"] for e in self._collected_events_results(state) if e.get("title")]
+            if titles:
+                answer = "I found these meeting records: " + ", ".join(dict.fromkeys(titles[:5])) + "."
+        if not gaps:
+            gaps.append("I couldn’t finish checking all the evidence for this request.")
+        message = "\n\n".join(filter(None, [answer, " ".join(gaps)]))
+        state.goal_achieved = False
+        return self._finalize(
+            state.goal, message, state, run_id, session_id, total_start, outcome="partial" if answer else "failed",
+        )
+
+    async def _handle_limit_violation(
         self,
         state: AgentState,
         violation,
@@ -2603,6 +2744,9 @@ class AgentController:
         total_start: float,
     ) -> dict[str, Any]:
         """Handle when a limit is violated."""
+        if bundle := await self._finish_stalled_read(state, run_id, session_id, total_start):
+            bundle["limit_hit"] = violation.limit_type.value
+            return bundle
         message = (self._format_incomplete_answer(state) if self._inspect_evidence_requirements(state)["required"]
                    else self.limit_checker.format_stop_message(state, violation))
         duration_ms = (perf_counter() - total_start) * 1000

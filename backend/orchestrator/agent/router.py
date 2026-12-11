@@ -24,7 +24,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from agent.contact_resolution import FAMILY_RELATIONSHIP_PATTERN, THIRD_PARTY_REFERENCE_PATTERN
 from agent.router_decisions import routing_evidence, routing_questions
-from agent.thread_focus import explicit_relation
 from decision_adapter import DecisionAdapter
 from memory_graph_terms import contains_personal_document_term
 from observability import trace
@@ -78,6 +77,7 @@ class IntentClassification:
     workspace_relation: str | None = None
     workspace_note_kind: str = "follow_up"
     addressed_pending: list[int] = field(default_factory=list)
+    discussion_sources: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -224,7 +224,7 @@ class IntentRouter:
             # durable user assertions. Let the LLM router opt in for less
             # obvious personal statements.
             rule_result.should_generate_facts = False
-        if strong_rule and (not workspace or explicit_relation(question)):
+        if strong_rule and not workspace:
             duration_ms = (perf_counter() - start_time) * 1000
             voice_progress("routing_complete", duration_ms=duration_ms)
             trace.trace_router_rule_match(
@@ -537,9 +537,17 @@ class IntentRouter:
             intent = IntentType.MEMORY_SEARCH
             confidence = max(confidence, 0.94)
 
+        from messaging_normalization import Provider
+
+        channels = tuple(p.value for p in Provider if answers.get(f"read_{p.value}"))
+        messenger_sources = channels or (("message",) if answers.get("read_message") else ())
+        discussion_sources = messenger_sources
+        if messenger_sources and answers.get("read_event"):
+            discussion_sources = ("event", *messenger_sources)
         return IntentClassification(
             intent=intent,
             confidence=confidence,
+            discussion_sources=discussion_sources,
             allowed_tool_groups=INTENT_TOOL_MAP[intent],
             pre_resolve_contacts=pre_resolve,
             route_source=RouteSource(result.provider),

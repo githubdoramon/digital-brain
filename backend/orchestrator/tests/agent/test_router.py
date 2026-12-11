@@ -45,6 +45,7 @@ async def test_standalone_decision_uses_same_contract_on_fallback(
         probability = "true" if native_failure == "invalid" else 0.8
         return httpx.Response(200, request=request, json={"answers": {
             "intent": {"type": "choice", "choice": "memory_search", "probabilities": {"memory_search": 0.82}},
+            **{key: {"type": "noul", "noul": 0.1} for key in json["questions"] if key.startswith("read_")},
             "pre_resolve_contacts": {"type": "noul", "noul": probability},
         }})
 
@@ -58,7 +59,8 @@ async def test_standalone_decision_uses_same_contract_on_fallback(
         assert schema["properties"]["intent"]["enum"] == list(sent["questions"]["intent"]["criteria"])
         assert schema["properties"]["pre_resolve_contacts"] == {"type": "boolean"}
         return {"choices": [{"message": {
-            "content": '{"intent":"memory_search","pre_resolve_contacts":true,"confidence":0.55}',
+            "content": json.dumps({"intent": "memory_search", "pre_resolve_contacts": True, "confidence": 0.55,
+                                   **{key: False for key in sent["questions"] if key.startswith("read_")}}),
         }}]}
 
     monkeypatch.setattr("decision_adapter.httpx.post", post)
@@ -102,6 +104,7 @@ async def test_openchoice_routes_existing_conversations_and_preserves_strong_rul
         calls.append(json)
         return httpx.Response(200, request=httpx.Request("POST", url), json={"answers": {
             "intent": {"type": "choice", "choice": "contact_lookup", "probabilities": {"contact_lookup": 0.72}},
+            **{key: {"type": "noul", "noul": 0.1} for key in json["questions"] if key.startswith("read_")},
             "pre_resolve_contacts": {"type": "noul", "noul": 0.12},
             "workspace_relation": {"type": "choice", "choice": "continue"},
             "workspace_note_kind": {"type": "choice", "choice": "correction"},

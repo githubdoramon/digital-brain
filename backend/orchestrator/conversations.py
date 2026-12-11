@@ -392,13 +392,38 @@ def load_working_context(thread_id: str, user_email: str) -> tuple[list[dict], d
             )
             sources = {row["message_id"]: row for row in cur.fetchall()}
         conn.commit()
+    saved, draft = workspace.split_research_draft(saved)
     state = workspace.hydrate(saved, sources, recent)
+    if draft:
+        state["_research_draft"] = draft
     state["started_at"] = thread["started_at"].astimezone(timezone.utc).isoformat(timespec="microseconds")
     latest = next((row for row in recent if row["role"] == "assistant"), {})
     return workspace.recent_dialogue(recent), state, {
         "resolved_place": latest.get("place"),
         "attachment_pdf_id": latest.get("attachment_pdf_id"),
     }
+
+
+def stage_research_workbook(thread_id, owner, **change):
+    from conversation_workspace import stage_research
+
+    # Serialize with record_exchange and apply the same graph reference boundary.
+    with get_conn(connect_timeout=3, options="-c lock_timeout=1500 -c statement_timeout=2500") as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            bind(cur, owner)
+            body = "graph_read_workspace(id,active_workspace)" if db.GRAPH_TASK_SCHEMA else "active_workspace"
+            cur.execute(f"SELECT {body} AS saved FROM conversation_threads WHERE id=%s AND user_email=%s FOR UPDATE",
+                        (thread_id, owner))
+            row = cur.fetchone()
+            checkpoint = stage_research(row["saved"], **change) if row else None
+            if checkpoint is None:
+                return
+            if db.GRAPH_TASK_SCHEMA:
+                cur.execute("SELECT graph_write_workspace(%s,%s)", (thread_id, Jsonb(checkpoint)))
+            else:
+                cur.execute("UPDATE conversation_threads SET active_workspace=%s WHERE id=%s AND user_email=%s",
+                            (Jsonb(checkpoint), thread_id, owner))
+            conn.commit()
 
 
 def get_latest_assistant_metadata(thread_id: str, user_email: str) -> dict[str, Any] | None:

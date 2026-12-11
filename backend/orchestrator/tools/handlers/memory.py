@@ -40,7 +40,12 @@ def handle_search_memories(
     **kwargs,
 ) -> dict[str, Any]:
     """Search selected sources or page through projects and a contact’s learned facts."""
-    from tools.registry import is_contact_knowledge_search, is_project_memory_search, memory_sources
+    from tools.registry import (
+        is_contact_knowledge_search,
+        is_project_memory_search,
+        is_scoped_message_search,
+        memory_sources,
+    )
 
     project_only = is_project_memory_search(args)
     person_facts = is_contact_knowledge_search(args)
@@ -48,9 +53,15 @@ def handle_search_memories(
     offset = args.get("offset", 0)
     if (current_thread_only and not project_only) or (offset and not (project_only or person_facts)):
         return {"error": "Use current_thread_only for projects. Offset supports projects or learned facts for one contact."}
-    query = str(args.get("query", "" if project_only or person_facts else question) or "").strip()
-    if not query and not (project_only or person_facts):
-        return {"error": "Provide a retrieval topic, or list projects or one contact’s learned facts."}
+    scoped_messages = is_scoped_message_search(args)
+    if args.get("sources") == ["message"] and args.get("tags"):
+        return {"error": "Messenger searches support channel, contact, chat and date filters. Remove tags."}
+    if (args.get("provider") or args.get("conversation_id")) and args.get("sources") != ["message"]:
+        return {"error": "Select sources=[message] when filtering by messenger provider or chat."}
+    default_query = "" if project_only or person_facts or args.get("sources") == ["message"] else question
+    query = str(args.get("query", default_query) or "").strip()
+    if not query and not (project_only or person_facts or scoped_messages):
+        return {"error": "Supply a topic, scope messages to a chat or contact, list projects, or request one contact’s learned facts."}
     owner = kwargs.get("user_email")
     thread = getattr(state, "current_thread_id", None) if current_thread_only else None
     if project_only and (not owner or (current_thread_only and not thread)):
@@ -162,10 +173,16 @@ def handle_search_memories(
 
     if "message" in sources and kwargs.get("user_email") and not tags:
         import messaging_archive
+        from messaging_normalization import Provider
 
+        message_filters = {}
+        if args.get("provider"):
+            message_filters["provider"] = Provider(args["provider"])
+        if args.get("conversation_id"):
+            message_filters["conversation_id"] = args["conversation_id"]
         matches = messaging_archive.search(
             kwargs["user_email"], query, contact_ids=contact_ids,
-            limit=min(limit or 100, 100), time_start=time_start, time_end=time_end, preview_only=True,
+            limit=min(limit or 100, 100), time_start=time_start, time_end=time_end, preview_only=True, **message_filters,
         )
         message_results = [{
             **{key: row.get(key) for key in (
@@ -257,6 +274,13 @@ def handle_search_memories(
         output["truncated_sources"] = bounded_sources
     if conversation_scope_note:
         output["conversation_scope_note"] = conversation_scope_note
+    if not results and query and scoped_messages:
+        output["suggested_browse"] = {
+            key: args[key] for key in ("sources", "conversation_id", "provider", "contact_ids", "time_start", "time_end")
+            if args.get(key)
+        }
+        output["suggested_browse"]["limit"] = min(limit or 10, 10)
+        output["guidance"] = "No keyword hits. For a discussion, browse this scope and inspect the exchange around a relevant message."
     return output
 
 
@@ -298,14 +322,16 @@ def handle_get_message(args: dict[str, Any], state=None, **kwargs) -> dict[str, 
         result = messaging_archive.message_context(owner, args["message_id"])
     except LookupError:
         return {"conversation": None}
+    if args.get("view") == "single":
+        result = {**result, "messages": [row for row in result["messages"] if row["message_id"] == result["message_id"]]}
     if state is not None:
         state.remember_information_candidate(
-            kind="message", candidate_id=args["message_id"], inspected=True,
+            kind="message", candidate_id=result["message_id"], inspected=True,
             label=(result.get("source_link") or {}).get("label", "Message"),
             source_tool="get_message", metadata={
                 "conversation_id": result["conversation_id"],
                 "source_link": result.get("source_link"),
-                "snippet": " ".join(m["body"] for m in result["messages"] if m["message_id"] == args["message_id"])[:1200],
+                "snippet": " ".join(m["body"] for m in result["messages"] if m["message_id"] == result["message_id"])[:1200],
             },
         )
     _queue_retrieved_knowledge(owner, [{"kind": "message", "id": args["message_id"]}])
@@ -387,6 +413,12 @@ def handle_get_events(
 
     if not action:
         action = "by_ids" if event_ids else "by_time_span"
+
+    if args.get("passage") or "offset" in args:
+        if action != "by_ids" or len(event_ids) != 1:
+            return {"error": "Read passages from one event by ID."}
+        events = events_service.get_event_passage(event_ids[0], args.get("passage", "summary"), args.get("offset", 0))
+        return {"events": events, "count": len(events)}
 
     events: list[dict[str, Any]] = []
     if action == "by_ids":

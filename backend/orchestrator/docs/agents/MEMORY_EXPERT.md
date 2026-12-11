@@ -17,6 +17,19 @@ Use the returned titles and goals to disambiguate. Request the relevant section 
 `get_project` and follow source IDs to inspect original evidence for decisions or
 discussion. A linked group can contain unrelated exchanges.
 
+## Discussions across meetings and messenger channels
+
+For a project recap, inspect linked sources first and expand the search when the user asks for more evidence.
+A messenger hit anchors an exchange. Use a short keyword with `sources=["message"]`, and put the
+channel, resolved contacts, chat and dates in their respective filters. A known chat or contact
+also supports a queryless browse. Read the exchange with `get_message` and follow a boundary
+message to continue. Use `view="single"` for a standalone fact or exact quote.
+
+The router identifies the requested messenger channels and whether the same request requires meetings.
+The controller checks the original reads for each source and reports outstanding gaps at a retrieval stop.
+For a long meeting summary, resume at the returned character offset. Read the recorded transcript with
+`get_events(action="by_ids", passage="transcript", event_ids=[...], offset=0)` and one meeting ID.
+
 ## Contact-Aware Retrieval
 
 Use `lookup_contact` for directory details. Request recorded relationships with its

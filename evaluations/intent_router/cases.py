@@ -89,6 +89,53 @@ RAW = [
 ]
 
 
+# Project discussion research. Score source coverage as well as continuity. A mention
+# in a quotation or in a scheduling cue can be incidental to the requested evidence.
+DISCUSSION = workspace("Establish which packaging specification the Finch team approved.")
+REVIEW = [("user", DISCUSSION["goal"]),
+          ("assistant", "The review notes describe a proposed thickness. Approval is still open.")]
+
+
+def research_labels(*sources):
+    return {"intent": "memory_search", **{
+        f"read_{source}": source in sources
+        for source in ("event", "message", "teams", "telegram", "whatsapp")
+    }}
+
+
+RAW.extend([
+    ("research-later-exchange", DISCUSSION,
+     "That was the proposal. Can you reconcile the review notes with what the group agreed on WhatsApp?",
+     "continue", [], research_labels("event", "message", "whatsapp"), REVIEW),
+    ("research-reply-after-detour", DISCUSSION,
+     "Para fechar a questão da espessura, o que ficou combinado no grupo de Telegram?",
+     "continue", [], research_labels("message", "telegram"),
+     [*REVIEW, ("user", "Como se traduz cardboard?"), ("assistant", "Cartão.")]),
+    ("research-channel-unspecified", DISCUSSION,
+     "Which version survived the discussion? Check the group messages; I can’t remember which app we used.",
+     "continue", [], research_labels("message"), REVIEW),
+    ("research-exact-message", DISCUSSION,
+     "Give me the exact wording of the Teams message approving the thickness.",
+     "continue", [], research_labels("message", "teams"), REVIEW),
+    ("research-channel-correction", DISCUSSION,
+     "I gave you the wrong channel. The approval is in Telegram. Skip WhatsApp.",
+     "continue", [], research_labels("message", "telegram"),
+     [*REVIEW, ("user", "Check WhatsApp for the approval."), ("assistant", "I found no matching exchange.")]),
+    ("research-resume-after-interruption", DISCUSSION,
+     "The archive is available again. Can you finish the Telegram part?",
+     "continue", [], research_labels("message", "telegram"),
+     [*REVIEW, ("assistant", "I could verify the review notes. I couldn’t finish checking Telegram.")]),
+    ("research-phrase-on-detour", DISCUSSION,
+     "Could you dig deeper into that distinction?",
+     "side", [], {"intent": "conversational", "read_event": False, "read_message": False},
+     [*REVIEW, ("user", "One aside: what is the difference between a flute and a ridge in cardboard?"),
+      ("assistant", "A flute refers to the corrugated layer; a ridge is one of its raised features.")]),
+    ("research-replaced-with-similar-topic", DISCUSSION,
+     "Set the specification question aside. I need a new list of all next month's supplier meetings.",
+     "replace", [], {"intent": "data_query", "read_event": True, "read_message": False}, REVIEW),
+])
+
+
 STANDALONE = [
     ("standalone-joke", "Tell me a short joke about a database.", "conversational", False),
     ("standalone-durable-disclosure", "I prefer scheduling meetings in the morning.", "conversational", False),

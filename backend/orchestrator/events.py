@@ -1617,6 +1617,24 @@ def get_events(ids: list[str], *, include_photos: bool = True) -> list[dict[str,
     return _event_details(rows, photos_by_event)
 
 
+def get_event_passage(event_id: str, passage: str, offset: int) -> list[dict[str, Any]]:
+    """Project only the requested text into the chat tool result."""
+    if passage not in {"summary", "transcript"} or offset < 0:
+        raise ValueError("Invalid event passage")
+    column = "e.raw->>'transcript_text'" if passage == "transcript" else "e.summary"
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(f"""SELECT e.id, e.title, e.start_date, length({column}) AS total_chars,
+                            substring({column} FROM %s FOR 2000) AS content
+                       FROM {graph_assoc.EVENTS} e WHERE e.id=%s""", (offset + 1, event_id))
+        row = cur.fetchone()
+    if not row:
+        return []
+    size = row["total_chars"] or 0
+    return [{**row, "start_date": row["start_date"].isoformat() if row["start_date"] else None,
+             "text_source": passage, "offset": offset, "total_chars": size,
+             "next_offset": offset + 2000 if offset + 2000 < size else None}]
+
+
 def _event_details(rows, photos_by_event):
     return [
         {

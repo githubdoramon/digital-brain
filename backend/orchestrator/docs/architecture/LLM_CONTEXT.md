@@ -144,3 +144,27 @@ go to the local authenticated system-log stream, never to external telemetry.
 Defaults work without editing `.env` for a 64k deployment. Optional settings are
 documented in `backend/env.template`. Live summary quality, latency and provider
 token accounting require separate runtime evaluation.
+
+## Thread research workbook
+
+During project and memory research, each completed read can contribute short,
+attributed passages. The main agent can pin a verbatim passage by original ID
+alongside its next tool call. The controller checks the quote against an inspected
+original. Search hits remain leads. The next step sees the latest tool batch in
+full. Older supported read batches become compact records of the search scope,
+result handles and pagination. The working set holds up to ten passages of 420
+characters. Selected passages take priority. Mixed operations, derived media,
+and results carrying otherwise unavailable facts retain their ordinary context
+handling. Controller validation and bounded final synthesis can still use the
+original run results.
+
+After each research batch the controller checkpoints changed passage addresses
+under the thread owner and start revision. Each stores the source type, ID,
+field, character offset, length and digest. A completed exchange commits its
+workspace and open evidence needs atomically. An interrupted request can recover
+its draft when retried, and a continuation can resume a draft on the same active
+goal. On resumption, up to five passages are reopened under current source access
+and compared with their digests. An edited, deleted or unreadable passage stays
+unverified. A research turn with restored passages supplies the planner with the
+saved goal and constraints, passages, and latest dialogue pair. The router
+retains its bounded dialogue for interpreting changes of subject.

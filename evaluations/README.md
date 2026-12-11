@@ -114,9 +114,28 @@ Generated datasets, captured requests, logs and reports belong under the ignored
   provider requests without running inference. `--prompt v4` applies the saved
   wording for goal relation and saved notes. Omit it to use production wording.
 
-From the repository root, render the 92-case router export.
+From the repository root, render the router export with the held-out cases.
 
 ```sh
 PYTHONPATH=backend/orchestrator LLM_BASE_URL=http://127.0.0.1:11434/v1 \
   backend/orchestrator/.venv/bin/python evaluations/intent_router/build.py --holdout --prompt v4
+```
+
+### Project research after routing
+
+Use the Intent Router cases for subject continuity and requested source scope.
+Use the research tool-use dataset in `research_tools/` for the next assistant
+action after retrieval. Hold the route fixed and vary the available evidence and
+the user's question. Score the actual tool call, including filters, anchor and
+exchange size. The application tests exercise persistence, bounded retries and
+partial answers. For a full-flow comparison, seed the same synthetic sources,
+run the controller with real model decisions, and score inspected originals,
+the final supported claim, missing-source disclosure and input tokens.
+
+Render the four post-router cases locally from the repository root.
+
+```sh
+PYTHONPATH=backend/orchestrator LLM_BASE_URL=http://127.0.0.1:11434/v1 \
+  LLM_CHAT_MODEL_SMART=qwen4-35b-a3b LLM_CHAT_MODEL_FAST=qwen4-35b-a3b \
+  backend/orchestrator/.venv/bin/python evaluations/research_tools/build.py
 ```

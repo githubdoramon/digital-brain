@@ -462,6 +462,7 @@ async def test_chat_resumes_persisted_goal_and_correction_after_detours(database
             "intent": "conversational",
             "confidence": 0.99,
             "pre_resolve_contacts": False,
+            **{key: False for key in response_format["json_schema"]["schema"]["required"] if key.startswith("read_")},
             "workspace_relation": "side" if question.startswith("Quick aside") else "continue",
             "workspace_note_kind": "correction" if question == correction else "follow_up",
             "needs_saved_notes": question == resume,
