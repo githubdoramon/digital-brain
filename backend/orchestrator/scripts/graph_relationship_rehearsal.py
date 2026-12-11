@@ -414,6 +414,7 @@ def exercise_claims():
     import knowledge
     from messaging_archive import set_connection
     from messaging_normalization import Provider
+    from prompts.context import get_knowledge_context
 
     account = set_connection(OWNER, True, Provider.TELEGRAM)
     with db.get_conn() as conn, conn.cursor() as cur:
@@ -524,6 +525,10 @@ def exercise_claims():
         check("claim_search_checks", [row["assertion_id"] for row in lexical] == [first[0]])
         check("claim_search_checks", [row["assertion_id"] for row in matching_label] == [first[0]])
         check("claim_search_checks", not denied)
+        with db.bounded_graph_reads():
+            excerpts = get_knowledge_context(OWNER, "What do I know about Violet?", limit=1)
+            check("claim_search_checks", "Corrected fixture engine" in (excerpts or ""))
+            check("claim_search_checks", not get_knowledge_context(OTHER, "Violet", limit=1))
     with patch.object(knowledge, "vector_for", return_value=(1.0, 0.0)):
         semantic = knowledge.list_items(OWNER, query="ultramarine")
         check("claim_search_checks", [row["assertion_id"] for row in semantic] == [first[0]])

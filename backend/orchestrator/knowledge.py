@@ -234,6 +234,29 @@ def list_items(
         # the visible evidence and subjects only for the selected page.
         candidate_subjects = "graph_claim_subject_rows" if graph else graph_knowledge.SUBJECTS
         graph_fields = ",k.assertion_id,k.graph_version" if graph else ""
+        # A label match is a join input. An IN subquery inside the ranking OR
+        # can rescan claim subjects for every scored claim when it can't hash.
+        # For graph labels, match the text before checking source access.
+        alias_matches = f"""
+            matching_aliases AS MATERIALIZED (
+                SELECT a.entity_ref,a.node_id
+                FROM graph_subject_aliases a JOIN graph_scopes s USING(scope_id)
+                WHERE s.owner_email=%(owner)s AND %(query)s::text IS NOT NULL
+                  AND to_tsvector('simple',a.label) @@ to_tsquery('simple',%(words)s)
+            ), labeled_claims AS MATERIALIZED (
+                SELECT DISTINCT s.knowledge_id
+                FROM {candidate_subjects} s JOIN matching_aliases a ON a.entity_ref=s.subject_ref
+                WHERE graph_can_read_nodes(ARRAY[a.node_id])
+            ),
+        """ if graph else f"""
+            labeled_claims AS MATERIALIZED (
+                SELECT DISTINCT s.knowledge_id
+                FROM {candidate_subjects} s JOIN {graph_knowledge.ENTITIES} e
+                  ON e.entity_ref=s.subject_ref
+                WHERE e.user_email=%(owner)s AND %(query)s::text IS NOT NULL
+                  AND to_tsvector('simple',e.label) @@ to_tsquery('simple',%(words)s)
+            ),
+        """
         if graph and 0 < len(vector) <= 16000 and max(map(abs, vector)) <= 3.402823466e38:
             # The indexer stores finite embeddings. Keep array cosine for older
             # irregular arrays and use pgvector for the common dense shape.
@@ -278,7 +301,7 @@ def list_items(
         page_order = ", ".join(f"p.{field}" for field in rank_fields)
         cur.execute(
             f"""
-            WITH eligible AS (
+            WITH {alias_matches} eligible AS (
                 SELECT k.knowledge_id,k.manual,k.importance,k.updated_at,k.embedding,k.search_text{graph_fields}
                 FROM {candidates} k
                 WHERE k.user_email=%(owner)s AND (%(include_deleted)s OR k.deleted_at IS NULL)
@@ -298,7 +321,8 @@ def list_items(
                 SELECT k.knowledge_id,k.manual,k.importance,k.updated_at{graph_fields},
                     greatest(coalesce(similarity.score,0),
                         ts_rank(k.search_text,to_tsquery('simple',%(words)s))) AS score
-                FROM eligible k CROSS JOIN LATERAL (
+                FROM eligible k LEFT JOIN labeled_claims labels USING(knowledge_id)
+                CROSS JOIN LATERAL (
                     SELECT CASE WHEN cardinality(k.embedding)=cardinality(%(vector)s::float8[])
                             AND cardinality(%(vector)s::float8[])>0
                         THEN {cosine} END AS score
@@ -306,10 +330,7 @@ def list_items(
                 ) similarity
                 WHERE (%(query)s::text IS NULL OR k.search_text @@ to_tsquery('simple',%(words)s)
                     OR similarity.score >= 0.65
-                    OR k.knowledge_id IN (
-                        SELECT s.knowledge_id FROM {candidate_subjects} s JOIN {graph_knowledge.ENTITIES} e
-                        ON e.entity_ref=s.subject_ref WHERE e.user_email=%(owner)s
-                        AND to_tsvector('simple',e.label) @@ to_tsquery('simple',%(words)s)))
+                    OR labels.knowledge_id IS NOT NULL)
             ), page AS MATERIALIZED (
                 SELECT * FROM (
                     SELECT * FROM matched
