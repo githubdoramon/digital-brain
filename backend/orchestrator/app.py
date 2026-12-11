@@ -26,6 +26,7 @@ import knowledge_jobs
 import meeting_transcript_jobs
 import messaging_media_worker
 import microsoft_calendar_sync_jobs
+import project_brief_trials
 import proposed_event_jobs
 import teams_media
 import teams_sync
@@ -56,6 +57,7 @@ from routes.microsoft_calendar import create_microsoft_calendar_router
 from routes.my_day import router as my_day_router
 from routes.news import create_news_router
 from routes.places import create_places_router
+from routes.project_brief_trials import router as project_brief_trial_router
 from routes.proposals import create_proposals_router
 from routes.proposed_events import create_proposed_events_router
 from routes.rules import create_rules_router
@@ -186,6 +188,7 @@ async def lifespan(_app: FastAPI):
     messaging_media_worker.start_worker()
     teams_media.start_worker()
     intelligence_jobs.start_worker()
+    project_brief_trials.start_worker()
     knowledge_jobs.start_worker()
     # Optional model readiness must never hold ASGI startup or other workers.
     warmup_task = asyncio.create_task(_warm_chat_models_in_background(), name="chat-model-warmup")
@@ -197,6 +200,7 @@ async def lifespan(_app: FastAPI):
         with suppress(asyncio.CancelledError):
             await warmup_task
         knowledge_jobs.stop_worker()
+        project_brief_trials.stop_worker()
         intelligence_jobs.stop_worker()
         teams_sync.stop_worker()
         messaging_media_worker.stop_worker()
@@ -228,6 +232,7 @@ api.include_router(create_llm_proxy_router())
 api.include_router(create_contacts_router())
 api.include_router(create_messaging_router())
 api.include_router(create_intelligence_router())
+api.include_router(project_brief_trial_router)
 api.include_router(create_knowledge_router())
 api.include_router(create_rules_router())
 api.include_router(create_places_router())

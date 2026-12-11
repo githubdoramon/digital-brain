@@ -1,0 +1,379 @@
+"""Durable, isolated evaluation of incoming evidence against real project briefs."""
+
+from __future__ import annotations
+
+import threading
+from uuid import uuid4
+
+from fastapi import HTTPException
+from psycopg import errors
+from psycopg.types.json import Jsonb
+
+import db
+import graph_projects
+import project_brief_evidence as evidence
+import project_brief_model as model
+from auth import ALLOWED_USERS, DEV_BYPASS_AUTH, DEV_USER_EMAIL
+from observability.logger import get_runtime_logger
+
+logger = get_runtime_logger(__name__)
+_STOP = threading.Event()
+_THREAD: threading.Thread | None = None
+
+
+def start(owner, project_ids):
+    try:
+        with db.bounded_graph_reads(), db.get_conn() as conn, conn.cursor() as cur:
+            # One brief snapshot and subscription boundary. Source transactions
+            # that start after this lock capture arrivals after this commit.
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            cur.execute("SET LOCAL lock_timeout='3s'")
+            cur.execute("LOCK TABLE intelligence_sources IN SHARE MODE")
+            graph_projects.bind(cur, owner)
+            cur.execute(
+                """SELECT project_id,user_email,title,description,goal FROM intelligence_projects
+                WHERE user_email=%s AND project_id=ANY(%s) AND status='ongoing' AND NOT archived""",
+                (owner, project_ids),
+            )
+            projects = {p["project_id"]: p for p in cur.fetchall()}
+            if len(projects) != len(project_ids):
+                raise HTTPException(404, "An ongoing project is unavailable")
+            initial = {ident: evidence.baseline(cur, projects[ident]) for ident in project_ids}
+            if any(not p for p in initial.values()):
+                raise HTTPException(404, "An ongoing project is unavailable")
+            trial_id = uuid4()
+            cur.execute(
+                "INSERT INTO project_brief_trials(trial_id,owner_email,state) VALUES (%s,%s,%s)",
+                (trial_id, owner, Jsonb({"projects": initial, "order": project_ids})),
+            )
+            evidence.remember_inputs(
+                cur, trial_id, [p for project in initial.values() for p in project["baseline"]]
+            )
+            conn.commit()
+        return trial_id
+    except errors.UniqueViolation as exc:
+        raise HTTPException(409, "Stop the active trial before starting another") from exc
+    except (errors.LockNotAvailable, errors.SerializationFailure, errors.QueryCanceled) as exc:
+        raise HTTPException(
+            503, "Brain is receiving new information. Try starting the trial again."
+        ) from exc
+
+
+def list_trials(owner):
+    with db.get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """SELECT trial_id,started_at,stopped_at FROM project_brief_trials
+            WHERE owner_email=%s ORDER BY started_at DESC LIMIT 30""",
+            (owner,),
+        )
+        return cur.fetchall()
+
+
+def get(owner, trial_id, *, before=None, project_id=None):
+    with db.bounded_graph_reads(), db.get_conn() as conn, conn.cursor() as cur:
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        graph_projects.bind(cur, owner)
+        trial = read_trial(cur, owner, trial_id)
+        if not evidence.inputs_readable(cur, trial_id):
+            return {"trial_id": trial_id, "stopped_at": trial["stopped_at"], "unavailable": True}
+        state = trial["state"]
+        projects = []
+        for ident in state["order"]:
+            project = state["projects"][ident]
+            projects.append(
+                {k: v for k, v in project.items() if k not in {"baseline", "routing", "links"}}
+                | {"sources_used": sum(1 for p in project["baseline"] if p.get("source_id"))}
+            )
+        cur.execute(
+            f"""SELECT a.arrival_id,a.arrived_at,a.outcome,a.review
+            FROM project_brief_arrivals a
+            JOIN graph_node_origins o ON o.relation='intelligence_sources'
+              AND o.row_key=jsonb_build_array(a.source_id::text)
+            WHERE trial_id=%s AND outcome IN ('reviewed','quiet','failed')
+              AND (%s::bigint IS NULL OR arrival_id<%s)
+              AND (%s::text IS NULL OR (review->'projects') ? %s)
+              AND {evidence.READABLE.format(node="o.node_id")}
+            ORDER BY arrival_id DESC LIMIT 31""",
+            (trial_id, before, before, project_id, project_id),
+        )
+        activity = cur.fetchall()
+        cur.execute(
+            """SELECT count(*) FILTER(WHERE outcome IS NULL) AS pending,
+                      count(*) FILTER(WHERE outcome='failed') AS failed
+               FROM project_brief_arrivals WHERE trial_id=%s""",
+            (trial_id,),
+        )
+        totals = cur.fetchone()
+        return {
+            "trial_id": trial_id,
+            "started_at": trial["started_at"],
+            "stopped_at": trial["stopped_at"],
+            "version": trial["version"],
+            "failures": trial["failures"],
+            "working": trial["working"],
+            "projects": projects,
+            "activity": activity[:30],
+            "totals": totals,
+            "next_before": activity[29]["arrival_id"] if len(activity) > 30 else None,
+        }
+
+
+def read_trial(cur, owner, trial_id, *, lock=False):
+    cur.execute(
+        """SELECT *,coalesce(lease_until>clock_timestamp(),false) AS working
+           FROM project_brief_trials WHERE owner_email=%s AND trial_id=%s"""
+        + (" FOR UPDATE" if lock else ""),
+        (owner, trial_id),
+    )
+    trial = cur.fetchone()
+    if not trial:
+        raise HTTPException(404, "Trial not found")
+    return trial
+
+
+def control(owner, trial_id, action):
+    with db.get_conn() as conn, conn.cursor() as cur:
+        trial = read_trial(cur, owner, trial_id, lock=True)
+        if action == "stop":
+            cur.execute(
+                """UPDATE project_brief_trials SET stopped_at=coalesce(stopped_at,clock_timestamp()),
+                       lease_token=NULL,lease_until=NULL WHERE trial_id=%s""",
+                (trial_id,),
+            )
+        elif action == "retry":
+            if trial["stopped_at"]:
+                raise HTTPException(409, "This trial has stopped")
+            cur.execute(
+                "UPDATE project_brief_trials SET failures=0,retry_at=now() WHERE trial_id=%s",
+                (trial_id,),
+            )
+        else:
+            cur.execute("DELETE FROM project_brief_trials WHERE trial_id=%s", (trial_id,))
+        conn.commit()
+
+
+def edit(owner, trial_id, project_id, kind, ident, version, *, text, pinned):
+    if (text is None and pinned is None) or (kind == "items" and text and len(text) > 500):
+        raise HTTPException(422, "Enter a brief item of 500 characters or fewer")
+    with db.bounded_graph_reads(), db.get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur, owner)
+        trial = read_trial(cur, owner, trial_id, lock=True)
+        if trial["version"] != version:
+            raise HTTPException(409, "The brief changed. Refresh and retry your edit.")
+        if not evidence.inputs_readable(cur, trial_id):
+            raise HTTPException(409, "This trial’s original evidence is no longer available")
+        state = trial["state"]
+        entry = state["projects"].get(project_id, {}).get(kind, {}).get(ident)
+        if entry is None:
+            raise HTTPException(404, "Brief entry not found")
+        if text is not None:
+            entry.update(text=text, edited=True)
+        if pinned is not None:
+            entry["pinned"] = pinned
+        cur.execute(
+            "UPDATE project_brief_trials SET state=%s,version=version+1 WHERE trial_id=%s",
+            (Jsonb(state), trial_id),
+        )
+        conn.commit()
+
+
+def claim():
+    owners = [DEV_USER_EMAIL] if DEV_BYPASS_AUTH else sorted(ALLOWED_USERS)
+    token = uuid4()
+    with db.get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """WITH candidate AS (
+                SELECT trial_id FROM project_brief_trials t
+                WHERE stopped_at IS NULL AND owner_email=ANY(%s) AND (lease_until IS NULL OR lease_until<now())
+                  AND failures<3 AND retry_at<=now() AND (
+                    EXISTS(SELECT FROM jsonb_each(t.state->'projects') p WHERE p.value->>'generated'='false')
+                    OR EXISTS(SELECT FROM project_brief_arrivals a WHERE a.trial_id=t.trial_id AND outcome IS NULL)
+                  )
+                ORDER BY retry_at,started_at LIMIT 1 FOR UPDATE SKIP LOCKED
+            )
+            UPDATE project_brief_trials t SET lease_token=%s,lease_until=clock_timestamp()+interval '8 minutes'
+            FROM candidate c WHERE t.trial_id=c.trial_id
+            RETURNING t.trial_id,t.owner_email,t.state,t.lease_token,t.version,t.started_at""",
+            (owners, token),
+        )
+        job = cur.fetchone()
+        conn.commit()
+    return job
+
+
+def next_arrival(job, *, generating):
+    with db.bounded_graph_reads(), db.get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur, job["owner_email"])
+        if not evidence.inputs_readable(cur, job["trial_id"]):
+            return False, None, None, []
+        if generating:
+            return True, None, None, []
+        cur.execute(
+            """SELECT arrival_id,source_id,arrived_at FROM project_brief_arrivals
+            WHERE trial_id=%s AND outcome IS NULL ORDER BY arrival_id LIMIT 1""",
+            (job["trial_id"],),
+        )
+        arrival = cur.fetchone()
+        if not arrival:
+            return True, None, None, []
+        packet, context = evidence.arrival_context(
+            cur, arrival["source_id"], arrival["arrived_at"], job["started_at"]
+        )
+        return True, arrival, packet, context
+
+
+def finish(
+    job,
+    *,
+    state=None,
+    arrival=None,
+    outcome=None,
+    review=None,
+    inputs=(),
+    failed=False,
+    blocked=False,
+):
+    with db.bounded_graph_reads(), db.get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur, job["owner_email"])
+        cur.execute(
+            """SELECT version,failures FROM project_brief_trials WHERE trial_id=%s AND lease_token=%s
+               AND stopped_at IS NULL AND lease_until>clock_timestamp() FOR UPDATE""",
+            (job["trial_id"], job["lease_token"]),
+        )
+        current = cur.fetchone()
+        if not current:
+            return
+        trial_id = job["trial_id"]
+        changed = current["version"] != job["version"]
+        failures = current["failures"] + 1 if failed and not changed else 0
+        if not changed and not blocked and (state is not None or inputs):
+            # Foreign-key checks serialize a concurrent source erasure with the
+            # derivation receipt. The complete result is committed atomically.
+            evidence.remember_inputs(cur, trial_id, inputs)
+            blocked = not evidence.inputs_readable(cur, trial_id)
+            if blocked:
+                conn.rollback()
+                finish(job, blocked=True)
+                return
+        if not changed and not blocked and arrival and (not failed or failures >= 3):
+            cur.execute(
+                """UPDATE project_brief_arrivals SET outcome=%s,review=%s
+                WHERE trial_id=%s AND arrival_id=%s AND outcome IS NULL""",
+                (
+                    "failed" if failed else outcome,
+                    Jsonb(review) if review else None,
+                    trial_id,
+                    arrival["arrival_id"],
+                ),
+            )
+            if failures >= 3:
+                failures = 0  # Record the failed arrival and continue following the rest.
+        save = not changed and not blocked and not failed and state is not None
+        cur.execute(
+            """UPDATE project_brief_trials SET lease_token=NULL,lease_until=NULL,
+                   failures=%s,retry_at=clock_timestamp()+make_interval(secs=>%s),
+                   stopped_at=CASE WHEN %s THEN clock_timestamp() ELSE stopped_at END,
+                   state=coalesce(%s,state),version=version+%s WHERE trial_id=%s""",
+            (
+                failures,
+                15 * failures,
+                blocked,
+                Jsonb(state) if save else None,
+                int(save),
+                trial_id,
+            ),
+        )
+        conn.commit()
+
+
+def extend_lease(job):
+    with db.get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """UPDATE project_brief_trials SET lease_until=clock_timestamp()+interval '8 minutes'
+            WHERE trial_id=%s AND lease_token=%s AND lease_until>clock_timestamp()
+              AND version=%s AND stopped_at IS NULL""",
+            (job["trial_id"], job["lease_token"], job["version"]),
+        )
+        renewed = cur.rowcount == 1
+        conn.commit()
+        return renewed
+
+
+def process_once():
+    job = claim()
+    if not job:
+        return False
+
+    arrival = None
+    generating = None
+    try:
+        state = job["state"]
+        projects = state["projects"]
+        generating = next((p for p in projects.values() if not p["generated"]), None)
+        readable, arrival, packet, context = next_arrival(job, generating=generating is not None)
+        if not readable:
+            finish(job, blocked=True)
+            return True
+        if generating:
+            projects[generating["id"]] = model.generate(generating)
+            finish(job, state=state)
+            return True
+        if not arrival or not packet:
+            finish(job, arrival=arrival, outcome="unavailable")
+            return True
+        hints = evidence.candidates(projects, packet, context)
+        revised = {}
+        reviews = {}
+        candidates = list(hints)
+        for offset in range(0, len(candidates), model.REVIEW_BATCH_SIZE):
+            if offset and (_STOP.is_set() or not extend_lease(job)):
+                finish(job)
+                return True
+            batch = {
+                ident: hints[ident]
+                for ident in candidates[offset : offset + model.REVIEW_BATCH_SIZE]
+            }
+            batch_projects, batch_reviews = model.review(projects, batch, packet, context)
+            revised.update(batch_projects)
+            reviews.update(batch_reviews)
+        changed = any(projects[ident] != updated for ident, updated in revised.items())
+        projects.update(revised)
+        entry = {"source": model.projection(packet), "projects": reviews}
+        finish(
+            job,
+            state=state if changed else None,
+            arrival=arrival,
+            outcome="reviewed" if hints else "quiet",
+            review=entry,
+            inputs=[packet, *context] if hints else [],
+        )
+    except Exception as exc:
+        # Never put project evidence, model output or user identifiers in logs.
+        logger.warning("[project_brief_trial] review failed reason=%s", type(exc).__name__)
+        finish(job, arrival=arrival if not generating else None, failed=True)
+    return True
+
+
+def _loop():
+    while not _STOP.is_set():
+        try:
+            if process_once():
+                continue
+        except Exception as exc:
+            logger.warning("[project_brief_trial] worker retry reason=%s", type(exc).__name__)
+        _STOP.wait(5)
+
+
+def start_worker():
+    global _THREAD
+    if _THREAD and _THREAD.is_alive():
+        return
+    _STOP.clear()
+    _THREAD = threading.Thread(target=_loop, name="project-brief-trial", daemon=True)
+    _THREAD.start()
+
+
+def stop_worker():
+    _STOP.set()
+    if _THREAD:
+        _THREAD.join(timeout=5)

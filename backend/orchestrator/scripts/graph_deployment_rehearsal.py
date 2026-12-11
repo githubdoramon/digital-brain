@@ -60,6 +60,7 @@ def run(populated, prior_output=None, startup=False):
                         "0105_graph_packet_manifest_reads.sql",
                         "0106_messaging_media.sql",
                         "0107_messaging_media_evidence.sql",
+                        "0108_project_brief_trials.sql",
                     ]
                     verify_graph_release()
                     with psycopg.connect(**info) as conn:
@@ -141,6 +142,7 @@ def run(populated, prior_output=None, startup=False):
                 "0105_graph_packet_manifest_reads.sql",
                 "0106_messaging_media.sql",
                 "0107_messaging_media_evidence.sql",
+                "0108_project_brief_trials.sql",
             ]
             verify_graph_release()
             backups = list(result.glob("before-0102.dump"))

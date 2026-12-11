@@ -1,0 +1,394 @@
+"""Bounded and versioned inputs for the private project brief trial."""
+
+import re
+from collections import Counter
+from datetime import datetime
+
+from psycopg.types.json import Jsonb
+
+import graph_projects
+from db import CHAT_MESSAGES
+from evidence_provenance import is_app_generated
+from intelligence_graph import document_excerpt_offset
+from todos import normalize_todo_status
+
+SOURCE_NODES = """
+    SELECT s.*, o.node_id
+    FROM intelligence_sources s JOIN graph_node_origins o
+      ON o.relation='intelligence_sources' AND o.row_key=jsonb_build_array(s.source_id::text)
+"""
+# The revision may be superseded, but its source record, audience, and other
+# graph dependencies must still be readable. An erased revision is never usable.
+RETAINED_SOURCE = """(
+    SELECT n.retired_at IS NULL AND n.erased_at IS NULL
+      AND EXISTS(SELECT FROM graph_read_grants g JOIN graph_scopes a ON a.scope_id=g.audience_scope
+          WHERE g.node_id=n.node_id AND (a.owner_email IS NULL OR a.owner_email=current_setting('brain.graph_viewer',true)))
+      AND EXISTS(SELECT FROM graph_structure WHERE basis_id=n.node_id AND predicate='SOURCE_RECORD')
+    FROM graph_nodes n WHERE n.node_id={node}
+)"""
+READABLE = f"""({RETAINED_SOURCE} AND graph_can_read_nodes(
+    ARRAY(SELECT input_id FROM graph_inputs_for({{node}}))))"""
+# Assistant turns are visible to the thread owner but are intentionally
+# ineligible as graph evidence. Reuse the canonical held-output-aware reader.
+ASSISTANT_CONTEXT_READABLE = """EXISTS(
+    SELECT FROM graph_node_origins o
+    JOIN graph_conversation_messages m ON o.row_key=jsonb_build_array(m.message_id::text)
+    JOIN conversation_threads t ON t.id=m.thread_id
+    WHERE o.relation='conversation_messages' AND o.node_id={node} AND m.role='assistant'
+      AND t.user_email=current_setting('brain.graph_viewer',true)
+)"""
+
+
+def inputs_readable(cur, trial_id):
+    cur.execute(
+        f"""WITH pinned AS MATERIALIZED (
+            SELECT node_id,source_id,context_only FROM project_brief_inputs WHERE trial_id=%s
+        ), dependencies AS (
+            SELECT p.node_id FROM pinned p WHERE source_id IS NULL AND NOT p.context_only
+            UNION
+            SELECT d.input_id FROM pinned p CROSS JOIN LATERAL graph_inputs_for(p.node_id) d
+            WHERE p.source_id IS NOT NULL OR p.context_only
+        )
+        SELECT NOT EXISTS(SELECT FROM pinned p WHERE p.source_id IS NOT NULL AND NOT coalesce(
+            {RETAINED_SOURCE.format(node="p.node_id")}, false))
+        AND NOT EXISTS(SELECT FROM pinned p WHERE p.context_only
+            AND NOT {ASSISTANT_CONTEXT_READABLE.format(node="p.node_id")})
+        AND graph_can_read_nodes(ARRAY(SELECT node_id FROM dependencies)) AS readable""",
+        (trial_id,),
+    )
+    return cur.fetchone()["readable"]
+
+
+def remember_inputs(cur, trial_id, packets):
+    rows = [
+        {"node": p["node_id"], "source": p.get("source_id"), "context": bool(p.get("context_only"))}
+        for p in packets
+    ]
+    if rows:
+        cur.execute(
+            """INSERT INTO project_brief_inputs(trial_id,node_id,source_id,context_only)
+            SELECT %s,r.node,r.source,r.context FROM jsonb_to_recordset(%s) r(node bigint,source bigint,context boolean)
+            ON CONFLICT DO NOTHING""",
+            (trial_id, Jsonb(rows)),
+        )
+
+
+def words(text):
+    return set(re.findall(r"[^\W\d_]{4,}", text.casefold())) - {
+        "about",
+        "after",
+        "also",
+        "before",
+        "been",
+        "could",
+        "from",
+        "have",
+        "just",
+        "like",
+        "more",
+        "need",
+        "project",
+        "should",
+        "some",
+        "than",
+        "that",
+        "their",
+        "them",
+        "then",
+        "there",
+        "these",
+        "they",
+        "this",
+        "time",
+        "want",
+        "were",
+        "what",
+        "when",
+        "where",
+        "will",
+        "with",
+        "would",
+        "your",
+    }
+
+
+def source_packet(row, query=""):
+    p = row["payload"]
+    body = (p.get("text") or "").strip()
+    if row["kind"] == "document":
+        offset = document_excerpt_offset(body, query)
+        # Keep the opening and one relevant section as independently citable passages.
+        passages = [body[:2000]] if not offset else [body[:650], body[offset : offset + 1500]]
+    else:
+        passages = [body[:2000]]
+    if row["kind"] == "event" and p.get("deleted"):
+        passages = [f"Cancelled event: {p.get('title') or 'Untitled event'}", *passages]
+    return {
+        "ref": f"source:{row['source_id']}",
+        "source_id": row["source_id"],
+        "node_id": row["node_id"],
+        "kind": row["kind"],
+        "entity_id": row["entity_id"],
+        "container": p.get("conversation_id") or p.get("thread_id"),
+        "title": (p.get("title") or "")[:200],
+        "occurred_at": str(p.get("effective_at") or p.get("sent_at") or ""),
+        "observed_at": row["observed_at"].isoformat(),
+        "outgoing": p.get("outgoing"),
+        "forwarded": p.get("forwarded"),
+        "historical_import": row["historical"],
+        "passages": [text for text in passages if text],
+        "editable": row["kind"] == "document" and row["owner_email"] is not None,
+    }
+
+
+def usable(row):
+    p = row["payload"]
+    return not (
+        p.get("excluded")
+        or p.get("learning_owner")
+        or is_app_generated(row)
+        or (p.get("deleted") and row["kind"] != "event")
+    )
+
+
+def baseline(cur, project):
+    project_id = project["project_id"]
+    cur.execute(
+        """SELECT graph_read_origin('project','intelligence_projects',jsonb_build_array(%s::text)) AS node_id""",
+        (project_id,),
+    )
+    node = cur.fetchone()["node_id"]
+    if node is None:
+        return None
+    description = "\n".join(
+        filter(None, (project["title"], project["goal"], project["description"]))
+    )
+    routing = sorted(words(description))
+    project_packet = {
+        "ref": f"project:{project_id}",
+        "kind": "project",
+        "node_id": node,
+        "passages": [description],
+    }
+    cur.execute(
+        f"""WITH members AS MATERIALIZED ({graph_projects.SCOPED_MEMBERS})
+        SELECT t.todo_id,t.description,t.status,t.due_date,t.assignee_kind,t.intelligence_manual_at,
+               m.record_node_id,t.analysis_owner
+        FROM members m JOIN graph_visible_tasks t ON m.kind='task' AND t.todo_id=m.record_id
+        ORDER BY (t.status='pending') DESC,t.updated_at DESC,t.todo_id LIMIT 24""",
+        ([project_id],),
+    )
+    tasks = [
+        {
+            "ref": f"task:{t['todo_id']}",
+            "kind": "task",
+            "node_id": t["record_node_id"],
+            "title": t["description"][:700],
+            "passages": [t["description"][:700]],
+            "status": normalize_todo_status(t["status"]),
+            "due_date": str(t["due_date"] or ""),
+            "editable": t["assignee_kind"] == "user"
+            and t["analysis_owner"] in (None, project["user_email"]),
+            "manual_edit": bool(t["intelligence_manual_at"]),
+        }
+        for t in cur.fetchall()
+    ]
+    cur.execute(
+        f"""SELECT k.knowledge_id,k.assertion_id,k.statement
+        FROM ({graph_projects.SCOPED_CLAIMS}) q JOIN graph_knowledge_items k USING(knowledge_id)
+        WHERE k.status='current' AND k.deleted_at IS NULL
+          AND (k.valid_from IS NULL OR k.valid_from<=now())
+          AND (k.valid_until IS NULL OR k.valid_until>now())
+        ORDER BY k.updated_at DESC,k.knowledge_id LIMIT 10""",
+        ([project_id],),
+    )
+    claims = [
+        {
+            "ref": f"knowledge:{k['knowledge_id']}",
+            "kind": "knowledge",
+            "node_id": k["assertion_id"],
+            "passages": [k["statement"][:700]],
+        }
+        for k in cur.fetchall()
+    ]
+    cur.execute(
+        f"""SELECT DISTINCT kind,record_id FROM ({graph_projects.SCOPED_MEMBERS}) m
+        WHERE kind IN ('event','document','thread','conversation')
+        ORDER BY kind,record_id LIMIT 120""",
+        ([project_id],),
+    )
+    links = [[r["kind"], r["record_id"]] for r in cur.fetchall()]
+    # Read linked records, then bounded lexical matches for projects with sparse links.
+    cur.execute(
+        f"""WITH members AS MATERIALIZED (
+            SELECT * FROM jsonb_to_recordset(%s) AS m(kind text, id text)
+        ), query AS (SELECT to_tsquery('simple',%s) AS terms),
+        recent_shared AS MATERIALIZED (
+            SELECT kind,entity_id,payload FROM intelligence_sources
+            WHERE kind IN ('event','document') AND (owner_email IS NULL OR owner_email=%s)
+            ORDER BY source_id DESC LIMIT 300
+        ), candidates AS MATERIALIZED (
+            SELECT kind,id,1 AS priority FROM members WHERE kind IN ('event','document')
+            UNION ALL
+            SELECT 'message',m.message_id,1 FROM members l
+            CROSS JOIN LATERAL (
+                SELECT message_id FROM graph_reader_messages WHERE conversation_id=l.id AND NOT deleted
+                ORDER BY sent_at DESC,message_id DESC LIMIT 16
+            ) m WHERE l.kind='conversation'
+            UNION ALL
+            SELECT 'chat',m.message_id::text,1 FROM members l
+            CROSS JOIN LATERAL (
+                SELECT message_id FROM graph_conversation_messages WHERE thread_id=l.id AND role='user'
+                ORDER BY created_at DESC,message_id DESC LIMIT 12
+            ) m WHERE l.kind='thread'
+            UNION ALL
+            SELECT d.kind,d.entity_id,0 FROM recent_shared d,query q
+            WHERE to_tsvector('simple',left(d.payload->>'text',4000)) @@ q.terms
+            UNION ALL
+            SELECT 'message',m.message_id,0 FROM (
+                SELECT m.message_id FROM messaging_messages m JOIN messaging_accounts a USING(account_id)
+                CROSS JOIN query q
+                WHERE a.user_email=%s AND NOT m.deleted AND m.body_tsv @@ q.terms
+                ORDER BY m.sent_at DESC,m.message_id LIMIT 20
+            ) m
+        )
+        SELECT hit.* FROM (SELECT kind,id,max(priority) AS priority FROM candidates GROUP BY kind,id) c
+        CROSS JOIN LATERAL (
+            {SOURCE_NODES}
+            WHERE s.kind=c.kind AND s.entity_id=c.id AND (s.owner_email IS NULL OR s.owner_email=%s)
+            ORDER BY s.source_id DESC LIMIT 1
+        ) hit
+        WHERE {READABLE.format(node="hit.node_id")}
+        ORDER BY c.priority DESC,hit.observed_at DESC,hit.source_id DESC LIMIT 32""",
+        (
+            Jsonb([{"kind": kind, "id": ident} for kind, ident in links]),
+            " | ".join(sorted(words(project["title"]))[:8]),
+            project["user_email"],
+            project["user_email"],
+            project["user_email"],
+        ),
+    )
+    sources = [source_packet(r, " | ".join(routing)) for r in cur.fetchall() if usable(r)]
+    return {
+        "id": project_id,
+        "title": project["title"],
+        "routing": routing,
+        "links": links,
+        "baseline": [project_packet, *tasks, *claims, *sources],
+        "items": {},
+        "drafts": {},
+        "records": {},
+        "generated": False,
+    }
+
+
+def arrival_context(cur, source_id, arrived_at, trial_started_at):
+    cur.execute(
+        f"""{SOURCE_NODES} WHERE s.source_id=%s
+        AND (s.owner_email IS NULL OR s.owner_email=current_setting('brain.graph_viewer',true))
+        AND {READABLE.format(node="o.node_id")}""",
+        (source_id,),
+    )
+    row = cur.fetchone()
+    if not row or not usable(row):
+        return None, []
+    packet = source_packet(row)
+    if row["kind"] in {"message", "chat"} and packet["occurred_at"]:
+        try:
+            occurred = datetime.fromisoformat(packet["occurred_at"].replace("Z", "+00:00"))
+            if occurred.tzinfo and occurred < trial_started_at:
+                packet["historical_import"] = True
+        except ValueError:
+            pass
+    if row["kind"] not in ("message", "chat") or not packet["container"]:
+        return packet, []
+
+    key = "conversation_id" if row["kind"] == "message" else "thread_id"
+    cur.execute(
+        f"""WITH recent AS MATERIALIZED (
+            SELECT source_id,entity_id,observed_at FROM intelligence_sources
+            WHERE owner_email=current_setting('brain.graph_viewer',true) AND kind=%s
+            AND payload->>%s=%s AND source_id<%s AND observed_at<=%s
+            ORDER BY source_id DESC LIMIT 60
+        ), heads AS (
+            SELECT DISTINCT ON (entity_id) source_id,observed_at FROM recent ORDER BY entity_id,source_id DESC
+        )
+        {SOURCE_NODES} JOIN heads h USING(source_id)
+        WHERE s.entity_id<>%s AND {READABLE.format(node="o.node_id")}
+        ORDER BY h.observed_at DESC,s.source_id DESC LIMIT 10""",
+        (row["kind"], key, packet["container"], source_id, arrived_at, row["entity_id"]),
+    )
+    context = [source_packet(r) for r in reversed(cur.fetchall()) if usable(r)]
+    if row["kind"] == "chat":
+        cur.execute(
+            f"""SELECT m.message_id,m.content,o.node_id
+            FROM {CHAT_MESSAGES} current_turn
+            JOIN {CHAT_MESSAGES} m ON m.thread_id=current_turn.thread_id
+            JOIN graph_node_origins o ON o.relation='conversation_messages'
+                 AND o.row_key=jsonb_build_array(m.message_id::text)
+            JOIN conversation_threads t ON t.id=m.thread_id
+            WHERE current_turn.message_id::text=%s AND m.role='assistant'
+              AND (m.created_at,m.message_id)<(current_turn.created_at,current_turn.message_id)
+              AND t.user_email=current_setting('brain.graph_viewer',true)
+              AND graph_can_read_nodes(ARRAY(SELECT input_id FROM graph_inputs_for(o.node_id)))
+            ORDER BY m.created_at DESC,m.message_id DESC LIMIT 1""",
+            (packet["entity_id"],),
+        )
+        prior_reply = cur.fetchone()
+        if prior_reply:
+            context.append(
+                {
+                    "ref": f"context:{prior_reply['message_id']}",
+                    "kind": "assistant_context",
+                    "node_id": prior_reply["node_id"],
+                    "context_only": True,
+                    "passages": [prior_reply["content"][:1500]],
+                }
+            )
+    return packet, context
+
+
+def candidates(projects, arrival, context):
+    incoming = words(" ".join([arrival["title"], *arrival["passages"]]))
+    surrounding = words(" ".join(p for s in context for p in s["passages"]))
+    result = {}
+    membership = {"message": "conversation", "chat": "thread"}.get(arrival["kind"], arrival["kind"])
+    target = arrival["container"] or arrival["entity_id"]
+    for ident, project in projects.items():
+        linked = [membership, target] in project["links"]
+        text = " ".join(
+            [
+                *(item["text"] for item in project["items"].values()),
+                *(
+                    packet.get("title", "")
+                    for packet in project["baseline"]
+                    if packet["kind"] == "task"
+                ),
+            ]
+        )
+        terms = set(project["routing"])
+        overlap = terms & (incoming | surrounding)
+        repeated = Counter(re.findall(r"[^\W\d_]{4,}", text.casefold()))
+        work_overlap = (incoming | surrounding) & words(text)
+        known_source = any(
+            pin.get("container") == target or pin["entity_id"] == arrival["entity_id"]
+            for item in project["items"].values()
+            for pin in item["evidence"]
+            if pin.get("source_id")
+        )
+        # Structured records and direct user turns are sparse enough to review
+        # without a lexical hit. Ordinary message traffic uses cheap hints.
+        if (
+            arrival["kind"] in {"event", "document", "chat"}
+            or linked
+            or known_source
+            or overlap
+            or len(work_overlap) >= 2
+            or any(repeated[w] > 1 for w in work_overlap)
+        ):
+            result[ident] = {
+                "linked": linked,
+                "known_source": known_source,
+                "terms": sorted(overlap | work_overlap)[:12],
+            }
+    return result
