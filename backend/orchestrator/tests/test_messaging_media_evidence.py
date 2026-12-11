@@ -90,8 +90,18 @@ async def test_whatsapp_media_is_downloaded_processed_committed_then_cleaned(evi
             return audio
     await whatsapp_media.download_one(Client(), job)
     assert storage.media_path(job["job_id"]).read_bytes() == audio
-    monkeypatch.setattr(worker.processing.speech_transcription, "transcribe_messenger_audio",
-                        lambda _: {"text": "A useful message", "upstreamModel": "test-model"})
+    normalized = wav_sample(rate=16000)
+
+    def normalize(source):
+        assert source == audio
+        return normalized
+
+    def transcribe(wav):
+        assert wav == normalized
+        return {"text": "A useful message", "upstreamModel": "test-model"}
+
+    monkeypatch.setattr(worker.processing, "normalize_audio", normalize)
+    monkeypatch.setattr(worker.processing.speech_transcription, "transcribe_messenger_audio", transcribe)
     assert worker.process_one()
     assert not storage.media_path(job["job_id"]).exists()
     with evidence_database() as conn:
