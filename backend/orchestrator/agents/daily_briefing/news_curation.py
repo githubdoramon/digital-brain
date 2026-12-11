@@ -183,7 +183,7 @@ def _curate_news_bucket(
     """Run and strictly validate one bounded editorial bucket."""
     bounded_articles = bucket_articles[:NEWS_CURATION_BUCKET_MAX_CANDIDATES]
     dropped_count = max(0, len(bucket_articles) - len(bounded_articles))
-    logger.info(
+    logger.debug(
         "[briefing.news] Curation bucket=%s candidates=%d overflow_dropped=%d",
         bucket_key,
         len(bucket_articles),
@@ -252,6 +252,7 @@ def _curate_news_bucket(
             ),
             timeout=NEWS_CURATION_TIMEOUT_SECONDS,
             max_turns=2,
+            sensitive_payload=True,
             result_validator=lambda value: _validate_news_curation_result(value, set(candidate_ids)),
         )
     except llm_admission.BackgroundDeferred:
@@ -300,26 +301,12 @@ def _curate_news_bucket(
             len(expected_ids),
         )
         return None
-    titles = {
-        article_id: str(article.get("title") or "Untitled").strip()[:120]
-        for article_id, article in bounded_articles
-    }
     kept_count = sum(1 for decision in decisions.values() if decision.get("keep"))
-    logger.info(
+    logger.debug(
         "[briefing.news] Curation bucket=%s kept=%d/%d overflow_dropped=%d",
         bucket_key,
         kept_count,
         len(bounded_articles),
         dropped_count,
     )
-    for article_id, decision in decisions.items():
-        logger.info(
-            "[briefing.news] Curation decision bucket=%s article=%s title=%r keep=%s duplicate_of=%s reason=%r",
-            bucket_key,
-            article_id,
-            titles.get(article_id, "Untitled"),
-            bool(decision.get("keep")),
-            decision.get("duplicate_of"),
-            str(decision.get("reason") or "")[:180],
-        )
     return decisions

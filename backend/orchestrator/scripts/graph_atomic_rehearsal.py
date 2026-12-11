@@ -122,6 +122,8 @@ def exercise_briefing_tasks():
     from unittest.mock import patch
     from zoneinfo import ZoneInfo
 
+    from psycopg.types.json import Jsonb
+
     import db
     import graph_tasks
     import intelligence
@@ -178,8 +180,20 @@ def exercise_briefing_tasks():
     assert "briefing-shared-task" in task_ids(todos.list_unlinked_relevant_todos(
         pending_only=True, user_email=OTHER
     ))
-    assert set(intelligence.briefing_digest(OWNER)) == {"waits", "knowledge", "completed"}
-    counts["briefing_task_scope_checks"] = 8
+    with db.get_conn() as conn, conn.cursor() as cur:
+        graph_tasks.bind(cur, OWNER)
+        cur.execute("""INSERT INTO todos(todo_id,description,status,analysis_owner)
+            VALUES('briefing-completed-task','Fixture completed task','completed',%s)""", (OWNER,))
+        cur.execute("""SELECT source_id FROM intelligence_sources
+            WHERE kind='event' AND entity_id='briefing-current' LIMIT 1""")
+        proof = [{"source_id": cur.fetchone()["source_id"], "quote": "fixture"}]
+        cur.execute("SELECT graph_add_task_action('briefing-completed-task','completed',%s)", (Jsonb(proof),))
+        conn.commit()
+    digest = intelligence.briefing_digest(OWNER)
+    assert set(digest) == {"waits", "knowledge", "completed"}
+    assert {"description": "Fixture completed task"} in digest["completed"]
+    assert {"description": "Fixture completed task"} not in intelligence.briefing_digest(OTHER)["completed"]
+    counts["briefing_task_scope_checks"] = 10
 
 
 def exercise_chat_workspace():

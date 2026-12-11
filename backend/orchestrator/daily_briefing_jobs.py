@@ -316,9 +316,8 @@ def _execute_daily_briefing_job_impl(
     from agents.daily_briefing.executor import handle_daily_briefing_request
 
     logger.info(
-        "[briefing.job] Starting job=%s user=%s date=%s tz=%s",
+        "[briefing.job] Starting job=%s date=%s tz=%s",
         job_id,
-        user_email,
         date_value,
         timezone_name,
     )

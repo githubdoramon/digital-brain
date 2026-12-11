@@ -541,6 +541,11 @@ def exercise_claims():
             list(knowledge.contact_matches(OWNER, "pottery specialist", limit=1)) == ["release-child"],
         )
         check("contact_knowledge_search_checks", not knowledge.contact_matches(OTHER, "pottery specialist"))
+    check("briefing_knowledge_checks", any(
+        row["statement"] == "Corrected fixture engine" and row["project_title"] == "release-project-first"
+        for row in intelligence.briefing_digest(OWNER)["knowledge"]
+    ))
+    check("briefing_knowledge_checks", not intelligence.briefing_digest(OTHER)["knowledge"])
 
 
 def exercise_delivery():

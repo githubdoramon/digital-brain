@@ -12,6 +12,7 @@ import json
 import os
 import re
 from datetime import datetime, timezone
+from time import perf_counter
 
 from psycopg.types.json import Jsonb
 
@@ -1506,39 +1507,93 @@ def knowledge_for(owner, *, contact_id=None, query=None, limit=40):
     return result
 
 
+def _read_briefing_digest_rows(cur, section, query, owner):
+    started = perf_counter()
+    logger.info("[briefing.digest] query=%s starting", section)
+    try:
+        cur.execute(query, (owner,))
+        rows = [dict(row) for row in cur.fetchall()]
+    except Exception as exc:
+        logger.warning("[briefing.digest] query=%s elapsed_ms=%.0f error=%s sqlstate=%s",
+                       section, (perf_counter() - started) * 1000, type(exc).__name__, getattr(exc, "sqlstate", None))
+        raise
+    logger.info("[briefing.digest] query=%s elapsed_ms=%.0f rows=%d",
+                section, (perf_counter() - started) * 1000, len(rows))
+    return rows
+
+
+# Filter by date and owner before the graph's access and premise checks.
+_GRAPH_BRIEFING_KNOWLEDGE = """
+    WITH recent AS MATERIALIZED (
+        SELECT k.knowledge_id,k.assertion_id,k.graph_version,k.statement,k.status,k.inferred,
+               k.updated_at,k.user_email,k.category
+        FROM graph_claim_rows k
+        WHERE k.user_email=%s AND k.deleted_at IS NULL
+          AND k.updated_at >= now() - interval '1 day' AND k.status <> 'historical'
+          AND (k.valid_until IS NULL OR k.valid_until >= now())
+          AND NOT EXISTS (SELECT FROM graph_saved_waits w WHERE w.knowledge_id=k.knowledge_id)
+    )
+    SELECT statement,status,inferred,project_title FROM (
+        SELECT k.*,project.title AS project_title,
+               (project.title IS NOT NULL AND k.category IN ('constraint','decision','goal')) AS project_priority
+        FROM recent k LEFT JOIN LATERAL (
+            SELECT p.title FROM graph_claim_subject_rows s JOIN intelligence_projects p
+              ON s.subject_ref='project:'||p.project_id AND p.user_email=k.user_email
+            WHERE s.knowledge_id=k.knowledge_id AND s.version=k.graph_version
+              AND NOT p.archived AND p.status IN ('ongoing','planned')
+            ORDER BY p.project_id LIMIT 1
+        ) project ON TRUE
+        ORDER BY project_priority DESC,k.updated_at DESC OFFSET 0
+    ) ranked
+    WHERE graph_can_read_nodes(ARRAY[assertion_id]) AND graph_premises_current(assertion_id,graph_version)
+    ORDER BY project_priority DESC,updated_at DESC LIMIT 5
+"""
+
+_GRAPH_BRIEFING_COMPLETED = """
+    WITH recent AS MATERIALIZED (
+        SELECT a.action_id,a.recorded_at FROM graph_task_actions a
+        JOIN graph_nodes n ON n.node_id=a.action_id JOIN graph_scopes s USING(scope_id)
+        WHERE s.owner_email=%s AND a.action='completed' AND a.recorded_at >= now() - interval '1 day'
+    )
+    SELECT t.description FROM recent a
+    JOIN graph_structure e ON e.basis_id=a.action_id AND e.predicate='ACTION_ON'
+    JOIN graph_node_origins o ON o.node_id=e.object_id AND o.relation='todos'
+    JOIN todos t ON t.todo_id=o.row_key->>0
+    WHERE t.status='completed' AND graph_can_read_nodes(ARRAY[a.action_id])
+    ORDER BY a.recorded_at DESC LIMIT 5
+"""
+
+
 def briefing_digest(owner):
     with bounded_graph_reads(), get_conn() as conn, conn.cursor() as cur:
         graph_enabled = graph_tasks.enabled()
         waits = []
-        wait_filter = ""
         if graph_enabled:
             import graph_saved_waits
 
             cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             graph_saved_waits.viewer(cur, owner)
-            cur.execute("""SELECT title FROM graph_open_saved_waits WHERE user_email=%s
-                ORDER BY evidence_at DESC,knowledge_id LIMIT 5""", (owner,))
-            waits = [dict(r) for r in cur.fetchall()]
-            wait_filter = "AND NOT EXISTS (SELECT FROM graph_saved_waits w WHERE w.knowledge_id=k.knowledge_id)"
-        cur.execute(
-            f"""SELECT k.statement,k.status,k.inferred,project.title AS project_title
+            waits = _read_briefing_digest_rows(cur, "saved_waits", """
+                SELECT title FROM graph_open_saved_waits WHERE user_email=%s
+                ORDER BY evidence_at DESC,knowledge_id LIMIT 5
+            """, owner)
+        knowledge_sql = _GRAPH_BRIEFING_KNOWLEDGE if graph_enabled else f"""
+            SELECT k.statement,k.status,k.inferred,project.title AS project_title
             FROM {graph_knowledge.ITEMS} k LEFT JOIN LATERAL (
                 SELECT p.title FROM {graph_knowledge.SUBJECTS} s JOIN intelligence_projects p
                 ON s.subject_ref='project:'||p.project_id AND p.user_email=k.user_email
                 WHERE s.knowledge_id=k.knowledge_id AND NOT p.archived AND p.status IN ('ongoing','planned')
                 ORDER BY p.project_id LIMIT 1) project ON TRUE
             WHERE k.user_email=%s AND k.deleted_at IS NULL
-            {wait_filter} AND updated_at >= NOW() - INTERVAL '1 day' AND status <> 'historical'
+            AND updated_at >= NOW() - INTERVAL '1 day' AND status <> 'historical'
             AND (valid_until IS NULL OR valid_until >= NOW())
-            ORDER BY (project.title IS NOT NULL AND k.category IN ('constraint','decision','goal')) DESC, updated_at DESC LIMIT 5""",
-            (owner,),
-        )
-        knowledge = [dict(r) for r in cur.fetchall()]
-        cur.execute(
-            f"""SELECT t.description FROM {graph_projects.TASK_EVIDENCE} e JOIN todos t USING(todo_id)
+            ORDER BY (project.title IS NOT NULL AND k.category IN ('constraint','decision','goal')) DESC, updated_at DESC LIMIT 5
+        """
+        completed_sql = _GRAPH_BRIEFING_COMPLETED if graph_enabled else f"""
+            SELECT t.description FROM {graph_projects.TASK_EVIDENCE} e JOIN todos t USING(todo_id)
             WHERE e.user_email=%s AND e.action='completed' AND t.status='completed'
-            AND e.recorded_at >= NOW() - INTERVAL '1 day' ORDER BY e.recorded_at DESC LIMIT 5""",
-            (owner,),
-        )
-        completed = [dict(r) for r in cur.fetchall()]
+            AND e.recorded_at >= NOW() - INTERVAL '1 day' ORDER BY e.recorded_at DESC LIMIT 5
+        """
+        knowledge = _read_briefing_digest_rows(cur, "recent_knowledge", knowledge_sql, owner)
+        completed = _read_briefing_digest_rows(cur, "completed_tasks", completed_sql, owner)
     return {"knowledge": knowledge, "completed": completed, **({"waits": waits} if graph_enabled else {})}
