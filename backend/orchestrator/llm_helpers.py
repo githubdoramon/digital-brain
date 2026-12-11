@@ -10,7 +10,7 @@ import json
 import os
 import time
 from collections.abc import AsyncGenerator, Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from typing import Any, Optional
@@ -34,7 +34,7 @@ from llm_policy import (
     request_rejection,
     request_timeout,
 )
-from observability.diagnostics import diagnostic
+from observability.diagnostics import diagnostic, suppress_diagnostics
 from observability.instrumentation import traced_llm_request
 from observability.logger import get_runtime_logger
 from time_context import model_time_message
@@ -1013,6 +1013,7 @@ async def stream_llm_chat(
     response_format: Optional[dict[str, Any]] = None,
     extra_body: Optional[dict[str, Any]] = None,
     context_policy: CompactionPolicy | None = None,
+    sensitive_payload: bool = False,
 ) -> AsyncGenerator[str, None]:
     with llm_admission.request_slot(_get_required_setting("LLM_BASE_URL", LLM_BASE_URL)):
         base_url = _get_required_setting("LLM_BASE_URL", LLM_BASE_URL)
@@ -1030,41 +1031,45 @@ async def stream_llm_chat(
             tools=tools,
             tool_choice=tool_choice,
         )
-        payload = await asyncio.to_thread(
-            _prepare_chat_request,
-            payload,
-            context_policy if context_policy is not None else CompactionPolicy(),
-        )
-        logger.info(
-            "[llm_helpers] LLM input (stream): %s",
-            json.dumps(payload.get("messages"), ensure_ascii=False),
-        )
-        logger.info(
-            "[llm_helpers] LLM available tools (stream): %s", json.dumps(tools, ensure_ascii=False)
-        )
-        logger.info(
-            "[llm_helpers] LLM tool choice (stream): %s",
-            json.dumps(tool_choice, ensure_ascii=False),
-        )
+        def prepare():
+            with suppress_diagnostics() if sensitive_payload else nullcontext():
+                return _prepare_chat_request(
+                    payload, context_policy if context_policy is not None else CompactionPolicy()
+                )
+
+        payload = await asyncio.to_thread(prepare)
+        if not sensitive_payload:
+            logger.info(
+                "[llm_helpers] LLM input (stream): %s",
+                json.dumps(payload.get("messages"), ensure_ascii=False),
+            )
+            logger.info(
+                "[llm_helpers] LLM available tools (stream): %s", json.dumps(tools, ensure_ascii=False)
+            )
+            logger.info(
+                "[llm_helpers] LLM tool choice (stream): %s",
+                json.dumps(tool_choice, ensure_ascii=False),
+            )
         resolved_timeout = request_timeout(payload, timeout or LLM_TIMEOUT)
         request_url = f"{base_url}/chat/completions"
-        logger.info(
-            "[llm_helpers] LLM outbound request (stream): %s",
-            json.dumps(
-                {
-                    "url": request_url,
-                    "method": "POST",
-                    "timeout_seconds": resolved_timeout,
-                    "headers": {
-                        "content-type": "application/json",
-                        "authorization_present": bool(get_llm_headers().get("Authorization")),
+        if not sensitive_payload:
+            logger.info(
+                "[llm_helpers] LLM outbound request (stream): %s",
+                json.dumps(
+                    {
+                        "url": request_url,
+                        "method": "POST",
+                        "timeout_seconds": resolved_timeout,
+                        "headers": {
+                            "content-type": "application/json",
+                            "authorization_present": bool(get_llm_headers().get("Authorization")),
+                        },
+                        "payload": payload,
                     },
-                    "payload": payload,
-                },
-                ensure_ascii=False,
-                default=str,
-            ),
-        )
+                    ensure_ascii=False,
+                    default=str,
+                ),
+            )
         timeout_config = httpx.Timeout(resolved_timeout, connect=10.0)
         last_exception: Exception | None = None
 
@@ -1072,7 +1077,9 @@ async def stream_llm_chat(
             try:
                 body = await response.aread()
             except Exception as exc:  # pragma: no cover - defensive logging path
-                return f"<unable to read error body: {type(exc).__name__}: {exc}>"
+                return "[redacted]" if sensitive_payload else f"<unable to read error body: {type(exc).__name__}: {exc}>"
+            if sensitive_payload:
+                return "[redacted]"
             return body.decode("utf-8", errors="replace").strip().replace("\n", " ")[:2000]
 
         retry_limit = 1 if llm_admission.is_background() else LLM_MAX_RETRIES
@@ -1170,7 +1177,7 @@ async def stream_llm_chat(
                 logger.error(
                     "[llm_helpers] LLM stream transport error type=%s detail=%s",
                     type(exc).__name__,
-                    str(exc),
+                    "[redacted]" if sensitive_payload else str(exc),
                 )
                 raise
 

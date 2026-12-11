@@ -125,6 +125,10 @@ def run(account_id: str, generation: int, session_path: str, pipe, parent_pid: i
                         counters["live_stage_accepted"] += accepted
                         if accepted:
                             last_staged = time.monotonic()
+                            from whatsapp_media import store_seed, wake_seeded_jobs
+                            stored = await asyncio.to_thread(store_seed, account_id, record, event.data.raw_proto)
+                            if stored:
+                                await asyncio.to_thread(wake_seeded_jobs, account_id, generation, record)
                         else:
                             counters["live_stage_rejected"] += 1
                     else:
@@ -208,9 +212,15 @@ def run(account_id: str, generation: int, session_path: str, pipe, parent_pid: i
         requester = asyncio.create_task(request_history())
         identities = asyncio.create_task(refresh_identities())
         health = asyncio.create_task(capture_health())
+        from whatsapp_media import run as download_media
+
+        media_task = asyncio.create_task(download_media(connected_event, client_holder, account_id, generation))
         try:
             await app.run()
         finally:
+            media_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await media_task
             health.cancel()
             with suppress(asyncio.CancelledError):
                 await health

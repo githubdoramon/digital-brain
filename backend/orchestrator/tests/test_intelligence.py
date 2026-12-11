@@ -148,6 +148,8 @@ def database(monkeypatch, request):
                         (OWNER,),
                     )
                 conn.execute((root / name).read_text())
+            conn.execute((root / "0106_messaging_media.sql").read_text())
+            conn.execute((root / "0107_messaging_media_evidence.sql").read_text())
         import knowledge
         import knowledge_jobs
         import learning_progress

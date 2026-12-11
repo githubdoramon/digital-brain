@@ -691,7 +691,9 @@ def search(
                 return []
             contact_filter = "AND (m.sender_identity_id=ANY(%s) OR m.conversation_id=ANY(%s))"
             contact_params = (senders, chats)
-        content_columns = "left(m.body,1200) AS snippet" if preview_only else "m.body,m.attachments,m.reply_id"
+        media_text = "COALESCE((SELECT messaging_media_text(raw) FROM messaging_messages raw WHERE raw.message_id=m.message_id),'')"
+        full_body = f"(m.body || {media_text})"
+        content_columns = f"left({full_body},1200) AS snippet" if preview_only else f"{full_body} AS body,m.attachments,m.reply_id"
         candidates = f"""SELECT m.message_id, m.conversation_id, m.sent_at,
             {content_columns}, m.deleted, m.outgoing, m.external_id,
             c.source_username, c.source_phone,
@@ -705,7 +707,11 @@ def search(
             JOIN messaging_conversations c ON c.conversation_id = m.conversation_id
             WHERE a.user_email = %s AND (%s::text IS NULL OR a.provider = %s)
               {sender_filter}
-              AND (%s = '' OR m.body_tsv @@ websearch_to_tsquery('simple', %s))
+              AND (%s = '' OR m.body_tsv @@ websearch_to_tsquery('simple', %s) OR EXISTS (
+                SELECT 1 FROM messaging_media_jobs media JOIN messaging_messages raw ON raw.message_id=media.message_id
+                WHERE media.message_id=m.message_id AND media.status='complete' AND NOT raw.deleted
+                  AND media.source_fingerprint=messaging_media_fingerprint(raw)
+                  AND media.result_tsv @@ websearch_to_tsquery('simple', %s)))
               AND (%s::text IS NULL OR m.conversation_id = %s)
               {contact_filter}
               AND (%s::timestamptz IS NULL OR m.sent_at >= %s::timestamptz)
@@ -718,7 +724,7 @@ def search(
         args = (
             query, query, owner,
             provider.value if provider else None, provider.value if provider else None,
-            query, query, conversation_id, conversation_id,
+            query, query, query, conversation_id, conversation_id,
             *contact_params,
             time_start, time_start, time_end, time_end, before_id, before_id,
         )
@@ -818,7 +824,9 @@ def message_context(owner: str, message_id: str, provider: Provider | None = Non
                 (SELECT m.* FROM @messages m, target t
                  WHERE m.conversation_id = %s AND (m.sent_at, m.message_id) > (t.sent_at, t.message_id)
                  ORDER BY m.sent_at, m.message_id LIMIT 5))
-            SELECT n.message_id, n.external_id, n.sent_at, n.body, n.deleted, n.attachments,
+            SELECT n.message_id, n.external_id, n.sent_at, n.body || COALESCE((
+                SELECT messaging_media_text(raw) FROM messaging_messages raw WHERE raw.message_id=n.message_id),'') AS body,
+                n.deleted, n.attachments,
                 n.outgoing, i.display_name AS sender_name, i.external_id AS sender_external_id
             FROM neighbors n JOIN messaging_identities i ON i.identity_id = n.sender_identity_id
             ORDER BY n.sent_at, n.message_id"""),

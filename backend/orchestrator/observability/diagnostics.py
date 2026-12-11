@@ -12,6 +12,7 @@ from observability.logger import get_runtime_logger
 
 logger = get_runtime_logger(__name__)
 _context = ContextVar("local_diagnostic_context", default=None)
+_suppressed = ContextVar("local_diagnostics_suppressed", default=False)
 _secret_fields = {
     "authorization",
     "api_key",
@@ -34,6 +35,16 @@ def diagnostic_scope(**values):
         yield
     finally:
         _context.reset(token)
+
+
+@contextmanager
+def suppress_diagnostics():
+    """Keep especially sensitive raw payloads out of local diagnostic logs."""
+    token = _suppressed.set(True)
+    try:
+        yield
+    finally:
+        _suppressed.reset(token)
 
 
 def redacted_json(values):
@@ -60,6 +71,8 @@ def redacted_json(values):
 
 
 def diagnostic(event, **values):
+    if _suppressed.get():
+        return
     if os.getenv("LLM_DIAGNOSTICS_ENABLED", "true").lower() in {"0", "false", "off", "no"}:
         return
     data = redacted_json({**(_context.get() or {}), **values})

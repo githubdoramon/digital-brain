@@ -181,18 +181,28 @@ def capture_history(account_id: str, generation: int, proto, self_jid: str):
 
     batch = []
     errors = []
-    for record in history_records(
-        proto, self_jid, on_error=lambda: errors.append(True), cutoff=history_cutoff()
+    for record, message_proto in history_records(
+        proto, self_jid, on_error=lambda: errors.append(True), cutoff=history_cutoff(), include_proto=True
     ):
-        batch.append(record)
+        batch.append((record, message_proto))
         if len(batch) == MAX_BATCH:
-            stage_records(account_id, generation, batch)
+            accepted = stage_records(account_id, generation, [record for record, _ in batch])
+            if accepted:
+                from whatsapp_media import store_seed
+                for record, source in batch:
+                    store_seed(account_id, record, source)
             batch = []
     if batch:
-        stage_records(account_id, generation, batch)
+        accepted = stage_records(account_id, generation, [record for record, _ in batch])
+        if accepted:
+            from whatsapp_media import store_seed
+            for record, source in batch:
+                store_seed(account_id, record, source)
     if errors:
         raise ValueError("history_incomplete")
     observe_history(account_id, generation, proto)
+    from whatsapp_media import recover_history_seeds
+    recover_history_seeds(account_id, generation, proto, self_jid, connect=get_conn)
 
 
 def claim_request(account_id: str, generation: int) -> dict | None:

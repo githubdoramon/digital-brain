@@ -44,6 +44,7 @@ services:
       - ./backend/orchestrator/storage/glasses-commands:/app/storage/glasses-commands
       - ./backend/orchestrator/storage/whatsapp:/app/storage/whatsapp
       - ./backend/orchestrator/storage/telegram:/app/storage/telegram
+      - messaging-media:/app/storage/messaging-media
 
   frontend:
     build:
@@ -100,6 +101,8 @@ services:
 
 volumes:
   postgres-data:
+    driver: local
+  messaging-media:
     driver: local
   mosquitto-data:
     driver: local

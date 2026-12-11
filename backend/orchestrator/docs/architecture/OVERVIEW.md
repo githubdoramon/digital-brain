@@ -22,6 +22,11 @@ capture, live account coverage, and the later knowledge/project/intelligence
 extensions are not established by this milestone; see the implementation boundary
 in the connector document.
 
+Audio and images from messaging sources use a private persistent processing
+spool, external speech/vision inference, and retained source-linked evidence.
+See [MESSAGING_MEDIA.md](MESSAGING_MEDIA.md) for recovery, limits and the
+untrusted-content inspection boundary.
+
 ## Runtime Layers
 
 ```mermaid

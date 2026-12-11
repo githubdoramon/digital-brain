@@ -6,7 +6,7 @@ import { getMicrosoftOAuthConfig, isValidOAuthState } from "@/app/api/microsoft-
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
-const scope = "openid profile email offline_access User.Read Chat.Read Team.ReadBasic.All Channel.ReadBasic.All ChannelMessage.Read.All";
+const scope = "openid profile email offline_access User.Read Chat.Read Team.ReadBasic.All Channel.ReadBasic.All ChannelMessage.Read.All Files.Read.All";
 
 export async function GET(request: NextRequest) {
   const redirect = (error?: string) => {

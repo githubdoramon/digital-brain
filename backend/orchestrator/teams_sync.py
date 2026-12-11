@@ -25,13 +25,16 @@ class Text(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.parts = []
+        self.has_hosted_media = False
 
     def handle_data(self, data):
         self.parts.append(data)
 
-    def handle_starttag(self, tag, attrs):  # noqa: ARG002
+    def handle_starttag(self, tag, attrs):
         if tag in ("br", "p", "div", "li"):
             self.parts.append("\n")
+        if any("/hostedcontents/" in (value or "").lower() for _, value in attrs):
+            self.has_hosted_media = True
 
 
 def projection(item, source, tenant, self_id, cutoff, reply_id=None):
@@ -55,15 +58,17 @@ def projection(item, source, tenant, self_id, cutoff, reply_id=None):
         return None
     body = item.get("body") or {}
     value = str(body.get("content") or "")
+    has_hosted_media = False
     if body.get("contentType") == "html":
         parser = Text()
         parser.feed(value)
         value = "".join(parser.parts).strip()
+        has_hosted_media = parser.has_hosted_media
     if len(value) > 65536:
         return None
     attachments = [{"type": "attachment", "filename": str(a.get("name") or "")[:512], "size": 0}
                    for a in (item.get("attachments") or [])[:5] if isinstance(a, dict)]
-    if not value and not attachments and not deleted:
+    if not value and not attachments and not deleted and not has_hosted_media:
         return None
     return {"kind": "revoke" if deleted else "edit" if edited else "message", "origin": "history", "chat": source["archive_chat"],
             "sender": (stable_id(sender_tenant, sender_id) + "@teams.user") if sender_id else "", "id": str(message_id),

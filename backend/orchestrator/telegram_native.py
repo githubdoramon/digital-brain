@@ -226,6 +226,7 @@ def run(account_id: str, generation: int, session_path: str, pipe, parent_pid: i
         await client.connect()
         capture_task = None
         profile_task = None
+        media_task = None
         try:
             await authorize(client, pipe, state)
             me = await client.get_me()
@@ -238,6 +239,9 @@ def run(account_id: str, generation: int, session_path: str, pipe, parent_pid: i
             pipe.send({"kind": "clear_password"})
             await state(ConnectionState.CONNECTED)
             capture_task = asyncio.create_task(capture(me.id))
+            from telegram_media import run as download_media
+
+            media_task = asyncio.create_task(download_media(client, account_id, generation))
 
             async def refresh_profiles():
                 from messaging_identity import refresh_telegram_profiles
@@ -267,6 +271,10 @@ def run(account_id: str, generation: int, session_path: str, pipe, parent_pid: i
                     await state(ConnectionState.ATTENTION, "history_incomplete")
                     await asyncio.sleep(60)
         finally:
+            if media_task:
+                media_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await media_task
             if profile_task:
                 profile_task.cancel()
                 with suppress(asyncio.CancelledError):

@@ -2,34 +2,29 @@ diff --git a/Cargo.lock b/Cargo.lock
 index 95bbe94..27a7a8b 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -2854,7 +2854,7 @@ dependencies = [
- 
- [[package]]
+@@ -2856,3 +2856,3 @@ dependencies = [
  name = "tryx"
 -version = "1.3.1"
 +version = "1.5.0+digitalbrain.1"
  dependencies = [
-  "async-channel",
-  "async-trait",
 diff --git a/Cargo.toml b/Cargo.toml
 index 34e74f9..dee29e4 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -1,6 +1,6 @@
- [package]
+@@ -2,3 +2,3 @@
  name = "tryx"
 -version = "1.5.0"
 +version = "1.5.0+digitalbrain.1"
  edition = "2024"
- 
- # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 diff --git a/python/tryx/client.pyi b/python/tryx/client.pyi
-index 103c462..8b3a735 100644
+index 103c462..6460d5d 100644
 --- a/python/tryx/client.pyi
 +++ b/python/tryx/client.pyi
-@@ -871,6 +871,13 @@ class VoipClient:
- class AdvancedClient:
-     """Advanced diagnostics, lifecycle waits, and raw protocol escape hatches."""
+@@ -167,2 +167,3 @@ class TryxClient:
+         ...
++    async def download_media_bounded(self, message: DownloadableMedia, max_bytes: int) -> bytes: ...
+     async def download_media(self, message: DownloadableMedia) -> bytes:
+@@ -873,2 +874,9 @@ class AdvancedClient:
  
 +    async def fetch_message_history(
 +        self, chat: JID, oldest_msg_id: str, oldest_msg_from_me: bool,
@@ -39,15 +34,11 @@ index 103c462..8b3a735 100644
 +        ...
 +
      def is_logged_in(self) -> bool:
-         """Return True if the session is authenticated."""
-         ...
 diff --git a/src/clients/advanced.rs b/src/clients/advanced.rs
 index 008fbd2..da98eff 100644
 --- a/src/clients/advanced.rs
 +++ b/src/clients/advanced.rs
-@@ -42,6 +42,32 @@ impl AdvancedClient {
- 
- #[pymethods]
+@@ -44,2 +44,28 @@ impl AdvancedClient {
  impl AdvancedClient {
 +    /// Request older history from the primary phone. Delivery is asynchronous.
 +    fn fetch_message_history<'py>(
@@ -76,5 +67,91 @@ index 008fbd2..da98eff 100644
 +    }
 +
      fn is_logged_in(&self) -> PyResult<bool> {
-         Ok(self.get_client()?.is_logged_in())
-     }
+diff --git a/src/clients/tryx_client.rs b/src/clients/tryx_client.rs
+index 60f250f..b93b529 100644
+--- a/src/clients/tryx_client.rs
++++ b/src/clients/tryx_client.rs
+@@ -29,2 +29,30 @@ use crate::events::types::{EvMessage};
+ use crate::types::{JID, MediaReuploadResult, SendResult, UploadResponse};
++// A hard bound on the verified plaintext sink, independent of metadata supplied by
++// the sender. The pinned ureq client implements the streaming HTTP path.
++struct BoundedMediaWriter {
++    inner: std::io::Cursor<Vec<u8>>,
++    max: u64,
++}
++impl std::io::Write for BoundedMediaWriter {
++    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
++        let position = self.inner.position();
++        if data.len() as u64 > self.max.saturating_sub(position) {
++            return Err(std::io::Error::other("media too large"));
++        }
++        std::io::Write::write(&mut self.inner, data)
++    }
++    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
++}
++impl std::io::Seek for BoundedMediaWriter {
++    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
++        std::io::Seek::seek(&mut self.inner, pos)
++    }
++}
++impl wacore::download::DownloadWriter for BoundedMediaWriter {
++    fn truncate(&mut self, len: u64) -> std::io::Result<()> {
++        self.inner.get_mut().truncate(len as usize);
++        Ok(())
++    }
++}
++
+ use crate::wacore::download::MediaType;
+@@ -192,2 +220,31 @@ impl TryxClient {
+     //         }.map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))
++    fn download_media_bounded<'py>(&self, py: Python<'py>, message: Py<PyAny>, max_bytes: u64) -> PyResult<Bound<'py, PyAny>> {
++        if max_bytes == 0 || max_bytes > 20 * 1024 * 1024 {
++            return Err(pyo3::exceptions::PyValueError::new_err("invalid media limit"));
++        }
++        let client = self.client_rx.borrow().clone().ok_or_else(||
++            pyo3::exceptions::PyRuntimeError::new_err("client not connected"))?;
++        let message_type = message.getattr(py, "DESCRIPTOR")?
++            .getattr(py, "name")?.extract::<String>(py)?;
++        let serialized: Vec<u8> = message.call_method0(py, "SerializeToString")?.extract(py)?;
++        let locals = get_current_locals(py)?;
++        future_into_py_with_locals(py, locals, async move {
++            macro_rules! download {
++                ($ty:ty) => {{
++                    let media = <$ty>::decode(&mut serialized.as_slice())
++                        .map_err(|_| pyo3::exceptions::PyValueError::new_err("invalid media"))?;
++                    let writer = BoundedMediaWriter { inner: std::io::Cursor::new(Vec::new()), max: max_bytes };
++                    client.download_to_writer(&media, writer).await
++                }};
++            }
++            let writer = match message_type.as_str() {
++                "ImageMessage" => download!(wa::ImageMessage),
++                "AudioMessage" => download!(wa::AudioMessage),
++                "DocumentMessage" => download!(wa::DocumentMessage),
++                "StickerMessage" => download!(wa::StickerMessage),
++                _ => return Err(pyo3::exceptions::PyValueError::new_err("unsupported media")),
++            }.map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("media download failed"))?;
++            Ok(Python::attach(|py| pyo3::types::PyBytes::new(py, writer.inner.get_ref()).unbind()))
++        })
++    }
+     fn download_media<'py>(&self, py: Python<'py>, message: Py<PyAny>) -> PyResult<Bound<'py, PyAny>> {
+@@ -642 +699,20 @@ impl TryxClient {
+ }
++
++#[cfg(test)]
++mod bounded_media_writer_tests {
++    use super::BoundedMediaWriter;
++    use std::io::{Cursor, Seek, SeekFrom, Write};
++    use wacore::download::DownloadWriter;
++
++    #[test]
++    fn bounded_media_writer_rejects_overflow_and_supports_retry_reset() {
++        let mut writer = BoundedMediaWriter { inner: Cursor::new(Vec::new()), max: 4 };
++        writer.write_all(b"abcd").unwrap();
++        assert!(writer.write_all(b"e").is_err());
++        assert_eq!(writer.inner.get_ref(), b"abcd");
++        writer.truncate(0).unwrap();
++        writer.seek(SeekFrom::Start(0)).unwrap();
++        writer.write_all(b"xy").unwrap();
++        assert_eq!(writer.inner.get_ref(), b"xy");
++    }
++}

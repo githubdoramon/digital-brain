@@ -435,15 +435,18 @@ class ToolExecutionCoordinator:
             self._track_place_contact_candidates(state, result)
 
         success = "error" not in result and result.get("success") is not False
-        result_summary = (
-            self._safe_visual_result_summary(result)
-            if tool_name == "visual_inspect"
-            else self._summarize_result(result, success=success)
-        )
+        from source_inspection import contains_media_evidence
+        private_media = contains_media_evidence(result)
+        if private_media:
+            result_summary = "Media evidence retrieved"
+        elif tool_name == "visual_inspect":
+            result_summary = self._safe_visual_result_summary(result)
+        else:
+            result_summary = self._summarize_result(result, success=success)
         trace.trace_tool_execution_result(tool_name, duration_ms, success, result_summary)
         trace.trace_tool_lifecycle_end(tool_name, call_id, success, duration_ms, result_summary)
         if not success:
-            trace.trace_tool_error(tool_name, result.get("error", "Unknown error"))
+            trace.trace_tool_error(tool_name, "[redacted]" if private_media else result.get("error", "Unknown error"))
 
         record = ToolCallRecord(
             tool_name=tool_name,
@@ -472,7 +475,7 @@ class ToolExecutionCoordinator:
             result=(
                 self._safe_visual_result_record(result)
                 if tool_name == "visual_inspect"
-                else result
+                else {"success": success, "media_evidence": "[redacted]"} if private_media else result
             ),
         )
 
@@ -492,14 +495,14 @@ class ToolExecutionCoordinator:
                 tool_name,
                 coverage=post_result.coverage.value if post_result.coverage else "unknown",
                 passed=post_result.coverage != GoalCoverage.FAILED,
-                reason=post_result.reason,
+                reason="[redacted]" if private_media else post_result.reason,
                 suggested_tools=post_result.suggested_next_tools,
             )
             self.controller.logger.log_validation_result(
                 validation_type="Post-execution",
                 passed=post_result.coverage != GoalCoverage.FAILED,
                 coverage=post_result.coverage.value if post_result.coverage else None,
-                reason=post_result.reason,
+                reason="[redacted]" if private_media else post_result.reason,
                 suggested_tools=post_result.suggested_next_tools,
             )
 
@@ -507,16 +510,16 @@ class ToolExecutionCoordinator:
                 result.setdefault("_validation", {})["suggested_tools"] = post_result.suggested_next_tools
             for fact in post_result.extracted_facts:
                 state.add_fact(fact)
-                trace.trace_fact_extracted(fact)
-                self.controller.logger.log_state_update("Fact added", fact)
+                trace.trace_fact_extracted("[redacted]" if private_media else fact)
+                self.controller.logger.log_state_update("Fact added", "[redacted]" if private_media else fact)
 
             if post_result.coverage == GoalCoverage.FAILED:
                 guidance = self.get_failure_guidance(tool_name, result, post_result)
                 trace.trace_decision(
                     "Tool call failed - injecting recovery guidance",
-                    post_result.reason,
+                    "[redacted]" if private_media else post_result.reason,
                     {
-                        "guidance": guidance[:100] + "..." if len(guidance) > 100 else guidance
+                        "guidance": "[redacted]" if private_media else guidance[:100] + "..." if len(guidance) > 100 else guidance
                     },
                 )
                 result["_validation"] = {
@@ -1024,17 +1027,29 @@ class ToolExecutionCoordinator:
         messages: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Build a budget-aware tool payload for LLM context."""
+        def inspected(payload):
+            from graph_request_context import request_viewer
+            from source_inspection import SourceContext, inspect_source
+
+            owner = request_viewer.get()
+            if owner:
+                contract = self.controller.tool_registry.get_contract(tool_name)
+                if contract and "read_only" in contract.constraints:
+                    inspect_source(SourceContext(owner, tool_name, tool_name, "tool_result"),
+                                   json.dumps(payload, ensure_ascii=False, default=str))
+            return payload
+
         if not isinstance(result, dict):
-            return {"result": str(result)}
+            return inspected({"result": str(result)})
 
         sanitized_result = dict(result)
         sanitized_result.pop("_executed_args", None)
 
         if tool_name == "lookup_contact" and sanitized_result.get("found"):
-            return self._bound_contact_lookup(sanitized_result)
+            return inspected(self._bound_contact_lookup(sanitized_result))
 
         if self._should_preserve_raw_tool_result(sanitized_result):
-            return sanitized_result
+            return inspected(sanitized_result)
 
         if self._should_keep_raw_tool_result(
             tool_name,
@@ -1042,7 +1057,7 @@ class ToolExecutionCoordinator:
             result=sanitized_result,
             messages=messages or [],
         ):
-            return sanitized_result
+            return inspected(sanitized_result)
 
         compact_payload = self._compact_tool_result(
             tool_name,
@@ -1051,14 +1066,14 @@ class ToolExecutionCoordinator:
             aggressive=False,
         )
         if not self._tool_payload_exceeds_cap(compact_payload, MAX_COMPACT_TOOL_PAYLOAD_CHARS):
-            return compact_payload
+            return inspected(compact_payload)
 
-        return self._compact_tool_result(
+        return inspected(self._compact_tool_result(
             tool_name,
             sanitized_result,
             args=args or {},
             aggressive=True,
-        )
+        ))
 
     def _should_preserve_raw_tool_result(self, result: dict[str, Any]) -> bool:
         """Keep validation and execution failures intact for model-visible repair."""

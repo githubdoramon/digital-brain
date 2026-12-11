@@ -1,4 +1,4 @@
-"""Shared GPU speech provider for dictation, completed glasses captures and replay tests."""
+"""Shared GPU speech provider for dictation, glasses captures and messenger audio."""
 
 import io
 import json
@@ -117,6 +117,7 @@ def request(
     replay: bool = True,
     max_seconds: int = 30,
     vocabulary: str = "none",
+    language_detection: bool = False,
 ) -> dict:
     started = time.monotonic()
     try:
@@ -131,6 +132,8 @@ def request(
             raise EvalFailure("invalid_cpu_threads")
         if vocabulary not in {"none", "commands-v1"}:
             raise EvalFailure("invalid_vocabulary")
+        if language_detection and (replay or selected != MODEL or vocabulary != "none"):
+            raise EvalFailure("invalid_language_mode")
         upstream_model = REPLAY_MODELS[selected]
         if vocabulary == "commands-v1" and selected != MODEL:
             upstream_model = os.getenv("SPEECH_EVAL_PARAKEET_BOOSTED_MODEL", "").strip()
@@ -170,7 +173,9 @@ def request(
             headers = {"Authorization": f"Bearer {key}"} if key else {}
             fields = {"model": upstream_model, "response_format": "json"}
             if selected == MODEL:
-                fields.update(language="en", temperature="0")
+                fields["temperature"] = "0"
+                if not language_detection:
+                    fields["language"] = "en"
                 if vocabulary == "commands-v1":
                     fields["prompt"] = COMMAND_VOCABULARY
             with session.post(
@@ -209,7 +214,7 @@ def request(
                 "text": result["text"],
                 "upstreamRequestMs": upstream_ms,
                 "serverTotalMs": total_ms,
-                "decoding": {"language": "en", "temperature": 0}
+                "decoding": {"language": "auto" if language_detection else "en", "temperature": 0}
                 if selected == MODEL
                 else {"language": "provider_default"},
             }
@@ -244,4 +249,22 @@ def transcribe(audio: bytes, *, dictation: bool = False) -> dict:
         replay=False,
         max_seconds=MAX_DICTATION_SECONDS if dictation else 30,
         vocabulary="none" if dictation else "commands-v1",
+    )
+
+
+def transcribe_messenger_audio(audio: bytes) -> dict:
+    """Transcribe normalized messenger audio with provider language detection.
+
+    The OpenAI-compatible API accepts only one language code, not a list of
+    likely languages. Omitting it allows both Portuguese and English to be
+    detected without forcing either one.
+    """
+    return request(
+        MODEL,
+        "transcribe",
+        audio,
+        replay=False,
+        max_seconds=MAX_DICTATION_SECONDS,
+        vocabulary="none",
+        language_detection=True,
     )

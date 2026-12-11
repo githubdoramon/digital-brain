@@ -34,7 +34,8 @@ intelligence builds on the same evidence rather than bypassing archive storage.
 - `messaging_normalization.py`: allow-listed text/caption and attachment-reference
   projection from Tryx messages/history, common edit/revoke handling, bounded text,
   original source timestamps, sender-scoped keys, and safe rejection of ambiguous
-  group mutation authors. No attachment download API is called.
+  group mutation authors. Audio and images use the separate bounded media path
+  in [MESSAGING_MEDIA.md](MESSAGING_MEDIA.md).
 - Migration `0073_messaging_archive.sql` and `messaging_archive.py`: owner-scoped
   accounts, identities/manual contact associations and their audit history,
   conversations, observed sender membership (not authoritative join/leave history),
@@ -385,7 +386,7 @@ quarantine; they are not silently acknowledged as archived messages.
    source chat, source sender, and source message ID, not just the message ID.
 2. Upstream also buffers pending live messages in its protocol store. These may
    contain protocol/media metadata; keep them private, bounded, and separate from
-   the archive, with no attachment download. Audit actual storage in the spike.
+   the archive. Media processing uses a separate private, bounded spool.
 3. Register the history capture hook separately. It receives compressed chunks
    before validation and has no library-managed durable replay buffer. Bound
    compressed/decompressed sizes, parse safely, and persist archive projections
@@ -426,11 +427,11 @@ number or merge identities by display name. Keep account self-identities explici
 and test outgoing messages sent on the phone as well as incoming messages.
 
 Store attachment type, supplied filename/size, caption, and parent message/source
-locator only. Drop media keys, signed download URLs, thumbnail payloads, and other
-download capabilities from normalized archive/outbox payloads. Protocol history
-sync blobs are not attachment downloads, but still need the inline-content audit
-above. No media download APIs, OCR, transcription, Immich upload, or attachment
-content inference. A usable per-message WhatsApp deep link is unverified; provide
+locator in normalized archive/outbox payloads. Download capabilities are excluded
+from those payloads and retained only temporarily in the private media spool.
+Protocol history blobs still require the inline-content audit above. Audio and
+image inference follows [MESSAGING_MEDIA.md](MESSAGING_MEDIA.md), with no Immich
+upload. A usable per-message WhatsApp deep link is unverified; provide
 conversation/sender/time navigation hints without fabricating one.
 
 ## Deployment and operations
@@ -452,7 +453,8 @@ readiness/status should distinguish connector failure from overall API health.
 Protocol session stores necessarily contain sensitive authentication material;
 keep them out of Git, logs, diagnostics, and general archive responses. Decide
 encrypted backup inclusion/exclusion and session recreation explicitly. Application
-attachment storage remains prohibited. Graceful stop drains/finishes durable
+temporary attachment storage is restricted to the private processing spool.
+Graceful stop drains/finishes durable
 commits before exit, and restart resumes local outbox work independently of Python.
 
 Expose only safe counters, queue age/size, last successful ingest, connection state,
@@ -494,12 +496,12 @@ delivery; same message ID across different senders/chats; crash before/after Rus
 commit and Python commit; lost ACK; out-of-order history/edit/delete; unknown reply
 targets; LID/phone alias changes; source delete retaining archive; explicit archive
 purge; queue/disk exhaustion; stale pairing/disconnect; and no attachment bytes or
-secrets in application storage/logs. Later intelligence checks cover uncertainty,
+secrets outside the private spool or in logs. Later intelligence checks cover uncertainty,
 contact correction propagation, dismissed proposal suppression, and manual edits.
 
 A successful fixture suite/build proves the bridge contract, not account reliability
 or complete history. Live acceptance requires observed text delivery across restart
-and Python outage, measured history coverage, and verified absence of media download.
+and Python outage, measured history coverage, and observed media processing.
 
 ### Explicit-history validation
 

@@ -42,8 +42,11 @@ source list. Preserve existing archive history and evidence on disconnect.
 
 Reuse the existing Microsoft Entra registration and OAuth machinery. Teams
 requires explicit consent for delegated `Chat.Read`, `Team.ReadBasic.All`,
-`Channel.ReadBasic.All` and `ChannelMessage.Read.All`, in addition to the
+`Channel.ReadBasic.All`, `ChannelMessage.Read.All`, and `Files.Read.All`, in addition to the
 existing calendar scopes. Consent and availability depend on tenant policy.
+Existing Teams connections can continue syncing messages without the new file
+scope; file retrieval requires reconnecting and consenting to it. Hosted message
+content uses the existing chat/channel read scopes.
 Keep Teams enablement, source selection, sync status and failure handling
 independent of calendar synchronization. A Teams reconnect must not silently
 change the Microsoft identity bound to archived data or break calendar sync.

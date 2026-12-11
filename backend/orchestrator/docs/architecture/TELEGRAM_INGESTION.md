@@ -94,7 +94,9 @@ identities, and cursors are scoped to the account/provider.
 - Incoming messages, edits, and observed deletion events enter a bounded
   100-event lane. Only sanitized text, sender/chat attribution, timestamps, reply
   IDs, and allow-listed attachment filename/type/size enter PostgreSQL staging.
-  Files, thumbnails, media references/access hashes and downloads are excluded.
+  The sanitized inbox excludes files, thumbnails and media access hashes. The
+  separate media worker refetches eligible messages and temporarily downloads
+  audio/images to the private spool described in [MESSAGING_MEDIA.md](MESSAGING_MEDIA.md).
 - History loads the newest 100 messages per dialog, then progressively fetches
   older 100-message pages within a rolling six-calendar-month window (UTC,
   inclusive cutoff). Older messages are skipped before sender lookup/projection;
@@ -114,10 +116,9 @@ identities, and cursors are scoped to the account/provider.
   ID is not affected. Telegram does not report every deletion. Source deletion
   markers retain previously archived evidence, following the personal-archive
   model; they cannot recover content never observed.
-- `search_memories` searches both providers and `get_message` returns the matched
-  exchange under the same owner boundary. The attachment remains in Telegram;
-  no attachment interpretation, automatic contact facts, projects, or daily
-  intelligence jobs were introduced by this connector milestone.
+- `search_memories` and `get_message` include labeled processed media when
+  available under the same owner boundary. Audio transcripts and image descriptions
+  enter the shared evidence workflows; historical media is knowledge-only.
 
 The shared `messaging_history.py` policy also filters historical records at
 staging and when draining an already queued inbox. Out-of-window queued history

@@ -13,6 +13,7 @@ from messaging_normalization import stable_id
 from microsoft_calendar import _fernet, _oauth_config, _token_url
 
 SCOPES = "openid profile email offline_access User.Read Chat.Read Team.ReadBasic.All Channel.ReadBasic.All ChannelMessage.Read.All"
+FILE_SCOPES = SCOPES + " Files.Read.All"
 
 
 def store(owner: str, tenant: str, user_id: str, email: str, refresh_token: str) -> None:
@@ -60,10 +61,13 @@ def store(owner: str, tenant: str, user_id: str, email: str, refresh_token: str)
 
         retain_self(cur, account_id, tenant, user_id, email, str(actual.get("displayName") or ""))
         cur.execute("UPDATE messaging_accounts SET enabled=TRUE, state='connected', generation=generation+1 WHERE account_id=%s", (account_id,))
+        cur.execute("""UPDATE messaging_media_jobs SET status='pending',attempts=0,next_attempt_at=NOW(),
+            lease_token=NULL,lease_until=NULL,error_code=NULL WHERE account_id=%s
+            AND status IN ('failed','pending') AND error_code='permission_denied'""", (account_id,))
         conn.commit()
 
 
-def access_token(account_id: str) -> str:
+def access_token(account_id: str, *, files: bool = False) -> str:
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute("SELECT refresh_token_encrypted FROM teams_connections WHERE account_id=%s", (account_id,))
         row = cur.fetchone()
@@ -74,7 +78,7 @@ def access_token(account_id: str) -> str:
     client_id, secret = _oauth_config()
     try:
         response = requests.post(_token_url(), data={"client_id": client_id, "client_secret": secret,
-            "grant_type": "refresh_token", "refresh_token": refresh, "scope": SCOPES}, timeout=30)
+            "grant_type": "refresh_token", "refresh_token": refresh, "scope": FILE_SCOPES if files else SCOPES}, timeout=30)
     except requests.RequestException as exc:
         raise ValueError("authorization_unreachable") from exc
     if not response.ok:

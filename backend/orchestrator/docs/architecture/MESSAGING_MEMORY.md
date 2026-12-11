@@ -31,10 +31,12 @@ edits. This limits new historical ingestion; it does not delete previously
 archived evidence or interrupt live capture. Telegram stops older-page traversal
 at the boundary; WhatsApp filters supplied history before archival projection.
 
-Attachment files remain in the original app. Store references and useful metadata,
-not files, thumbnails, audio, transcripts, OCR, or copies in document/Immich storage.
-Meaning can be extracted from the surrounding message, caption, or filename without
-claiming to have inspected the attachment. A reference may outlive source access.
+Audio and images are downloaded to a private durable processing spool, then removed
+after a transcript or image description is committed. Derived text is retained as
+separately labeled evidence linked to the source message and attachment; original
+files are not added to document/Immich storage. The existing source may disappear
+before download. Historical recovery is best-effort, and the archive never claims
+that a missing attachment was inspected. See [MESSAGING_MEDIA.md](MESSAGING_MEDIA.md).
 
 ## Existing implementation versus planned extensions
 

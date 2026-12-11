@@ -302,6 +302,8 @@ def run(empty, restore, followups=False, wal=False, providers=False):
             "0103_graph_search.sql",
             "0104_graph_read_dependencies.sql",
             "0105_graph_packet_manifest_reads.sql",
+            "0106_messaging_media.sql",
+            "0107_messaging_media_evidence.sql",
         ]:
             raise AssertionError("Unexpected post-cutover migration")
         if db_migrations.run_pending_migrations():

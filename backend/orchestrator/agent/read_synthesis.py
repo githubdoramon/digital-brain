@@ -186,7 +186,7 @@ def _source_excerpt(row):
 
 
 def build_read_synthesis_messages(
-    goal, question, sources, *, meeting=None, missing=(), spoken=False
+    goal, question, sources, *, meeting=None, missing=(), spoken=False, owner=None
 ):
     """Prefer inspected details and relevant distinct results, bounded before model admission."""
     terms = set(topic_terms(str(meeting["title"]) if meeting else goal))
@@ -254,6 +254,11 @@ def build_read_synthesis_messages(
         serialized = json.dumps({"tool": tool, "source": row}, ensure_ascii=False)
         size = len(serialized.encode("utf-8"))
         if size <= room:
+            if owner:
+                from source_inspection import SourceContext, inspect_source
+
+                inspect_source(SourceContext(owner, tool, str(identifier or f"transient:{len(evidence)}"),
+                                             str(row.get("kind") or "retrieved_evidence")), serialized)
             evidence.append(serialized)
             room -= size + 1
             seen.add(key)

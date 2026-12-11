@@ -251,6 +251,9 @@ def database(monkeypatch):
         # This fixture intentionally models only archive tables. Full migration
         # 0076 and its shared-domain dependencies are exercised by test_intelligence.
         conn.execute("ALTER TABLE messaging_messages ADD COLUMN forwarded BOOLEAN NOT NULL DEFAULT TRUE")
+        conn.execute(migration.with_name("0106_messaging_media.sql").read_text())
+        media_evidence = migration.with_name("0107_messaging_media_evidence.sql").read_text()
+        conn.execute(media_evidence.split("CREATE OR REPLACE FUNCTION intelligence_message_payload", 1)[0])
     monkeypatch.setattr(archive, "get_conn", connect)
     import telegram_sync
 

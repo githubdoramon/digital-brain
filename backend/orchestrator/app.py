@@ -24,8 +24,10 @@ import graph_search_jobs
 import intelligence_jobs
 import knowledge_jobs
 import meeting_transcript_jobs
+import messaging_media_worker
 import microsoft_calendar_sync_jobs
 import proposed_event_jobs
+import teams_media
 import teams_sync
 import whatsapp_runtime
 from db_migrations import run_pending_migrations
@@ -181,6 +183,8 @@ async def lifespan(_app: FastAPI):
     microsoft_calendar_sync_jobs.start_worker()
     whatsapp_runtime.start_worker()
     teams_sync.start_worker()
+    messaging_media_worker.start_worker()
+    teams_media.start_worker()
     intelligence_jobs.start_worker()
     knowledge_jobs.start_worker()
     # Optional model readiness must never hold ASGI startup or other workers.
@@ -195,6 +199,8 @@ async def lifespan(_app: FastAPI):
         knowledge_jobs.stop_worker()
         intelligence_jobs.stop_worker()
         teams_sync.stop_worker()
+        messaging_media_worker.stop_worker()
+        teams_media.stop_worker()
         whatsapp_runtime.stop_worker()
         google_calendar_sync_jobs.stop_worker()
         microsoft_calendar_sync_jobs.stop_worker()

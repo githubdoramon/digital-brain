@@ -11,7 +11,7 @@ COPY scripts/build_tryx_history.py /build/scripts/build_tryx_history.py
 COPY vendor/tryx /build/vendor/tryx
 RUN python /build/scripts/build_tryx_history.py --source-dir /src/tryx --wheel-dir /wheels
 RUN pip install --no-cache-dir --find-links=/wheels 'tryx==1.5.0+digitalbrain.1' \
-    && python -c "from tryx.client import AdvancedClient; assert hasattr(AdvancedClient, 'fetch_message_history')"
+    && python -c "from tryx.client import AdvancedClient, TryxClient; assert hasattr(AdvancedClient, 'fetch_message_history'); assert hasattr(TryxClient, 'download_media_bounded')"
 
 FROM python:3.11-slim
 
@@ -26,7 +26,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" \
       > /etc/apt/sources.list.d/pgdg.list \
     && apt-get update && apt-get install -y --no-install-recommends \
-    postgresql-client-16 openssl gzip \
+    postgresql-client-16 openssl gzip ffmpeg \
     build-essential gcc libpq-dev git \
     wget jq \
     libglib2.0-0 \

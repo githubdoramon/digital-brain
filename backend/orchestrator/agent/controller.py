@@ -43,6 +43,7 @@ from observability.instrumentation import (
 )
 from observability.logger import get_runtime_logger
 from search_normalization import normalize_search_text
+from source_inspection import contains_media_evidence
 from time_context import with_request_time
 from tools.action_enums import GetEventsAction
 from voice_context import is_voice_request
@@ -674,21 +675,22 @@ class AgentController:
                     enabled=bool(response_tools),
                 )
                 reasoning = str(message.get("reasoning") or "").strip()
+                private_media = contains_media_evidence(messages)
 
                 # Trace LLM response
                 trace.trace_llm_response(
                     llm_duration,
                     has_tool_calls=bool(tool_calls),
                     tool_count=len(tool_calls),
-                    content_preview=content if not tool_calls else None,
-                    reasoning_preview=reasoning or None,
+                    content_preview="[redacted]" if private_media and content and not tool_calls else content if not tool_calls else None,
+                    reasoning_preview="[redacted]" if private_media and reasoning else reasoning or None,
                 )
                 self.logger.log_llm_call(
                     run_id,
                     state.step_count,
                     llm_duration,
-                    content=content,
-                    reasoning=reasoning or None,
+                    content="[redacted]" if private_media and content else content,
+                    reasoning="[redacted]" if private_media and reasoning else reasoning or None,
                     had_tool_calls=bool(tool_calls),
                 )
 
@@ -777,8 +779,8 @@ class AgentController:
                     and looks_like_continuation(content)
                     and state.step_count < self.config.max_steps - 1
                 ):
-                    trace.trace_continuation_detected(content)
-                    self.logger.log_continuation_detected(content)
+                    trace.trace_continuation_detected("[redacted]" if private_media else content)
+                    self.logger.log_continuation_detected("[redacted]" if private_media else content)
                     messages.append(
                         {
                             "role": "user",
@@ -793,10 +795,10 @@ class AgentController:
                 )
                 if state.intent != "conversational" and malformed_prompt and state.step_count < self.config.max_steps - 1:
                     trace.trace_malformed_output(
-                        content, malformed_reason or "Malformed tool output"
+                        "[redacted]" if private_media else content, malformed_reason or "Malformed tool output"
                     )
                     self.logger.log_malformed_output(
-                        content, malformed_reason or "Malformed tool output"
+                        "[redacted]" if private_media else content, malformed_reason or "Malformed tool output"
                     )
                     messages.append({"role": "user", "content": malformed_prompt})
                     continue
@@ -825,7 +827,7 @@ class AgentController:
                     trace.trace_decision(
                         "Preventing premature completion",
                         "Goal not achieved, forcing continuation",
-                        {"pending_actions": goal_check["pending_actions"]},
+                        {"pending_actions": "[redacted]" if private_media else goal_check["pending_actions"]},
                     )
                     messages.append(
                         {
@@ -1030,19 +1032,20 @@ class AgentController:
 
                 llm_duration = (perf_counter() - llm_start) * 1000
                 final_content_preview = current_content.strip() if not tool_calls else None
+                private_media = contains_media_evidence(messages)
                 trace.trace_llm_response(
                     llm_duration,
                     has_tool_calls=bool(tool_calls),
                     tool_count=len(tool_calls),
-                    content_preview=final_content_preview,
-                    reasoning_preview=current_reasoning.strip() or None,
+                    content_preview="[redacted]" if private_media and final_content_preview else final_content_preview,
+                    reasoning_preview="[redacted]" if private_media and current_reasoning else current_reasoning.strip() or None,
                 )
                 self.logger.log_llm_call(
                     run_id,
                     state.step_count,
                     llm_duration,
-                    content=final_content_preview,
-                    reasoning=current_reasoning.strip() or None,
+                    content="[redacted]" if private_media and final_content_preview else final_content_preview,
+                    reasoning="[redacted]" if private_media and current_reasoning else current_reasoning.strip() or None,
                     had_tool_calls=bool(tool_calls),
                 )
 
@@ -1181,8 +1184,8 @@ class AgentController:
                     and looks_like_continuation(current_content)
                     and state.step_count < self.config.max_steps - 1
                 ):
-                    trace.trace_continuation_detected(current_content)
-                    self.logger.log_continuation_detected(current_content)
+                    trace.trace_continuation_detected("[redacted]" if private_media else current_content)
+                    self.logger.log_continuation_detected("[redacted]" if private_media else current_content)
                     if streamed_any:
                         yield {"type": "clear_content"}
                     messages.append(
@@ -1199,10 +1202,10 @@ class AgentController:
                 )
                 if state.intent != "conversational" and malformed_prompt and state.step_count < self.config.max_steps - 1:
                     trace.trace_malformed_output(
-                        current_content, malformed_reason or "Malformed tool output"
+                        "[redacted]" if private_media else current_content, malformed_reason or "Malformed tool output"
                     )
                     self.logger.log_malformed_output(
-                        current_content, malformed_reason or "Malformed tool output"
+                        "[redacted]" if private_media else current_content, malformed_reason or "Malformed tool output"
                     )
                     if streamed_any:
                         yield {"type": "clear_content"}
@@ -1233,7 +1236,7 @@ class AgentController:
                     trace.trace_decision(
                         "Preventing premature completion (stream)",
                         "Goal not achieved, forcing continuation",
-                        {"pending_actions": goal_check["pending_actions"]},
+                        {"pending_actions": "[redacted]" if private_media else goal_check["pending_actions"]},
                     )
                     if streamed_any:
                         yield {"type": "clear_content"}
@@ -1479,6 +1482,7 @@ class AgentController:
         return bool(state.tool_calls)
 
     async def _answer_from_read_evidence(self, state, question, *, meeting=None):
+        from graph_request_context import request_viewer
         from voice_context import is_voice_request
 
         sources = []
@@ -1494,7 +1498,7 @@ class AgentController:
         requirements = self._inspect_evidence_requirements(state)
         messages = build_read_synthesis_messages(
             state.evidence_goal or question, question, sources,
-            meeting=meeting, missing=requirements["missing"], spoken=is_voice_request(),
+            meeting=meeting, missing=requirements["missing"], spoken=is_voice_request(), owner=request_viewer.get(),
         )
         if messages is None:
             return None
@@ -1524,8 +1528,8 @@ class AgentController:
             (perf_counter() - started) * 1000,
             has_tool_calls=bool(tool_calls),
             tool_count=len(tool_calls),
-            content_preview=answer or None,
-            reasoning_preview=str(message.get("reasoning") or "").strip() or None,
+            content_preview="[redacted]" if contains_media_evidence(messages) and answer else answer or None,
+            reasoning_preview="[redacted]" if contains_media_evidence(messages) and message.get("reasoning") else str(message.get("reasoning") or "").strip() or None,
         )
         if tool_calls:
             return None
@@ -2577,7 +2581,9 @@ class AgentController:
             state.request_context["tool_recovery_needed"] = True
         state.goal_achieved = achieved
         # Trace the goal check
-        trace.trace_goal_check(achieved, reason, pending_actions)
+        private_media = any(contains_media_evidence(call.result) for call in state.tool_calls)
+        trace.trace_goal_check(achieved, "[redacted]" if private_media else reason,
+                               ["[redacted]"] if private_media and pending_actions else pending_actions)
 
         if achieved:
             state.mark_goal_achieved(reason)
@@ -2763,7 +2769,9 @@ class AgentController:
         )
 
         # Log completion
-        self.logger.complete_run(run_id, success=outcome == "completed", final_answer=answer)
+        private_media = any(contains_media_evidence(call.result) for call in state.tool_calls)
+        logged_answer = "[redacted]" if private_media and answer else answer
+        self.logger.complete_run(run_id, success=outcome == "completed", final_answer=logged_answer)
 
         # Trace run completion with lifecycle checkpoint
         trace.trace_run_complete(
@@ -2772,7 +2780,7 @@ class AgentController:
             duration_ms=duration_ms,
             steps=state.step_count,
             tool_calls=state.tool_calls_count,
-            answer_preview=answer[:200] if answer else None,
+            answer_preview=logged_answer[:200] if logged_answer else None,
         )
         trace.trace_run_lifecycle_checkpoint(
             run_id,

@@ -6,16 +6,19 @@ orchestrator Dockerfile's build stage; Rust is not needed in the runtime image.
 No additional deployed service/container is introduced.
 
 `manifest.json` pins Tryx, its whatsapp-rust submodule, and the patch checksum.
-The patch adds `AdvancedClient.fetch_message_history`, its Python type stub, and
+The patch adds `AdvancedClient.fetch_message_history`, a bounded streaming
+`TryxClient.download_media_bounded` method, their Python type stubs, and
 a local package version. It corrects the upstream Cargo.lock root package version
 (1.3.1 versus Cargo.toml's 1.5.0); dependency resolutions are unchanged. The native
 method forwards to whatsapp-rust's existing PDO history implementation with
 bounded/validated parameters and a safe generic Python exception on failure.
 Do not send an ordinary user message or reimplement encrypted PDO framing in Python.
 
-The pinned default Rust features are retained because the upstream wrapper imports
-VoIP types unconditionally even with its default features disabled. No VoIP/media
-method is called by Digital Brain's archive runtime.
+The bounded media method uses the pinned ureq streaming client and a capped
+verified-plaintext writer; it rejects unrecognized media types and never emits
+provider error details. The pinned default Rust features are retained because the upstream wrapper imports
+VoIP types unconditionally even with its default features disabled. The archive
+calls media download only for queued, eligible attachments; VoIP remains unused.
 
 For a host development environment with Rust 1.96, Git, a C compiler, and
 `maturin==1.12.0` installed:

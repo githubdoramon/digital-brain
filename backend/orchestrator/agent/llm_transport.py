@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncGenerator
+from contextlib import nullcontext
 from typing import Any
 
 from llm_context import CompactionPolicy
 from llm_helpers import call_llm_chat, stream_llm_chat
+from observability.diagnostics import suppress_diagnostics
 from observability.logger import get_runtime_logger
+from source_inspection import contains_media_evidence
 
 logger = get_runtime_logger(__name__)
 
@@ -47,23 +50,24 @@ def call_llm_with_tools(
     max_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Make a synchronous chat-completions call with tool definitions."""
-    data = call_llm_chat(
-        messages,
-        tools=tools,
-        tool_choice="auto",
-        model=model,
-        timeout=timeout,
-        reasoning_effort=reasoning_effort,
-        context_policy=_compaction_policy(tools, context_policy, messages),
-        max_tokens=max_tokens,
-    )
+    sensitive = contains_media_evidence(messages)
+    with suppress_diagnostics() if sensitive else nullcontext():
+        data = call_llm_chat(
+            messages,
+            tools=tools,
+            tool_choice="auto",
+            model=model,
+            timeout=timeout,
+            reasoning_effort=reasoning_effort,
+            context_policy=_compaction_policy(tools, context_policy, messages),
+            max_tokens=max_tokens,
+            sensitive_payload=sensitive,
+        )
 
     if data.get("choices"):
         return {"message": data["choices"][0].get("message", {})}
 
-    raise ValueError(
-        f"Unexpected LLM API response format: missing 'choices' field. Response: {data}"
-    )
+    raise ValueError("Unexpected LLM API response format: missing 'choices' field")
 
 
 async def stream_llm_with_tools(
@@ -79,6 +83,7 @@ async def stream_llm_with_tools(
     accumulated_tool_calls: dict[int, dict[str, Any]] = {}
     accumulated_reasoning = ""
     accumulated_content = ""
+    sensitive = contains_media_evidence(messages)
 
     def _coerce_text(value: Any) -> str:
         if isinstance(value, str):
@@ -104,6 +109,7 @@ async def stream_llm_with_tools(
         timeout=timeout,
         reasoning_effort=reasoning_effort,
         context_policy=_compaction_policy(tools, context_policy, messages),
+        sensitive_payload=sensitive,
     ):
         line = line.strip()
         if not line or line == "data: [DONE]":
@@ -124,7 +130,7 @@ async def stream_llm_with_tools(
             if not choices or not isinstance(choices[0], dict):
                 logger.warning(
                     "[llm_transport] Ignoring stream chunk without a valid choice: %s",
-                    json.dumps(chunk, ensure_ascii=False, default=str)[:2000],
+                    "[redacted]" if sensitive else json.dumps(chunk, ensure_ascii=False, default=str)[:2000],
                 )
                 continue
 
@@ -146,7 +152,7 @@ async def stream_llm_with_tools(
                 logger.warning(
                     "[llm_transport] Ignoring invalid tool_calls delta type=%s payload=%s",
                     type(tool_call_deltas).__name__,
-                    json.dumps(tool_call_deltas, ensure_ascii=False, default=str)[:1000],
+                    "[redacted]" if sensitive else json.dumps(tool_call_deltas, ensure_ascii=False, default=str)[:1000],
                 )
                 tool_call_deltas = []
 
@@ -189,8 +195,8 @@ async def stream_llm_with_tools(
                 normalized["done"] = True
 
             if normalized.get("done"):
-                content_preview = accumulated_content.strip().replace("\n", " ")[:400]
-                reasoning_preview = accumulated_reasoning.strip().replace("\n", " ")[:400]
+                content_preview = "[redacted]" if sensitive else accumulated_content.strip().replace("\n", " ")[:400]
+                reasoning_preview = "[redacted]" if sensitive else accumulated_reasoning.strip().replace("\n", " ")[:400]
                 logger.info(
                     "[llm_helpers] LLM response (stream final): content=%s reasoning=%s",
                     content_preview or "",
@@ -201,8 +207,8 @@ async def stream_llm_with_tools(
         except json.JSONDecodeError:
             continue
         except Exception:
-            logger.exception(
-                "[llm_transport] Failed to normalize streamed LLM chunk: %s",
-                line[:2000],
-            )
+            if sensitive:
+                logger.error("[llm_transport] Failed to normalize sensitive LLM chunk")
+            else:
+                logger.exception("[llm_transport] Failed to normalize streamed LLM chunk: %s", line[:2000])
             raise

@@ -275,7 +275,8 @@ def live_record(event: Any, self_jid: str) -> dict | None:
     return record
 
 
-def history_records(proto: Any, self_jid: str, on_error=None, *, cutoff: datetime | None = None):
+def history_records(proto: Any, self_jid: str, on_error=None, *, cutoff: datetime | None = None,
+                    include_proto: bool = False):
     """Stream projections; never persist SerializeToString()/raw HistorySync."""
     for conversation in proto.conversations:
         try:
@@ -314,4 +315,4 @@ def history_records(proto: Any, self_jid: str, on_error=None, *, cutoff: datetim
                 on_error()
                 continue
             if record:
-                yield record
+                yield (record, message.message) if include_proto else record

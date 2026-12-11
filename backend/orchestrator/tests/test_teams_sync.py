@@ -26,3 +26,21 @@ def test_old_and_non_user_events_are_not_imported():
             "from": {"user": {"id": "person"}}, "body": {"content": "Old"}}
     assert projection(item, source, "tenant", "self", now - timedelta(days=180)) is None
     assert projection({**item, "messageType": "systemEventMessage"}, source, "tenant", "self", now - timedelta(days=365)) is None
+
+
+def test_image_only_message_is_retained_for_hosted_media_discovery():
+    now = datetime.now(timezone.utc)
+    source = {"kind": "chat", "archive_chat": "chat@teams.chat", "title": "Chat"}
+    item = {"id": "1", "createdDateTime": now.isoformat(), "from": {"user": {"id": "person"}},
+            "body": {"contentType": "html", "content": '<img src="../hostedContents/id/$value">'}}
+    result = projection(item, source, "tenant", "self", now - timedelta(days=1))
+    assert result is not None and result["body"] == ""
+
+
+def test_audio_only_message_is_retained_for_hosted_media_discovery():
+    now = datetime.now(timezone.utc)
+    source = {"kind": "chat", "archive_chat": "chat@teams.chat", "title": "Chat"}
+    item = {"id": "1", "createdDateTime": now.isoformat(), "from": {"user": {"id": "person"}},
+            "body": {"contentType": "html", "content": '<audio><source src="../hostedContents/id/$value"></audio>'}}
+    result = projection(item, source, "tenant", "self", now - timedelta(days=1))
+    assert result is not None and result["body"] == ""

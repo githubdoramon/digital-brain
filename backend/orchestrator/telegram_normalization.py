@@ -55,6 +55,11 @@ def message_record(message, self_id: int, chat, sender=None, origin: Origin = Or
         document = media.document
         filename = ""
         kind = "document"
+        mime_type = str(getattr(document, "mime_type", "") or "").lower()
+        if mime_type.startswith("image/"):
+            kind = "image"
+        elif mime_type.startswith("audio/"):
+            kind = "audio"
         for attribute in getattr(document, "attributes", []):
             name = type(attribute).__name__
             if name == "DocumentAttributeFilename":

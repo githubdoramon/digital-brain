@@ -92,6 +92,18 @@ def test_transcribe_uploads_only_audio_and_fixed_parameters(monkeypatch, caplog)
         assert private not in caplog.text
 
 
+def test_messenger_transcription_detects_language_without_changing_glasses(monkeypatch):
+    post = stub_post(monkeypatch, body={"text": "Olá, bom dia"})
+    result = remote.transcribe_messenger_audio(wav())
+    assert post.call_args.kwargs["data"] == {
+        "model": "whisper-large-v3-turbo",
+        "response_format": "json",
+        "temperature": "0",
+    }
+    assert result["text"] == "Olá, bom dia"
+    assert result["decoding"]["language"] == "auto"
+
+
 @pytest.mark.parametrize("status", [302, 401, 429, 500])
 def test_http_failure_is_safe_and_slot_released(monkeypatch, caplog, status):
     stub_post(monkeypatch, status=status, body={"detail": "private credentials"})

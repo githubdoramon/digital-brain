@@ -4,7 +4,7 @@ import { authOptions } from "@/app/api/auth/[...nextauth]/route";
 import { getOAuthCallbackUrl } from "@/lib/oauth-callback-url";
 import { createOAuthState, getMicrosoftOAuthConfig } from "@/app/api/microsoft-calendar/oauth";
 
-const scopes = "openid profile email offline_access User.Read Chat.Read Team.ReadBasic.All Channel.ReadBasic.All ChannelMessage.Read.All";
+const scopes = "openid profile email offline_access User.Read Chat.Read Team.ReadBasic.All Channel.ReadBasic.All ChannelMessage.Read.All Files.Read.All";
 export const dynamic = "force-dynamic";
 
 export async function GET(request: NextRequest) {
