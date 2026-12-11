@@ -58,6 +58,7 @@ type Project = {
   title: string;
   generated: boolean;
   sources_used: number;
+  missing_starting_evidence?: string[];
   items: Record<string, Entry>;
   initial_items?: Entry[];
   drafts: Record<string, Entry>;
@@ -391,7 +392,8 @@ export default function ProjectBriefsPage() {
                 : projects.some((entry) => !entry.generated) ? "Generating briefs…"
                 : currentTrial.working ? "Reviewing an arrival…"
                 : "Following new information"}
-              {!currentTrial.unavailable && currentTrial.totals.pending > 0 && <> · {currentTrial.totals.pending} queued</>}
+              {!currentTrial.unavailable && !currentTrial.baseline_pending && currentTrial.totals.pending > 0
+                && <> · {currentTrial.totals.pending} {currentTrial.totals.pending === 1 ? "arrival" : "arrivals"} to check</>}
               {!currentTrial.unavailable && currentTrial.totals.failed > 0 && <> · {currentTrial.totals.failed} failed</>}
             </p>
             <div className={styles.controls}>
@@ -430,6 +432,7 @@ export default function ProjectBriefsPage() {
                   <h2>{project.title}</h2>
                   {!currentTrial.baseline_pending && <span>{project.sources_used} source revisions at start</span>}
                 </div>
+                {!!project.missing_starting_evidence?.length && <p className={styles.meta}>Some starting evidence could not be loaded.</p>}
                 {!project.generated && <p>{currentTrial.stopped_at ? "The trial stopped during setup."
                   : currentTrial.failures >= 3 ? "Generation failed. Retry to continue."
                   : "Brain is preparing the starting brief."}</p>}

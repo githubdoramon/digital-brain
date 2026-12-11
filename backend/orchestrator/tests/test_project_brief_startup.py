@@ -15,6 +15,12 @@ import project_brief_trials as trials
 OWNER = "brief-test@example.invalid"
 
 
+def apply_migration(conn, name):
+    migration = Path(__file__).resolve().parents[1] / "db_migrations" / name
+    # Keep the migration in the disposable test schema.
+    conn.execute(migration.read_text().split("\n", 1)[1])
+
+
 @pytest.fixture
 def database(monkeypatch):
     dsn = getenv("MESSAGING_TEST_DSN")
@@ -50,8 +56,7 @@ def database(monkeypatch):
                 LANGUAGE sql AS $$ SELECT 1::bigint $$;
             """)
             for name in ("0108_project_brief_trials.sql", "0109_project_brief_startup.sql"):
-                migration = Path(__file__).resolve().parents[1] / "db_migrations" / name
-                conn.execute(migration.read_text().split("\n", 1)[1])
+                apply_migration(conn, name)
             conn.execute(
                 "INSERT INTO intelligence_projects(project_id,user_email,title) VALUES ('map',%s,'Map')",
                 (OWNER,),
@@ -124,7 +129,7 @@ def test_start_and_baseline_do_not_wait_for_ingestion(database, monkeypatch):
         assert trials.process_once()  # Capture the starting snapshot.
         assert captured == [original, early]
         assert trials.process_once()  # Generate the brief.
-        for _ in range(3):
+        for _ in range(2):
             assert trials.process_once()
         assert not trials.process_once()
 
@@ -159,3 +164,61 @@ def test_baseline_failure_logs_stage_and_retries_without_stopping(database, monk
     assert row["state"]["baseline_pending"]
     assert "stage=baseline reason=QueryCanceled sqlstate=57014" in caplog.text
     assert "private source content" not in caplog.text
+
+
+def test_slow_evidence_lookup_preserves_transaction_and_reports_coverage(database, caplog):
+    with database() as conn, conn.cursor() as cur:
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        cur.execute("SET LOCAL statement_timeout='100ms'")
+        missing = []
+        rows = trials.evidence.baseline_rows(
+            cur, "archive search", missing, "SELECT pg_sleep(1)", ()
+        )
+        assert rows == []
+        assert missing == ["archive search"]
+        assert cur.execute("SELECT title FROM intelligence_projects").fetchone()["title"] == "Map"
+    assert "phase=archive search reason=QueryCanceled sqlstate=57014" in caplog.text
+
+
+def test_recovery_retries_failed_baselines_and_clears_pre_snapshot_backlog(database, monkeypatch):
+    trial_id = trials.start(OWNER, ["map"])
+    with database() as conn:
+        conn.execute(
+            "UPDATE project_brief_trials SET failures=3,retry_at=now()+interval '1 hour' WHERE trial_id=%s",
+            (trial_id,),
+        )
+        conn.execute(
+            """INSERT INTO intelligence_sources(kind,owner_email,payload)
+            SELECT 'event',%s,'{}' FROM generate_series(1,673)""",
+            (OWNER,),
+        )
+        conn.commit()
+
+    while trials.dispatch_arrivals():
+        pass
+    assert not trials.process_once()
+    with database() as conn:
+        assert (
+            conn.execute(
+                "SELECT count(*) AS pending FROM project_brief_arrivals WHERE outcome IS NULL"
+            ).fetchone()["pending"]
+            == 673
+        )
+        apply_migration(conn, "0110_retry_project_brief_baselines.sql")
+        conn.commit()
+
+    monkeypatch.setattr(
+        trials.evidence,
+        "baseline",
+        lambda _cur, project: {"id": project["project_id"], "baseline": [], "generated": False},
+    )
+    assert trials.process_once()
+    with database() as conn:
+        assert conn.execute(
+            "SELECT outcome,count(*) AS arrivals FROM project_brief_arrivals GROUP BY outcome"
+        ).fetchall() == [{"outcome": "baseline", "arrivals": 673}]
+        trial = conn.execute(
+            "SELECT failures,state FROM project_brief_trials WHERE trial_id=%s", (trial_id,)
+        ).fetchone()
+    assert trial["failures"] == 0
+    assert "baseline_pending" not in trial["state"]

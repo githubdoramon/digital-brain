@@ -188,7 +188,11 @@ def generate(project):
     result = ask_model(
         Generated,
         GENERATE,
-        {"project": project["title"], "evidence": list(map(projection, supplied))},
+        {
+            "project": project["title"],
+            "evidence": list(map(projection, supplied)),
+            "unavailable_starting_evidence": project.get("missing_starting_evidence", []),
+        },
     )
     visible = {p["ref"]: p for p in supplied}
     updated = deepcopy(project)

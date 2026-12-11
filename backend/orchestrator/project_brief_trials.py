@@ -95,7 +95,7 @@ def capture_baseline(job):
     state["projects"] = initial
     state.pop("baseline_pending")
     inputs = [packet for project in initial.values() for packet in project["baseline"]]
-    finish(job, state=state, inputs=inputs, baseline_snapshot=snapshot)
+    return inputs, snapshot
 
 
 def dispatch_arrivals():
@@ -169,9 +169,12 @@ def get(owner, trial_id, *, before=None, project_id=None):
         )
         activity = cur.fetchall()
         cur.execute(
-            """SELECT count(*) FILTER(WHERE outcome IS NULL) AS pending,
-                      count(*) FILTER(WHERE outcome='failed') AS failed
-               FROM project_brief_arrivals WHERE trial_id=%s""",
+            """SELECT count(*) FILTER(WHERE a.outcome IS NULL AND NOT coalesce(
+                        pg_visible_in_snapshot(a.source_transaction,t.baseline_snapshot), false
+                    )) AS pending,
+                      count(*) FILTER(WHERE a.outcome='failed') AS failed
+               FROM project_brief_arrivals a JOIN project_brief_trials t USING(trial_id)
+               WHERE trial_id=%s""",
             (trial_id,),
         )
         totals = cur.fetchone()
@@ -354,6 +357,14 @@ def finish(
             if failures >= 3:
                 failures = 0  # Record the failed arrival and continue following the rest.
         save = not changed and not blocked and not failed and state is not None
+        if save and baseline_snapshot is not None:
+            cur.execute(
+                """UPDATE project_brief_arrivals SET outcome='baseline'
+                   WHERE trial_id=%s AND outcome IS NULL
+                     AND pg_visible_in_snapshot(source_transaction,%s::pg_snapshot)""",
+                (trial_id, baseline_snapshot),
+            )
+            snapshot_arrivals = cur.rowcount
         cur.execute(
             """UPDATE project_brief_trials SET lease_token=NULL,lease_until=NULL,
                    failures=%s,retry_at=clock_timestamp()+make_interval(secs=>%s),
@@ -373,7 +384,9 @@ def finish(
         conn.commit()
     if save and baseline_snapshot is not None:
         logger.info(
-            "[project_brief_trial] starting evidence saved projects=%d", len(state["projects"])
+            "[project_brief_trial] starting evidence saved projects=%d arrivals_in_snapshot=%d",
+            len(state["projects"]),
+            snapshot_arrivals,
         )
 
 
@@ -402,7 +415,9 @@ def process_once():
         state = job["state"]
         if state.get("baseline_pending"):
             stage = "baseline"
-            capture_baseline(job)
+            inputs, snapshot = capture_baseline(job)
+            stage = "baseline_save"
+            finish(job, state=state, inputs=inputs, baseline_snapshot=snapshot)
             return True
         projects = state["projects"]
         generating = next((p for p in projects.values() if not p["generated"]), None)

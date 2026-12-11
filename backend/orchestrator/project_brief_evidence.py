@@ -4,13 +4,17 @@ import re
 from collections import Counter
 from datetime import datetime
 
+from psycopg import errors
 from psycopg.types.json import Jsonb
 
 import graph_projects
 from db import CHAT_MESSAGES
 from evidence_provenance import is_app_generated
 from intelligence_graph import document_excerpt_offset
+from observability.logger import get_runtime_logger
 from todos import normalize_todo_status
+
+logger = get_runtime_logger(__name__)
 
 SOURCE_NODES = """
     SELECT s.*, o.node_id
@@ -151,6 +155,43 @@ def usable(row):
     )
 
 
+def baseline_rows(cur, phase, missing, query, params):
+    # A slow evidence lookup can be abandoned without aborting the shared snapshot.
+    try:
+        with cur.connection.transaction():
+            cur.execute(query, params)
+            return cur.fetchall()
+    except (errors.QueryCanceled, errors.LockNotAvailable) as exc:
+        missing.append(phase)
+        logger.warning(
+            "[project_brief_trial] starting evidence partial phase=%s reason=%s sqlstate=%s",
+            phase,
+            type(exc).__name__,
+            exc.sqlstate,
+        )
+        return []
+
+
+def baseline_sources(cur, phase, missing, candidates, params, owner):
+    return baseline_rows(
+        cur,
+        phase,
+        missing,
+        f"""WITH candidates AS MATERIALIZED ({candidates})
+        SELECT hit.*,o.node_id FROM (SELECT DISTINCT kind,id FROM candidates) c
+        CROSS JOIN LATERAL (
+            SELECT * FROM intelligence_sources
+            WHERE kind=c.kind AND entity_id=c.id AND (owner_email IS NULL OR owner_email=%s)
+            ORDER BY source_id DESC LIMIT 1
+        ) hit
+        JOIN graph_node_origins o ON o.relation='intelligence_sources'
+          AND o.row_key=jsonb_build_array(hit.source_id::text)
+        WHERE {READABLE.format(node="o.node_id")}
+        ORDER BY hit.observed_at DESC,hit.source_id DESC LIMIT 32""",
+        (*params, owner),
+    )
+
+
 def baseline(cur, project):
     project_id = project["project_id"]
     cur.execute(
@@ -170,11 +211,20 @@ def baseline(cur, project):
         "node_id": node,
         "passages": [description],
     }
-    cur.execute(
-        f"""WITH members AS MATERIALIZED ({graph_projects.SCOPED_MEMBERS})
+    missing = []
+    task_rows = baseline_rows(
+        cur,
+        "tasks",
+        missing,
+        f"""WITH members AS MATERIALIZED (
+            SELECT DISTINCT m.record_id,m.record_node_id
+            FROM ({graph_projects.SCOPED_MEMBERS}) m WHERE m.kind='task'
+        )
         SELECT t.todo_id,t.description,t.status,t.due_date,t.assignee_kind,t.intelligence_manual_at,
                m.record_node_id,t.analysis_owner
-        FROM members m JOIN graph_visible_tasks t ON m.kind='task' AND t.todo_id=m.record_id
+        FROM members m CROSS JOIN LATERAL (
+            SELECT * FROM graph_visible_tasks WHERE todo_id=m.record_id OFFSET 0
+        ) t
         ORDER BY (t.status='pending') DESC,t.updated_at DESC,t.todo_id LIMIT 24""",
         ([project_id],),
     )
@@ -191,14 +241,23 @@ def baseline(cur, project):
             and t["analysis_owner"] in (None, project["user_email"]),
             "manual_edit": bool(t["intelligence_manual_at"]),
         }
-        for t in cur.fetchall()
+        for t in task_rows
     ]
-    cur.execute(
-        f"""SELECT k.knowledge_id,k.assertion_id,k.statement
-        FROM ({graph_projects.SCOPED_CLAIMS}) q JOIN graph_knowledge_items k USING(knowledge_id)
-        WHERE k.status='current' AND k.deleted_at IS NULL
-          AND (k.valid_from IS NULL OR k.valid_from<=now())
-          AND (k.valid_until IS NULL OR k.valid_until>now())
+    claim_rows = baseline_rows(
+        cur,
+        "knowledge",
+        missing,
+        f"""WITH linked AS MATERIALIZED (
+            SELECT DISTINCT knowledge_id FROM ({graph_projects.SCOPED_CLAIMS}) q
+        )
+        SELECT k.knowledge_id,k.assertion_id,k.statement
+        FROM linked q CROSS JOIN LATERAL (
+            SELECT knowledge_id,assertion_id,statement,updated_at FROM graph_knowledge_items
+            WHERE knowledge_id=q.knowledge_id AND status='current' AND deleted_at IS NULL
+              AND (valid_from IS NULL OR valid_from<=now())
+              AND (valid_until IS NULL OR valid_until>now())
+            OFFSET 0
+        ) k
         ORDER BY k.updated_at DESC,k.knowledge_id LIMIT 10""",
         ([project_id],),
     )
@@ -209,72 +268,84 @@ def baseline(cur, project):
             "node_id": k["assertion_id"],
             "passages": [k["statement"][:700]],
         }
-        for k in cur.fetchall()
+        for k in claim_rows
     ]
-    cur.execute(
+    linked_rows = baseline_rows(
+        cur,
+        "project links",
+        missing,
         f"""SELECT DISTINCT kind,record_id FROM ({graph_projects.SCOPED_MEMBERS}) m
         WHERE kind IN ('event','document','thread','conversation')
         ORDER BY kind,record_id LIMIT 120""",
         ([project_id],),
     )
-    links = [[r["kind"], r["record_id"]] for r in cur.fetchall()]
-    # Read linked records, then bounded lexical matches for projects with sparse links.
-    cur.execute(
-        f"""WITH members AS MATERIALIZED (
+    links = [[r["kind"], r["record_id"]] for r in linked_rows]
+    linked_sources = (
+        baseline_sources(
+            cur,
+            "linked sources",
+            missing,
+            """WITH members AS MATERIALIZED (
             SELECT * FROM jsonb_to_recordset(%s) AS m(kind text, id text)
-        ), query AS (SELECT to_tsquery('simple',%s) AS terms),
-        recent_shared AS MATERIALIZED (
-            SELECT kind,entity_id,payload FROM intelligence_sources
-            WHERE kind IN ('event','document') AND (owner_email IS NULL OR owner_email=%s)
-            ORDER BY source_id DESC LIMIT 300
-        ), candidates AS MATERIALIZED (
-            SELECT kind,id,1 AS priority FROM members WHERE kind IN ('event','document')
-            UNION ALL
-            SELECT 'message',m.message_id,1 FROM members l
-            CROSS JOIN LATERAL (
-                SELECT message_id FROM graph_reader_messages WHERE conversation_id=l.id AND NOT deleted
-                ORDER BY sent_at DESC,message_id DESC LIMIT 16
-            ) m WHERE l.kind='conversation'
-            UNION ALL
-            SELECT 'chat',m.message_id::text,1 FROM members l
-            CROSS JOIN LATERAL (
-                SELECT message_id FROM graph_conversation_messages WHERE thread_id=l.id AND role='user'
-                ORDER BY created_at DESC,message_id DESC LIMIT 12
-            ) m WHERE l.kind='thread'
-            UNION ALL
-            SELECT d.kind,d.entity_id,0 FROM recent_shared d,query q
-            WHERE to_tsvector('simple',left(d.payload->>'text',4000)) @@ q.terms
-            UNION ALL
-            SELECT 'message',m.message_id,0 FROM (
-                SELECT m.message_id FROM messaging_messages m JOIN messaging_accounts a USING(account_id)
-                CROSS JOIN query q
-                WHERE a.user_email=%s AND NOT m.deleted AND m.body_tsv @@ q.terms
-                ORDER BY m.sent_at DESC,m.message_id LIMIT 20
-            ) m
         )
-        SELECT hit.* FROM (SELECT kind,id,max(priority) AS priority FROM candidates GROUP BY kind,id) c
+        SELECT kind,id FROM members WHERE kind IN ('event','document')
+        UNION ALL
+        SELECT 'message',m.message_id FROM members l
         CROSS JOIN LATERAL (
-            {SOURCE_NODES}
-            WHERE s.kind=c.kind AND s.entity_id=c.id AND (s.owner_email IS NULL OR s.owner_email=%s)
-            ORDER BY s.source_id DESC LIMIT 1
-        ) hit
-        WHERE {READABLE.format(node="hit.node_id")}
-        ORDER BY c.priority DESC,hit.observed_at DESC,hit.source_id DESC LIMIT 32""",
-        (
-            Jsonb([{"kind": kind, "id": ident} for kind, ident in links]),
-            " | ".join(sorted(words(project["title"]))[:8]),
+            SELECT message_id FROM graph_reader_messages WHERE conversation_id=l.id AND NOT deleted
+            ORDER BY sent_at DESC,message_id DESC LIMIT 16
+        ) m WHERE l.kind='conversation'
+        UNION ALL
+        SELECT 'chat',m.message_id::text FROM members l
+        CROSS JOIN LATERAL (
+            SELECT message_id FROM graph_conversation_messages WHERE thread_id=l.id AND role='user'
+            ORDER BY created_at DESC,message_id DESC LIMIT 12
+        ) m WHERE l.kind='thread'""",
+            (Jsonb([{"kind": kind, "id": ident} for kind, ident in links]),),
             project["user_email"],
-            project["user_email"],
-            project["user_email"],
-        ),
+        )
+        if links
+        else []
     )
-    sources = [source_packet(r, " | ".join(routing)) for r in cur.fetchall() if usable(r)]
+    sources = linked_sources
+    if len(linked_sources) < 32:
+        # Match the existing project title terms in a separate lookup. A slow
+        # broad archive search cannot discard evidence from known project links.
+        owner = project["user_email"]
+        terms = " | ".join(sorted(words(project["title"]))[:8])
+        if terms:
+            supplemental_sources = baseline_sources(
+                cur,
+                "archive search",
+                missing,
+                """WITH query AS (SELECT to_tsquery('simple',%s) AS terms),
+                recent_shared AS MATERIALIZED (
+                    SELECT kind,entity_id,payload FROM intelligence_sources
+                    WHERE kind IN ('event','document') AND (owner_email IS NULL OR owner_email=%s)
+                    ORDER BY source_id DESC LIMIT 300
+                )
+                SELECT d.kind,d.entity_id AS id FROM recent_shared d,query q
+                WHERE to_tsvector('simple',left(d.payload->>'text',4000)) @@ q.terms
+                UNION ALL
+                SELECT 'message',m.message_id FROM (
+                    SELECT m.message_id FROM messaging_messages m JOIN messaging_accounts a USING(account_id)
+                    CROSS JOIN query q
+                    WHERE a.user_email=%s AND NOT m.deleted AND m.body_tsv @@ q.terms
+                    ORDER BY m.sent_at DESC,m.message_id LIMIT 20
+                ) m""",
+                (terms, owner, owner),
+                owner,
+            )
+            sources = [*linked_sources, *supplemental_sources]
+    distinct = {row["source_id"]: row for row in sources if usable(row)}
+    packets = [source_packet(r, " | ".join(routing)) for r in list(distinct.values())[:32]]
     return {
         "id": project_id,
         "title": project["title"],
         "routing": routing,
         "links": links,
-        "baseline": [project_packet, *tasks, *claims, *sources],
+        "baseline": [project_packet, *tasks, *claims, *packets],
+        "missing_starting_evidence": missing,
         "items": {},
         "drafts": {},
         "records": {},
