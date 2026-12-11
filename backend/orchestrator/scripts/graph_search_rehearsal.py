@@ -511,7 +511,7 @@ def run():
         check("migration_checks", applied == ["0102_graph_authority.sql", "0103_graph_search.sql",
               "0104_graph_read_dependencies.sql", "0105_graph_packet_manifest_reads.sql",
               "0106_messaging_media.sql", "0107_messaging_media_evidence.sql",
-              "0108_project_brief_trials.sql"])
+              "0108_project_brief_trials.sql", "0109_project_brief_startup.sql"])
         exercise()
         exercise_search_deadlines()
 

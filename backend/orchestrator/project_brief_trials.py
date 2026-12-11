@@ -21,42 +21,109 @@ _STOP = threading.Event()
 _THREAD: threading.Thread | None = None
 
 
+def selected_projects(cur, owner, project_ids):
+    cur.execute(
+        """SELECT project_id,user_email,title,description,goal FROM intelligence_projects
+        WHERE user_email=%s AND project_id=ANY(%s) AND status='ongoing' AND NOT archived
+          AND graph_read_origin('project','intelligence_projects',jsonb_build_array(project_id)) IS NOT NULL""",
+        (owner, project_ids),
+    )
+    projects = {p["project_id"]: p for p in cur.fetchall()}
+    if len(projects) != len(project_ids):
+        raise HTTPException(404, "An ongoing project is unavailable")
+    return projects
+
+
 def start(owner, project_ids):
+    trial_id = uuid4()
     try:
         with db.bounded_graph_reads(), db.get_conn() as conn, conn.cursor() as cur:
-            # One brief snapshot and subscription boundary. Source transactions
-            # that start after this lock capture arrivals after this commit.
-            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            cur.execute("SET LOCAL lock_timeout='3s'")
-            cur.execute("LOCK TABLE intelligence_sources IN SHARE MODE")
             graph_projects.bind(cur, owner)
-            cur.execute(
-                """SELECT project_id,user_email,title,description,goal FROM intelligence_projects
-                WHERE user_email=%s AND project_id=ANY(%s) AND status='ongoing' AND NOT archived""",
-                (owner, project_ids),
-            )
-            projects = {p["project_id"]: p for p in cur.fetchall()}
-            if len(projects) != len(project_ids):
-                raise HTTPException(404, "An ongoing project is unavailable")
-            initial = {ident: evidence.baseline(cur, projects[ident]) for ident in project_ids}
-            if any(not p for p in initial.values()):
-                raise HTTPException(404, "An ongoing project is unavailable")
-            trial_id = uuid4()
+            projects = selected_projects(cur, owner, project_ids)
+            initial = {
+                ident: {
+                    "id": ident,
+                    "title": project["title"],
+                    "generated": False,
+                    "items": {},
+                    "drafts": {},
+                    "records": {},
+                }
+                for ident, project in projects.items()
+            }
             cur.execute(
                 "INSERT INTO project_brief_trials(trial_id,owner_email,state) VALUES (%s,%s,%s)",
-                (trial_id, owner, Jsonb({"projects": initial, "order": project_ids})),
-            )
-            evidence.remember_inputs(
-                cur, trial_id, [p for project in initial.values() for p in project["baseline"]]
+                (
+                    trial_id,
+                    owner,
+                    Jsonb({"projects": initial, "order": project_ids, "baseline_pending": True}),
+                ),
             )
             conn.commit()
-        return trial_id
     except errors.UniqueViolation as exc:
         raise HTTPException(409, "Stop the active trial before starting another") from exc
     except (errors.LockNotAvailable, errors.SerializationFailure, errors.QueryCanceled) as exc:
-        raise HTTPException(
-            503, "Brain is receiving new information. Try starting the trial again."
-        ) from exc
+        log_failure("start", exc)
+        raise HTTPException(503, "Brain couldn’t start the trial. Try again.") from exc
+    logger.info("[project_brief_trial] trial queued projects=%d", len(project_ids))
+    return trial_id
+
+
+def log_failure(stage, exc):
+    # Log the failure class and stage without provider errors, source material or identifiers.
+    logger.warning(
+        "[project_brief_trial] failed stage=%s reason=%s sqlstate=%s",
+        stage,
+        type(exc).__name__,
+        getattr(exc, "sqlstate", None) or "none",
+    )
+
+
+def capture_baseline(job):
+    state = job["state"]
+    owner = job["owner_email"]
+    order = state["order"]
+    with db.bounded_graph_reads(), db.get_conn() as conn, conn.cursor() as cur:
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        graph_projects.bind(cur, owner)
+        cur.execute("SELECT pg_current_snapshot()::text AS snapshot")
+        snapshot = cur.fetchone()["snapshot"]
+        projects = selected_projects(cur, owner, order)
+        initial = {ident: evidence.baseline(cur, projects[ident]) for ident in order}
+        if any(project is None for project in initial.values()):
+            raise HTTPException(404, "An ongoing project is unavailable")
+    state["projects"] = initial
+    state.pop("baseline_pending")
+    inputs = [packet for project in initial.values() for packet in project["baseline"]]
+    finish(job, state=state, inputs=inputs, baseline_snapshot=snapshot)
+
+
+def dispatch_arrivals():
+    # A source committed before a trial becomes visible here will already be
+    # available to that trial's later baseline snapshot. Sources committed
+    # during the baseline are delivered even if the snapshot is still running.
+    with db.bounded_graph_reads(), db.get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """WITH ready AS MATERIALIZED (
+                SELECT q.source_id,q.owner_email,q.source_transaction,q.arrived_at
+                FROM project_brief_source_queue q JOIN intelligence_sources s USING(source_id)
+                ORDER BY q.source_id LIMIT 128
+                FOR UPDATE OF q SKIP LOCKED FOR KEY SHARE OF s SKIP LOCKED
+            ), delivered AS (
+                INSERT INTO project_brief_arrivals(trial_id,source_id,source_transaction,arrived_at)
+                SELECT t.trial_id,s.source_id,s.source_transaction,s.arrived_at
+                FROM ready s JOIN project_brief_trials t
+                  ON t.stopped_at IS NULL AND (s.owner_email IS NULL OR t.owner_email=s.owner_email)
+                WHERE t.baseline_snapshot IS NULL
+                   OR NOT pg_visible_in_snapshot(s.source_transaction,t.baseline_snapshot)
+                ORDER BY s.source_id,t.trial_id
+                ON CONFLICT DO NOTHING
+            )
+            DELETE FROM project_brief_source_queue q USING ready r WHERE q.source_id=r.source_id"""
+        )
+        count = cur.rowcount
+        conn.commit()
+    return count
 
 
 def list_trials(owner):
@@ -82,7 +149,11 @@ def get(owner, trial_id, *, before=None, project_id=None):
             project = state["projects"][ident]
             projects.append(
                 {k: v for k, v in project.items() if k not in {"baseline", "routing", "links"}}
-                | {"sources_used": sum(1 for p in project["baseline"] if p.get("source_id"))}
+                | {
+                    "sources_used": sum(
+                        1 for p in project.get("baseline", ()) if p.get("source_id")
+                    )
+                }
             )
         cur.execute(
             f"""SELECT a.arrival_id,a.arrived_at,a.outcome,a.review
@@ -111,6 +182,7 @@ def get(owner, trial_id, *, before=None, project_id=None):
             "version": trial["version"],
             "failures": trial["failures"],
             "working": trial["working"],
+            "baseline_pending": bool(state.get("baseline_pending")),
             "projects": projects,
             "activity": activity[:30],
             "totals": totals,
@@ -209,13 +281,18 @@ def next_arrival(job, *, generating):
         if generating:
             return True, None, None, []
         cur.execute(
-            """SELECT arrival_id,source_id,arrived_at FROM project_brief_arrivals
-            WHERE trial_id=%s AND outcome IS NULL ORDER BY arrival_id LIMIT 1""",
+            """SELECT a.arrival_id,a.source_id,a.arrived_at,coalesce(
+                    pg_visible_in_snapshot(a.source_transaction,t.baseline_snapshot), false
+                ) AS in_baseline
+                FROM project_brief_arrivals a JOIN project_brief_trials t USING(trial_id)
+                WHERE trial_id=%s AND a.outcome IS NULL ORDER BY a.arrival_id LIMIT 1""",
             (job["trial_id"],),
         )
         arrival = cur.fetchone()
         if not arrival:
             return True, None, None, []
+        if arrival["in_baseline"]:
+            return True, arrival, None, []
         packet, context = evidence.arrival_context(
             cur, arrival["source_id"], arrival["arrived_at"], job["started_at"]
         )
@@ -232,6 +309,7 @@ def finish(
     inputs=(),
     failed=False,
     blocked=False,
+    baseline_snapshot=None,
 ):
     with db.bounded_graph_reads(), db.get_conn() as conn, conn.cursor() as cur:
         graph_projects.bind(cur, job["owner_email"])
@@ -253,7 +331,14 @@ def finish(
             blocked = not evidence.inputs_readable(cur, trial_id)
             if blocked:
                 conn.rollback()
-                finish(job, blocked=True)
+                if baseline_snapshot is not None:
+                    logger.warning(
+                        "[project_brief_trial] starting evidence became unavailable before it was saved"
+                    )
+                    finish(job, failed=True)
+                else:
+                    logger.warning("[project_brief_trial] original evidence is no longer available")
+                    finish(job, blocked=True)
                 return
         if not changed and not blocked and arrival and (not failed or failures >= 3):
             cur.execute(
@@ -273,17 +358,23 @@ def finish(
             """UPDATE project_brief_trials SET lease_token=NULL,lease_until=NULL,
                    failures=%s,retry_at=clock_timestamp()+make_interval(secs=>%s),
                    stopped_at=CASE WHEN %s THEN clock_timestamp() ELSE stopped_at END,
-                   state=coalesce(%s,state),version=version+%s WHERE trial_id=%s""",
+                   state=coalesce(%s,state),version=version+%s,
+                   baseline_snapshot=coalesce(%s::pg_snapshot,baseline_snapshot) WHERE trial_id=%s""",
             (
                 failures,
                 15 * failures,
                 blocked,
                 Jsonb(state) if save else None,
                 int(save),
+                baseline_snapshot if save else None,
                 trial_id,
             ),
         )
         conn.commit()
+    if save and baseline_snapshot is not None:
+        logger.info(
+            "[project_brief_trial] starting evidence saved projects=%d", len(state["projects"])
+        )
 
 
 def extend_lease(job):
@@ -306,20 +397,30 @@ def process_once():
 
     arrival = None
     generating = None
+    stage = "arrival"
     try:
         state = job["state"]
+        if state.get("baseline_pending"):
+            stage = "baseline"
+            capture_baseline(job)
+            return True
         projects = state["projects"]
         generating = next((p for p in projects.values() if not p["generated"]), None)
+        if generating:
+            stage = "generate"
         readable, arrival, packet, context = next_arrival(job, generating=generating is not None)
         if not readable:
+            logger.warning("[project_brief_trial] original evidence is no longer available")
             finish(job, blocked=True)
             return True
         if generating:
             projects[generating["id"]] = model.generate(generating)
-            finish(job, state=state)
+            if finish(job, state=state):
+                logger.info("[project_brief_trial] brief generated")
             return True
         if not arrival or not packet:
-            finish(job, arrival=arrival, outcome="unavailable")
+            outcome = "baseline" if arrival and arrival.get("in_baseline") else "unavailable"
+            finish(job, arrival=arrival, outcome=outcome)
             return True
         hints = evidence.candidates(projects, packet, context)
         revised = {}
@@ -348,8 +449,7 @@ def process_once():
             inputs=[packet, *context] if hints else [],
         )
     except Exception as exc:
-        # Never put project evidence, model output or user identifiers in logs.
-        logger.warning("[project_brief_trial] review failed reason=%s", type(exc).__name__)
+        log_failure(stage, exc)
         finish(job, arrival=arrival if not generating else None, failed=True)
     return True
 
@@ -357,10 +457,11 @@ def process_once():
 def _loop():
     while not _STOP.is_set():
         try:
-            if process_once():
+            dispatched = dispatch_arrivals()
+            if process_once() or dispatched:
                 continue
         except Exception as exc:
-            logger.warning("[project_brief_trial] worker retry reason=%s", type(exc).__name__)
+            log_failure("worker", exc)
         _STOP.wait(5)
 
 

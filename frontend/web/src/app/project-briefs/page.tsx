@@ -85,6 +85,7 @@ type Trial = TrialRow & {
   version: number;
   failures: number;
   working: boolean;
+  baseline_pending?: boolean;
   totals: { pending: number; failed: number };
   next_before: number | null;
 };
@@ -386,6 +387,7 @@ export default function ProjectBriefsPage() {
             <p role="status">
               {currentTrial.unavailable ? "Original evidence is unavailable." : currentTrial.stopped_at ? "Trial stopped."
                 : currentTrial.failures >= 3 ? "Brain couldn’t generate a brief."
+                : currentTrial.baseline_pending ? "Gathering starting evidence…"
                 : projects.some((entry) => !entry.generated) ? "Generating briefs…"
                 : currentTrial.working ? "Reviewing an arrival…"
                 : "Following new information"}
@@ -426,9 +428,11 @@ export default function ProjectBriefsPage() {
                 </nav>
                 <div className={styles.briefHeading}>
                   <h2>{project.title}</h2>
-                  <span>{project.sources_used} source revisions at start</span>
+                  {!currentTrial.baseline_pending && <span>{project.sources_used} source revisions at start</span>}
                 </div>
-                {!project.generated && <p>{currentTrial.failures >= 3 ? "Generation failed. Retry to continue." : "Brain is gathering the starting brief."}</p>}
+                {!project.generated && <p>{currentTrial.stopped_at ? "The trial stopped during setup."
+                  : currentTrial.failures >= 3 ? "Generation failed. Retry to continue."
+                  : "Brain is preparing the starting brief."}</p>}
                 {project.generated && items.length === 0 && <p>Brain found no brief items supported by the starting evidence.</p>}
                 {sections.map(([key, label]) => {
                   const entries = items.filter((entry) => entry.section === key && entry.state === "open");
