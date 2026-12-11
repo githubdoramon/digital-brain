@@ -272,3 +272,44 @@ def test_progress_heartbeat_runs_while_learning_and_summaries_are_blocked(monkey
         blocked.set()
         jobs.stop_worker()
     assert not jobs.get_worker_status()["progress_worker_alive"]
+
+
+def test_worker_sample_identifies_live_database_wait_without_query_text(database, monkeypatch, caplog):
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from time import monotonic, sleep
+    from uuid import uuid4
+
+    import db
+    from observability import learning_activity as activity
+
+    monkeypatch.setattr(db, "DB_DSN", os.environ["MESSAGING_TEST_DSN"])
+    monkeypatch.setattr(db, "POSTGRES_PASSWORD", "test")
+    monkeypatch.setattr(db, "POSTGRES_SCHEMA", "public")
+    monkeypatch.setattr(db, "GRAPH_TASK_SCHEMA", "")
+    monkeypatch.setattr(progress, "get_conn", db.get_conn)
+    lock_key = uuid4().int % (2**63)
+    started = threading.Event()
+
+    def blocked_selection():
+        with activity.worker("intelligence"), activity.stage("select_batch"):
+            with db.get_conn() as conn:
+                started.set()
+                conn.execute("SELECT pg_advisory_xact_lock(%s) /* private probe */", (lock_key,))
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with database() as blocker:
+            blocker.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key,))
+            blocked = pool.submit(blocked_selection)
+            assert started.wait(3)
+            deadline = monotonic() + 3
+            with caplog.at_level(logging.INFO):
+                while '"wait_type": "Lock"' not in caplog.text and monotonic() < deadline:
+                    progress.log_worker_sample()
+                    sleep(0.01)
+            assert '"stage": "select_batch"' in caplog.text
+            assert '"wait_event": "advisory"' in caplog.text
+            assert '"blockers": 1' in caplog.text
+            assert "private probe" not in caplog.text
+        blocked.result(timeout=3)
+    assert not activity.sample()

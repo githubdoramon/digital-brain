@@ -11,6 +11,7 @@ import os
 import random
 import threading
 import time
+from collections import Counter
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -39,11 +40,16 @@ class _State:
     foreground: int = 0
     foreground_turns: int = 0
     background: bool = False
+    holding_lane: str | None = None
+    denials: Counter = field(default_factory=Counter)
     failures: int = 0
     cooldown_until: float = 0
     last_background: float = field(default_factory=lambda: time.monotonic())
-    deferred: int = 0
     waiting: dict = field(default_factory=dict)
+
+    @property
+    def deferred(self):
+        return self.denials.total()
 
 
 def is_background():
@@ -109,6 +115,7 @@ def background_work(lane="background", *, poll_seconds=0, before_request=None):
         with _LOCK:
             if session["held"] is not None:
                 session["held"].background = False
+                session["held"].holding_lane = None
                 session["held"].waiting.pop(lane, None)
             elif session["ready"]:
                 _state(session["endpoint"]).waiting.pop(lane, None)
@@ -179,7 +186,7 @@ def background_ready(*, raise_if_blocked=False):
         blocked = _blocked(state, now, session["lane"])
         session["ready"] = blocked is None
         if blocked:
-            state.deferred += 1
+            state.denials[(session["lane"], blocked.reason)] += 1
             if raise_if_blocked:
                 raise _record_deferral(blocked)
         return session["ready"]
@@ -201,26 +208,28 @@ def request_slot(endpoint):
             _register(state, lane, time.monotonic())
             blocked = _blocked(state, time.monotonic(), lane)
             if blocked:
-                state.deferred += 1
+                state.denials[(lane, blocked.reason)] += 1
                 if optional is not None:
                     state.waiting.pop(lane, None)
                 raise _record_deferral(blocked)
             if session is not None:
                 session["foreground_reservation"] = bool(state.foreground or state.foreground_turns)
             state.background = True
+            state.holding_lane = lane
             state.last_background = time.monotonic()
             state.waiting.pop(lane, None)
             if session is not None:
                 session["held"] = state
                 session["endpoint"] = endpoint
         elif background and state.cooldown_until > time.monotonic():
+            state.denials[(session["lane"], "provider_cooldown")] += 1
             raise _record_deferral(
                 BackgroundDeferred("provider_cooldown", state.cooldown_until - time.monotonic())
             )
         elif background and not session.get("foreground_reservation") and (state.foreground or state.foreground_turns) and time.monotonic() - state.last_background < RESERVATION_SECONDS:
             # Owning a workflow slot does not authorize starting another phase
             # in front of an interactive turn that arrived in the meantime.
-            state.deferred += 1
+            state.denials[(session["lane"], "foreground_priority")] += 1
             raise _record_deferral(BackgroundDeferred("foreground_priority"))
         elif not background:
             state.foreground += 1
@@ -250,6 +259,7 @@ def request_slot(endpoint):
         with _LOCK:
             if background and session is None:
                 state.background = False
+                state.holding_lane = None
             elif not background:
                 state.foreground -= 1
 
@@ -281,7 +291,10 @@ def status():
                 "cooldown_seconds": max(0, math.ceil(s.cooldown_until - now)),
                 "failure_streak": s.failures,
                 "deferred": s.deferred,
-                "waiting_lanes": len(s.waiting),
+                "waiting_lanes": sum(deadline > now for deadline in s.waiting.values()),
+                "waiting_order": [lane for lane, deadline in s.waiting.items() if deadline > now],
+                "holding_lane": s.holding_lane,
+                "denials_since_start": {f"{lane}.{reason}": count for (lane, reason), count in s.denials.items()},
             }
             for s in _STATES.values()
         ]

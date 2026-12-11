@@ -86,12 +86,12 @@ def sync_once(*, now_utc: datetime | None = None) -> dict[str, int]:
                         if not event_id:
                             continue
                         seen_ids.add(event_id)
+                        saved = events_service.ingest_calendar_event("microsoft", calendar_id, provider_event)
                         if provider_event.get("status") == "cancelled":
-                            events_service.ingest_calendar_event("microsoft", calendar_id, provider_event)
-                            events_service.mark_calendar_event_cancelled("microsoft", calendar_id, event_id)
-                        else:
-                            if events_service.ingest_calendar_event("microsoft", calendar_id, provider_event):
-                                synced_count += 1
+                            if not saved:
+                                events_service.mark_calendar_event_cancelled("microsoft", calendar_id, event_id)
+                        elif saved:
+                            synced_count += 1
 
                     if reconcile:
                         local_ids = events_service.list_calendar_event_ids(

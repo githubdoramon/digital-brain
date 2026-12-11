@@ -21,6 +21,7 @@ from db import CHAT_MESSAGES, get_conn
 from job_leases import HEARTBEAT_SECONDS, LEASE_INTERVAL_SQL, LEASE_SECONDS, lease_heartbeat
 from learning_failures import rejection_details
 from llm_policy import failure_code
+from observability import learning_activity
 from observability.diagnostics import diagnostic
 from observability.instrumentation import traced_intelligence_run
 from observability.logger import get_runtime_logger
@@ -29,9 +30,11 @@ _STOP = threading.Event()
 _THREAD = None
 _SUMMARY_THREAD = None
 _PROGRESS_THREAD = None
+_SAMPLE_THREAD = None
 logger = get_runtime_logger(__name__)
 
 
+@learning_activity.stage("seed_and_revisit")
 def initialize_owner(owner):
     intelligence.initialize(owner)
     with get_conn() as conn, conn.cursor() as cur:
@@ -100,6 +103,7 @@ def initialize_owner(owner):
         conn.commit()
 
 
+@learning_activity.stage("claim")
 def claim(owners, *, batched=False):
     if not owners:
         return None
@@ -145,6 +149,7 @@ def claim(owners, *, batched=False):
         return claimed if batched else claimed[0]
 
 
+@learning_activity.stage("load_sources")
 def source_batch(job):
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
@@ -264,13 +269,14 @@ def _defer_learning(jobs, exc):
 
 @traced_intelligence_run()
 @llm_admission.background_work("knowledge")
+@learning_activity.stage("process_batch")
 def process_once(owners):
     jobs = claim(owners, batched=True)
     if not jobs:
         return False
     job = jobs[0]
     try:
-        with _heartbeat(job, jobs=jobs):
+        with learning_activity.stage("learn", historical=job["historical"], parts=len(jobs)), _heartbeat(job, jobs=jobs):
             batch = knowledge_batching.sources(jobs, source_batch)
             needs_model = bool(intelligence_model.eligible_sources(batch))
             if needs_model and not llm_admission.background_ready():
@@ -288,7 +294,7 @@ def process_once(owners):
             context, findings = intelligence_model.analyze(
                 job["user_email"], batch, knowledge_only=True, durable_splits=True
             )
-            with get_conn() as conn, conn.cursor() as cur:
+            with learning_activity.stage("commit_batch"), get_conn() as conn, conn.cursor() as cur:
                 for item in jobs:
                     cur.execute(
                         """SELECT 1 FROM knowledge_learning WHERE user_email=%s AND source_id=%s
@@ -685,6 +691,7 @@ def retry_failed(owner):
     return {"queued": queued, "historical_queued": historical, "summaries_queued": summaries}
 
 
+@learning_activity.worker("knowledge")
 def _loop():
     from intelligence_jobs import _owners
 
@@ -699,7 +706,8 @@ def _loop():
             if time.monotonic() - last_refresh > 10:
                 last_refresh = time.monotonic()
             from graph_knowledge import dispatch_invalidation
-            dispatch_invalidation()
+            with learning_activity.stage("dispatch_invalidation"):
+                dispatch_invalidation()
             processed = process_once(owners)
             # Graph versions retain the recorded status and evaluate validity at read time.
             import graph_knowledge
@@ -710,8 +718,9 @@ def _loop():
                         (list(owners),),
                     )
                     conn.commit()
-        except Exception:
-            logger.warning("[knowledge] worker_tick_failed")
+        except Exception as exc:
+            logger.warning("[knowledge] worker_tick_failed error=%s sqlstate=%s",
+                           type(exc).__name__, getattr(exc, "sqlstate", None))
             processed = False
         _STOP.wait(0.2 if processed else 10)
 
@@ -733,7 +742,7 @@ def _summary_loop():
 def start_worker():
     import learning_progress
 
-    global _THREAD, _SUMMARY_THREAD, _PROGRESS_THREAD
+    global _THREAD, _SUMMARY_THREAD, _PROGRESS_THREAD, _SAMPLE_THREAD
     _STOP.clear()
     if not _THREAD or not _THREAD.is_alive():
         _THREAD = threading.Thread(target=_loop, name="knowledge-learning", daemon=True)
@@ -748,11 +757,16 @@ def start_worker():
             target=learning_progress.log_loop, args=(_STOP,), name="knowledge-progress", daemon=True
         )
         _PROGRESS_THREAD.start()
+    if not _SAMPLE_THREAD or not _SAMPLE_THREAD.is_alive():
+        _SAMPLE_THREAD = threading.Thread(
+            target=learning_progress.worker_sample_loop, args=(_STOP,), name="learning-sampler", daemon=True
+        )
+        _SAMPLE_THREAD.start()
 
 
 def stop_worker(timeout=5):
     _STOP.set()
-    for thread in (_THREAD, _SUMMARY_THREAD, _PROGRESS_THREAD):
+    for thread in (_THREAD, _SUMMARY_THREAD, _PROGRESS_THREAD, _SAMPLE_THREAD):
         if thread:
             thread.join(timeout=timeout)
 

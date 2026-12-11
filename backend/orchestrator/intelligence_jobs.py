@@ -19,6 +19,7 @@ from db import get_conn
 from job_leases import HEARTBEAT_SECONDS, LEASE_INTERVAL_SQL, LEASE_SECONDS, lease_heartbeat
 from learning_failures import rejection_details
 from llm_policy import LLMRequestRejected, failure_code
+from observability import learning_activity
 from observability.instrumentation import traced_intelligence_run
 from observability.logger import get_runtime_logger
 
@@ -42,6 +43,7 @@ def latest_slot(now):
     return datetime.combine(day, time(hour), ZoneInfo(TIMEZONE))
 
 
+@learning_activity.stage("schedule")
 def enqueue_due(owner, *, now=None):
     now = now or intelligence.utcnow()
     intelligence.initialize(owner)
@@ -62,6 +64,7 @@ def enqueue_due(owner, *, now=None):
         return created
 
 
+@learning_activity.stage("claim")
 def claim_run(owners):
     if not owners:
         return None
@@ -126,6 +129,7 @@ def requeue_deferred(owner):
         conn.commit()
 
 
+@learning_activity.stage("finish_run")
 def finish_run(run, *, more=False, failed=False):
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
@@ -171,7 +175,10 @@ def process_once(owners):
     if not run:
         return False
     try:
-        with _heartbeat(run):
+        with (
+            learning_activity.stage("process_batch", cutoff=run["cutoff"], batches_at_claim=run.get("batches")),
+            _heartbeat(run),
+        ):
             return _process_run(run)
     except llm_admission.BackgroundDeferred as exc:
         with get_conn() as conn, conn.cursor() as cur:
@@ -182,12 +189,13 @@ def process_once(owners):
                 (exc.reason, exc.delay, run["run_id"], run["lease_token"]),
             )
             conn.commit()
-        logger.debug("[intelligence] run_deferred reason=%s delay_s=%d", exc.reason, exc.delay)
+        logger.debug("[intelligence] run_deferred cutoff=%s reason=%s delay_s=%d", run["cutoff"], exc.reason, exc.delay)
         return True
     except Exception as exc:
         finish_run(run, failed=True)
         logger.warning(
-            "[intelligence] analysis batch failed; retry scheduled reason=%s", failure_code(exc)
+            "[intelligence] analysis batch failed; retry scheduled reason=%s error=%s sqlstate=%s cutoff=%s",
+            failure_code(exc), type(exc).__name__, getattr(exc, "sqlstate", None), run["cutoff"],
         )
         return True
 
@@ -265,9 +273,11 @@ def _process_run(run):
             more = bool(review_batch)
             if not more and not run["knowledge_only"]:
                 if db.GRAPH_TASK_SCHEMA:
-                    more = graph_saved_waits.review_next(run["user_email"])
+                    with learning_activity.stage("review_saved_waits"):
+                        more = graph_saved_waits.review_next(run["user_email"])
                 if not more:
-                    more = intelligence_pending.review_next(run)
+                    with learning_activity.stage("review_pending"):
+                        more = intelligence_pending.review_next(run)
             finish_run(run, more=more)
             return True
         needs_model = bool(intelligence_model.eligible_sources(batch))
@@ -301,6 +311,7 @@ def _process_run(run):
     return True
 
 
+@learning_activity.stage("persist_rejection")
 def _reject_batch(run, batch, error, *, review=False):
     code = getattr(error, "reason", None) or error.code
     # Multi-source failures narrow their claims without spending every source's
@@ -326,6 +337,7 @@ def _owners():
     return {DEV_USER_EMAIL} if DEV_BYPASS_AUTH else set(ALLOWED_USERS)
 
 
+@learning_activity.worker("intelligence")
 def _loop():
     next_schedule_check = 0.0
     while not _STOP.is_set():
@@ -336,8 +348,9 @@ def _loop():
                     enqueue_due(owner)
                 next_schedule_check = monotonic() + POLL_SECONDS
             processed = process_once(owners)
-        except Exception:
-            logger.warning("[intelligence] worker tick failed")
+        except Exception as exc:
+            logger.warning("[intelligence] worker_tick_failed error=%s sqlstate=%s",
+                           type(exc).__name__, getattr(exc, "sqlstate", None))
             processed = False
         _STOP.wait(1 if processed else POLL_SECONDS)
 

@@ -28,6 +28,10 @@ def test_one_background_workflow_keeps_slot_across_phases_and_rotates_waiters():
         # Request completion does not give away partially extracted candidates.
         with gate.background_work("summaries"):
             assert not gate.background_ready()
+        state = gate.status()[0]
+        assert state["holding_lane"] == "knowledge"
+        assert state["waiting_order"] == ["summaries"]
+        assert state["denials_since_start"] == {"summaries.background_busy": 1}
         with gate.request_slot(ENDPOINT):
             pass
     with gate.background_work("knowledge"):
@@ -38,7 +42,9 @@ def test_one_background_workflow_keeps_slot_across_phases_and_rotates_waiters():
             pass
     with gate.background_work("knowledge"):
         assert gate.background_ready()
-    assert not gate.status()[0]["background"]
+    state = gate.status()[0]
+    assert state["holding_lane"] is None and not state["background"]
+    assert state["denials_since_start"]["knowledge.background_turn"] == 1
 
 
 def test_foreground_has_priority_and_history_gets_bounded_reservation(monkeypatch):

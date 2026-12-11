@@ -65,7 +65,7 @@ def run(account_id: str, generation: int, session_path: str, pipe, parent_pid: i
         counters = Counter(dict.fromkeys((
             "live_received", "live_stage_accepted", "live_stage_rejected",
             "live_empty_or_control", "live_excluded", "live_failed",
-            "history_chunks_received", "history_chunks_completed", "history_chunks_failed",
+            "history_chunks_received", "history_chunks_completed", "history_chunks_failed", "history_cursors_advanced",
         ), 0))
         last_staged = None
 
@@ -152,10 +152,11 @@ def run(account_id: str, generation: int, session_path: str, pipe, parent_pid: i
                     proto = event.proto
                     if proto.ByteSize() > 32 * 1024 * 1024:
                         raise ValueError("history_chunk_too_large")
-                    await asyncio.to_thread(
+                    advanced = await asyncio.to_thread(
                         capture_history, account_id, generation, proto, own_jid(client)
                     )
                     counters["history_chunks_completed"] += 1
+                    counters["history_cursors_advanced"] += advanced
                 except Exception as exc:
                     counters["history_chunks_failed"] += 1
                     report_failure(pipe, "history_capture", exc)

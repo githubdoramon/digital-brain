@@ -67,11 +67,12 @@ type Project = {
 type Arrival = {
   arrival_id: number;
   arrived_at: string;
-  outcome: "reviewed" | "quiet" | "failed";
+  outcome: "reviewed" | "quiet" | "failed" | "superseded";
   review: {
     source: { ref: string; kind: string; title: string; passages: string[]; occurred_at: string; historical_import: boolean };
     projects: Record<string, {
       relevant: boolean;
+      project_evidence?: Citation[];
       reason: string;
       hint: { linked: boolean; known_source: boolean; terms: string[] };
       changes: Change[];
@@ -140,7 +141,7 @@ function ChangeView({ change }: { change: Change }) {
 
 function ActivityEntry({ event, names }: { event: Arrival; names: Record<string, string> }) {
   const results = Object.entries(event.review?.projects || {});
-  const changes = results.reduce((count, [, impact]) => count + impact.changes.length, 0);
+  const changes = results.reduce((count, [, impact]) => count + impact.changes.filter(({ action }) => action !== "kept_item" && action !== "kept_record").length, 0);
   const source = event.review?.source;
   return (
     <details className={styles.activity}>
@@ -158,11 +159,13 @@ function ActivityEntry({ event, names }: { event: Arrival; names: Record<string,
           </details>
         )}
         {event.outcome === "failed" && <p>Brain couldn’t review this arrival. The brief continued with subsequent arrivals.</p>}
+        {event.outcome === "superseded" && <p>Brain already reviewed a newer version of this arrival.</p>}
         {event.outcome === "quiet" && <p>Brain found no match among the projects in this trial.</p>}
         {results.map(([id, impact]) => (
           <section className={styles.impact} key={id}>
             <h3>{names[id] || id}</h3>
             <p className={styles.copy}>{impact.reason}</p>
+            {impact.project_evidence?.length ? <Evidence evidence={impact.project_evidence} /> : null}
             {(impact.hint.linked || impact.hint.known_source || impact.hint.terms.length > 0) && (
               <p className={styles.meta}>
                 {[impact.hint.linked && "Linked record", impact.hint.known_source && "Previously cited source",
@@ -402,6 +405,13 @@ export default function ProjectBriefsPage() {
                   await api.post(`${trialPath}/retry`);
                   await refresh();
                 })}>Retry</button>
+              )}
+              {!currentTrial.stopped_at && !currentTrial.unavailable && currentTrial.totals.failed > 0 && (
+                <button disabled={busy} onClick={() => void act(async () => {
+                  await api.post(`${trialPath}/replay`);
+                  setOlder([]);
+                  await refresh();
+                })}>Retry failed arrivals</button>
               )}
               {!currentTrial.stopped_at ? (
                 <button disabled={busy} onClick={() => void act(async () => {

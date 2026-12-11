@@ -299,6 +299,7 @@ def ingest_calendar_event(provider: str, calendar_id: str, payload: dict[str, An
         existing_id = _get_event_id_by_external_id(f"google:{provider_event_id}")
     normalized_event_id = existing_id or f"{external_identifier}:{uuid4().hex[:8]}"
     existing_event = _get_event_by_id(normalized_event_id) if existing_id else None
+    cancelled = payload.get("status") == "cancelled"
     start_value = payload.get("start") or {}
     end_value = payload.get("end") or {}
     calendar_days = {
@@ -308,7 +309,7 @@ def ingest_calendar_event(provider: str, calendar_id: str, payload: dict[str, An
     }
     if (
         existing_event
-        and not existing_event.get("is_cancelled")
+        and bool(existing_event.get("is_cancelled")) == cancelled
         and payload.get("updated")
         and (existing_event.get("raw") or {}).get("calendarUpdatedAt", (existing_event.get("raw") or {}).get("googleUpdatedAt")) == payload.get("updated")
     ):
@@ -380,14 +381,14 @@ def ingest_calendar_event(provider: str, calendar_id: str, payload: dict[str, An
         types=["meeting"],
         raw=raw,
         externalId=external_identifier,
-        isCancelled=False,
+        isCancelled=cancelled,
     )
     if existing_event:
         event = _merge_event(existing_event, event, mode=EventMergeMode.AUTHORITATIVE_EXTERNAL)
         event.raw = raw
         event.summary = summary
         event.external_id = external_identifier
-        event.is_cancelled = False
+        event.is_cancelled = cancelled
 
     contact_cache: dict[str, tuple[str | None, bool]] = {}
     current_user = _load_current_user_from_env()
@@ -460,8 +461,9 @@ def mark_calendar_event_cancelled(provider: str, calendar_id: str, event_id: str
             UPDATE events
             SET is_cancelled = TRUE,
                 raw = jsonb_set(COALESCE(raw, '{{}}'::jsonb), '{{{raw_field}}}', '"cancelled"'::jsonb, TRUE)
-            WHERE external_id = %s
-               OR (%s = 'google' AND external_id = %s AND (raw->>'googleCalendarId' IS NULL OR raw->>'googleCalendarId' = %s))
+            WHERE (external_id = %s
+               OR (%s = 'google' AND external_id = %s AND (raw->>'googleCalendarId' IS NULL OR raw->>'googleCalendarId' = %s)))
+              AND (is_cancelled IS DISTINCT FROM TRUE OR raw->>'{raw_field}' IS DISTINCT FROM 'cancelled')
             """,
             (
                 external_identifier,

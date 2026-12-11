@@ -198,6 +198,21 @@ knowledge learning, scheduled intelligence and summaries. See
 logs include owner and source/run references; source bodies remain in the explicitly
 enabled local diagnostics, never telemetry.
 
+Every minute, `[learning] worker_sample` reports the current stage and elapsed
+seconds for active scheduled and knowledge workers. The scheduled sample includes
+the cutoff and batch count at claim. Compare it with `batch_committed` for that
+cutoff and with the 15-minute coverage totals to see whether work is advancing.
+Admission lists the background worker holding the slot, the live waiting order,
+and cumulative denials by worker and reason since process startup. A denial
+counts an admission check and can recur for the same batch.
+
+When a sampled worker is active, `database_sample` reports its PostgreSQL
+session state, wait event, active query age and PostgreSQL query ID when available.
+A `Lock` wait includes a count of the blocking sessions. An active query with
+no recorded wait requires further database investigation. Samples are taken
+independently of lease renewal and coverage queries. Stages lasting at least ten
+seconds also emit `slow_stage` on exit, including stages between samples.
+
 Model warmup falls back to the configured `/chat/completions` API with a one-token
 request when the Ollama-native endpoint returns 404/405 (for example, a reverse
 proxy exposing only `/v1`). Provider/auth failures remain errors. A completion

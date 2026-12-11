@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from enum import Enum, IntEnum
 from uuid import uuid4
 
 from db import get_conn
 from messaging_history import history_cutoff
 from messaging_normalization import jid, present
+from observability.logger import get_runtime_logger
+
+logger = get_runtime_logger(__name__)
 
 
 class HistoryState(str, Enum):
@@ -61,7 +65,7 @@ def _observe(
     )
     if old and not progress:
         if terminal is None and stamp >= cutoff_ms:
-            return  # Duplicate/recent chunks cannot reset retries or postpone timeout.
+            return False  # Duplicate/recent chunks cannot reset retries or postpone timeout.
         stamp, message_id, outgoing = (
             old["oldest_timestamp_ms"],
             old["oldest_message_id"],
@@ -96,15 +100,17 @@ def _observe(
             request_token = NULL, next_attempt_at = NOW() + INTERVAL '10 seconds'""",
         (account_id, chat, message_id, outgoing, stamp, seen, state.value, reason),
     )
+    return bool(old and progress)
 
 
 def observe_history(account_id: str, generation: int, proto):
     """Call only after every accepted projection in the chunk has committed."""
     cutoff_ms = int(history_cutoff().timestamp() * 1000)
+    advanced = 0
     on_demand = present(proto, "syncType") and proto.syncType == 6
     with get_conn() as conn, conn.cursor() as cur:
         if not _eligible(cur, account_id, generation):
-            return
+            return 0
         for conversation in proto.conversations:
             try:
                 chat = jid(conversation.id)
@@ -146,7 +152,7 @@ def observe_history(account_id: str, generation: int, proto):
                     )
                 ]
                 stamp, key, outgoing = min(fresh or anchors)
-                _observe(
+                advanced += _observe(
                     cur,
                     account_id,
                     chat,
@@ -173,6 +179,7 @@ def observe_history(account_id: str, generation: int, proto):
                     ),
                 )
         conn.commit()
+    return advanced
 
 
 def capture_history(account_id: str, generation: int, proto, self_jid: str):
@@ -200,9 +207,10 @@ def capture_history(account_id: str, generation: int, proto, self_jid: str):
                 store_seed(account_id, record, source)
     if errors:
         raise ValueError("history_incomplete")
-    observe_history(account_id, generation, proto)
+    advanced = observe_history(account_id, generation, proto)
     from whatsapp_media import recover_history_seeds
     recover_history_seeds(account_id, generation, proto, self_jid, connect=get_conn)
+    return advanced
 
 
 def claim_request(account_id: str, generation: int) -> dict | None:
@@ -228,7 +236,8 @@ def claim_request(account_id: str, generation: int) -> dict | None:
             (account_id, cutoff_ms),
         )
         cur.execute(
-            """UPDATE whatsapp_history_cursors SET state = 'stalled', reason = 'response_timeout',
+            """UPDATE whatsapp_history_cursors SET state = 'stalled',
+            reason = CASE WHEN reason = 'request_failed' THEN reason ELSE 'response_timeout' END,
             request_token = NULL WHERE account_id = %s AND state IN ('ready', 'waiting')
             AND attempts >= %s AND next_attempt_at <= NOW()""",
             (account_id, MAX_ATTEMPTS),
@@ -307,16 +316,48 @@ async def request_once(client, account_id: str, generation: int) -> bool:
     return True
 
 
+def _reason(value):
+    return value if value in {
+        "response_timeout", "source_unavailable", "request_failed", "source_exhausted", "cutoff_reached"
+    } else "unspecified"
+
+
+def cursor_progress(cur, owner):
+    cur.execute(
+        """SELECT h.state,h.reason,COUNT(*) AS n FROM whatsapp_history_cursors h
+        JOIN messaging_accounts a USING(account_id)
+        WHERE a.user_email=%s AND a.provider='whatsapp' GROUP BY h.state,h.reason""",
+        (owner,),
+    )
+    counts = Counter()
+    for row in cur.fetchall():
+        key = row["state"]
+        if row["reason"] or key in {"complete", "stalled"}:
+            key += "." + _reason(row["reason"])
+        counts[key] += row["n"]
+    return dict(counts)
+
+
 def retry(owner: str):
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """UPDATE whatsapp_history_cursors h SET state = 'ready', attempts = 0,
-            request_token = NULL, next_attempt_at = NOW(), reason = NULL
-            FROM messaging_accounts a WHERE h.account_id = a.account_id
-            AND a.user_email = %s AND a.provider = 'whatsapp' AND h.state = 'stalled'""",
+            """WITH stalled AS (
+                SELECT h.account_id,h.external_chat_id,h.reason FROM whatsapp_history_cursors h
+                JOIN messaging_accounts a USING(account_id)
+                WHERE a.user_email=%s AND a.provider='whatsapp' AND h.state='stalled' FOR UPDATE OF h
+            ), retried AS (
+                UPDATE whatsapp_history_cursors h SET state='ready',attempts=0,
+                    request_token=NULL,next_attempt_at=NOW(),reason=NULL
+                FROM stalled s WHERE h.account_id=s.account_id AND h.external_chat_id=s.external_chat_id
+                RETURNING s.reason
+            ) SELECT reason,COUNT(*) AS n FROM retried GROUP BY reason""",
             (owner,),
         )
+        reasons = Counter()
+        for row in cur.fetchall():
+            reasons[_reason(row["reason"])] += row["n"]
         conn.commit()
+    logger.info("[messaging] whatsapp_history_retried cursors=%d previous_reasons=%s", sum(reasons.values()), dict(reasons))
 
 
 def counts(owner: str) -> dict:

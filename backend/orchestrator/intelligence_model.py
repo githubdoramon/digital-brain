@@ -31,6 +31,7 @@ from llm_helpers import (
     call_llm_json,
 )
 from llm_policy import LLMRequestRejected, remember_constraint
+from observability import learning_activity
 from observability.diagnostics import diagnostic, diagnostic_scope
 from observability.logger import get_runtime_logger
 
@@ -463,9 +464,8 @@ def _ask_validated(payload, *, phase):
         )
         started = time.monotonic()
         try:
-            with diagnostic_scope(
-                stage="extraction" if phase.startswith("Extract") else "reconciliation"
-            ):
+            stage = "extraction" if phase.startswith("Extract") else "reconciliation"
+            with learning_activity.stage(stage), diagnostic_scope(stage=stage):
                 diagnostic(
                     "intelligence_request",
                     phase=phase,
@@ -594,6 +594,7 @@ def expand_citations(result, batch):
     return {**result, "findings": findings}
 
 
+@learning_activity.stage("analyze")
 def analyze(owner, batch, *, knowledge_only=False, durable_splits=False):
     with diagnostic_scope(
         analysis_id=uuid.uuid4().hex, owner=owner, source_refs=[row.get("ref") for row in batch]

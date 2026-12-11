@@ -22,7 +22,7 @@ def apply_migration(conn, name):
 
 
 @pytest.fixture
-def database(monkeypatch):
+def database(monkeypatch, request):
     dsn = getenv("MESSAGING_TEST_DSN")
     if not dsn:
         pytest.skip("MESSAGING_TEST_DSN must point to a disposable PostgreSQL instance")
@@ -45,7 +45,7 @@ def database(monkeypatch):
         with connect() as conn:
             conn.execute("""
                 CREATE TABLE intelligence_sources (
-                    source_id BIGSERIAL PRIMARY KEY, kind TEXT, owner_email TEXT, payload JSONB
+                    source_id BIGSERIAL PRIMARY KEY, kind TEXT, entity_id TEXT, owner_email TEXT, payload JSONB
                 );
                 CREATE TABLE intelligence_projects (
                     project_id TEXT PRIMARY KEY, user_email TEXT, title TEXT,
@@ -55,7 +55,13 @@ def database(monkeypatch):
                 CREATE FUNCTION graph_read_origin(text,text,jsonb) RETURNS bigint
                 LANGUAGE sql AS $$ SELECT 1::bigint $$;
             """)
-            for name in ("0108_project_brief_trials.sql", "0109_project_brief_startup.sql"):
+            for name in (
+                "0108_project_brief_trials.sql",
+                "0109_project_brief_startup.sql",
+                "0111_project_brief_review_replay.sql",
+            ):
+                if name.startswith("0111") and getattr(request, "param", None) == "before_replay":
+                    continue
                 apply_migration(conn, name)
             conn.execute(
                 "INSERT INTO intelligence_projects(project_id,user_email,title) VALUES ('map',%s,'Map')",
@@ -222,3 +228,104 @@ def test_recovery_retries_failed_baselines_and_clears_pre_snapshot_backlog(datab
         ).fetchone()
     assert trial["failures"] == 0
     assert "baseline_pending" not in trial["state"]
+
+
+@pytest.mark.parametrize("database", ["before_replay"], indirect=True)
+def test_replay_existing_51_failures_and_skip_a_superseded_revision(database, monkeypatch):
+    from fastapi import HTTPException
+
+    trial_id = trials.start(OWNER, ["map"])
+    with database() as conn:
+        conn.execute(
+            """UPDATE project_brief_trials SET state='{"projects": {"map": {"generated": true}}}'"""
+        )
+        conn.execute(
+            """INSERT INTO intelligence_sources(kind,entity_id,owner_email,payload)
+            SELECT 'event',i::text,%s,'{}' FROM generate_series(1,51) i""",
+            (OWNER,),
+        )
+        # Another revision of the first calendar event has already been assessed.
+        conn.execute(
+            """INSERT INTO intelligence_sources(kind,entity_id,owner_email,payload)
+            VALUES ('event','1',%s,'{}')""",
+            (OWNER,),
+        )
+        conn.commit()
+    assert trials.dispatch_arrivals() == 52
+    with database() as conn:
+        conn.execute(
+            """UPDATE project_brief_arrivals SET outcome=CASE WHEN source_id=52 THEN 'reviewed' ELSE 'failed' END"""
+        )
+        conn.commit()
+    with database() as conn:
+        apply_migration(conn, "0111_project_brief_review_replay.sql")
+        assert (
+            conn.execute(
+                "SELECT count(*) AS n FROM project_brief_arrivals WHERE replay AND outcome IS NULL"
+            ).fetchone()["n"]
+            == 51
+        )
+        conn.commit()
+    with pytest.raises(HTTPException) as denied:
+        trials.control("another@example.invalid", trial_id, "replay")
+    assert denied.value.status_code == 404
+    trials.control(OWNER, trial_id, "replay")
+    trials.control(OWNER, trial_id, "replay")
+    monkeypatch.setattr(
+        trials,
+        "arrival_inputs",
+        lambda _, a: ({"source_id": a["source_id"], "node_id": a["source_id"]}, []),
+    )
+    monkeypatch.setattr(trials.evidence, "candidates", lambda *_: {})
+    for _ in range(51):
+        assert trials.process_once()
+    assert not trials.process_once()
+    with database() as conn:
+        assert {
+            r["outcome"]: r["n"]
+            for r in conn.execute(
+                "SELECT outcome,count(*) AS n FROM project_brief_arrivals GROUP BY outcome"
+            )
+        } == {"quiet": 50, "superseded": 1, "reviewed": 1}
+
+
+def test_deferral_preserves_rejection_and_retry_receives_it(database, monkeypatch, caplog):
+    trial_id = trials.start(OWNER, ["map"])
+    with database() as conn:
+        conn.execute(
+            """UPDATE project_brief_trials SET state='{"projects": {"map": {"generated": true}}}'"""
+        )
+        insert_source(conn)
+        conn.commit()
+    trials.dispatch_arrivals()
+    monkeypatch.setattr(
+        trials, "arrival_inputs", lambda *_: ({"kind": "event", "source_id": 1, "node_id": 1}, [])
+    )
+    monkeypatch.setattr(trials.evidence, "candidates", lambda *_: {"map": {}})
+    seen = []
+
+    def review(*args, previous_failure, replay):
+        assert trials.llm_admission.is_background()
+        seen.append(previous_failure)
+        if len(seen) == 2:
+            raise trials.llm_admission.BackgroundDeferred("background_turn")
+        raise trials.model.BriefRejection("Brief item is too long")
+
+    monkeypatch.setattr(trials.model, "review", review)
+    for expected in [1, 1, 2, 3]:
+        with database() as conn:
+            conn.execute("UPDATE project_brief_trials SET retry_at=now()")
+            conn.commit()
+        assert trials.process_once()
+        with database() as conn:
+            row = conn.execute(
+                "SELECT review_attempts,failure_reason,outcome FROM project_brief_arrivals"
+            ).fetchone()
+            assert row["review_attempts"] == expected
+            assert row["outcome"] == ("failed" if expected == 3 else None)
+            assert row["failure_reason"] == "Brief item is too long"
+    assert seen == [None] + ["Brief item is too long"] * 3
+    assert "detail=Brief item is too long" in caplog.text
+    trials.control(OWNER, trial_id, "replay")
+    assert trials.process_once()
+    assert seen[-1] == "Brief item is too long"

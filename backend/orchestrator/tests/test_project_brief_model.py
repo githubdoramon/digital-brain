@@ -116,18 +116,23 @@ def test_trial_reviews_more_projects_than_one_model_request(monkeypatch):
     job = {"state": {"projects": projects}}
     batches = []
     saved = []
-    arrival = {"arrival_id": 1}
+    arrival = {
+        "arrival_id": 1,
+        "in_baseline": False,
+        "failure_reason": None,
+        "replay": False,
+        "superseded": False,
+    }
 
-    def review(projects, hints, packet, context):
+    def review(projects, hints, packet, context, **kwargs):
         assert len(hints) <= worker.model.REVIEW_BATCH_SIZE
         assert packet is ARRIVAL
         batches.extend(hints)
         return {ident: {**projects[ident], "updated": True} for ident in hints}, hints
 
     monkeypatch.setattr(worker, "claim", lambda: job)
-    monkeypatch.setattr(
-        worker, "next_arrival", lambda *_args, **_kwargs: (True, arrival, ARRIVAL, [])
-    )
+    monkeypatch.setattr(worker, "next_arrival", lambda *_args, **_kwargs: (True, arrival))
+    monkeypatch.setattr(worker, "arrival_inputs", lambda *_: (ARRIVAL, []))
     monkeypatch.setattr(worker, "extend_lease", lambda _: True)
     monkeypatch.setattr(worker, "finish", lambda _, **kw: saved.append(kw))
     monkeypatch.setattr(worker.evidence, "candidates", lambda *_: {ident: {} for ident in ids})
@@ -138,3 +143,94 @@ def test_trial_reviews_more_projects_than_one_model_request(monkeypatch):
     assert len(saved) == 1
     assert list(saved[0]["review"]["projects"]) == ids
     assert all(project["updated"] for project in saved[0]["state"]["projects"].values())
+
+
+@pytest.mark.parametrize(
+    ("basis", "cite_task", "expected"),
+    [
+        ("scheduling_only", True, False),
+        ("project_work", False, False),
+        ("project_work", True, True),
+    ],
+)
+def test_unlinked_event_needs_project_work_and_corroboration(
+    monkeypatch, basis, cite_task, expected
+):
+    import project_brief_model as model
+
+    event = {**ARRIVAL, "kind": "event"}
+    evidence = [Citation(ref=event["ref"], quote=event["passages"][0])]
+    if cite_task:
+        evidence.append(Citation(ref=TASK["ref"], quote=TASK["title"]))
+    draft = change("prepare_draft").model_dump() | {"evidence": evidence}
+
+    def answer(schema, system, payload):
+        return schema.model_validate(
+            {
+                "projects": [
+                    {
+                        "project_id": "map",
+                        "relevant": True,
+                        "reason": "Pilot meeting",
+                        "work_connection": basis,
+                        "project_evidence": {"ref": TASK["ref"], "quote": TASK["title"]}
+                        if cite_task
+                        else None,
+                        "changes": [draft],
+                    }
+                ]
+            }
+        )
+
+    monkeypatch.setattr(model, "ask_model", answer)
+    result, reviews = model.review(
+        {"map": {**PROJECT, "title": "Map pilot"}}, {"map": {"linked": False}}, event, []
+    )
+    assert bool(result["map"]["drafts"]) == expected
+    assert bool(reviews["map"]["changes"]) == expected
+
+
+def test_response_schema_matches_brief_text_limit_and_allows_long_drafts():
+    from pydantic import ValidationError
+
+    import project_brief_model as model
+
+    proposal = change("add_item", text="x" * 501).model_dump()
+    data = {"project_id": "map", "relevant": True, "reason": "Pilot", "changes": [proposal]}
+    with pytest.raises(ValidationError) as err:
+        model.Review.model_validate({"projects": [data]})
+    detail = model.rejection_detail(err.value)
+    assert "string_too_long" in detail and "text" in detail and "xxx" not in detail
+    proposal["action"] = "prepare_draft"
+    assert model.Review.model_validate({"projects": [data]}).projects[0].changes
+
+
+def test_schema_diagnostics_do_not_export_unknown_keys_or_input_values():
+    from pydantic import ValidationError
+
+    import project_brief_model as model
+
+    with pytest.raises(ValidationError) as err:
+        model.Review.model_validate({"projects": [], "private-field": "private-value"})
+    assert model.rejection_detail(err.value) == "Invalid response at root (extra_forbidden)"
+
+
+def test_wire_schema_requires_an_assessment_for_every_candidate(monkeypatch):
+    from jsonschema import Draft202012Validator
+
+    import project_brief_model as model
+
+    def capture(prompt, *, response_format, **kwargs):
+        schema = response_format["json_schema"]["schema"]
+        validator = Draft202012Validator(schema)
+        quiet = {"project_id": "map", "relevant": False, "reason": "No connection", "changes": []}
+        assert not validator.is_valid({"projects": []})
+        assert not validator.is_valid({"projects": [quiet | {"project_id": "other"}]})
+        assert validator.is_valid({"projects": [quiet]})
+        return {"projects": [quiet]}
+
+    monkeypatch.setattr(model, "request_limits", lambda: (100000, 6000))
+    monkeypatch.setattr(model, "get_smart_model", lambda: "test")
+    monkeypatch.setattr(model, "input_estimate", lambda *_: 100)
+    monkeypatch.setattr(model, "call_llm_json", capture)
+    model.review({"map": {**PROJECT, "title": "Map"}}, {"map": {}}, ARRIVAL, [])

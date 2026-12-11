@@ -9,7 +9,9 @@ import intelligence
 import learning_fairness
 import learning_ownership
 import llm_admission
+import whatsapp_history
 from db import get_conn
+from observability import learning_activity
 from observability.logger import get_runtime_logger
 
 LOG_INTERVAL_SECONDS = 15 * 60
@@ -281,6 +283,7 @@ def snapshot(owner):
         )
         indexing = {"unit": "facts", **dict(cur.fetchone())}
         fairness = learning_fairness.status(cur, owner)
+        whatsapp_cursors = whatsapp_history.cursor_progress(cur, owner)
         cur.execute(
             """SELECT COUNT(*) AS ignored_note_versions FROM intelligence_sources
             WHERE duplicate_of_source_id IS NOT NULL AND (owner_email IS NULL OR owner_email=%s)""",
@@ -318,6 +321,7 @@ def snapshot(owner):
         "intelligence": analysis,
         "summaries": summaries,
         "indexing": indexing,
+        "whatsapp_history_cursors": whatsapp_cursors,
         "llm_admission": llm_admission.status(),
         "fairness": fairness,
         "deduplication": deduplication,
@@ -335,6 +339,7 @@ def log_snapshot(owner):
             "workers",
             "learning_cutoff",
             "history_policy",
+            "whatsapp_history_cursors",
             "activation_at",
             "schedule",
             "fairness",
@@ -353,6 +358,27 @@ def log_snapshot(owner):
         logger.info(
             "[learning] progress owner=%s lane=%s %s", owner, name, json.dumps(counts, default=str)
         )
+
+
+def log_worker_sample():
+    active = learning_activity.sample()
+    logger.info(
+        "[learning] worker_sample active=%s admission=%s",
+        json.dumps(active, default=str), json.dumps(llm_admission.status()),
+    )
+    if active:
+        with get_conn(connect_timeout=3, options="-c statement_timeout=3000") as conn, conn.cursor() as cur:
+            waits = learning_activity.database_waits(cur, active)
+        logger.info("[learning] database_sample sessions=%s", json.dumps(waits))
+
+
+def worker_sample_loop(stop):
+    while not stop.is_set():
+        try:
+            log_worker_sample()
+        except Exception as exc:
+            logger.warning("[learning] worker_sample_failed error=%s", type(exc).__name__)
+        stop.wait(60)
 
 
 def log_loop(stop):

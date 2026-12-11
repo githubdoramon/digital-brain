@@ -11,6 +11,7 @@ from psycopg.types.json import Jsonb
 
 import db
 import graph_projects
+import llm_admission
 import project_brief_evidence as evidence
 import project_brief_model as model
 from auth import ALLOWED_USERS, DEV_BYPASS_AUTH, DEV_USER_EMAIL
@@ -69,14 +70,18 @@ def start(owner, project_ids):
     return trial_id
 
 
-def log_failure(stage, exc):
-    # Log the failure class and stage without provider errors, source material or identifiers.
+def log_failure(stage, exc, arrival=None):
+    detail = model.rejection_detail(exc)
     logger.warning(
-        "[project_brief_trial] failed stage=%s reason=%s sqlstate=%s",
+        "[project_brief_trial] failed stage=%s reason=%s sqlstate=%s detail=%s attempt=%s replay=%s",
         stage,
         type(exc).__name__,
         getattr(exc, "sqlstate", None) or "none",
+        detail,
+        arrival["review_attempts"] + 1 if arrival else None,
+        bool(arrival and arrival["replay"]),
     )
+    return detail
 
 
 def capture_baseline(job):
@@ -160,7 +165,7 @@ def get(owner, trial_id, *, before=None, project_id=None):
             FROM project_brief_arrivals a
             JOIN graph_node_origins o ON o.relation='intelligence_sources'
               AND o.row_key=jsonb_build_array(a.source_id::text)
-            WHERE trial_id=%s AND outcome IN ('reviewed','quiet','failed')
+            WHERE trial_id=%s AND outcome IN ('reviewed','quiet','failed','superseded')
               AND (%s::bigint IS NULL OR arrival_id<%s)
               AND (%s::text IS NULL OR (review->'projects') ? %s)
               AND {evidence.READABLE.format(node="o.node_id")}
@@ -215,13 +220,21 @@ def control(owner, trial_id, action):
                        lease_token=NULL,lease_until=NULL WHERE trial_id=%s""",
                 (trial_id,),
             )
-        elif action == "retry":
+        elif action in ("retry", "replay"):
             if trial["stopped_at"]:
                 raise HTTPException(409, "This trial has stopped")
-            cur.execute(
-                "UPDATE project_brief_trials SET failures=0,retry_at=now() WHERE trial_id=%s",
-                (trial_id,),
-            )
+            if action == "retry":
+                cur.execute(
+                    "UPDATE project_brief_trials SET failures=0,retry_at=now() WHERE trial_id=%s",
+                    (trial_id,),
+                )
+            else:
+                cur.execute(
+                    """UPDATE project_brief_arrivals SET outcome=NULL,review_attempts=0,replay=true
+                       WHERE trial_id=%s AND outcome='failed'""",
+                    (trial_id,),
+                )
+                logger.info("[project_brief_trial] replay queued arrivals=%d", cur.rowcount)
         else:
             cur.execute("DELETE FROM project_brief_trials WHERE trial_id=%s", (trial_id,))
         conn.commit()
@@ -280,26 +293,35 @@ def next_arrival(job, *, generating):
     with db.bounded_graph_reads(), db.get_conn() as conn, conn.cursor() as cur:
         graph_projects.bind(cur, job["owner_email"])
         if not evidence.inputs_readable(cur, job["trial_id"]):
-            return False, None, None, []
+            return False, None
         if generating:
-            return True, None, None, []
+            return True, None
         cur.execute(
-            """SELECT a.arrival_id,a.source_id,a.arrived_at,coalesce(
+            """SELECT a.arrival_id,a.source_id,a.arrived_at,a.review_attempts,a.failure_reason,a.replay,coalesce(
                     pg_visible_in_snapshot(a.source_transaction,t.baseline_snapshot), false
-                ) AS in_baseline
+                ) AS in_baseline,
+                    CASE WHEN a.replay THEN EXISTS(
+                        SELECT FROM intelligence_sources original
+                        JOIN intelligence_sources newer ON newer.kind=original.kind
+                           AND newer.entity_id=original.entity_id AND newer.source_id>original.source_id
+                           AND newer.owner_email IS NOT DISTINCT FROM original.owner_email
+                        JOIN project_brief_arrivals later ON later.source_id=newer.source_id
+                           AND later.trial_id=a.trial_id AND later.outcome IN ('reviewed','quiet')
+                        WHERE original.source_id=a.source_id
+                    ) ELSE false END AS superseded
                 FROM project_brief_arrivals a JOIN project_brief_trials t USING(trial_id)
                 WHERE trial_id=%s AND a.outcome IS NULL ORDER BY a.arrival_id LIMIT 1""",
             (job["trial_id"],),
         )
-        arrival = cur.fetchone()
-        if not arrival:
-            return True, None, None, []
-        if arrival["in_baseline"]:
-            return True, arrival, None, []
-        packet, context = evidence.arrival_context(
+        return True, cur.fetchone()
+
+
+def arrival_inputs(job, arrival):
+    with db.bounded_graph_reads(), db.get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur, job["owner_email"])
+        return evidence.arrival_context(
             cur, arrival["source_id"], arrival["arrived_at"], job["started_at"]
         )
-        return True, arrival, packet, context
 
 
 def finish(
@@ -311,6 +333,8 @@ def finish(
     review=None,
     inputs=(),
     failed=False,
+    failure_reason=None,
+    defer_seconds=0,
     blocked=False,
     baseline_snapshot=None,
 ):
@@ -326,7 +350,10 @@ def finish(
             return
         trial_id = job["trial_id"]
         changed = current["version"] != job["version"]
-        failures = current["failures"] + 1 if failed and not changed else 0
+        failures = current["failures"] + 1 if failed and not arrival and not changed else 0
+        delay = defer_seconds or 15 * failures
+        if defer_seconds:
+            failures = current["failures"]
         if not changed and not blocked and (state is not None or inputs):
             # Foreign-key checks serialize a concurrent source erasure with the
             # derivation receipt. The complete result is committed atomically.
@@ -343,19 +370,23 @@ def finish(
                     logger.warning("[project_brief_trial] original evidence is no longer available")
                     finish(job, blocked=True)
                 return
-        if not changed and not blocked and arrival and (not failed or failures >= 3):
+        if not changed and not blocked and arrival and not defer_seconds:
+            attempts = arrival["review_attempts"] + int(failed)
+            if failed:
+                outcome = "failed" if attempts >= 3 else None
+                delay = 0 if outcome else 15 * attempts
             cur.execute(
-                """UPDATE project_brief_arrivals SET outcome=%s,review=%s
+                """UPDATE project_brief_arrivals SET outcome=%s,review=%s,review_attempts=%s,failure_reason=%s
                 WHERE trial_id=%s AND arrival_id=%s AND outcome IS NULL""",
                 (
-                    "failed" if failed else outcome,
+                    outcome,
                     Jsonb(review) if review else None,
+                    attempts,
+                    failure_reason,
                     trial_id,
                     arrival["arrival_id"],
                 ),
             )
-            if failures >= 3:
-                failures = 0  # Record the failed arrival and continue following the rest.
         save = not changed and not blocked and not failed and state is not None
         if save and baseline_snapshot is not None:
             cur.execute(
@@ -373,7 +404,7 @@ def finish(
                    baseline_snapshot=coalesce(%s::pg_snapshot,baseline_snapshot) WHERE trial_id=%s""",
             (
                 failures,
-                15 * failures,
+                delay,
                 blocked,
                 Jsonb(state) if save else None,
                 int(save),
@@ -403,6 +434,7 @@ def extend_lease(job):
         return renewed
 
 
+@llm_admission.background_work("project_briefs", poll_seconds=5)
 def process_once():
     job = claim()
     if not job:
@@ -423,7 +455,7 @@ def process_once():
         generating = next((p for p in projects.values() if not p["generated"]), None)
         if generating:
             stage = "generate"
-        readable, arrival, packet, context = next_arrival(job, generating=generating is not None)
+        readable, arrival = next_arrival(job, generating=generating is not None)
         if not readable:
             logger.warning("[project_brief_trial] original evidence is no longer available")
             finish(job, blocked=True)
@@ -433,14 +465,29 @@ def process_once():
             if finish(job, state=state):
                 logger.info("[project_brief_trial] brief generated")
             return True
+        stage = "arrival_read"
+        packet, context = (
+            arrival_inputs(job, arrival) if arrival and not arrival["in_baseline"] else (None, [])
+        )
         if not arrival or not packet:
             outcome = "baseline" if arrival and arrival.get("in_baseline") else "unavailable"
             finish(job, arrival=arrival, outcome=outcome)
+            return True
+        stage = "arrival_route"
+        if arrival["superseded"]:
+            finish(
+                job,
+                arrival=arrival,
+                outcome="superseded",
+                review={"source": model.projection(packet), "projects": {}},
+                inputs=[packet],
+            )
             return True
         hints = evidence.candidates(projects, packet, context)
         revised = {}
         reviews = {}
         candidates = list(hints)
+        stage = "arrival_review"
         for offset in range(0, len(candidates), model.REVIEW_BATCH_SIZE):
             if offset and (_STOP.is_set() or not extend_lease(job)):
                 finish(job)
@@ -449,9 +496,17 @@ def process_once():
                 ident: hints[ident]
                 for ident in candidates[offset : offset + model.REVIEW_BATCH_SIZE]
             }
-            batch_projects, batch_reviews = model.review(projects, batch, packet, context)
+            batch_projects, batch_reviews = model.review(
+                projects,
+                batch,
+                packet,
+                context,
+                previous_failure=arrival["failure_reason"],
+                replay=arrival["replay"],
+            )
             revised.update(batch_projects)
             reviews.update(batch_reviews)
+        stage = "arrival_save"
         changed = any(projects[ident] != updated for ident, updated in revised.items())
         projects.update(revised)
         entry = {"source": model.projection(packet), "projects": reviews}
@@ -463,9 +518,11 @@ def process_once():
             review=entry,
             inputs=[packet, *context] if hints else [],
         )
+    except llm_admission.BackgroundDeferred as exc:
+        finish(job, defer_seconds=exc.delay)
     except Exception as exc:
-        log_failure(stage, exc)
-        finish(job, arrival=arrival if not generating else None, failed=True)
+        detail = log_failure(stage, exc, arrival)
+        finish(job, arrival=arrival, failed=True, failure_reason=detail)
     return True
 
 

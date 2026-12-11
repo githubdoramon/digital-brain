@@ -11,6 +11,7 @@ from psycopg.rows import dict_row
 
 import graph_associations as graph_assoc
 from graph_request_context import request_viewer
+from observability import learning_activity
 from observability.chat_timing import chat_stage
 from observability.logger import get_runtime_logger
 
@@ -65,6 +66,8 @@ def get_conn(**connection_options):
     if GRAPH_TASK_SCHEMA and _bounded_graph_reads.get():
         connection_options.setdefault("connect_timeout", 5)
         connection_options.setdefault("options", GRAPH_READ_OPTIONS)
+    if application := learning_activity.database_application_name():
+        connection_options.setdefault("application_name", application)
     with chat_stage("database_connect"):
         conn = psycopg.connect(DB_DSN, row_factory=cast(Any, dict_row), **connection_options)  # type: ignore[arg-type]
     try:

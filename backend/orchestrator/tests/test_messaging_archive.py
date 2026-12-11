@@ -1249,6 +1249,26 @@ def test_whatsapp_history_claim_seeds_existing_archive_and_bounds_retries(databa
     assert history.claim_request(account["account_id"], account["generation"])
 
 
+@pytest.mark.parametrize("send_id,reason", [(None, "request_failed"), ("sent", "response_timeout")])
+def test_whatsapp_stall_reason_survives_until_retry_log(database, caplog, send_id, reason):
+    import whatsapp_history as history
+
+    account = ingest()
+    account_id, generation = account["account_id"], account["generation"]
+    for _ in range(history.MAX_ATTEMPTS):
+        request = history.claim_request(account_id, generation)
+        history.finish_send(account_id, generation, request, send_id)
+        history_due(database, account_id)
+    assert history.claim_request(account_id, generation) is None
+    with database() as conn, conn.cursor() as cur:
+        assert history.cursor_progress(cur, OWNER) == {"stalled." + reason: 1}
+        assert history.cursor_progress(cur, OTHER) == {}
+    with caplog.at_level("INFO"):
+        history.retry(OWNER)
+    assert f"cursors=1 previous_reasons={{'{reason}': 1}}" in caplog.text
+    assert request["external_chat_id"] not in caplog.text
+
+
 def test_whatsapp_history_advances_only_after_capture_and_deduplicates_pages(
     database, proto, monkeypatch
 ):
@@ -1271,17 +1291,17 @@ def test_whatsapp_history_advances_only_after_capture_and_deduplicates_pages(
         row = conn.execute("SELECT * FROM whatsapp_history_cursors").fetchone()
         assert row["oldest_message_id"] == "ABC" and row["state"] == "waiting"
     monkeypatch.setattr(archive, "stage_records", original_stage)
-    history.capture_history(
+    assert history.capture_history(
         account["account_id"], account["generation"], chunk, "15550000000@s.whatsapp.net"
-    )
+    ) == 1
     history_due(database, account["account_id"])
     second = history.claim_request(account["account_id"], account["generation"])
     assert second["oldest_message_id"] == "older"
     # A late sender completion from the previous request cannot overwrite progress.
     history.finish_send(account["account_id"], account["generation"], first, None)
-    history.capture_history(
+    assert history.capture_history(
         account["account_id"], account["generation"], chunk, "15550000000@s.whatsapp.net"
-    )
+    ) == 0
     with database() as conn:
         row = conn.execute("SELECT * FROM whatsapp_history_cursors").fetchone()
         assert row["state"] == "waiting" and row["request_token"] == second["request_token"]

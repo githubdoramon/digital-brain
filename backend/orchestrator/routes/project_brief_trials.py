@@ -56,7 +56,7 @@ def get(
 
 
 @router.post("/{trial_id}/{action}", status_code=204)
-def control(trial_id: UUID, action: Literal["stop", "retry"], user=Depends(get_current_user)):
+def control(trial_id: UUID, action: Literal["stop", "retry", "replay"], user=Depends(get_current_user)):
     trials.control(user["email"], trial_id, action)
 
 

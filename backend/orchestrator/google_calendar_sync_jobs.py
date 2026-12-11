@@ -95,13 +95,12 @@ def sync_once(*, now_utc: datetime | None = None) -> dict[str, int]:
                         if not provider_id:
                             continue
                         seen_ids.add(provider_id)
+                        event_id = events_service.ingest_google_calendar_event(calendar_id, provider_event)
                         if provider_event.get("status") == "cancelled":
-                            events_service.ingest_google_calendar_event(calendar_id, provider_event)
-                            events_service.mark_google_calendar_event_cancelled(calendar_id, provider_id)
-                        else:
-                            event_id = events_service.ingest_google_calendar_event(calendar_id, provider_event)
-                            if event_id:
-                                synced_count += 1
+                            if not event_id:  # Provider tombstones can omit the start time.
+                                events_service.mark_google_calendar_event_cancelled(calendar_id, provider_id)
+                        elif event_id:
+                            synced_count += 1
 
                     if reconcile:
                         local_ids = events_service.list_google_calendar_event_ids(

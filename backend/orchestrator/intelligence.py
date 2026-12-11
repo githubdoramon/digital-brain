@@ -38,6 +38,7 @@ from intelligence_conversation import (
 )
 from job_leases import LEASE_INTERVAL_SQL
 from knowledge_references import contact_ref, normalize_finding
+from observability import learning_activity
 from observability.logger import get_runtime_logger
 
 logger = get_runtime_logger(__name__)
@@ -111,7 +112,8 @@ def initialize(owner: str):
 def next_batch(
     owner: str, cutoff: datetime, *, knowledge_only=False, review=False, retry_only=False, after_source=0
 ):
-    with get_conn() as conn, conn.cursor() as cur:
+    stage = "select_review_retries" if retry_only else "select_review" if review else "select_batch"
+    with learning_activity.stage(stage), get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             """
             SELECT s.*, p.part, st.started_at,
@@ -242,6 +244,7 @@ def whatsapp_mentions(text):
     return list(dict.fromkeys(re.findall(r'(?<![\w@])@([1-9][0-9]{5,19})(?![\w@])', text)))[:50]
 
 
+@learning_activity.stage("load_context")
 def context_for(owner, batch, extra_text="", *, work_graph=False):
     """Bound related retrieval, including dismissed proposals and completed tasks."""
     query = _query(extra_text or " ".join(r["text"] for r in batch))
@@ -773,6 +776,7 @@ def validate_findings(result, batch, context, *, knowledge_only=False):
     return validated
 
 
+@learning_activity.stage("commit_batch")
 def apply_batch(owner, run, batch, context, findings, *, review=False, advance_review=False, finish_review=True):
     """Commit findings and receipts together, guarded by the claimed run lease."""
     counts = dict.fromkeys(
@@ -879,8 +883,9 @@ def apply_batch(owner, run, batch, context, findings, *, review=False, advance_r
         conn.commit()
     # Emit success only after commit; no owner, source IDs, predicates or content.
     logger.info(
-        "[intelligence] batch_committed mode=%s review=%s source_parts=%d messages_seen=%d findings=%d %s",
+        "[intelligence] batch_committed mode=%s cutoff=%s review=%s source_parts=%d messages_seen=%d findings=%d %s",
         "history" if run.get("knowledge_only") else "scheduled",
+        run.get("cutoff"),
         review,
         len(batch),
         len({r["source_id"] for r in batch if r["kind"] == "message"}),
