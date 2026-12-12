@@ -37,12 +37,12 @@ router = APIRouter(prefix="/project-brief-trials", dependencies=[Depends(no_stor
 
 @router.get("")
 def list_trials(user=Depends(get_current_user)):
-    return {"trials": trials.list_trials(user["email"])}
+    return {"trials": trials.list_trials(user["account_id"])}
 
 
 @router.post("", status_code=201)
 def start(body: StartTrial, user=Depends(get_current_user)):
-    return {"trial_id": trials.start(user["email"], body.project_ids)}
+    return {"trial_id": trials.start(user["account_id"], body.project_ids)}
 
 
 @router.get("/{trial_id}")
@@ -52,17 +52,17 @@ def get(
     project_id: str | None = Query(default=None, max_length=200),
     user=Depends(get_current_user),
 ):
-    return trials.get(user["email"], trial_id, before=before, project_id=project_id)
+    return trials.get(user["account_id"], trial_id, before=before, project_id=project_id)
 
 
 @router.post("/{trial_id}/{action}", status_code=204)
 def control(trial_id: UUID, action: Literal["stop", "retry", "replay"], user=Depends(get_current_user)):
-    trials.control(user["email"], trial_id, action)
+    trials.control(user["account_id"], trial_id, action)
 
 
 @router.delete("/{trial_id}", status_code=204)
 def discard(trial_id: UUID, user=Depends(get_current_user)):
-    trials.control(user["email"], trial_id, "discard")
+    trials.control(user["account_id"], trial_id, "discard")
 
 
 @router.patch("/{trial_id}/projects/{project_id}/{kind}/{ident}", status_code=204)
@@ -75,7 +75,7 @@ def edit(
     user=Depends(get_current_user),
 ):
     trials.edit(
-        user["email"],
+        user["account_id"],
         trial_id,
         project_id,
         kind,

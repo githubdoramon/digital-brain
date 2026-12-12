@@ -27,15 +27,15 @@ object RuntimeGoogleIdTokenProvider {
 
   internal fun rejectSpeechToken(token: String) { speechCache.reject(token) }
 
-  fun getFreshIdToken(context: Context, webClientId: String, expectedEmail: String? = null): String? {
-    if (GoogleSignIn.getLastSignedInAccount(context) == null) return null
+  fun getFreshIdToken(context: Context, webClientId: String, expectedSubject: String? = null): String? {
+    val subject = expectedSubject ?: GoogleSignIn.getLastSignedInAccount(context)?.id ?: return null
 
     val account = Tasks.await(
       GoogleSignIn.getClient(context, options(webClientId)).silentSignIn(),
       25,
       TimeUnit.SECONDS,
     )
-    if (expectedEmail != null && !expectedEmail.equals(account.email, ignoreCase = true)) return null
+    if (account.id != subject || GoogleSignIn.getLastSignedInAccount(context)?.id != subject) return null
     return account.idToken?.takeIf(String::isNotBlank)
   }
 

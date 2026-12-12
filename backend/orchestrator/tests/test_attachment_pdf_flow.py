@@ -16,6 +16,11 @@ from agent.attachment_pdf import detect_photo_pdf_request
 from agent.state import AgentState
 from commands import storage
 
+@pytest.fixture(autouse=True)
+def file_account_profiles(monkeypatch):
+    monkeypatch.setattr("personal_accounts.account_profile", lambda owner: {"storage_namespace": owner})
+
+
 pymupdf = pytest.importorskip("pymupdf")
 
 OWNER = "scanner@example.com"
@@ -118,7 +123,7 @@ async def test_two_turn_photo_pdf_is_downloadable_and_saved_once(
     app = FastAPI()
     app.include_router(chat.create_chat_router())
     app.include_router(pdf_routes.create_generated_pdfs_router())
-    app.dependency_overrides[chat.get_current_user] = lambda: {"email": OWNER}
+    app.dependency_overrides[chat.get_current_user] = lambda: {"account_id": OWNER}
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
 
         async def send(question, attachments=()):

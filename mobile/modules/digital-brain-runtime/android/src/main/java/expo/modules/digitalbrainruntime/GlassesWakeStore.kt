@@ -18,9 +18,7 @@ import java.util.UUID
 internal object GlassesWakeStore {
   private val processing = mutableSetOf<String>()
   @Synchronized fun endProcessing(dir: File) { processing.remove(dir.path) }
-  fun account(c: Context): String? = GoogleSignIn.getLastSignedInAccount(c)?.email?.let {
-    MessageDigest.getInstance("SHA-256").digest(it.lowercase().toByteArray()).joinToString("") { b -> "%02x".format(b) }
-  }
+  fun account(c: Context): String? = RuntimeAccount.current(c)?.storageKey
   fun prefs(c: Context, account: String) = c.getSharedPreferences("glasses_listening_$account", Context.MODE_PRIVATE)
   private fun pending(c: Context, account: String) = File(c.filesDir, "glasses-wake-pending/$account").apply { mkdirs() }
   fun pendingCount(c: Context, account: String): Int = pending(c, account).listFiles()?.count { File(it, "capture.json").isFile } ?: 0

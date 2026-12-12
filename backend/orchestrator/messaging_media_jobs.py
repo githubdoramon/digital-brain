@@ -5,7 +5,7 @@ from __future__ import annotations
 from uuid import uuid4
 
 import db
-from auth import ALLOWED_USERS
+from auth import allowed_account_ids
 from db import get_conn
 
 LEASE_SECONDS = 600
@@ -43,7 +43,7 @@ def claim(provider: str | None, *, download: bool, account_id: str | None = None
                      SELECT 1 FROM messaging_sources s WHERE s.account_id=a.account_id
                      AND s.archive_chat=c.external_id AND s.selected AND s.available))
                ORDER BY j.created_at,j.job_id FOR UPDATE OF j SKIP LOCKED LIMIT 1""",
-            (list(allowed), provider, provider, list(ALLOWED_USERS), account_id, account_id, generation, generation),
+            (list(allowed), provider, provider, list(allowed_account_ids()), account_id, account_id, generation, generation),
         )
         row = cur.fetchone()
         if not row:
@@ -93,7 +93,7 @@ def lock_current(cur, job: dict) -> bool:
     # Match the archive writer's account -> message -> job lock order.
     cur.execute("""SELECT 1 FROM messaging_accounts WHERE account_id=%s AND enabled
         AND generation=%s AND user_email=ANY(%s) FOR SHARE""",
-        (job["account_id"], job["generation"], list(ALLOWED_USERS)))
+        (job["account_id"], job["generation"], list(allowed_account_ids())))
     if cur.fetchone() is None:
         return False
     cur.execute("""SELECT 1 FROM messaging_messages m WHERE m.message_id=%s AND m.account_id=%s

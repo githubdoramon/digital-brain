@@ -390,7 +390,7 @@ def test_proposal_route_accepts_explicit_contact_selection(database, monkeypatch
     proposal = intelligence.list_proposals(OWNER)[0]
     app = FastAPI()
     app.include_router(create_proposals_router())
-    app.dependency_overrides[get_current_user] = lambda: {"email": OWNER}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": OWNER}
     with TestClient(app) as client:
         # The mobile contract must carry a typed operation, not a profession
         # inferred from its general subject or human-readable statement.

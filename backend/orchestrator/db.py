@@ -87,7 +87,7 @@ def get_conn(**connection_options):
         conn.close()
 
 
-def verify_graph_release() -> None:
+def verify_graph_release(*, require_account_identity: bool = True) -> None:
     """Check admission before launching any service, including background writers."""
     if POSTGRES_SCHEMA != "brain":
         raise RuntimeError("Configure POSTGRES_SCHEMA=brain for this release")
@@ -99,6 +99,11 @@ def verify_graph_release() -> None:
                           WHERE singleton AND contract='brain-graph-v1' AND admission='open') AS ready""")
             if not cur.fetchone()["ready"]:
                 raise RuntimeError("Graph release is fenced")
+            if require_account_identity:
+                cur.execute("SELECT 1 FROM schema_migrations WHERE version='0117'")
+                if not cur.fetchone():
+                    raise RuntimeError("Run the offline account identity cutover before startup")
+
 
 
 def personal_record_key(cur, relation: str, key: str) -> str:

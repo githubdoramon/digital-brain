@@ -3,6 +3,7 @@ import "next-auth/jwt";
 
 declare module "next-auth" {
   interface Session {
+    googleSubject?: string;
     idToken?: string;
     error?: string;
   }

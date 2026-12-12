@@ -165,7 +165,7 @@ def jobs_db(database, monkeypatch):
 def test_same_meeting_upload_preserves_pending_rerun(jobs_db):
     from tests.test_meeting_transcript_jobs import _payload
 
-    user = {"email": OWNER}
+    user = {"email": OWNER, "account_id": OWNER}
     first = meeting_transcript_jobs.enqueue_transcript(
         _payload(), current_user=user, force_regenerate=True,
     )

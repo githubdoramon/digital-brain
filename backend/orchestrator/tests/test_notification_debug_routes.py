@@ -10,7 +10,7 @@ from routes.system import create_system_router
 def create_client() -> TestClient:
     app = FastAPI()
     app.include_router(create_system_router())
-    app.dependency_overrides[get_current_user] = lambda: {"email": "user@example.com"}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": "user@example.com"}
     return TestClient(app)
 
 

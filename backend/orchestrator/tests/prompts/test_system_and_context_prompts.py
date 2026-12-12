@@ -28,7 +28,8 @@ def test_self_context_includes_known_aliases_and_emails(monkeypatch):
             }
 
     monkeypatch.setitem(sys.modules, "contacts", _ContactsModule())
-    context = get_self_context("alex@example.com")
+    monkeypatch.setattr("personal_accounts.account_profile", lambda _: {"profile_email": "alex@example.com"})
+    context = get_self_context("account-a")
     assert context is not None
     assert "Known user emails" in context
     assert "alex@example.com" in context

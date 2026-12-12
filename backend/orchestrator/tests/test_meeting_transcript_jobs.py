@@ -50,13 +50,13 @@ def test_enqueue_transcript_uses_generic_replacing_job(monkeypatch):
 
     result = meeting_transcript_jobs.enqueue_transcript(
         _payload(),
-        current_user={"email": "User@Example.Test"},
+        current_user={"email": "first@example.invalid", "account_id": "account-a"},
     )
 
     assert result["job_id"] == "async_job:test"
     assert result["meeting_key"] == "external:hyprnote:external-1"
     assert calls[0]["job_type"] == meeting_transcript_jobs.JOB_TYPE
-    assert calls[0]["user_email"] == "user@example.test"
+    assert calls[0]["user_email"] == "account-a"
     assert calls[0]["dedupe_key"] == "external:hyprnote:external-1"
     assert calls[0]["delay_seconds"] == meeting_transcript_jobs.DEBOUNCE_SECONDS
     assert calls[0]["replace_existing"] is True
@@ -71,6 +71,7 @@ def test_process_due_once_retries_failed_job(monkeypatch):
         "claim_due_job",
         lambda job_type: {
             "job_id": "async_job:test",
+            "user_email": "account-a",
             "revision": 2,
             "payload": {
                 "transcript": _payload().model_dump(by_alias=True, mode="json"),
@@ -105,6 +106,7 @@ def test_process_due_once_marks_success(monkeypatch):
         "claim_due_job",
         lambda job_type: {
             "job_id": "async_job:test",
+            "user_email": "account-a",
             "revision": 4,
             "payload": {
                 "transcript": _payload().model_dump(by_alias=True, mode="json"),
@@ -139,6 +141,7 @@ def test_process_due_once_skips_unchanged_transcript_hash(monkeypatch):
         "claim_due_job",
         lambda job_type: {
             "job_id": "async_job:test",
+            "user_email": "account-a",
             "revision": 5,
             "payload": {
                 "transcript": _payload().model_dump(by_alias=True, mode="json"),
@@ -199,7 +202,7 @@ def test_summary_generation_propagates_provider_failure(monkeypatch):
         meeting_transcript_jobs.events_service._generate_meeting_transcript_summary(
             _payload(),
             "We agreed to write up the release plan.",
-            current_user={"email": "user@example.test"},
+            current_user={"email": "first@example.invalid", "account_id": "account-a"},
             people_context={},
         )
 
@@ -214,6 +217,7 @@ def test_meeting_model_deferral_is_not_recorded_as_a_summary_failure(monkeypatch
     def claim(job_type):
         job = {
             "job_id": "async_job:test",
+            "user_email": "account-a",
             "revision": 2,
             "payload": {
                 "transcript": _payload().model_dump(by_alias=True, mode="json"),
@@ -245,6 +249,7 @@ def test_process_due_once_regenerates_when_transcript_hash_differs(monkeypatch):
         "claim_due_job",
         lambda job_type: {
             "job_id": "async_job:test",
+            "user_email": "account-a",
             "revision": 6,
             "payload": {
                 "transcript": _payload().model_dump(by_alias=True, mode="json"),
@@ -284,6 +289,7 @@ def test_process_due_once_force_regenerate_bypasses_same_hash_skip(monkeypatch):
         "claim_due_job",
         lambda job_type: {
             "job_id": "async_job:test",
+            "user_email": "account-a",
             "revision": 7,
             "payload": {
                 "transcript": _payload().model_dump(by_alias=True, mode="json"),
@@ -316,7 +322,7 @@ def test_process_due_once_force_regenerate_bypasses_same_hash_skip(monkeypatch):
 def test_transcript_route_acknowledges_queue(monkeypatch):
     app = FastAPI()
     app.include_router(create_events_router())
-    app.dependency_overrides[get_current_user] = lambda: {"email": "user@example.test"}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": "user@example.test"}
 
     monkeypatch.setattr(
         "routes.events.meeting_transcript_jobs.enqueue_transcript",
@@ -349,7 +355,7 @@ def test_transcript_route_acknowledges_queue(monkeypatch):
 def test_rerun_meeting_summary_requeues_stored_transcript(monkeypatch):
     app = FastAPI()
     app.include_router(create_events_router())
-    app.dependency_overrides[get_current_user] = lambda: {"email": "user@example.test"}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": "user@example.test"}
 
     stored = _payload().model_dump(by_alias=True, mode="json")
     monkeypatch.setattr(
@@ -385,14 +391,14 @@ def test_rerun_meeting_summary_requeues_stored_transcript(monkeypatch):
         "next_run_at": "2026-01-01T12:00:30+00:00",
     }
     assert calls[0][0].transcript_hash == "hash-1"
-    assert calls[0][1] == {"email": "user@example.test"}
+    assert calls[0][1] == {"account_id": "user@example.test"}
     assert calls[0][2] is True
 
 
 def test_meeting_detail_includes_stored_transcript_for_web_review(monkeypatch):
     app = FastAPI()
     app.include_router(create_events_router())
-    app.dependency_overrides[get_current_user] = lambda: {"email": "user@example.test"}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": "user@example.test"}
 
     monkeypatch.setattr(
         "routes.events.events_service.get_meeting",

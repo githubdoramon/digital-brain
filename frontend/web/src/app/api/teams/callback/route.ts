@@ -15,9 +15,9 @@ export async function GET(request: NextRequest) {
     return response;
   };
   const session = await getServerSession(authOptions);
-  if (!session?.user?.email || !session.idToken) return redirect("sign_in_required");
+  if (!session?.googleSubject || !session.idToken) return redirect("sign_in_required");
   const code = request.nextUrl.searchParams.get("code") || "";
-  if (!code || !isValidOAuthState(request.nextUrl.searchParams.get("state") || "", request.cookies.get("teams_oauth_state")?.value || "")) return redirect("authorization_failed");
+  if (!code || !isValidOAuthState(request.nextUrl.searchParams.get("state") || "", request.cookies.get("teams_oauth_state")?.value || "", session.googleSubject)) return redirect("authorization_failed");
   try {
     const config = getMicrosoftOAuthConfig();
     const tokenResponse = await fetch("https://login.microsoftonline.com/organizations/oauth2/v2.0/token", {

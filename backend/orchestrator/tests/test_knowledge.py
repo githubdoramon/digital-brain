@@ -761,7 +761,7 @@ def test_api_enforces_owner_scope_and_private_cache_headers(database):
     item = save(database)
     app = FastAPI()
     app.include_router(create_knowledge_router())
-    app.dependency_overrides[get_current_user] = lambda: {"email": OTHER}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": OTHER}
     with TestClient(app) as client:
         assert client.get("/mobile/knowledge").json()["knowledge"] == []
         assert (
@@ -772,7 +772,7 @@ def test_api_enforces_owner_scope_and_private_cache_headers(database):
             == 404
         )
         assert client.delete("/mobile/knowledge/" + item["knowledge_id"]).status_code == 404
-        app.dependency_overrides[get_current_user] = lambda: {"email": OWNER}
+        app.dependency_overrides[get_current_user] = lambda: {"account_id": OWNER}
         response = client.get("/mobile/knowledge")
         assert response.headers["cache-control"] == "no-store"
         assert len(response.json()["knowledge"]) == 1

@@ -68,7 +68,7 @@ def create_glasses_chat_router() -> APIRouter:
     ):
         """Explicit foreground TTS test; never creates chat or learning evidence."""
         response.headers["Cache-Control"] = "no-store"
-        owner = user["email"]
+        owner = user["account_id"]
         if owner in _active_owners or len(_active_owners) >= 8:
             raise HTTPException(429, "voice_chat_busy")
         _active_owners.add(owner)
@@ -113,13 +113,13 @@ def create_glasses_chat_router() -> APIRouter:
         phrase = chat_phrase(payload.transcript)
         if not -10_000 <= time.time() * 1000 - payload.captured_at_ms <= 90_000:
             raise HTTPException(409, "capture_expired")
-        owner = user["email"]
+        owner = user["account_id"]
         if owner in _active_owners or len(_active_owners) >= 8:
             raise HTTPException(429, "voice_chat_busy")
         _active_owners.add(owner)
         task = None
         try:
-            if not await run_in_threadpool(claim, owner, payload.request_id):
+            if not await run_in_threadpool(claim, user["storage_namespace"], payload.request_id):
                 raise HTTPException(409, "request_already_claimed")
             voice_stage("started")
 

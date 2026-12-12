@@ -97,7 +97,9 @@ def create_generated_pdf(
             else ("image", hashlib.sha256(block.data).hexdigest())
             for block in content
         ]
-        key = json.dumps([owner, source_thread_id, clean_title, final_filename, signature]).encode()
+        from personal_accounts import account_profile
+        namespace = account_profile(owner)["storage_namespace"]
+        key = json.dumps([namespace, source_thread_id, clean_title, final_filename, signature]).encode()
         artifact_id = f"pdf:{hashlib.sha256(key).hexdigest()[:32]}"
     with _artifact_lock(artifact_id) if source_thread_id else nullcontext():
         if source_thread_id and (existing := _load_artifact(artifact_id)) and Path(existing.file_path).is_file():
@@ -171,7 +173,7 @@ def get_generated_pdf_file(
         return None
     owner = artifact.owner_email
     requester = _normalize_email(user_email) or ""
-    if owner and owner != requester:
+    if not _owned_by(owner, requester):
         return None
     if not Path(artifact.file_path).exists():
         return None
@@ -205,7 +207,7 @@ def ingest_generated_pdf(
         raise PdfGenerationError("Generated PDF artifact not found")
 
     requester = _normalize_email(user_email) or ""
-    if artifact.owner_email and artifact.owner_email != requester:
+    if not _owned_by(artifact.owner_email, requester):
         raise PdfGenerationError("Generated PDF artifact not found")
 
     source_path = Path(artifact.file_path)
@@ -273,6 +275,20 @@ def _clean_title(title: str) -> str:
     if not clean:
         raise PdfGenerationError("title is required")
     return clean[:160]
+
+
+def _owned_by(owner: str | None, requester: str) -> bool:
+    if owner and owner == requester:
+        return True
+    if not requester:
+        return False
+    from personal_accounts import account_profile
+    if owner:
+        return account_profile(requester)["storage_namespace"].lower() == owner
+    from db import get_conn
+    with get_conn() as conn:
+        return bool(conn.execute("SELECT 1 FROM graph_installation_owner WHERE owner_email=%s",
+                                 (requester,)).fetchone())
 
 
 def _normalize_email(value: str | None) -> str | None:

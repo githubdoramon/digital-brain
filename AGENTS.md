@@ -6,7 +6,7 @@ Personal memory orchestrator with a **bounded agent architecture**. Backend: Fas
 
 **Core principle**: "The model proposes. The controller validates, executes, and decides."
 
-**Personal ownership**. Each personal record, source revision, graph link and derived artifact belongs to one account. Account reads, writes and background work stay within that account. The same provider record imported by two accounts creates independent copies. Migration 0114 assigns previously unowned records to the installation's original account, preserves explicit owners and removes installation-wide graph grants.
+**Personal ownership**. Each personal record, source revision, graph link and derived artifact belongs to one account. Account reads, writes and background work stay within that account. The same provider record imported by two accounts creates independent copies. Migration 0114 assigns previously unowned records to the installation's original account, preserves explicit owners and removes installation-wide graph grants. Migration 0117 binds stable internal account IDs to verified Google issuer and subject. Use the authenticated account ID for storage and worker scope. See [account identity and offline cutover](backend/orchestrator/docs/architecture/ACCOUNT_IDENTITY.md).
 
 **Natural-language intent**. Interpret requests and follow-ups from their meaning and conversation context. Before introducing or extending any keyword list, phrase match, or regular expression that infers intent, including as a fallback, explain the proposed rule and ask Ramon whether it makes sense. Implement it only after his explicit approval. Include paraphrases and the same wording used with a different intent in evaluations.
 

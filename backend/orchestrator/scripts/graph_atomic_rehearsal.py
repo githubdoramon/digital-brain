@@ -155,7 +155,7 @@ def exercise_briefing_tasks():
         graph_tasks.bind(cur, OTHER)
         cur.execute("SELECT graph_task_actor()")
         conn.commit()
-    ingest(TodoIn(todo_id="briefing-manual-task", description="fixture"), {"email": OWNER})
+    ingest(TodoIn(todo_id="briefing-manual-task", description="fixture"), {"account_id": OWNER})
 
     def task_ids(items):
         return {item["todo_id"] for item in items}
@@ -272,7 +272,7 @@ def run(empty, restore, followups=False, wal=False, providers=False):
         import db_migrations
 
         try:
-            db.verify_graph_release()
+            db.verify_graph_release(require_account_identity=False)
         except RuntimeError as exc:
             if str(exc) != "Graph release is fenced":
                 raise
@@ -297,8 +297,8 @@ def run(empty, restore, followups=False, wal=False, providers=False):
                     counts["release_fence_checks"] = counts.get("release_fence_checks", 0) + 1
                 else:
                     raise AssertionError("unadmitted writer")
-        db.verify_graph_release()
-        applied = db_migrations.run_pending_migrations()
+        db.verify_graph_release(require_account_identity=False)
+        applied = db_migrations.run_pending_migrations(through="0116")
         if applied != [
             "0103_graph_search.sql",
             "0104_graph_read_dependencies.sql",
@@ -315,7 +315,7 @@ def run(empty, restore, followups=False, wal=False, providers=False):
             "0116_learning_context_indexes.sql",
         ]:
             raise AssertionError("Unexpected post-cutover migration")
-        if db_migrations.run_pending_migrations():
+        if db_migrations.run_pending_migrations(through="0116"):
             raise AssertionError("Migration was reapplied on startup")
         counts["startup_checks"] += 2
         if empty:

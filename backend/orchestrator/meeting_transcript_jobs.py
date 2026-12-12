@@ -5,7 +5,6 @@ import time
 from typing import Any, Callable
 
 import async_jobs
-import contacts as contacts_service
 import events as events_service
 import llm_admission
 import todos as todos_service
@@ -40,9 +39,9 @@ def enqueue_transcript(
     debounce_seconds: int = DEBOUNCE_SECONDS,
     force_regenerate: bool = False,
 ) -> dict[str, Any]:
-    user_email = contacts_service.normalize_email(current_user.get("email") or "")
+    user_email = current_user.get("account_id")
     if not user_email:
-        raise ValueError("current_user with email is required")
+        raise ValueError("current_user with account ID is required")
 
     meeting_key = build_meeting_key(payload)
     job = async_jobs.enqueue_job(
@@ -51,7 +50,7 @@ def enqueue_transcript(
         dedupe_key=meeting_key,
         payload={
             "transcript": payload.model_dump(by_alias=True, mode="json"),
-            "current_user": current_user,
+            "current_user": {k: current_user[k] for k in ("email", "name") if k in current_user},
             "force_regenerate": force_regenerate,
         },
         status_message="Queued",
@@ -133,10 +132,12 @@ def process_due_once(
     payload = dict(job.get("payload") or {})
     try:
         transcript = MeetingTranscriptPayload.model_validate(payload.get("transcript") or {})
-        skipped_result = _unchanged_transcript_result(
-            transcript,
-            force_regenerate=bool(payload.get("force_regenerate")),
-        )
+        from graph_request_context import as_viewer
+        with as_viewer(job["user_email"]):
+            skipped_result = _unchanged_transcript_result(
+                transcript,
+                force_regenerate=bool(payload.get("force_regenerate")),
+            )
         if skipped_result is not None:
             async_jobs.mark_succeeded(
                 job_id,
@@ -155,8 +156,7 @@ def process_due_once(
             return True
 
         with lease_heartbeat(lambda: async_jobs.heartbeat_job(job_id, revision)):
-            from graph_request_context import as_viewer
-            with as_viewer((payload.get("current_user") or {}).get("email")):
+            with as_viewer(job["user_email"]):
                 result = events_service.ingest_meeting_transcript(
                     transcript,
                     current_user=dict(payload.get("current_user") or {}),

@@ -37,7 +37,7 @@ def create_todos_router() -> APIRouter:
     @router.post("/mobile/ingest/todo")
     def ingest_todo(todo: TodoIn, user: dict = Depends(get_current_user)):
         try:
-            todos_service.ingest_todo(todo, user_email=user["email"])
+            todos_service.ingest_todo(todo, user_email=user["account_id"])
         except graph_tasks.TaskConflict as exc:
             raise HTTPException(exc.status, exc.reason) from exc
         return {"ok": True, "id": todo.todo_id}
@@ -51,7 +51,7 @@ def create_todos_router() -> APIRouter:
             raise HTTPException(404)
         try:
             with get_conn() as conn, conn.cursor() as cur:
-                result = graph_tasks.reassign(cur, user["email"], todo_id, cmd)
+                result = graph_tasks.reassign(cur, user["account_id"], todo_id, cmd)
                 conn.commit()
                 return result
         except graph_tasks.TaskConflict as exc:
@@ -65,7 +65,7 @@ def create_todos_router() -> APIRouter:
         q: Annotated[str, Query(max_length=400)] = "",
         offset: Annotated[int, Query(ge=0)] = 0,
     ):
-        return _list_tasks(user["email"], open_only=open_only, order=order, query=q, offset=offset)
+        return _list_tasks(user["account_id"], open_only=open_only, order=order, query=q, offset=offset)
 
     @router.get("/mobile/todos")
     def list_mobile_todos(
@@ -74,7 +74,7 @@ def create_todos_router() -> APIRouter:
         q: Annotated[str, Query(max_length=400)] = "",
         offset: Annotated[int, Query(ge=0)] = 0,
     ):
-        return _list_tasks(user["email"], open_only=True, order=order, query=q, offset=offset)
+        return _list_tasks(user["account_id"], open_only=True, order=order, query=q, offset=offset)
 
     @router.get("/todos/{todo_id}")
     @router.get("/mobile/todos/{todo_id}")
@@ -82,7 +82,7 @@ def create_todos_router() -> APIRouter:
         try:
             with bounded_graph_reads():
                 todo = todos_service.get_todo(
-                    todo_id, user_email=user.get("email") or user.get("user_email")
+                    todo_id, user_email=user.get("account_id")
                 )
         except (LockNotAvailable, QueryCanceled, OperationalError):
             raise HTTPException(503, "Task temporarily unavailable. Try again.") from None
@@ -98,7 +98,7 @@ def create_todos_router() -> APIRouter:
         user: dict = Depends(get_current_user),
     ):
         updated = todos_service.update_todo_status(
-            todo_id, payload.status, user_email=user["email"]
+            todo_id, payload.status, user_email=user["account_id"]
         )
         if not updated:
             raise HTTPException(status_code=404, detail="Todo not found")
@@ -106,7 +106,7 @@ def create_todos_router() -> APIRouter:
 
     @router.delete("/todos/{todo_id}")
     def delete_todo(todo_id: str, user: dict = Depends(get_current_user)):
-        deleted = todos_service.delete_todo(todo_id, user_email=user["email"])
+        deleted = todos_service.delete_todo(todo_id, user_email=user["account_id"])
         if not deleted:
             raise HTTPException(status_code=404, detail="Todo not found")
         return {"ok": True}

@@ -188,7 +188,7 @@ def create_events_router(
         payload: SpeakerVoiceConfirmIn,
         user: dict = Depends(get_current_user),
     ):
-        user_email = user.get("email")
+        user_email = user.get("account_id")
         speaker_ids = [observation.speaker_id for observation in payload.observations]
         logger.info(
             "[voice_profiles] confirm request session_id=%s observations=%d rejected=%d user=%s speakers=%s",
@@ -265,7 +265,7 @@ def create_events_router(
 
         if project_ids:
             where_clauses.append(f"e.id IN ({PROJECT_EVENT_IDS})")
-            params.extend([user["email"], project_ids])
+            params.extend([user["account_id"], project_ids])
 
         if clean_contact_ids and graph_assoc.ENABLED:
             where_clauses.append("""e.id IN (
@@ -305,7 +305,7 @@ def create_events_router(
         where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
         event_records = graph_assoc.EVENTS if clean_place_ids else "events"
         with get_conn() as conn, conn.cursor() as cur:
-            graph_projects.bind(cur,user["email"])
+            graph_projects.bind(cur,user["account_id"])
             cur.execute(
                 f"""
                 SELECT e.id,
@@ -335,7 +335,7 @@ def create_events_router(
     @router.get("/mobile/events/{event_id}")
     def get_event_detail(event_id: str, user: dict = Depends(get_current_user)):
         try:
-            with as_viewer(user["email"]), bounded_graph_reads():
+            with as_viewer(user["account_id"]), bounded_graph_reads():
                 event = events_service.get_event_detail(event_id)
         except (LockNotAvailable, QueryCanceled, OperationalError):
             raise HTTPException(503, "Could not load the event. Please try again.") from None
@@ -468,9 +468,9 @@ def create_events_router(
         payload: EventCommandConfirmation,
         user: dict = Depends(get_current_user),
     ):
-        user_email = user.get("email")
+        user_email = user.get("account_id")
         if not user_email:
-            raise HTTPException(status_code=400, detail="Authenticated user email missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
         return confirm_event_command_impl(payload, user_email)
 
     return router

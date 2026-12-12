@@ -39,7 +39,7 @@ def evidence_database(intelligence_database, monkeypatch, tmp_path):
         conn.execute("UPDATE messaging_media_jobs SET status='downloaded',detected_kind='audio',historical=true")
         conn.commit()
     monkeypatch.setattr(media_jobs, "get_conn", intelligence_database)
-    monkeypatch.setattr(media_jobs, "ALLOWED_USERS", {"owner@example.com"})
+    monkeypatch.setattr(media_jobs, "allowed_account_ids", lambda: {"owner@example.com"})
     monkeypatch.setattr(storage, "get_conn", intelligence_database)
     monkeypatch.setenv("MESSAGING_MEDIA_STORAGE_DIR", str(tmp_path / "spool"))
     return intelligence_database

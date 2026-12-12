@@ -89,7 +89,7 @@ def log_capture_event(event):
 
 
 def _supervise():
-    from auth import ALLOWED_USERS
+    from auth import allowed_account_ids
     from telegram_native import configured
     from telegram_native import run as telegram_run
     from whatsapp_native import run
@@ -111,7 +111,7 @@ def _supervise():
                 with get_conn() as conn, conn.cursor() as cur:
                     cur.execute(
                         "SELECT account_id, generation, provider FROM messaging_accounts WHERE enabled AND provider IN ('whatsapp', 'telegram') AND user_email = ANY(%s)",
-                        (list(ALLOWED_USERS),),
+                        (list(allowed_account_ids()),),
                     )
                     rows = cur.fetchall()
                     desired = {row["account_id"]: row["generation"] for row in rows}

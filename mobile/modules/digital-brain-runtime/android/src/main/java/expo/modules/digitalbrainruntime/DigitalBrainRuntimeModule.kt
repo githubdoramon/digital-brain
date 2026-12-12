@@ -11,9 +11,17 @@ class DigitalBrainRuntimeModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("DigitalBrainRuntime")
 
-    AsyncFunction("setMyDayAccount") { owner: String?, url: String, clientId: String ->
-      if (owner != null && clientId.isNotBlank()) RuntimeLocationUploadConfigStore.save(context(), url, clientId)
-      MyDayWidget.setAccount(context(), owner)
+    AsyncFunction("setRuntimeAccount") { id: String?, subject: String?, key: String?, original: Boolean, url: String, clientId: String ->
+      val c = context()
+      if (id == null) RuntimeAccount.clear(c)
+      else {
+        RuntimeAccount.install(c, id, requireNotNull(subject), requireNotNull(key), original)
+        if (clientId.isNotBlank()) RuntimeLocationUploadConfigStore.save(c, url, clientId)
+      }
+      MyDayWidget.setAccount(c, RuntimeAccount.current(c))
+      DigitalBrainRuntime.refresh(c)
+      if (id != null && RuntimeFeature.LOCATION in DigitalBrainRuntime.owners(c))
+        RuntimeLocationUploadScheduler.enqueue(c, "account_ready")
     }
     AsyncFunction("refreshMyDay") { MyDayWidget.refreshAll(context(), immediate = true) }
     AsyncFunction("setRuntimeLocationEnabled") { enabled: Boolean ->

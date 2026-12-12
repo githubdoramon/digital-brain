@@ -12,12 +12,13 @@ from psycopg import sql
 
 
 @contextmanager
-def local_rehearsal(prefix, owners, *, empty=False, graph_schema="graph_core_rehearsal"):
+def local_rehearsal(prefix, owners, *, empty=False, graph_schema="graph_core_rehearsal", container=None):
     # Keep credentials in process memory. No remote Docker contexts or DSNs.
+    container = container or os.getenv("GRAPH_REHEARSAL_CONTAINER", "memdb")
     sock = Path.home() / ".docker/run/docker.sock"
     if not sock.is_socket():
         sock = Path("/var/run/docker.sock")
-    command = ["docker", "--host", "unix://" + str(sock), "exec", "memdb", "sh", "-c"]
+    command = ["docker", "--host", "unix://" + str(sock), "exec", container, "sh", "-c"]
 
     def local_value(script):
         return subprocess.check_output(
@@ -25,7 +26,7 @@ def local_rehearsal(prefix, owners, *, empty=False, graph_schema="graph_core_reh
         ).strip()
 
     port = (
-        subprocess.check_output([*command[:3], "port", "memdb", "5432/tcp"], text=True)
+        subprocess.check_output([*command[:3], "port", container, "5432/tcp"], text=True)
         .splitlines()[0]
         .rsplit(":", 1)[1]
     )

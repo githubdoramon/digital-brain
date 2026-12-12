@@ -70,7 +70,7 @@ def test_entity_filters_follow_owned_project_records(database, monkeypatch):  # 
         create_documents_router(),
     ):
         app.include_router(router)
-    app.dependency_overrides[get_current_user] = lambda: {"email": OWNER}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": OWNER}
     client = TestClient(app)
     for path, key, id_field, expected in (
         ("events/search", "events", "id", {"meeting"}),

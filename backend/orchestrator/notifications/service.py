@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from personal_accounts import account_profile
 from notifications.channels.email import send_email_notification
 from notifications.channels.push import fetch_push_tokens, send_push_notification
 from notifications.subscriptions import get_subscription, list_subscriptions
@@ -26,7 +27,7 @@ def send_notification(notification_type: str, title: str, message: str) -> dict[
                 errors = push_result.get("errors") or []
                 results["errors"].extend([f"push:{user_email}:{err}" for err in errors])
         if "email" in channels:
-            email_result = send_email_notification(user_email, title, message)
+            email_result = _send_account_email(user_email, title, message)
             results["sent"]["email"] += email_result.get("sent", 0)
             errors = email_result.get("errors") or []
             results["errors"].extend([f"email:{user_email}:{err}" for err in errors])
@@ -62,9 +63,16 @@ def send_notification_to_user(
             results["errors"].extend([f"push:{user_email}:{err}" for err in errors])
 
     if "email" in channels:
-        email_result = send_email_notification(user_email, title, message)
+        email_result = _send_account_email(user_email, title, message)
         results["sent"]["email"] += email_result.get("sent", 0)
         errors = email_result.get("errors") or []
         results["errors"].extend([f"email:{user_email}:{err}" for err in errors])
 
     return results
+
+
+def _send_account_email(account_id, title, message):
+    email = account_profile(account_id)["profile_email"]
+    if not email:
+        return {"sent": 0, "errors": ["Account has no verified email"]}
+    return send_email_notification(email, title, message)

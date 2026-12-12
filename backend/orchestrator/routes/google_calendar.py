@@ -24,7 +24,7 @@ def create_google_calendar_router() -> APIRouter:
     router = APIRouter()
 
     def _user_email(user: dict[str, Any]) -> str:
-        email = str(user.get("email") or user.get("user_email") or "").strip().lower()
+        email = str(user.get("account_id") or "").strip().lower()
         if not email:
             raise HTTPException(status_code=400, detail="Authenticated user email is missing")
         return email

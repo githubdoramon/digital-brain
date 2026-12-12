@@ -75,9 +75,9 @@ def create_automation_router() -> APIRouter:
 
     @router.post("/tools/run", response_model=ToolRunOut)
     def run_tool(payload: ToolRunIn, user: dict = Depends(get_current_user)):
-        user_email = user.get("email")
+        user_email = user.get("account_id")
         if not user_email:
-            raise HTTPException(status_code=400, detail="Authenticated user email missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
 
         registry = get_registry()
         contract = registry.get_contract(payload.tool_name)

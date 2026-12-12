@@ -1194,7 +1194,7 @@ def test_pending_clarification_accepts_plain_follow_up(monkeypatch):
     result = handle_pending_event(
         question="It was yesterday at 3pm",
         user_email=user_email,
-        user={"email": user_email},
+        user={"account_id": user_email},
         thread_id=thread_id,
         pending_event_id=preview_id,
         command_response_text=lambda command_result: command_result.get("message", ""),
@@ -1264,7 +1264,7 @@ def test_pending_clarification_preserves_staged_media_attachments(monkeypatch):
     result = handle_pending_event(
         question="It was yesterday at 3pm",
         user_email=user_email,
-        user={"email": user_email},
+        user={"account_id": user_email},
         thread_id=thread_id,
         pending_event_id="event:clarification:media1234",
         media_attachments=[incoming_attachment],

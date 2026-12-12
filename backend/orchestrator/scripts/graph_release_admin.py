@@ -110,7 +110,7 @@ def main():
             print("graph_cutover_complete", flush=True)
         return
     if args.action == "convert":
-        applied = run_pending_migrations(offline_graph=True, graph_startup=start_graph_release)
+        applied = run_pending_migrations(through="0116", offline_graph=True, graph_startup=start_graph_release)
         print(f"migrations_applied={len(applied)}")
         return
     with get_conn() as conn:

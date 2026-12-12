@@ -20,25 +20,30 @@ class RuntimeLocationCapture(private val context: Context, private val onCommitt
     private set
   @Volatile private var requested = false
   private var generation = 0L
+  @Volatile private var captureAccount: RuntimeAccount.Binding? = null
   private var lastCapturedLocation: Location? = null
 
-  private val timedCallback = callbackFor("time")
-  private val movementCallback = callbackFor("movement")
+  private lateinit var timedCallback: LocationCallback
+  private lateinit var movementCallback: LocationCallback
 
-  private fun callbackFor(lane: String) = object : LocationCallback() {
+  private fun callbackFor(lane: String, account: RuntimeAccount.Binding, attempt: Long) = object : LocationCallback() {
     override fun onLocationResult(result: LocationResult) {
-      if (!requested) {
-
+      if (!requested || generation != attempt || RuntimeAccount.current(context) != account) {
         return
       }
-      processLocations(result.locations, lane)
+      processLocations(result.locations, lane, account)
     }
   }
 
   @Suppress("MissingPermission")
   fun start() {
-    if (requested) return
+    val account = RuntimeAccount.current(context)
+    if (requested && captureAccount == account) return
+    if (requested) stop("account_changed")
+    captureAccount = account ?: return
     val attempt = ++generation
+    timedCallback = callbackFor("time", account, attempt)
+    movementCallback = callbackFor("movement", account, attempt)
     requested = true
     val lastQueuedSample = runCatching {
       RuntimeLocationStore.pendingSamples(context).maxByOrNull(RuntimeLocationSample::timestamp)
@@ -108,7 +113,8 @@ class RuntimeLocationCapture(private val context: Context, private val onCommitt
     }
   }
 
-  private fun processLocations(locations: List<Location>, lane: String) {
+  private fun processLocations(locations: List<Location>, lane: String, account: RuntimeAccount.Binding) {
+    if (RuntimeAccount.current(context) != account) return
     val started = SystemClock.elapsedRealtime()
     val ordered = locations.filter { it.latitude.isFinite() && it.longitude.isFinite() && it.time > 0 }
       .sortedBy(Location::getTime)
@@ -141,7 +147,7 @@ class RuntimeLocationCapture(private val context: Context, private val onCommitt
           }
         }
         if (selected.isNotEmpty()) {
-          RuntimeLocationStore.appendBatch(context, selected)
+          RuntimeLocationStore.appendBatch(context, selected, account)
           lastCapturedLocation = selected.last()
         }
       }
@@ -166,11 +172,12 @@ class RuntimeLocationCapture(private val context: Context, private val onCommitt
     val attempt = generation
     if (!requested) return
     // Flush the batched timer lane before replacing its request so pending timed fixes aren't lost.
+    val callback = timedCallback
     client.flushLocations().addOnCompleteListener { flushResult ->
       if (!flushResult.isSuccessful) {
 
       }
-      client.removeLocationUpdates(timedCallback).addOnCompleteListener {
+      client.removeLocationUpdates(callback).addOnCompleteListener {
         if (!requested || generation != attempt || thread !== worker) return@addOnCompleteListener
         val request = LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, LOCATION_INTERVAL_MS)
           .setMinUpdateIntervalMillis(LOCATION_INTERVAL_MS)

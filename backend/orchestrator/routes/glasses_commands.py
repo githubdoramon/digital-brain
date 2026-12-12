@@ -20,7 +20,7 @@ def create_glasses_commands_router() -> APIRouter:
     @router.post("")
     def command(payload: GlassesCommandIn, user: dict = Depends(get_current_user)):
         try:
-            return execute(user["email"], payload.command, payload.request_id, payload.captured_at_ms)
+            return execute(user["storage_namespace"], payload.command, payload.request_id, payload.captured_at_ms)
         except ValueError as exc:
             raise HTTPException(409, "Command request ID already used") from exc
 

@@ -62,9 +62,9 @@ def create_news_router() -> APIRouter:
         payload: NewsInteractionsIn,
         user: dict = Depends(get_current_user),
     ):
-        user_email = user.get("email")
+        user_email = user.get("account_id")
         if not user_email:
-            raise HTTPException(status_code=400, detail="Authenticated user email missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
 
         events = [event.model_dump() for event in payload.events]
         written = news_personalization.record_user_interactions(user_email=user_email, events=events)

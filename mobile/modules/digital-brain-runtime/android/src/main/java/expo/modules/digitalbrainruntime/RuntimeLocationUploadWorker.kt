@@ -54,7 +54,8 @@ class RuntimeLocationUploadWorker(
           finish("configuration_unavailable", Result.success())
       } else {
 
-          val batch = RuntimeLocationStore.pendingSamples(applicationContext)
+          val account = RuntimeAccount.current(applicationContext) ?: return@withContext Result.success()
+          val batch = RuntimeLocationStore.pendingSamples(applicationContext, account)
             .sortedBy(RuntimeLocationSample::timestamp)
             .take(MAX_SAMPLES_PER_RUN)
 
@@ -63,7 +64,7 @@ class RuntimeLocationUploadWorker(
           } else {
 
             val initialToken = try {
-              freshIdToken(config.googleWebClientId)
+              RuntimeGoogleIdTokenProvider.getFreshIdToken(applicationContext, config.googleWebClientId, account.subject)
             } catch (error: Exception) {
 
               throw error
@@ -82,7 +83,7 @@ class RuntimeLocationUploadWorker(
                   finish("run_budget_reached", Result.success())
                   break
                 }
-                if (RuntimeFeature.LOCATION !in DigitalBrainRuntime.owners(applicationContext)) {
+                if (RuntimeAccount.current(applicationContext) != account || RuntimeFeature.LOCATION !in DigitalBrainRuntime.owners(applicationContext)) {
 
                   finish("tracking_disabled", Result.success())
                   break
@@ -97,7 +98,7 @@ class RuntimeLocationUploadWorker(
                 if (response.status == 401) {
 
                   val refreshedToken = try {
-                    freshIdToken(config.googleWebClientId)
+                    RuntimeGoogleIdTokenProvider.getFreshIdToken(applicationContext, config.googleWebClientId, account.subject)
                   } catch (error: Exception) {
 
                     throw error
@@ -115,7 +116,7 @@ class RuntimeLocationUploadWorker(
 
                 if (response.success) {
                   try {
-                    RuntimeLocationStore.acknowledge(applicationContext, setOf(sample.id))
+                    RuntimeLocationStore.acknowledge(applicationContext, setOf(sample.id), account)
                   } catch (error: Exception) {
 
                     throw error
@@ -179,10 +180,6 @@ class RuntimeLocationUploadWorker(
     )
 
     result
-  }
-
-  private fun freshIdToken(webClientId: String): String? {
-    return RuntimeGoogleIdTokenProvider.getFreshIdToken(applicationContext, webClientId)
   }
 
   private fun postSample(apiBaseUrl: String, sample: RuntimeLocationSample, token: String): UploadResponse {

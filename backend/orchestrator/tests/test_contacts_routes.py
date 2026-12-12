@@ -10,7 +10,7 @@ from routes.contacts import create_contacts_router
 def _client() -> TestClient:
     app = FastAPI()
     app.include_router(create_contacts_router())
-    app.dependency_overrides[get_current_user] = lambda: {"email": "user@example.test"}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": "user@example.test"}
     return TestClient(app)
 
 

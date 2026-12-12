@@ -162,7 +162,7 @@ def process_due_once() -> bool:
             job_id=str(job["job_id"]),
             date_value=str(payload.get("date") or ""),
             timezone_name=str(payload.get("timezone") or "UTC"),
-            user_email=str(payload.get("user_email") or job["user_email"]),
+            user_email=str(job["user_email"]),
             revision=int(job["revision"]),
         )
     return True

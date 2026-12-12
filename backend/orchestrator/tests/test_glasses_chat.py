@@ -67,7 +67,7 @@ def route(tmp_path, monkeypatch):
     monkeypatch.setattr(glasses_chat, "synthesize", synthesize)
     app = FastAPI()
     app.include_router(glasses_chat.create_glasses_chat_router())
-    app.dependency_overrides[get_current_user] = lambda: {"email": "viewer@example.com"}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": "viewer@example.com", "storage_namespace": "viewer@example.com"}
     return TestClient(app), calls, app
 
 
@@ -149,7 +149,7 @@ def test_claims_are_owner_scoped_and_recovery_never_replays(route):
     client, calls, app = route
     request = body()
     assert client.post("/mobile/glasses/chat", json=request).status_code == 200
-    app.dependency_overrides[get_current_user] = lambda: {"email": "another@example.com"}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": "another@example.com", "storage_namespace": "another@example.com"}
     assert client.post("/mobile/glasses/chat", json=request).status_code == 200
     assert len(calls) == 2
 
@@ -285,7 +285,7 @@ async def test_disconnect_and_deadline_cancel_chat_and_release_owner(
             SimpleNamespace(is_disconnected=disconnected),
             Response(),
             BackgroundTasks(),
-            {"email": "viewer@example.com"},
+            {"account_id": "viewer@example.com", "storage_namespace": "viewer@example.com"},
         )
     assert exc.value.status_code == (499 if disconnect else 504)
     assert cancelled.is_set()
@@ -663,7 +663,7 @@ async def test_speech_test_disconnect_cancels_synthesis(route, monkeypatch):
     with pytest.raises(HTTPException) as exc:
         await endpoint(glasses_chat.GlassesSpeechTestIn(text="Hello."),
                        SimpleNamespace(is_disconnected=disconnected), Response(),
-                       {"email": "viewer@example.com"})
+                       {"account_id": "viewer@example.com", "storage_namespace": "viewer@example.com"})
     assert exc.value.status_code == 499 and cancelled.is_set()
     assert "viewer@example.com" not in glasses_chat._active_owners
 

@@ -1548,7 +1548,8 @@ def knowledge_for(owner, *, contact_id=None, query=None, limit=40):
     if contact_id:
         with get_conn() as conn, conn.cursor() as cur:
             cur.execute(
-                "SELECT 1 FROM contacts, unnest(emails) address WHERE contact_id=%s AND lower(address)=lower(%s)",
+                ("SELECT 1 WHERE %s=brain.account_self_contact(%s)" if graph_knowledge.db.GRAPH_TASK_SCHEMA else
+                 "SELECT 1 FROM contacts, unnest(emails) address WHERE contact_id=%s AND lower(address)=lower(%s)"),
                 (contact_id, owner),
             )
             if cur.fetchone():

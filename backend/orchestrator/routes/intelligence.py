@@ -36,7 +36,7 @@ def create_intelligence_router():
         except (ValueError, ZoneInfoNotFoundError):
             raise HTTPException(422, "Unknown timezone")
         try:
-            return top_of_mind.snapshot(user["email"], zone, request_id=snapshot_id)
+            return top_of_mind.snapshot(user["account_id"], zone, request_id=snapshot_id)
         except top_of_mind.SnapshotUnavailable as exc:
             raise HTTPException(503, str(exc)) from exc
 
@@ -50,7 +50,7 @@ def create_intelligence_router():
             cur.execute(
                 """SELECT * FROM intelligence_sources WHERE source_id=%s
                 AND (owner_email IS NULL OR owner_email=%s)""",
-                (source_id, user["email"]),
+                (source_id, user["account_id"]),
             )
             row = cur.fetchone()
             if not row:
@@ -61,7 +61,7 @@ def create_intelligence_router():
                     """SELECT i.display_name FROM messaging_identities i
                     JOIN messaging_accounts a USING(account_id)
                     WHERE i.identity_id=%s AND a.user_email=%s""",
-                    (row["payload"].get("identity_id"), user["email"]),
+                    (row["payload"].get("identity_id"), user["account_id"]),
                 )
                 identity = cur.fetchone()
                 actor = (
@@ -71,11 +71,11 @@ def create_intelligence_router():
                 )
             return {
                 "kind": row["kind"],
-                "source_link": messaging_archive.message_link(user["email"], row["entity_id"])
+                "source_link": messaging_archive.message_link(user["account_id"], row["entity_id"])
                 if row["kind"] == "message"
                 else None,
                 "entity_id": row["entity_id"],
-                "current": intelligence._current(cur, row, user["email"]),
+                "current": intelligence._current(cur, row, user["account_id"]),
                 "speaker": actor,
                 **row["payload"],
                 "text": row["payload"].get("text", "")[
@@ -88,21 +88,21 @@ def create_intelligence_router():
         with get_conn() as conn, conn.cursor() as cur:
             cur.execute(
                 "SELECT started_at, seeded, last_success_at FROM intelligence_state WHERE user_email=%s",
-                (user["email"],),
+                (user["account_id"],),
             )
             state = cur.fetchone()
             cur.execute(
                 """SELECT slot,status,batches,error_code,knowledge_only,cutoff,started_at,lease_until,next_attempt_at
                 FROM intelligence_runs
                 WHERE user_email=%s ORDER BY cutoff DESC LIMIT 8""",
-                (user["email"],),
+                (user["account_id"],),
             )
             runs = [dict(r) for r in cur.fetchall()]
             cur.execute(
                 """SELECT COUNT(*) FILTER (WHERE next_attempt_at IS NOT NULL) AS retrying,
                 COUNT(*) FILTER (WHERE next_attempt_at IS NULL) AS paused
                 FROM intelligence_failures WHERE user_email=%s""",
-                (user["email"],),
+                (user["account_id"],),
             )
             failures = dict(cur.fetchone())
         return {
@@ -111,11 +111,11 @@ def create_intelligence_router():
             "state": state,
             "runs": runs,
             "failures": failures,
-            "progress": learning_progress.snapshot(user["email"])["intelligence"],
+            "progress": learning_progress.snapshot(user["account_id"])["intelligence"],
         }
 
     @router.post("/retry-failures")
     def retry_failures(user=Depends(get_current_user)):
-        return {"retrying": intelligence.retry_failures(user["email"])}
+        return {"retrying": intelligence.retry_failures(user["account_id"])}
 
     return router

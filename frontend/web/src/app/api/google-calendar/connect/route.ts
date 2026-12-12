@@ -16,13 +16,13 @@ export const runtime = "nodejs";
 export async function GET(request: NextRequest) {
   const session = await getServerSession(authOptions);
   const signedInEmail = session?.user?.email?.trim().toLowerCase();
-  if (!signedInEmail) {
+  if (!session?.googleSubject || !signedInEmail) {
     return NextResponse.redirect(new URL("/auth/signin", request.url));
   }
 
   try {
     const { clientId } = getGoogleOAuthClient();
-    const state = createOAuthState();
+    const state = createOAuthState(session.googleSubject);
     const callbackUrl = getOAuthCallbackUrl(request.url, "/api/google-calendar/callback");
     const authorizationUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
     authorizationUrl.search = new URLSearchParams({

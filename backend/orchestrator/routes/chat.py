@@ -186,9 +186,9 @@ async def ask(
     user: dict = Depends(get_current_user),
 ):
     start_time = perf_counter()
-    user_email = user.get("email")
+    user_email = user.get("account_id")
     if not user_email:
-        raise HTTPException(status_code=400, detail="Authenticated user email missing")
+        raise HTTPException(status_code=400, detail="Authenticated account missing")
     staged_media_attachments, command_user_metadata = _prepare_command_media(
         payload, user_email
     )
@@ -364,9 +364,9 @@ def create_chat_router() -> APIRouter:
     @router.get("/ask/runs/{run_id}", response_model=AskRunStatusOut)
     @router.get("/mobile/ask/runs/{run_id}", response_model=AskRunStatusOut)
     def get_ask_run_status(run_id: str, user: dict = Depends(get_current_user)):
-        user_email = user.get("email")
+        user_email = user.get("account_id")
         if not user_email:
-            raise HTTPException(status_code=400, detail="Authenticated user email missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
 
         run = _ask_runs.get(run_id)
         if not run:
@@ -387,9 +387,9 @@ def create_chat_router() -> APIRouter:
     @router.post("/ask/runs/{run_id}/notify-on-completion")
     @router.post("/mobile/ask/runs/{run_id}/notify-on-completion")
     def notify_on_ask_run_completion(run_id: str, user: dict = Depends(get_current_user)):
-        user_email = user.get("email")
+        user_email = user.get("account_id")
         if not user_email:
-            raise HTTPException(status_code=400, detail="Authenticated user email missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
 
         run = _ask_runs.get(run_id)
         if not run:
@@ -417,9 +417,9 @@ def create_chat_router() -> APIRouter:
         user: dict = Depends(get_current_user),
     ):
         start_time = perf_counter()
-        user_email = user.get("email")
+        user_email = user.get("account_id")
         if not user_email:
-            raise HTTPException(status_code=400, detail="Authenticated user email missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
         staged_media_attachments, command_user_metadata = _prepare_command_media(
             payload, user_email
         )
@@ -908,9 +908,9 @@ def create_chat_router() -> APIRouter:
         q: str | None = Query(default=None, max_length=200),
         user: dict = Depends(get_current_user),
     ):
-        user_email = user.get("email")
+        user_email = user.get("account_id")
         if not user_email:
-            raise HTTPException(status_code=400, detail="Authenticated user email missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
         conversations.delete_empty_threads(user_email)
         normalized_query = str(q or "").strip()
         threads = (
@@ -923,9 +923,9 @@ def create_chat_router() -> APIRouter:
     @router.get("/main-session", response_model=MainSessionOut)
     @router.get("/mobile/main-session", response_model=MainSessionOut)
     def get_main_session_thread(user: dict = Depends(get_current_user)):
-        user_email = user.get("email")
+        user_email = user.get("account_id")
         if not user_email:
-            raise HTTPException(status_code=400, detail="Authenticated user email missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
 
         conversations.delete_empty_threads(user_email)
         active_session = conversations.get_active_main_session(user_email)
@@ -959,26 +959,26 @@ def create_chat_router() -> APIRouter:
     def get_chat_revision(response: Response, thread_id: str | None = Query(default=None, min_length=1, max_length=200),
                           user: dict = Depends(get_current_user)):
         response.headers["Cache-Control"] = "no-store"
-        user_email = user.get("email")
+        user_email = user.get("account_id")
         if not user_email:
-            raise HTTPException(400, "Authenticated user email missing")
+            raise HTTPException(400, "Authenticated account missing")
         return conversations.get_chat_state(user_email, thread_id)
 
     @router.post("/threads", response_model=ThreadOut)
     @router.post("/mobile/threads", response_model=ThreadOut)
     def create_conversation_thread(payload: ThreadCreate, user: dict = Depends(get_current_user)):
-        user_email = user.get("email")
+        user_email = user.get("account_id")
         if not user_email:
-            raise HTTPException(status_code=400, detail="Authenticated user email missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
         thread = conversations.ensure_thread(None, user_email, title=payload.title)
         return ThreadOut(**thread)
 
     @router.get("/threads/{thread_id}", response_model=ThreadDetailOut)
     @router.get("/mobile/threads/{thread_id}", response_model=ThreadDetailOut)
     def get_conversation_thread(thread_id: str, user: dict = Depends(get_current_user)):
-        user_email = user.get("email")
+        user_email = user.get("account_id")
         if not user_email:
-            raise HTTPException(status_code=400, detail="Authenticated user email missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
         thread = conversations.get_thread_with_messages(thread_id, user_email)
         if not thread:
             raise HTTPException(status_code=404, detail="Conversation thread not found")
@@ -999,9 +999,9 @@ def create_chat_router() -> APIRouter:
         thread_id: str,
         user: dict = Depends(get_current_user),
     ):
-        user_email = user.get("email")
+        user_email = user.get("account_id")
         if not user_email:
-            raise HTTPException(status_code=400, detail="Authenticated user email missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
         thread = conversations.get_thread_with_messages(thread_id, user_email)
         if not thread:
             raise HTTPException(status_code=404, detail="Conversation thread not found")
@@ -1022,9 +1022,9 @@ def create_chat_router() -> APIRouter:
         payload: ThreadUpdate,
         user: dict = Depends(get_current_user),
     ):
-        user_email = user.get("email")
+        user_email = user.get("account_id")
         if not user_email:
-            raise HTTPException(status_code=400, detail="Authenticated user email missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
         conversations.ensure_thread(thread_id, user_email)
         normalized_title = payload.title.strip() if payload.title else None
         updates = ["updated_at = NOW()"]
@@ -1052,9 +1052,9 @@ def create_chat_router() -> APIRouter:
     @router.delete("/threads/{thread_id}", status_code=204)
     @router.delete("/mobile/threads/{thread_id}", status_code=204)
     def delete_conversation_thread(thread_id: str, user: dict = Depends(get_current_user)):
-        user_email = user.get("email")
+        user_email = user.get("account_id")
         if not user_email:
-            raise HTTPException(status_code=400, detail="Authenticated user email missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
         deleted = conversations.delete_thread(thread_id, user_email)
         if not deleted:
             raise HTTPException(status_code=404, detail="Conversation thread not found")

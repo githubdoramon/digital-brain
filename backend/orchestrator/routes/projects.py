@@ -39,7 +39,7 @@ def create_projects_router():
         if q.strip() and graph_search.enabled():
             if offset >= graph_search.MAX_RANKED:
                 return {"projects": [], "has_more": False, "truncated": True}
-            owner = user["email"]
+            owner = user["account_id"]
             try:
                 result = graph_search.search(owner, graph_search.SearchRequest(
                     kind="project", query=q, archived=archived, limit=100, offset=offset
@@ -57,12 +57,12 @@ def create_projects_router():
                 rows = cur.fetchall()
             return {"projects": rows, "has_more": result["has_more"], "truncated": result["truncated"]}
         with get_conn() as conn, conn.cursor() as cur:
-            graph_projects.bind(cur, user["email"])
+            graph_projects.bind(cur, user["account_id"])
             cur.execute(
                 f"""SELECT project_id,user_email,title,description,goal,status,{graph_projects.CREATION_EVIDENCE} AS evidence,archived,version,created_at FROM intelligence_projects WHERE user_email=%s AND archived=%s
                 AND (%s='' OR strpos(lower(title),lower(%s))>0 OR search_text @@ plainto_tsquery('simple',%s))
                 ORDER BY created_at DESC,project_id LIMIT 101 OFFSET %s""",
-                (user["email"], archived, q.strip(), q.strip(), q.strip(), offset),
+                (user["account_id"], archived, q.strip(), q.strip(), q.strip(), offset),
             )
             rows = cur.fetchall()
         return {"projects": rows[:100], "has_more": len(rows) > 100}
@@ -70,23 +70,23 @@ def create_projects_router():
     @router.post("", status_code=201)
     def create_project(body: ProjectFields, user=Depends(get_current_user)):
         with get_conn() as conn, conn.cursor() as cur:
-            if projects.matching_title(cur, user["email"], body.title):
+            if projects.matching_title(cur, user["account_id"], body.title):
                 raise HTTPException(409, "A project with this name already exists")
             ident = "project_" + uuid4().hex
-            projects.create_project(cur, user["email"], ident, body.title, body.description, body.goal, body.status)
+            projects.create_project(cur, user["account_id"], ident, body.title, body.description, body.goal, body.status)
             conn.commit()
             return {"project_id": ident}
 
     @router.get("/{project_id}")
     def project(project_id: str, user=Depends(get_current_user)):
         with get_conn() as conn, conn.cursor() as cur:
-            return projects.get_project(cur, user["email"], project_id)
+            return projects.get_project(cur, user["account_id"], project_id)
 
     @router.put("/{project_id}")
     def update(project_id: str, body: ProjectUpdate, user=Depends(get_current_user)):
         with get_conn() as conn, conn.cursor() as cur:
-            match = projects.matching_title(cur, user["email"], body.title)
-            current = projects.get_project(cur, user["email"], project_id, lock=True)
+            match = projects.matching_title(cur, user["account_id"], body.title)
+            current = projects.get_project(cur, user["account_id"], project_id, lock=True)
             if current["version"] != body.version:
                 raise HTTPException(409, "Project has changed. Reload before editing.")
             if body.title != current["title"] and match and match["project_id"] != project_id:
@@ -103,8 +103,8 @@ def create_projects_router():
                     project_id,
                 ),
             )
-            graph_knowledge.label(cur, user["email"], "project:" + project_id, "project", body.title, rename=True)
-            row = projects.get_project(cur, user["email"], project_id)
+            graph_knowledge.label(cur, user["account_id"], "project:" + project_id, "project", body.title, rename=True)
+            row = projects.get_project(cur, user["account_id"], project_id)
             conn.commit()
             return row
 
@@ -119,10 +119,10 @@ def create_projects_router():
     ):
         try:
             with bounded_graph_reads(), get_conn() as conn, conn.cursor() as cur:
-                projects.get_project(cur, user["email"], project_id)
+                projects.get_project(cur, user["account_id"], project_id)
                 return projects.records(
                     cur,
-                    user["email"],
+                    user["account_id"],
                     project_id,
                     candidates=candidates,
                     kind=kind,
@@ -146,7 +146,7 @@ def create_projects_router():
     ):
         with get_conn() as conn, conn.cursor() as cur:
             projects.set_link(
-                cur, user["email"], project_id, kind, record_id, add=request.method == "PUT",
+                cur, user["account_id"], project_id, kind, record_id, add=request.method == "PUT",
                 expected_id=membership_id,expected_version=membership_version,operation_id=operation_id
             )
             conn.commit()

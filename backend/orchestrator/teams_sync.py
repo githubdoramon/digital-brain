@@ -125,12 +125,12 @@ def sync_source(token, account, source):
 
 
 def run_once():
-    from auth import ALLOWED_USERS
+    from auth import allowed_account_ids
 
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute("""SELECT a.account_id, a.user_email, a.generation, t.tenant_id, t.microsoft_user_id
             FROM messaging_accounts a JOIN teams_connections t USING(account_id)
-            WHERE a.provider='teams' AND a.enabled AND a.user_email = ANY(%s)""", (list(ALLOWED_USERS),))
+            WHERE a.provider='teams' AND a.enabled AND a.user_email = ANY(%s)""", (list(allowed_account_ids()),))
         accounts = cur.fetchall()
     for account in accounts:
         try:

@@ -162,8 +162,10 @@ async def test_auth_keeps_allowlist_checks_and_moves_verification_off_event_loop
 
     def verify(token):
         calls.append(threading.get_ident())
-        return {"email": "test@example.invalid" if token == "allowed" else "denied@example.invalid"}
+        return {"iss": "accounts.google.com", "sub": "first", "iat": 1234, "email_verified": True,
+                "email": "test@example.invalid" if token == "allowed" else "denied@example.invalid"}
 
+    monkeypatch.setattr(auth.personal_accounts, "resolve", lambda *args: ("account-a", "namespace-a"))
     monkeypatch.setattr(auth, "verify_google_token", verify)
     request = Request({"type": "http", "headers": []})
     assert (await auth.get_current_user("Bearer allowed", request))[

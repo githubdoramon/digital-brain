@@ -13,9 +13,10 @@ import java.util.TimeZone
 /** Native capture commits before upload; ACK follows a successful native HTTP response. */
 object RuntimeLocationStore {
   private const val MAX_SAMPLES = 200
-  private fun file(context: Context) = AtomicFile(File(context.filesDir, "runtime-locations.json"))
-  private fun read(context: Context): JSONArray {
-    val store = file(context)
+  private fun file(context: Context, account: RuntimeAccount.Binding) = AtomicFile(File(context.filesDir,
+    if (account.original) "runtime-locations.json" else "runtime-locations-${account.id}.json"))
+  private fun read(context: Context, account: RuntimeAccount.Binding): JSONArray {
+    val store = file(context, account)
     return try {
       // readFully also recovers AtomicFile's backup after an interrupted write.
       JSONArray(String(store.readFully(), Charsets.UTF_8))
@@ -24,8 +25,8 @@ object RuntimeLocationStore {
       JSONArray()
     }
   }
-  private fun write(context: Context, samples: JSONArray) {
-    val store = file(context)
+  private fun write(context: Context, samples: JSONArray, account: RuntimeAccount.Binding) {
+    val store = file(context, account)
     val stream = store.startWrite()
     try {
       stream.write(samples.toString().toByteArray(Charsets.UTF_8))
@@ -35,8 +36,8 @@ object RuntimeLocationStore {
       throw error
     }
   }
-  @Synchronized fun appendBatch(context: Context, locations: List<Location>) {
-    val previous = read(context)
+  @Synchronized internal fun appendBatch(context: Context, locations: List<Location>, account: RuntimeAccount.Binding) {
+    val previous = read(context, account)
     val knownIds = (0 until previous.length()).mapTo(mutableSetOf()) {
       previous.getJSONObject(it).getString("id")
     }
@@ -71,7 +72,7 @@ object RuntimeLocationStore {
     val dropped = (combined.size - MAX_SAMPLES).coerceAtLeast(0)
     val next = JSONArray()
     combined.drop(dropped).forEach { next.put(it) }
-    write(context, next)
+    write(context, next, account)
     val retainedIds = (0 until next.length()).mapTo(mutableSetOf()) { next.getJSONObject(it).getString("id") }
     val retainedSampleKeys = addedIds.filter { it in retainedIds }.map { RuntimeLocationDebugId.requestId(it) }
     val droppedSampleKeys = combined.take(dropped).map { item ->
@@ -80,8 +81,9 @@ object RuntimeLocationStore {
 
 
   }
-  @Synchronized fun pendingSamples(context: Context): List<RuntimeLocationSample> {
-    val samples = read(context)
+  @Synchronized internal fun pendingSamples(context: Context, account: RuntimeAccount.Binding? = RuntimeAccount.current(context)): List<RuntimeLocationSample> {
+    if (account == null) return emptyList()
+    val samples = read(context, account)
     return (0 until samples.length()).map { index ->
       val item = samples.getJSONObject(index)
       RuntimeLocationSample(
@@ -95,8 +97,8 @@ object RuntimeLocationStore {
     }
   }
 
-  @Synchronized fun acknowledge(context: Context, ids: Set<String>) {
-    val previous = read(context)
+  @Synchronized internal fun acknowledge(context: Context, ids: Set<String>, account: RuntimeAccount.Binding) {
+    val previous = read(context, account)
     val next = JSONArray()
     val acknowledgedKeys = mutableListOf<String>()
     for (index in 0 until previous.length()) {
@@ -108,7 +110,7 @@ object RuntimeLocationStore {
         next.put(item)
       }
     }
-    write(context, next)
+    write(context, next, account)
 
   }
 

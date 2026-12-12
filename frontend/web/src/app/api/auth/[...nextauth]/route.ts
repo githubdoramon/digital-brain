@@ -183,7 +183,7 @@ export const authOptions: NextAuthOptions = {
     maxAge: 365 * 24 * 60 * 60,
   },
   callbacks: {
-    async signIn({ user }): Promise<boolean> {
+    async signIn({ user, profile, account }): Promise<boolean> {
       const userEmail = user.email;
       let allowedUsers: Set<string>;
 
@@ -195,13 +195,15 @@ export const authOptions: NextAuthOptions = {
       }
 
       // Check if user is in allowlist
-      if (userEmail && allowedUsers.has(userEmail)) {
+      if (account?.provider === "google" && account.providerAccountId && profile &&
+          "email_verified" in profile && profile.email_verified === true && userEmail && allowedUsers.has(userEmail)) {
         return true;
       }
 
       return false;
     },
     async session({ session, token }) {
+      session.googleSubject = token.sub;
       // Add the ID token to the session so frontend can use it
       if (token.idToken) {
         session.idToken = token.idToken as string;
@@ -213,6 +215,7 @@ export const authOptions: NextAuthOptions = {
     },
     async jwt({ token, user, account }) {
       // Store the Google ID token when user first signs in
+      if (account?.provider === "google") token.sub = account.providerAccountId;
       if (account?.id_token) {
         token.idToken = account.id_token;
         token.idTokenExpires = getJwtExpiry(account.id_token);

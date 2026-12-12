@@ -51,7 +51,7 @@ def create_documents_router(
                 description=description,
                 upload=file,
                 document_date=parsed_date,
-                user_email=str(user.get('email') or '').strip() or None,
+                user_email=str(user.get('account_id') or '').strip() or None,
             )
         except documents.DocumentProcessingError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -102,7 +102,7 @@ def create_documents_router(
                 offset=offset,
                 contact_ids=contact_ids,
                 project_ids=project_ids,
-                user_email=user["email"],
+                user_email=user["account_id"],
                 sort_by=sort_by,
                 sort_direction=sort_direction,
                 missing_enhancement=missing_enhancement,
@@ -151,7 +151,7 @@ def create_documents_router(
         existing = documents.get_document(document_id)
         if not existing:
             raise HTTPException(status_code=404, detail="Document not found")
-        user_email = str(user.get("email") or user.get("user_email") or "").strip() or None
+        user_email = str(user.get("account_id") or "").strip() or None
         documents._enqueue_document_enhancement(
             document_id,
             user_email=user_email,
@@ -170,7 +170,7 @@ def create_documents_router(
             payload.query,
             tags=payload.tags,
             project_ids=payload.project_ids,
-            user_email=user["email"],
+            user_email=user["account_id"],
             contact_ids=payload.contact_ids,
             limit=limit,
             missing_enhancement=payload.missing_enhancement,

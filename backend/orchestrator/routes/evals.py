@@ -21,9 +21,9 @@ def create_evals_router() -> APIRouter:
 
     @router.post("/evals/run")
     async def run_eval(payload: EvalRunIn, user: dict = Depends(get_current_user)):
-        user_email = str(user.get("email") or "").strip()
+        user_email = str(user.get("account_id") or "").strip()
         if not user_email:
-            raise HTTPException(status_code=400, detail="Authenticated user email missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
 
         normalized_model = str(payload.llm_model or "").strip() or None
         logger.info(

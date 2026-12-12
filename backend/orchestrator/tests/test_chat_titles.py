@@ -60,7 +60,7 @@ def test_mobile_regeneration_recovers_from_unusable_completion(
 
     app = FastAPI()
     app.include_router(create_chat_router())
-    app.dependency_overrides[get_current_user] = lambda: {"email": "alex@example.com"}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": "alex@example.com"}
     response = TestClient(app).post("/mobile/threads/thread_sample/regenerate-title")
 
     assert response.status_code == 200 and response.json()["title"] == "Neighborhood Seed Swap"

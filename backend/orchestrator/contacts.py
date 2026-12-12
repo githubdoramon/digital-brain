@@ -1318,28 +1318,16 @@ def delete_contact_relationship(relationship_id: str, contact_id: str) -> bool:
         return deleted
 
 
-def get_self_identity(email: str) -> dict[str, Any] | None:
+def get_self_identity(account_id: str) -> dict[str, Any] | None:
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute(
-            "SELECT contact_id, display_name, aliases, emails FROM contacts WHERE %s = ANY(emails) LIMIT 1",
-            (normalize_email(email),),
-        )
+        cur.execute("""SELECT contact_id,display_name,aliases,emails FROM contacts
+                       WHERE contact_id=brain.account_self_contact(%s)""", (account_id,))
         return cur.fetchone()
 
 
-def find_self_contact(email: str) -> dict[str, Any] | None:
-    """
-    Find the user's own contact record by email.
-
-    Used by the LLM prompt builder to get context about the user.
-
-    Args:
-        email: The user's email address
-
-    Returns:
-        Contact dict if found, None otherwise
-    """
-    return get_contact_by_email(email)
+def find_self_contact(account_id: str) -> dict[str, Any] | None:
+    ident = get_self_contact_id(account_id)
+    return get_contact(ident) if ident else None
 
 
 def get_self_contact_id(email: str) -> str | None:

@@ -61,10 +61,11 @@ def apply_graph_release(
 
 
 def run_pending_migrations(
-    *, through: str | None = None, offline_graph: bool = False, graph_startup=None
+    *, through: str | None = None, offline_graph: bool = False, graph_startup=None, account_binding=None, file_owners=()
 ) -> list[str]:
     if (
         graph_startup is None
+        and account_binding is None
         and not offline_graph
         and not _env_flag("DB_AUTO_MIGRATE", default=True)
     ):
@@ -151,7 +152,15 @@ def run_pending_migrations(
                 logger.info("[db_migrations] Applying migration %s", migration.filename)
                 if migration.version == "0114":
                     _bind_legacy_record_owner(cur)
+                if migration.version == "0117" and account_binding is None:
+                    raise RuntimeError("Account identity conversion requires the offline account_cutover command")
                 cur.execute(sql_text)
+                if migration.version == "0117":
+                    from personal_accounts import bind_legacy
+                    for owner in sorted(set(file_owners)):
+                        cur.execute("""INSERT INTO brain.personal_accounts(storage_namespace) VALUES(%s)
+                            ON CONFLICT(storage_namespace) DO NOTHING""", (owner,))
+                    bind_legacy(cur, *account_binding)
                 _record_applied_migration(cur, migration)
                 conn.commit()
                 applied_now.append(migration.filename)

@@ -90,6 +90,7 @@ def test_event_attendees_use_junction_links_and_stored_emails(database, monkeypa
         conn.execute(
             "INSERT INTO event_contacts VALUES('beacon','participant-alpha'),('beacon','self')"
         )
+    monkeypatch.setattr("contacts.get_self_contact_id", lambda account_id: "self" if account_id == OWNER else None)
     monkeypatch.setattr(db, "get_conn", database)
     monkeypatch.setattr("tools.handlers.memory._queue_retrieved_knowledge", lambda *a: None)
     result = handle_get_events(

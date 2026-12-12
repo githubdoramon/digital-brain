@@ -29,7 +29,7 @@ def client(authenticated=True):
     app.include_router(create_glasses_speech_eval_router())
     app.include_router(create_speech_router())
     if authenticated:
-        app.dependency_overrides[get_current_user] = lambda: {"email": "viewer@example.com"}
+        app.dependency_overrides[get_current_user] = lambda: {"account_id": "viewer@example.com"}
     return TestClient(app)
 
 

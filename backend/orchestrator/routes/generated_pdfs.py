@@ -17,7 +17,7 @@ def create_generated_pdfs_router() -> APIRouter:
     def download_generated_pdf(artifact_id: str, user: dict = Depends(get_current_user)):
         info = generated_pdfs.get_generated_pdf_file(
             artifact_id,
-            user_email=str(user.get("email") or "").strip() or None,
+            user_email=str(user.get("account_id") or "").strip() or None,
             prefer_searchable=True,
         )
         if not info:

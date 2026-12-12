@@ -66,7 +66,10 @@ def get_self_context(email: str) -> Optional[str]:
     try:
         import contacts
 
+        from personal_accounts import account_profile
+
         user_info = contacts.get_self_identity(email)
+        email = account_profile(email)["profile_email"] or ""
         if user_info:
             name = str(user_info.get("display_name") or user_info.get("name") or "the user").strip()
 
@@ -94,7 +97,7 @@ def get_self_context(email: str) -> Optional[str]:
             lines.append(behavioral_guidance.strip())
             return " ".join(lines)
     except Exception:
-        pass
+        return behavioral_guidance.strip()
 
     return f"You are assisting the user with email: {email}.{behavioral_guidance}"
 

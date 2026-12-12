@@ -268,7 +268,7 @@ def test_api_reports_job_state_and_never_launches_an_ungated_generation(
     monkeypatch.setattr(executor, "handle_daily_briefing_request", generation)
     app = FastAPI()
     app.include_router(routes.create_daily_briefing_router())
-    app.dependency_overrides[routes.get_current_user] = lambda: {"email": OWNER}
+    app.dependency_overrides[routes.get_current_user] = lambda: {"account_id": OWNER}
     with TestClient(app) as client:
         response = client.get("/mobile/briefings/daily?date=2026-01-03&timezone=UTC")
     assert response.status_code == 202 and response.json()["status"] == "pending"
@@ -290,7 +290,7 @@ def test_completed_job_without_briefing_is_requeued_instead_of_staying_pending(m
     monkeypatch.setattr(jobs, "enqueue_daily_briefing_job", enqueue)
     app = FastAPI()
     app.include_router(routes.create_daily_briefing_router())
-    app.dependency_overrides[routes.get_current_user] = lambda: {"email": OWNER}
+    app.dependency_overrides[routes.get_current_user] = lambda: {"account_id": OWNER}
     with TestClient(app) as client:
         response = client.get("/mobile/briefings/daily?date=2026-01-03&timezone=UTC")
     assert response.status_code == 202 and "queued" in response.json()["message"]

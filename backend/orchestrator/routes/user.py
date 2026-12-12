@@ -1,15 +1,13 @@
 from __future__ import annotations
 
-import base64
 import hashlib
-import json
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 import devices as devices_service
 import user_locations
-from auth import check_user_allowed, get_current_user, verify_google_token
+from auth import get_current_user
 from notifications.preferences import (
     get_notification_settings,
     get_push_settings,
@@ -39,116 +37,31 @@ def _parse_location_datetime(value: str) -> datetime:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
-def _token_fingerprint(token: str | None) -> str:
-    if not token:
-        return "none"
-    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
-
-
-def _decode_unverified_token_payload(token: str | None) -> dict:
-    if not token:
-        return {}
-    parts = token.split(".")
-    if len(parts) < 2:
-        return {}
-    try:
-        payload = parts[1]
-        payload += "=" * (-len(payload) % 4)
-        decoded = base64.urlsafe_b64decode(payload.encode("utf-8")).decode("utf-8")
-        data = json.loads(decoded)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def _build_mobile_auth_debug_context(request: Request, token: str | None = None) -> dict:
-    payload = _decode_unverified_token_payload(token)
-    return {
-        "debug_request_id": request.headers.get("x-location-debug-request-id") or "none",
-        "batch_id": request.headers.get("x-location-debug-batch-id") or "none",
-        "sample_index": request.headers.get("x-location-debug-sample-index") or "none",
-        "sample_count": request.headers.get("x-location-debug-sample-count") or "none",
-        "app_state": request.headers.get("x-location-debug-app-state") or "unknown",
-        "token_present": bool(token),
-        "token_fingerprint": _token_fingerprint(token),
-        "token_aud": payload.get("aud") or "none",
-        "token_iss": payload.get("iss") or "none",
-        "token_email_hint": payload.get("email") or "none",
-        "token_exp": payload.get("exp") or "none",
-        "token_iat": payload.get("iat") or "none",
-    }
-
-
-async def get_mobile_location_user(
-    request: Request,
-    authorization: str | None = Header(None),
-) -> dict:
-    debug_context = _build_mobile_auth_debug_context(request)
-
-    if not authorization:
-        logger.warning("[mobile/location] Missing authorization header", extra=debug_context)
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing authorization header",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    parts = authorization.split()
-    if len(parts) != 2 or parts[0].lower() != "bearer":
-        logger.warning("[mobile/location] Invalid authorization header format", extra=debug_context)
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid authorization header format. Expected: Bearer <token>",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    token = parts[1]
-    debug_context = _build_mobile_auth_debug_context(request, token)
-
-    try:
-        user_info = verify_google_token(token)
-    except HTTPException as exc:
-        logger.warning(
-            "[mobile/location] Token verification failed",
-            extra={**debug_context, "auth_error": exc.detail},
-        )
-        raise
-
-    email = user_info.get("email")
-    if not email:
-        logger.warning("[mobile/location] Token missing email", extra=debug_context)
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token does not contain email",
-        )
-
-    try:
-        check_user_allowed(email)
-    except HTTPException as exc:
-        logger.warning(
-            "[mobile/location] User not allowed",
-            extra={**debug_context, "email": email, "auth_error": exc.detail},
-        )
-        raise
-
-    logger.info(
-        "[mobile/location] Authenticated request user=%s debug_request_id=%s token_fingerprint=%s token_exp=%s",
-        email,
-        debug_context["debug_request_id"],
-        debug_context["token_fingerprint"],
-        debug_context["token_exp"],
-    )
-    return user_info
 
 
 def create_user_router() -> APIRouter:
     router = APIRouter()
 
+    @router.get("/mobile/account")
+    def mobile_account(response: Response, user: dict = Depends(get_current_user)):
+        from db import get_conn
+
+        response.headers["Cache-Control"] = "private, no-store"
+        with get_conn() as conn:
+            installation = conn.execute("SELECT 1 FROM graph_installation_owner WHERE owner_email=%s",
+                                        (user["account_id"],)).fetchone()
+        return {
+            "accountId": user["account_id"],
+            "subject": user.get("sub"),
+            "storageKey": hashlib.sha256(user["storage_namespace"].lower().encode()).hexdigest(),
+            "originalInstallationOwner": bool(installation),
+        }
+
     @router.get("/mobile/settings", response_model=NotificationSettingsOut)
     def read_user_settings(user: dict = Depends(get_current_user)):
-        email = user.get("email") or user.get("user_email")
+        email = user.get("account_id")
         if not email:
-            raise HTTPException(status_code=400, detail="User email is missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
         return get_push_settings(email)
 
     @router.put("/mobile/settings/push-notifications", response_model=NotificationSettingsOut)
@@ -156,16 +69,16 @@ def create_user_router() -> APIRouter:
         payload: PushNotificationsUpdateIn,
         user: dict = Depends(get_current_user),
     ):
-        email = user.get("email") or user.get("user_email")
+        email = user.get("account_id")
         if not email:
-            raise HTTPException(status_code=400, detail="User email is missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
         return update_push_settings(email, payload.enabled)
 
     @router.get("/mobile/settings/notifications", response_model=NotificationSettingsListOut)
     def read_notification_settings(user: dict = Depends(get_current_user)):
-        email = user.get("email") or user.get("user_email")
+        email = user.get("account_id")
         if not email:
-            raise HTTPException(status_code=400, detail="User email is missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
         return get_notification_settings(email)
 
     @router.put(
@@ -177,9 +90,9 @@ def create_user_router() -> APIRouter:
         payload: NotificationTypeChannelsUpdateIn,
         user: dict = Depends(get_current_user),
     ):
-        email = user.get("email") or user.get("user_email")
+        email = user.get("account_id")
         if not email:
-            raise HTTPException(status_code=400, detail="User email is missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
         try:
             return update_notification_channels(email, notification_type, payload.channels)
         except ValueError as exc:
@@ -187,9 +100,9 @@ def create_user_router() -> APIRouter:
 
     @router.post("/mobile/devices/register")
     def register_device(payload: DeviceRegisterIn, user: dict = Depends(get_current_user)):
-        email = user.get("email") or user.get("user_email")
+        email = user.get("account_id")
         if not email:
-            raise HTTPException(status_code=400, detail="User email is missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
         return devices_service.register_device(
             user_email=email,
             expo_push_token=payload.expo_push_token,
@@ -204,9 +117,9 @@ def create_user_router() -> APIRouter:
         expo_push_token: str = Query(..., alias="expoPushToken"),
         user: dict = Depends(get_current_user),
     ):
-        email = user.get("email") or user.get("user_email")
+        email = user.get("account_id")
         if not email:
-            raise HTTPException(status_code=400, detail="User email is missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
         deleted = devices_service.unregister_device(email, expo_push_token)
         if not deleted:
             raise HTTPException(status_code=404, detail="Device not found")
@@ -216,11 +129,11 @@ def create_user_router() -> APIRouter:
     def update_mobile_location(
         payload: UserLocationUpdateIn,
         request: Request,
-        user: dict = Depends(get_mobile_location_user),
+        user: dict = Depends(get_current_user),
     ):
-        email = user.get("email") or user.get("user_email")
+        email = user.get("account_id")
         if not email:
-            raise HTTPException(status_code=400, detail="User email is missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
         if (
             payload.accuracy_m is not None
             and payload.accuracy_m > user_locations.MAX_STORABLE_LOCATION_ACCURACY_METERS
@@ -269,9 +182,9 @@ def create_user_router() -> APIRouter:
 
     @router.get("/mobile/location", response_model=UserLocationOut)
     def read_mobile_location(user: dict = Depends(get_current_user)):
-        email = user.get("email") or user.get("user_email")
+        email = user.get("account_id")
         if not email:
-            raise HTTPException(status_code=400, detail="User email is missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
         location = user_locations.get_last_known_location(email)
         if not location:
             raise HTTPException(status_code=404, detail="Location not found")
@@ -282,9 +195,9 @@ def create_user_router() -> APIRouter:
         captured_at: str = Query(...),
         user: dict = Depends(get_current_user),
     ):
-        email = user.get("email") or user.get("user_email")
+        email = user.get("account_id")
         if not email:
-            raise HTTPException(status_code=400, detail="User email is missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
         try:
             normalized = _parse_location_datetime(captured_at)
         except ValueError as exc:

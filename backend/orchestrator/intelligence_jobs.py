@@ -353,9 +353,9 @@ def _defer_database_batch(run, batch, error, *, review=False):
 
 
 def _owners():
-    from auth import ALLOWED_USERS, DEV_BYPASS_AUTH, DEV_USER_EMAIL
+    from auth import allowed_account_ids
 
-    return {DEV_USER_EMAIL} if DEV_BYPASS_AUTH else set(ALLOWED_USERS)
+    return allowed_account_ids()
 
 
 @learning_activity.worker("intelligence")

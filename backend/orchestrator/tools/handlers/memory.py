@@ -574,12 +574,13 @@ def handle_get_events(
         with get_conn() as conn, conn.cursor() as cur:
             cur.execute("SELECT contact_id, emails FROM contacts WHERE contact_id = ANY(%s)", (contact_ids,))
             details = {row["contact_id"]: row for row in cur.fetchall()}
-        owner = str(kwargs.get("user_email") or "").casefold()
+        from contacts import get_self_contact_id
+        self_contact = get_self_contact_id(kwargs["user_email"]) if kwargs.get("user_email") else None
         for event in events:
             for person in event.get("people", []):
                 if isinstance(person, dict):
                     person["emails"] = list(details.get(person.get("contact_id"), {}).get("emails") or [])
-                    person["is_self"] = bool(owner and owner in {str(email).casefold() for email in person["emails"]})
+                    person["is_self"] = bool(self_contact and self_contact == person.get("contact_id"))
     return {"events": events, "count": len(events)}
 
 

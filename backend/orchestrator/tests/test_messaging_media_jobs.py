@@ -29,7 +29,7 @@ def media_database(archive_database, monkeypatch, tmp_path):
             (Jsonb([{"type": "audio", "filename": "", "size": 1}]),))
         conn.commit()
     monkeypatch.setattr(jobs, "get_conn", archive_database)
-    monkeypatch.setattr(jobs, "ALLOWED_USERS", {"owner@example.com"})
+    monkeypatch.setattr(jobs, "allowed_account_ids", lambda: {"owner@example.com"})
     monkeypatch.setattr(storage, "get_conn", archive_database)
     monkeypatch.setenv("MESSAGING_MEDIA_STORAGE_DIR", str(tmp_path / "spool"))
     return archive_database

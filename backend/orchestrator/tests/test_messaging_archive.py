@@ -434,7 +434,7 @@ def test_api_requires_auth_and_no_store_pairing(database, monkeypatch):
     app.include_router(create_messaging_router())
     client = TestClient(app)
     assert client.get("/messaging/status").status_code == 401
-    app.dependency_overrides[get_current_user] = lambda: {"email": OWNER}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": OWNER}
     response = client.get("/messaging/pairing")
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
@@ -508,13 +508,13 @@ def test_pairing_qr_is_owner_scoped_and_never_cached(database, monkeypatch):
     )
     app = FastAPI()
     app.include_router(create_messaging_router())
-    app.dependency_overrides[get_current_user] = lambda: {"email": OWNER}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": OWNER}
     client = TestClient(app)
     response = client.get("/messaging/pairing")
     assert response.status_code == 200
     assert "<svg" in response.json()["svg"]
     assert response.headers["cache-control"] == "no-store"
-    app.dependency_overrides[get_current_user] = lambda: {"email": OTHER}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": OTHER}
     assert client.get("/messaging/pairing").json() == {"svg": None}
 
 
@@ -646,7 +646,7 @@ def test_web_management_routes_preserve_links_context_and_owner_boundary(databas
     ingest()
     app = FastAPI()
     app.include_router(create_messaging_router())
-    app.dependency_overrides[get_current_user] = lambda: {"email": OWNER}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": OWNER}
     client = TestClient(app)
     identity = client.get("/messaging/identities").json()["identities"][0]
     conversation = client.get("/messaging/conversations").json()["conversations"][0]
@@ -665,11 +665,11 @@ def test_web_management_routes_preserve_links_context_and_owner_boundary(databas
     result = client.get("/messaging/messages?q=quote").json()["messages"][0]
     assert result["context"] == "work"
     assert client.get(f"/messaging/messages/{result['message_id']}").status_code == 200
-    app.dependency_overrides[get_current_user] = lambda: {"email": OTHER}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": OTHER}
     assert client.get("/messaging/identities").json() == {"identities": []}
     assert client.put(link_path, json={"contact_id": None}).status_code == 404
     assert client.get(f"/messaging/messages/{result['message_id']}").status_code == 404
-    app.dependency_overrides[get_current_user] = lambda: {"email": OWNER}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": OWNER}
     assert client.put(link_path, json={"contact_id": None}).status_code == 200
     assert client.get("/messaging/identities?contact_id=sample-contact").json() == {
         "identities": []
@@ -850,7 +850,7 @@ def test_telegram_web_routes_reject_cross_provider_and_owner_access(
     monkeypatch.setenv("TELEGRAM_API_HASH", "a" * 32)
     app = FastAPI()
     app.include_router(create_messaging_router())
-    app.dependency_overrides[get_current_user] = lambda: {"email": OWNER}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": OWNER}
     client = TestClient(app)
     status = client.get("/messaging/status?provider=telegram")
     assert status.json()["provider"] == "telegram"
@@ -870,9 +870,9 @@ def test_telegram_web_routes_reject_cross_provider_and_owner_access(
     )
     try:
         payload = {"challenge": "challenge", "password": "temporary-secret"}
-        app.dependency_overrides[get_current_user] = lambda: {"email": OTHER}
+        app.dependency_overrides[get_current_user] = lambda: {"account_id": OTHER}
         assert client.post("/messaging/telegram/password", json=payload).status_code == 409
-        app.dependency_overrides[get_current_user] = lambda: {"email": OWNER}
+        app.dependency_overrides[get_current_user] = lambda: {"account_id": OWNER}
         response = client.post("/messaging/telegram/password", json=payload)
         assert response.status_code == 200
         assert "secret" not in response.text
@@ -1243,7 +1243,7 @@ def test_whatsapp_history_claim_seeds_existing_archive_and_bounds_retries(databa
     assert history.counts(OWNER)["history_stalled"] == 1
     app = FastAPI()
     app.include_router(create_messaging_router())
-    app.dependency_overrides[get_current_user] = lambda: {"email": OWNER}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": OWNER}
     client = TestClient(app)
     assert client.get("/messaging/status").json()["history_stalled"] == 1
     assert client.post("/messaging/retry").status_code == 200
@@ -1489,7 +1489,7 @@ def test_mobile_identity_management_search_link_move_and_unlink(database, telegr
                      (identity['external_id'],))
     app = FastAPI()
     app.include_router(create_messaging_router())
-    app.dependency_overrides[get_current_user] = lambda: {'email': OWNER}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": OWNER}
     client = TestClient(app)
     base = '/mobile/messaging/identities'
     params = {'provider': provider, 'q': 'UNIQUE_HANDLE', 'limit': 1}
@@ -1519,10 +1519,10 @@ def test_mobile_identity_management_search_link_move_and_unlink(database, telegr
                                   'expected_contact_id': 'sample-contact'}).status_code == 409
     assert client.put(path, json={'contact_id': None,
                                   'expected_contact_id': 'second-contact'}).status_code == 200
-    app.dependency_overrides[get_current_user] = lambda: {'email': OTHER}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": OTHER}
     assert client.get(base, params=params).json()['identities'] == []
     assert client.put(path, json={'contact_id': 'sample-contact'}).status_code == 404
-    app.dependency_overrides[get_current_user] = lambda: {"email": None}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": None}
     assert client.get(base).status_code == 401
     with database() as conn:
         assert conn.execute('SELECT count(*) AS count FROM messaging_identity_links WHERE identity_id=%s',
@@ -1534,7 +1534,7 @@ def test_mobile_identity_search_paginates_equal_names_without_losing_links(datab
         ingest(sender=f'1555000001{index}@s.whatsapp.net', id=f'PERSON-{index}')
     app = FastAPI()
     app.include_router(create_messaging_router())
-    app.dependency_overrides[get_current_user] = lambda: {'email': OWNER}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": OWNER}
     client = TestClient(app)
     params = {'q': 'Sample Contact', 'limit': 2}
     first = client.get('/mobile/messaging/identities', params=params).json()['identities']

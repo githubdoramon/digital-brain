@@ -28,11 +28,11 @@ function redirectWithError(request: NextRequest, code: string) {
 
 export async function GET(request: NextRequest) {
   const session = await getServerSession(authOptions);
-  if (!session?.user?.email || !session.idToken) return redirectWithError(request, "sign_in_required");
+  if (!session?.googleSubject || !session.idToken) return redirectWithError(request, "sign_in_required");
   const code = request.nextUrl.searchParams.get("code") || "";
   const state = request.nextUrl.searchParams.get("state") || "";
   const cookieState = request.cookies.get(MICROSOFT_CALENDAR_STATE_COOKIE)?.value || "";
-  if (!isValidOAuthState(state, cookieState)) return redirectWithError(request, "invalid_oauth_state");
+  if (!isValidOAuthState(state, cookieState, session.googleSubject)) return redirectWithError(request, "invalid_oauth_state");
   if (!code || request.nextUrl.searchParams.get("error")) return redirectWithError(request, "authorization_failed");
 
   try {

@@ -962,16 +962,16 @@ def test_failure_status_and_explicit_retry_are_private_and_owner_scoped(database
     app = FastAPI()
     app.include_router(routes.create_intelligence_router())
     app.include_router(knowledge_routes.create_knowledge_router())
-    app.dependency_overrides[routes.get_current_user] = lambda: {"email": OTHER}
-    app.dependency_overrides[knowledge_routes.get_current_user] = lambda: {"email": OTHER}
+    app.dependency_overrides[routes.get_current_user] = lambda: {"account_id": OTHER}
+    app.dependency_overrides[knowledge_routes.get_current_user] = lambda: {"account_id": OTHER}
     with TestClient(app) as client:
         assert client.get("/mobile/intelligence/status").json()["failures"] == {
             "paused": 0,
             "retrying": 0,
         }
         assert client.post("/mobile/intelligence/retry-failures").json() == {"retrying": 0}
-        app.dependency_overrides[routes.get_current_user] = lambda: {"email": OWNER}
-        app.dependency_overrides[knowledge_routes.get_current_user] = lambda: {"email": OWNER}
+        app.dependency_overrides[routes.get_current_user] = lambda: {"account_id": OWNER}
+        app.dependency_overrides[knowledge_routes.get_current_user] = lambda: {"account_id": OWNER}
         status = client.get("/mobile/intelligence/status")
         assert status.headers["cache-control"] == "no-store"
         assert status.json()["failures"] == {"paused": 1, "retrying": 0}
@@ -1173,8 +1173,8 @@ def test_source_inspection_and_corrections_are_owner_scoped_and_uncached(databas
     app.include_router(routes.create_intelligence_router())
     app.include_router(knowledge_routes.create_knowledge_router())
     # Auth configuration tests reload auth; override the callable captured by this router.
-    app.dependency_overrides[routes.get_current_user] = lambda: {"email": OTHER}
-    app.dependency_overrides[knowledge_routes.get_current_user] = lambda: {"email": OTHER}
+    app.dependency_overrides[routes.get_current_user] = lambda: {"account_id": OTHER}
+    app.dependency_overrides[knowledge_routes.get_current_user] = lambda: {"account_id": OTHER}
     with TestClient(app) as client:
         assert (
             client.get(f"/mobile/intelligence/sources/{batch[0]['source_id']}").status_code == 404
@@ -1186,8 +1186,8 @@ def test_source_inspection_and_corrections_are_owner_scoped_and_uncached(databas
             ).status_code
             == 404
         )
-        app.dependency_overrides[routes.get_current_user] = lambda: {"email": OWNER}
-        app.dependency_overrides[knowledge_routes.get_current_user] = lambda: {"email": OWNER}
+        app.dependency_overrides[routes.get_current_user] = lambda: {"account_id": OWNER}
+        app.dependency_overrides[knowledge_routes.get_current_user] = lambda: {"account_id": OWNER}
         response = client.get(f"/mobile/intelligence/sources/{batch[0]['source_id']}")
         assert response.status_code == 200
         assert response.headers["cache-control"] == "no-store"
@@ -1344,7 +1344,7 @@ def test_project_management_and_membership_through_mobile_routes(database, monke
     monkeypatch.setattr(project_routes, "get_conn", database)
     app = FastAPI()
     app.include_router(create_intelligence_router())
-    account = {"email": OWNER}
+    account = {"account_id": OWNER}
     app.dependency_overrides[get_current_user] = lambda: account
     client = TestClient(app)
     base = "/mobile/intelligence/projects"
@@ -1439,7 +1439,7 @@ def test_project_management_and_membership_through_mobile_routes(database, monke
     assert client.delete(first + "/links", params={"kind": "task", "record_id": "task"}).is_success
     assert client.put(second + "/links", params={"kind": "task", "record_id": "task"}).is_success
 
-    account["email"] = OTHER
+    account["account_id"] = OTHER
     assert client.get(base).json()["projects"] == []
     assert client.get(first + "/records").status_code == 404
     assert client.put(first, json=fields).status_code == 404

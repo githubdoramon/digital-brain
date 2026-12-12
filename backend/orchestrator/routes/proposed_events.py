@@ -33,9 +33,9 @@ class ProposedEventMediaSelectionIn(BaseModel):
 
 
 def _user_email(user: dict[str, Any]) -> str:
-    email = str(user.get("email") or user.get("user_email") or "").strip()
+    email = str(user.get("account_id") or "").strip()
     if not email:
-        raise HTTPException(status_code=400, detail="User email is missing")
+        raise HTTPException(status_code=400, detail="Authenticated account missing")
     return email
 
 

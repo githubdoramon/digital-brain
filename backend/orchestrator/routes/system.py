@@ -23,7 +23,10 @@ from versioning import get_service_versions
 
 
 def _require_single_account_diagnostics() -> None:
-    if len(ALLOWED_USERS) > 1:
+    from db import get_conn
+    with get_conn() as conn:
+        single = conn.execute("SELECT brain.single_personal_installation() AS single").fetchone()["single"]
+    if len(ALLOWED_USERS) > 1 or not single:
         raise HTTPException(status_code=403, detail="System logs are available through the server on this installation.")
 
 
@@ -110,9 +113,9 @@ def create_system_router() -> APIRouter:
 
     @router.get("/system/notifications/devices", response_model=UserDeviceListOut)
     def list_notification_devices(user: dict = Depends(get_current_user)):
-        email = user.get("email") or user.get("user_email")
+        email = user.get("account_id")
         if not email:
-            raise HTTPException(status_code=400, detail="User email is missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
         return {"devices": devices.list_user_devices(email)}
 
     @router.post("/system/notifications/test", response_model=PushNotificationTestOut)
@@ -120,9 +123,9 @@ def create_system_router() -> APIRouter:
         payload: PushNotificationTestIn,
         user: dict = Depends(get_current_user),
     ):
-        email = user.get("email") or user.get("user_email")
+        email = user.get("account_id")
         if not email:
-            raise HTTPException(status_code=400, detail="User email is missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
 
         device = devices.get_user_device(email, payload.device_id)
         if not device:

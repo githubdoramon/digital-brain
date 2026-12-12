@@ -38,16 +38,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     configureGoogleSignIn();
   }, []);
 
-  const widgetOwner = token ? email : null;
   useEffect(() => {
-    if (isLoading || !RuntimeNative?.setMyDayAccount) return;
-    void RuntimeNative.setMyDayAccount(widgetOwner, API_BASE_URL, process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID ?? '')
-      .catch(() => console.warn('My Day could not sync the account'));
+    if (isLoading || !RuntimeNative?.setRuntimeAccount) return;
+    let active = true;
+    const sync = async () => {
+      const account = token ? await apiFetch('/mobile/account', { token, retryOnAuthExpired: false }) : null;
+      if (active) await RuntimeNative?.setRuntimeAccount(account?.accountId ?? null, account?.subject ?? null,
+        account?.storageKey ?? null, account?.originalInstallationOwner === true, API_BASE_URL,
+        process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID ?? '');
+    };
+    void sync().catch(() => console.warn('Could not sync the signed-in account'));
     setAgendaChangeListener(() => {
       void RuntimeNative?.refreshMyDay?.().catch(() => console.warn('My Day could not refresh'));
     });
-    return () => setAgendaChangeListener(null);
-  }, [isLoading, widgetOwner]);
+    return () => { active = false; setAgendaChangeListener(null); };
+  }, [isLoading, token]);
 
   const refreshToken = useCallback(() => {
     if (refreshPromiseRef.current) {
@@ -214,7 +219,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const signOut = useCallback(async () => {
     console.info('[auth] signOut');
-    await RuntimeNative?.setMyDayAccount?.(null, API_BASE_URL, '');
+    await RuntimeNative?.setRuntimeAccount?.(null, null, null, false, API_BASE_URL, '');
     await syncGlassesSignedIn(false);
     setToken(null);
     setEmail(null);

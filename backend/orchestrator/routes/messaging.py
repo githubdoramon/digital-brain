@@ -52,7 +52,7 @@ class AnnouncementGroup(BaseModel):
 
 
 def _owner(user: dict) -> str:
-    owner = user.get("email") or user.get("user_email")
+    owner = user.get("account_id")
     if not owner:
         raise HTTPException(401, "Sign in to continue.")
     return owner

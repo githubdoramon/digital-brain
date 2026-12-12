@@ -109,8 +109,19 @@ def load_staged_chat_media_attachment(
     return content, attachment
 
 
+def attachment_owned_by(attachment: dict[str, Any], account_id: str) -> bool:
+    stored = str(attachment.get("user_email") or "").casefold()
+    if not stored or not account_id:
+        return False
+    if stored == account_id.casefold():
+        return True
+    from personal_accounts import account_profile
+
+    return stored == account_profile(account_id)["storage_namespace"].casefold()
+
+
 def load_staged_chat_image(attachment: dict[str, Any], user_email: str) -> bytes:
-    if str(attachment.get("user_email") or "").casefold() != user_email.casefold():
+    if not attachment_owned_by(attachment, user_email):
         raise ChatMediaError("The attachment is unavailable for this request.")
     if not str(attachment.get("mime_type") or "").startswith("image/"):
         raise ChatMediaError("The selected attachment must be an image.")

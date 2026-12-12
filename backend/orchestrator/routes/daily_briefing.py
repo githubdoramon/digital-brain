@@ -21,9 +21,9 @@ def create_daily_briefing_router() -> APIRouter:
         timezone: str | None = Query(default=None),
         user: dict = Depends(get_current_user),
     ):
-        user_email = user.get("email")
+        user_email = user.get("account_id")
         if not user_email:
-            raise HTTPException(status_code=400, detail="Authenticated user email missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
 
         briefing_date = _parse_iso_date(date_value)
         timezone_value = (timezone or "UTC").strip() or "UTC"
@@ -67,9 +67,9 @@ def create_daily_briefing_router() -> APIRouter:
 
     @router.get("/mobile/briefings/latest", response_model=DailyBriefingOut)
     def get_latest_briefing(user: dict = Depends(get_current_user)):
-        user_email = user.get("email")
+        user_email = user.get("account_id")
         if not user_email:
-            raise HTTPException(status_code=400, detail="Authenticated user email missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
         briefing = daily_briefings.get_latest_daily_briefing(user_email=user_email)
         if not briefing:
             raise HTTPException(status_code=404, detail="Briefing not found")
@@ -86,7 +86,11 @@ def create_daily_briefing_router() -> APIRouter:
     ):
         briefing_date = _parse_iso_date(payload.date)
         timezone_value = (payload.timezone or "UTC").strip() or "UTC"
-        user_email = (payload.user_email or "default_user").strip() or "default_user"
+        from personal_accounts import AccountConflict, service_account
+        try:
+            user_email = service_account((payload.user_email or "default_user").strip() or "default_user")
+        except AccountConflict as exc:
+            raise HTTPException(400, str(exc)) from exc
 
         queued = _enqueue_daily_briefing_job(
             user_email=user_email,
@@ -109,9 +113,9 @@ def create_daily_briefing_router() -> APIRouter:
     ):
         from agents.daily_briefing.executor import build_daily_briefing_event_summary_debug
 
-        user_email = (payload.user_email or user.get("email") or "").strip()
+        user_email = (user.get("account_id") or "").strip()
         if not user_email:
-            raise HTTPException(status_code=400, detail="Authenticated user email missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
 
         try:
             return build_daily_briefing_event_summary_debug(

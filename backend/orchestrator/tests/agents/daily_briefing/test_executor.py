@@ -448,7 +448,8 @@ class TestResearchFindingSanitization:
 
 
 class TestResearchValueSignals:
-    def test_scores_external_high_signal_event_for_research(self):
+    def test_scores_external_high_signal_event_for_research(self, monkeypatch):
+        monkeypatch.setattr("personal_accounts.account_profile", lambda _: {"profile_email": "first@example.invalid"})
         signals = _build_event_research_value_signals(
             title="Customer integration kickoff",
             event_text="CURRENT UPCOMING EVENT: Customer integration kickoff",
@@ -463,7 +464,7 @@ class TestResearchValueSignals:
                     }
                 ],
             },
-            user_email="owner@mycompany.com",
+            user_email="account-a",
         )
         assert signals["should_research"] is True
         assert signals["score"] >= 2

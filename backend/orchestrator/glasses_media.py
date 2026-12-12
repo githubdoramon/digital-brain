@@ -30,7 +30,7 @@ def root() -> Path:
     return path
 
 
-def prepare_storage(user: str, session_id: str, metadata_in: dict) -> None:
+def prepare_storage(user: str, session_id: str, metadata_in: dict, namespace: str) -> None:
     """Bound staging reservations and expire abandoned sessions after seven idle days."""
     storage = root()
     with (storage / ".quota-lock").open("a+b") as quota_lock:
@@ -49,7 +49,7 @@ def prepare_storage(user: str, session_id: str, metadata_in: dict) -> None:
                 except BlockingIOError:
                     # An active commit keeps its reservation, even while busy.
                     metadata = json.loads((directory / "manifest.json").read_text())
-                    if metadata["user"] == user and directory.name != session_id:
+                    if metadata["user"] in (user, namespace) and directory.name != session_id:
                         reserved += metadata["size"]
                     continue
                 if time.time() - directory.stat().st_mtime > 7 * 86400:
@@ -58,7 +58,7 @@ def prepare_storage(user: str, session_id: str, metadata_in: dict) -> None:
                 manifest = directory / "manifest.json"
                 if manifest.exists() and not (directory / "confirmed").exists():
                     metadata = json.loads(manifest.read_text())
-                    if metadata["user"] == user and directory.name != session_id:
+                    if metadata["user"] in (user, namespace) and directory.name != session_id:
                         reserved += metadata["size"]
         if reserved + metadata_in["size"] > 4 * 1024**3:
             raise ValueError("Upload staging quota reached; originals must be retained")
@@ -84,7 +84,7 @@ def receipt(user: str, key: str) -> dict | None:
     return {"confirmed": True, **row} if row else None
 
 
-def create_session(user: str, metadata: dict) -> dict:
+def create_session(user: str, metadata: dict, *, namespace: str | None = None) -> dict:
     size = metadata.get("size")
     if not isinstance(size, int) or isinstance(size, bool) or not 0 < size <= MAX_BYTES:
         raise ValueError("Invalid media size")
@@ -112,18 +112,19 @@ def create_session(user: str, metadata: dict) -> dict:
     prior = receipt(user, metadata["capture_key"])
     if prior:
         return prior
+    namespace = namespace or user
     # One deterministic session per account and capture. Retry recovers the same offset.
     session_id = str(
-        uuid.UUID(hashlib.sha256(f"{user}\n{metadata['capture_key']}".encode()).hexdigest()[:32])
+        uuid.UUID(hashlib.sha256(f"{namespace}\n{metadata['capture_key']}".encode()).hexdigest()[:32])
     )
-    prepare_storage(user, session_id, metadata)
+    prepare_storage(user, session_id, metadata, namespace)
     directory = root() / session_id
     directory.mkdir(exist_ok=True)
     with locked(directory):
         manifest = directory / "manifest.json"
         if manifest.exists():
             existing = json.loads(manifest.read_text())
-            if existing != {"user": user, **metadata}:
+            if existing.get("user") not in (user, namespace) or existing != {"user": existing["user"], **metadata}:
                 raise ValueError("Capture metadata changed; retain original media")
         else:
             temp = directory / "manifest.tmp"
@@ -141,20 +142,20 @@ def locked(directory: Path):
         yield
 
 
-def session(user: str, session_id: str) -> tuple[Path, dict]:
+def session(user: str, session_id: str, namespace: str | None = None) -> tuple[Path, dict]:
     normalized = str(uuid.UUID(session_id))
     directory = root() / normalized
     try:
         metadata = json.loads((directory / "manifest.json").read_text())
     except FileNotFoundError as exc:
         raise ValueError("Unknown upload session") from exc
-    if metadata["user"] != user:
+    if metadata["user"] not in (user, namespace or user):
         raise ValueError("Unknown upload session")
     return directory, metadata
 
 
-def store_chunk(user: str, session_id: str, offset: int, data: bytes) -> dict:
-    directory, metadata = session(user, session_id)
+def store_chunk(user: str, session_id: str, offset: int, data: bytes, *, namespace: str | None = None) -> dict:
+    directory, metadata = session(user, session_id, namespace)
     if not data or len(data) > CHUNK_BYTES or offset < 0 or offset + len(data) > metadata["size"]:
         raise ValueError("Invalid chunk range")
     with locked(directory):
@@ -203,8 +204,9 @@ def resolve_album(config) -> str:
     return matches[0]["id"]
 
 
-def complete(user: str, session_id: str) -> dict:
-    directory, metadata = session(user, session_id)
+def complete(user: str, session_id: str, *, namespace: str | None = None) -> dict:
+    namespace = namespace or user
+    directory, metadata = session(user, session_id, namespace)
     with locked(directory):
         previous = receipt(user, metadata["capture_key"])
         if previous:
@@ -225,7 +227,7 @@ def complete(user: str, session_id: str) -> dict:
         album_id = resolve_album(cfg)
         # Cross-process serialization also covers two capture keys with identical bytes.
         lock_key = int.from_bytes(
-            hashlib.sha256(f"{user}\n{metadata['sha256']}".encode()).digest()[:8],
+            hashlib.sha256(f"{namespace}\n{metadata['sha256']}".encode()).digest()[:8],
             "big",
             signed=True,
         )
@@ -251,7 +253,7 @@ def complete(user: str, session_id: str) -> dict:
                         mime_type=metadata["mime_type"],
                         taken_at=captured or datetime.now(timezone.utc),
                         device_asset_id=hashlib.sha256(
-                            f"{user}\n{metadata['sha256']}".encode()
+                            f"{namespace}\n{metadata['sha256']}".encode()
                         ).hexdigest(),
                         device_id="digital-brain-glasses",
                         size_bytes=metadata["size"],

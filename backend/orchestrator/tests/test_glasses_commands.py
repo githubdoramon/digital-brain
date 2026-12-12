@@ -104,7 +104,7 @@ def test_route_enforces_auth_and_fixed_payload(configured):
     body = {"command": "open_front_gate", "request_id": str(uuid4()), "captured_at_ms": int(time.time() * 1000)}
     assert client.post("/mobile/glasses/commands", json=body).status_code == 401
     configured.assert_not_called()
-    app.dependency_overrides[get_current_user] = lambda: {"email": "viewer@example.test"}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": "viewer@example.test", "storage_namespace": "viewer@example.test"}
     for invalid in [{**body, "command": "take_picture"}, {**body, "script": "script.example_other"}, {**body, "text": "private transcript"}]:
         assert client.post("/mobile/glasses/commands", json=invalid).status_code == 422
     configured.assert_not_called()

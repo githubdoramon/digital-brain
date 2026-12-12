@@ -34,8 +34,8 @@ def run():
             conn.execute("SELECT graph_change_association('EVENT_CONTACT','legacy-event','legacy-contact',true,'{}')")
             conn.commit()
 
-        assert run_pending_migrations() == ["0114_personal_record_ownership.sql", "0116_learning_context_indexes.sql"]
-        assert run_pending_migrations() == []
+        assert run_pending_migrations(through="0116") == ["0114_personal_record_ownership.sql", "0116_learning_context_indexes.sql"]
+        assert run_pending_migrations(through="0116") == []
         with db.get_conn() as conn:
             assert conn.execute("SELECT count(*) AS n FROM graph_scopes WHERE owner_email IS NULL").fetchone()["n"] == 0
             assert {
@@ -79,7 +79,7 @@ def run():
             contacts, "_generate_contact_embedding", return_value=None
         ):
             for owner in (OWNER, OTHER):
-                with as_viewer(owner):
+                with as_viewer(owner), patch.object(events, "_load_current_user_from_env", return_value={"email": owner}):
                     contact = ContactIn(contact_id="same-contact", display_name="Same name", external_id="same-provider-contact")
                     contacts.ingest_contact(contact)
                     event_id = events.ingest_calendar_event("google", "shared-provider-calendar", provider_event)

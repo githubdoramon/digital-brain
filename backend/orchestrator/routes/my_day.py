@@ -32,7 +32,7 @@ def my_day(
     start = datetime.combine(day, time.min, zone)
     end = start + timedelta(days=1)
     today = datetime.now(zone).date()
-    owner = user["email"]
+    owner = user["account_id"]
     params = {
         "owner": owner,
         "day": day,

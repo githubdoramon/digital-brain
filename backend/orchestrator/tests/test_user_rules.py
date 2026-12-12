@@ -117,12 +117,12 @@ def test_new_rules_api_is_private_and_deletion_keeps_knowledge_separate(rules_da
     rule = save_rule()
     app = FastAPI()
     app.include_router(routes.create_rules_router())
-    app.dependency_overrides[routes.get_current_user] = lambda: {"email": OTHER}
+    app.dependency_overrides[routes.get_current_user] = lambda: {"account_id": OTHER}
     with TestClient(app) as client:
         response = client.get("/mobile/rules")
         assert response.json() == {"rules": []} and response.headers["cache-control"] == "no-store"
         assert client.delete("/mobile/rules/" + rule["rule_id"]).status_code == 404
-        app.dependency_overrides[routes.get_current_user] = lambda: {"email": OWNER}
+        app.dependency_overrides[routes.get_current_user] = lambda: {"account_id": OWNER}
         row = client.get("/mobile/rules").json()["rules"][0]
         assert row["rule_id"] == rule["rule_id"] and "fact_id" not in row
         assert client.delete("/mobile/rules/" + row["rule_id"]).status_code == 204

@@ -15,10 +15,10 @@ export const runtime = "nodejs";
 
 export async function GET(request: NextRequest) {
   const session = await getServerSession(authOptions);
-  if (!session?.user?.email) return NextResponse.redirect(new URL("/auth/signin", request.url));
+  if (!session?.googleSubject) return NextResponse.redirect(new URL("/auth/signin", request.url));
   try {
     const { clientId } = getMicrosoftOAuthConfig();
-    const state = createOAuthState();
+    const state = createOAuthState(session.googleSubject);
     const redirectUri = getOAuthCallbackUrl(request.url, "/api/microsoft-calendar/callback");
     const authorizationUrl = new URL(
       "https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize"

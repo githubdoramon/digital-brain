@@ -72,6 +72,7 @@ def store_connection(user_email: str, refresh_token: str) -> dict[str, Any]:
 
 
 def get_connection_status(user_email: str) -> dict[str, Any]:
+    from personal_accounts import account_profile
     normalized_email = str(user_email or "").strip().lower()
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
@@ -88,7 +89,7 @@ def get_connection_status(user_email: str) -> dict[str, Any]:
         return {"connected": False, "selected_calendar_ids": []}
     return {
         "connected": True,
-        "user_email": row["user_email"],
+        "user_email": account_profile(row["user_email"])["profile_email"],
         "selected_calendar_ids": row.get("selected_calendar_ids") or [],
         "connected_at": _iso(row.get("connected_at")),
         "updated_at": _iso(row.get("updated_at")),

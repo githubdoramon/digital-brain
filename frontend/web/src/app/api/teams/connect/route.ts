@@ -9,10 +9,10 @@ export const dynamic = "force-dynamic";
 
 export async function GET(request: NextRequest) {
   const session = await getServerSession(authOptions);
-  if (!session?.user?.email) return NextResponse.redirect(new URL("/auth/signin", request.url));
+  if (!session?.googleSubject) return NextResponse.redirect(new URL("/auth/signin", request.url));
   try {
     const { clientId } = getMicrosoftOAuthConfig();
-    const state = createOAuthState();
+    const state = createOAuthState(session.googleSubject);
     const url = new URL("https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize");
     url.search = new URLSearchParams({ client_id: clientId, response_type: "code", response_mode: "query",
       redirect_uri: getOAuthCallbackUrl(request.url, "/api/teams/callback"), scope: scopes,

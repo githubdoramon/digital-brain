@@ -1275,7 +1275,9 @@ def _build_event_research_value_signals(
             reasons.append("history_already_rich")
 
     contacts = event_context.get("contacts") or []
-    external_contact_count = _count_external_contacts(contacts, user_email)
+    from personal_accounts import account_profile
+    profile_email = account_profile(user_email)["profile_email"] if user_email and contacts else None
+    external_contact_count = _count_external_contacts(contacts, profile_email)
     if external_contact_count > 0:
         score += 2
         reasons.append("external_attendees")

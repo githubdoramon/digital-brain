@@ -20,7 +20,7 @@ def test_revision_endpoint_requires_auth_and_only_probes_the_authenticated_owner
     client = TestClient(app)
     assert client.get("/mobile/chat-state").status_code == 401
     probe.assert_not_called()
-    app.dependency_overrides[get_current_user] = lambda: {"email": "alex@example.com"}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": "alex@example.com"}
     response = client.get("/mobile/chat-state?thread_id=thread:sample")
     assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
     assert set(response.json()) == {"thread_id", "revision"}

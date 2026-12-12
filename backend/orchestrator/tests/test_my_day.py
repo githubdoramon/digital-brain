@@ -62,7 +62,7 @@ def client(database, monkeypatch):  # noqa: F811
     app = FastAPI()
     app.include_router(my_day.router)
     app.include_router(create_todos_router())
-    app.dependency_overrides[get_current_user] = lambda: {"email": OWNER}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": OWNER}
     return TestClient(app)
 
 

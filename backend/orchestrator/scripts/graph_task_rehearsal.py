@@ -39,7 +39,7 @@ def exercise(counts):
 
     def write(actor, task, description="synthetic", **kw):
         return routes["ingest_todo"](
-            TodoIn(todo_id=task, description=description, **kw), {"email": actor}
+            TodoIn(todo_id=task, description=description, **kw), {"account_id": actor}
         )
 
     def read(actor, task):
@@ -61,7 +61,7 @@ def exercise(counts):
         )
 
     def patch(actor, cmd):
-        return routes["reassign_task"]("fixture-task", cmd, {"email": actor})
+        return routes["reassign_task"]("fixture-task", cmd, {"account_id": actor})
 
     with db.get_conn() as conn, conn.cursor() as cur:
         cur.execute("""SELECT count(*) AS tasks,count(*) FILTER(WHERE slots=1) AS one_slot

@@ -1,7 +1,5 @@
 """Authentication middleware for Google OAuth JWT validation."""
 
-import base64
-import json
 import os
 import time
 
@@ -9,6 +7,7 @@ from fastapi import Header, HTTPException, Request, status
 from google.oauth2 import id_token
 from starlette.concurrency import run_in_threadpool
 
+import personal_accounts
 from google_token_transport import certificate_request
 from graph_request_context import request_viewer
 from observability.logger import get_runtime_logger
@@ -56,20 +55,6 @@ ALLOWED_USERS = set() if DEV_BYPASS_AUTH else get_allowed_users()
 ORCHESTRATOR_API_KEY = os.environ.get("ORCHESTRATOR_API_KEY")
 
 
-def _decode_unverified_jwt_payload(token: str) -> dict:
-    try:
-        parts = token.split(".")
-        if len(parts) < 2:
-            return {}
-        payload = parts[1]
-        padded = payload + ("=" * (-len(payload) % 4))
-        decoded = base64.urlsafe_b64decode(padded.encode("utf-8"))
-        data = json.loads(decoded)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
 def require_service_api_key(
     x_service_api_key: str = Header(default="", alias="x-service-api-key"),
 ) -> None:
@@ -112,29 +97,11 @@ def verify_google_token(token: str) -> dict:
                 last_error = e
 
         raise last_error or ValueError("No Google OAuth client IDs configured")
-    except ValueError as e:
-        payload = _decode_unverified_jwt_payload(token)
+    except Exception as exc:
         logger.warning(
-            "Invalid authentication token",
-            extra={
-                "error": str(e),
-                "token_aud": payload.get("aud"),
-                "token_email": payload.get("email"),
-                "configured_google_client_ids": len(GOOGLE_CLIENT_IDS),
-            },
+            "Google ID token verification failed", extra={"error_type": type(exc).__name__}
         )
-        # Invalid token
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Invalid authentication token: {e!s}",
-        )
-    except Exception as e:
-        logger.exception("Authentication failed")
-        # Other errors
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Authentication failed: {e!s}",
-        )
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid Google ID token") from None
 
 
 def check_user_allowed(email: str) -> None:
@@ -154,6 +121,41 @@ def check_user_allowed(email: str) -> None:
         )
 
 
+def verified_identity(claims: dict) -> tuple[str, str, str, int]:
+    issuer = claims.get("iss")
+    subject = claims.get("sub")
+    email = claims.get("email")
+    issued = claims.get("iat")
+    if (
+        issuer not in ("accounts.google.com", personal_accounts.GOOGLE_ISSUER)
+        or not isinstance(subject, str)
+        or not 1 <= len(subject) <= 255
+        or not subject.isascii()
+        or not subject.strip()
+        or not isinstance(email, str)
+        or not email
+        or (claims.get("email_verified") is not True and claims.get("email_verified") != "true")
+        or type(issued) is not int
+    ):
+        raise HTTPException(401, "Google identity or verified email missing")
+    check_user_allowed(email)
+    return personal_accounts.GOOGLE_ISSUER, subject, email, issued
+
+
+def resolve_user(claims: dict, identity) -> dict:
+    try:
+        account_id, namespace = personal_accounts.resolve(*identity)
+    except personal_accounts.AccountConflict as exc:
+        raise HTTPException(403, str(exc)) from exc
+    return {**claims, "account_id": account_id, "storage_namespace": namespace}
+
+
+def allowed_account_ids():
+    if DEV_BYPASS_AUTH:
+        return personal_accounts.active_accounts([DEV_USER_EMAIL], personal_accounts.DEV_ISSUER)
+    return personal_accounts.active_accounts(ALLOWED_USERS)
+
+
 async def _current_user(authorization: str | None) -> dict:
     """
     FastAPI dependency to get and validate current user from JWT.
@@ -168,11 +170,12 @@ async def _current_user(authorization: str | None) -> dict:
         HTTPException: If token is missing, invalid, or user not allowed
     """
     if DEV_BYPASS_AUTH:
-        return {
-            "email": DEV_USER_EMAIL,
-            "user_email": DEV_USER_EMAIL,
-            "name": DEV_USER_EMAIL.split("@")[0],
-        }
+        claims = {"email": DEV_USER_EMAIL, "name": DEV_USER_EMAIL.split("@")[0]}
+        return await run_in_threadpool(
+            resolve_user,
+            claims,
+            (personal_accounts.DEV_ISSUER, "local", DEV_USER_EMAIL, int(time.time())),
+        )
 
     if not authorization:
         logger.warning("Missing authorization header")
@@ -197,18 +200,7 @@ async def _current_user(authorization: str | None) -> dict:
     # Verify token and get user info
     user_info = await run_in_threadpool(verify_google_token, token)
 
-    # Check if user is allowed
-    email = user_info.get("email")
-    if not email:
-        logger.warning("Token missing email")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token does not contain email",
-        )
-
-    check_user_allowed(email)
-
-    return user_info
+    return await run_in_threadpool(resolve_user, user_info, verified_identity(user_info))
 
 
 async def get_current_user(
@@ -219,7 +211,7 @@ async def get_current_user(
     try:
         user = await _current_user(authorization)
         if request is not None:
-            request_viewer.set(user["email"])
+            request_viewer.set(user["account_id"])
         return user
     finally:
         if request is not None:

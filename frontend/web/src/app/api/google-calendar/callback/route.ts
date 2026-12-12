@@ -19,8 +19,7 @@ type GoogleTokenResponse = {
 };
 
 type GoogleUserInfo = {
-  email?: string;
-  verified_email?: boolean;
+  sub?: string;
 };
 
 function redirectWithError(request: NextRequest, code: string) {
@@ -39,15 +38,14 @@ function redirectWithError(request: NextRequest, code: string) {
 
 export async function GET(request: NextRequest) {
   const session = await getServerSession(authOptions);
-  const sessionEmail = session?.user?.email?.trim().toLowerCase();
-  if (!session || !sessionEmail || !session.idToken) {
+  if (!session?.googleSubject || !session.idToken) {
     return redirectWithError(request, "sign_in_required");
   }
 
   const code = request.nextUrl.searchParams.get("code") || "";
   const state = request.nextUrl.searchParams.get("state") || "";
   const cookieState = request.cookies.get(GOOGLE_CALENDAR_STATE_COOKIE)?.value || "";
-  if (!isValidOAuthState(state, cookieState)) {
+  if (!isValidOAuthState(state, cookieState, session.googleSubject)) {
     return redirectWithError(request, "invalid_oauth_state");
   }
   if (!code || request.nextUrl.searchParams.get("error")) {
@@ -74,16 +72,13 @@ export async function GET(request: NextRequest) {
       return redirectWithError(request, "token_exchange_failed");
     }
 
-    const profileResponse = await fetch("https://www.googleapis.com/oauth2/v2/userinfo", {
+    const profileResponse = await fetch("https://openidconnect.googleapis.com/v1/userinfo", {
       headers: { Authorization: `Bearer ${tokens.access_token}` },
       cache: "no-store",
     });
     if (!profileResponse.ok) return redirectWithError(request, "account_check_failed");
     const profile = (await profileResponse.json()) as GoogleUserInfo;
-    if (
-      !profile.verified_email ||
-      profile.email?.trim().toLowerCase() !== sessionEmail
-    ) {
+    if (profile.sub !== session.googleSubject) {
       return redirectWithError(request, "account_mismatch");
     }
 

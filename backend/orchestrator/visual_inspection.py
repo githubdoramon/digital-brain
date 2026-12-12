@@ -147,7 +147,8 @@ def load_visual_source(
         )
         if attachment is None:
             raise VisualInspectionError("That attachment is not available in this request.")
-        if user_email and str(attachment.get("user_email") or "").casefold() != user_email.casefold():
+        from chat_media import attachment_owned_by
+        if user_email and not attachment_owned_by(attachment, user_email):
             raise VisualInspectionError("That attachment does not belong to this account.")
         from chat_media import load_staged_chat_media_attachment
 

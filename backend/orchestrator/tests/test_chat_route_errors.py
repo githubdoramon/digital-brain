@@ -68,7 +68,7 @@ def stream_route(monkeypatch):
         return await endpoint(
             chat.AskIn(question="Find the Beacon meeting participants.", thread_id="thread:test"),
             BackgroundTasks(),
-            user={"email": "reader@example.com"},
+            user={"account_id": "reader@example.com"},
         )
 
     return response

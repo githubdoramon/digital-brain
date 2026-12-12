@@ -42,7 +42,7 @@ def exercise():
 
     def task(key, body, actor=OWNER):
         value = TodoIn(todo_id=key, description=body)
-        routes["ingest_todo"](value, {"email": actor})
+        routes["ingest_todo"](value, {"account_id": actor})
         return value.todo_id
 
     with db.get_conn() as conn, conn.cursor() as cur:
@@ -207,14 +207,14 @@ def exercise():
             for route in create_projects_router().routes
             if route.name == "list_projects"
         )
-        project_page = list_projects(q="dogs", offset=0, user={"email": OWNER})
+        project_page = list_projects(q="dogs", offset=0, user={"account_id": OWNER})
         check(
             "project_search_checks",
             {p["project_id"] for p in project_page["projects"]}
             == {"graph-dogs-project", "graph-topic-project"},
         )
         task_page = routes["list_todos"](
-            user={"email": OWNER}, q="dogs", open_only=False, order=None, offset=0
+            user={"account_id": OWNER}, q="dogs", open_only=False, order=None, offset=0
         )
         check("dogs_checks", {row["todo_id"] for row in task_page["todos"]} == set(hits))
         project_matches = recall(sources=["project"])
@@ -509,7 +509,7 @@ def run():
         from db_migrations import run_pending_migrations
 
         install(params, target, convert_now=False)
-        applied = run_pending_migrations(graph_startup=lambda _conn, _migration: None)
+        applied = run_pending_migrations(through="0116", graph_startup=lambda _conn, _migration: None)
         check("migration_checks", applied == ["0102_graph_authority.sql", "0103_graph_search.sql",
               "0104_graph_read_dependencies.sql", "0105_graph_packet_manifest_reads.sql",
               "0106_messaging_media.sql", "0107_messaging_media_evidence.sql",

@@ -46,9 +46,10 @@ def store(owner: str, tenant: str, user_id: str, email: str, refresh_token: str)
         cur.execute("""INSERT INTO messaging_accounts(account_id, user_email, provider, enabled, state, context)
             VALUES (%s, %s, 'teams', TRUE, 'connecting', 'work')
             ON CONFLICT (user_email, provider) DO NOTHING""", (account_id, owner))
-        cur.execute("SELECT account_id FROM messaging_accounts WHERE account_id=%s AND user_email=%s FOR UPDATE", (account_id, owner))
-        if not cur.fetchone():
+        cur.execute("SELECT account_id FROM messaging_accounts WHERE provider='teams' AND user_email=%s FOR UPDATE", (owner,))
+        if not (selected := cur.fetchone()):
             raise ValueError("account_mismatch")
+        account_id = selected["account_id"]
         cur.execute("SELECT tenant_id, microsoft_user_id FROM teams_connections WHERE account_id=%s", (account_id,))
         old = cur.fetchone()
         if old and (old["tenant_id"] != tenant or old["microsoft_user_id"] != user_id):

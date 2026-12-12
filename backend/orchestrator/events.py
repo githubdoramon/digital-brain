@@ -108,8 +108,15 @@ def _load_current_user_from_env() -> dict | None:
         configured = json.loads(current_user_info) if current_user_info else None
     except (TypeError, ValueError):
         configured = None
-    if actor and (not isinstance(configured, dict) or configured.get("email") != actor):
-        return {"email": actor}
+    if actor:
+        from personal_accounts import account_profile
+
+        profile = account_profile(actor)
+        if isinstance(configured, dict) and configured.get("email") in (
+            profile["profile_email"], profile["storage_namespace"]
+        ):
+            return {**configured, "email": profile["profile_email"]}
+        return {"email": profile["profile_email"]}
     return configured
 
 

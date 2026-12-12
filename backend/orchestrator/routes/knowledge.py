@@ -38,7 +38,7 @@ def create_knowledge_router():
     ):
         return {
             "knowledge": knowledge.list_items(
-                user["email"],
+                user["account_id"],
                 query=query,
                 subject=subject,
                 limit=limit,
@@ -49,20 +49,20 @@ def create_knowledge_router():
 
     @router.get("/entities")
     def entities(query: str | None = None, user=Depends(get_current_user)):
-        return {"entities": knowledge.entities_for(user["email"], query=query)}
+        return {"entities": knowledge.entities_for(user["account_id"], query=query)}
 
     @router.get("/summary")
     def summary(subject: str, user=Depends(get_current_user)):
-        return knowledge.summary_for(user["email"], subject)
+        return knowledge.summary_for(user["account_id"], subject)
 
     @router.get("/progress")
     def progress(user=Depends(get_current_user)):
-        report = learning_progress.snapshot(user["email"])
+        report = learning_progress.snapshot(user["account_id"])
         return {**report.pop("counts"), "details": report}
 
     @router.post("/retry")
     def retry(user=Depends(get_current_user)):
-        return knowledge_jobs.retry_failed(user["email"])
+        return knowledge_jobs.retry_failed(user["account_id"])
 
     @router.post("/erasure")
     def erase(node_id: int = Query(gt=0), user=Depends(get_current_user)):
@@ -70,7 +70,7 @@ def create_knowledge_router():
             raise HTTPException(404, "Erasure target not found")
         try:
             with db.get_conn() as conn, conn.cursor() as cur:
-                graph_saved_waits.viewer(cur, user["email"])
+                graph_saved_waits.viewer(cur, user["account_id"])
                 cur.execute("SELECT graph_explicit_erase(%s) AS result", (node_id,))
                 result = cur.fetchone()["result"]
                 conn.commit()
@@ -83,7 +83,7 @@ def create_knowledge_router():
         if as_of.tzinfo is None:
             raise HTTPException(422, "Include a timezone")
         result = (
-            graph_saved_waits.history(user["email"], knowledge_id, as_of)
+            graph_saved_waits.history(user["account_id"], knowledge_id, as_of)
             if db.GRAPH_TASK_SCHEMA
             else None
         )
@@ -96,7 +96,7 @@ def create_knowledge_router():
         if payload.category is not None and payload.category not in knowledge.CATEGORIES:
             raise HTTPException(422, "Unknown category")
         row = knowledge.change(
-            user["email"], knowledge_id, statement=payload.statement, category=payload.category
+            user["account_id"], knowledge_id, statement=payload.statement, category=payload.category
         )
         if not row:
             raise HTTPException(404, "Knowledge not found")
@@ -104,7 +104,7 @@ def create_knowledge_router():
 
     @router.delete("/{knowledge_id}", status_code=204)
     def remove(knowledge_id: str, user=Depends(get_current_user)):
-        if not knowledge.change(user["email"], knowledge_id, delete=True):
+        if not knowledge.change(user["account_id"], knowledge_id, delete=True):
             raise HTTPException(404, "Knowledge not found")
         return Response(status_code=204, headers={"Cache-Control": "no-store"})
 

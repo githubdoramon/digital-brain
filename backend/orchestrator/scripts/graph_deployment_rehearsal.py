@@ -29,6 +29,7 @@ def run(populated, prior_output=None, startup=False):
         from db import verify_graph_release
         from db_migrations import _MIGRATIONS_DIR, _load_migration_files, run_pending_migrations
 
+        binding = (OWNER, "https://accounts.google.com", "fixture", OWNER, 1)
         release = next(m for m in _load_migration_files(_MIGRATIONS_DIR) if m.version == "0102")
         if populated:
             if startup:
@@ -53,7 +54,7 @@ def run(populated, prior_output=None, startup=False):
                 with tempfile.TemporaryDirectory(prefix="graph-populated-startup-") as directory:
                     os.environ["BRAIN_GRAPH_CUTOVER_DIR"] = directory
                     write_private_json(Path(directory) / "approved.json", approved)
-                    assert run_pending_migrations(graph_startup=start_graph_release) == [
+                    assert run_pending_migrations(graph_startup=start_graph_release, account_binding=binding) == [
                         "0102_graph_authority.sql",
                         "0103_graph_search.sql",
                         "0104_graph_read_dependencies.sql",
@@ -68,6 +69,7 @@ def run(populated, prior_output=None, startup=False):
                         "0113_scope_graph_access_and_invalidation.sql",
                         "0114_personal_record_ownership.sql",
                         "0116_learning_context_indexes.sql",
+                        "0117_account_identity.sql",
                     ]
                     verify_graph_release()
                     with psycopg.connect(**info) as conn:
@@ -119,7 +121,7 @@ def run(populated, prior_output=None, startup=False):
             with psycopg.connect(**info) as writer:
                 writer.execute("UPDATE brain.todos SET description=description WHERE todo_id='deploy-old'")
                 try:
-                    run_pending_migrations(graph_startup=start_graph_release)
+                    run_pending_migrations(graph_startup=start_graph_release, account_binding=binding)
                 except psycopg.errors.LockNotAvailable:
                     assert not (result / "before-0102.dump").exists()
                 else:
@@ -132,7 +134,7 @@ def run(populated, prior_output=None, startup=False):
                   ('deploy-late','synthetic unreviewed after preflight','user')""")
                 conn.commit()
             try:
-                run_pending_migrations(graph_startup=start_graph_release)
+                run_pending_migrations(graph_startup=start_graph_release, account_binding=binding)
             except psycopg.Error as error:
                 assert getattr(error, "sqlstate", None) == "P0001"
             else:
@@ -142,7 +144,7 @@ def run(populated, prior_output=None, startup=False):
                 conn.execute("SET LOCAL search_path=brain,public")
                 conn.execute("DELETE FROM todos WHERE todo_id='deploy-late'")
                 conn.commit()
-            assert run_pending_migrations(graph_startup=start_graph_release) == [
+            assert run_pending_migrations(graph_startup=start_graph_release, account_binding=binding) == [
                 "0102_graph_authority.sql",
                 "0103_graph_search.sql",
                 "0104_graph_read_dependencies.sql",
@@ -157,13 +159,14 @@ def run(populated, prior_output=None, startup=False):
                 "0113_scope_graph_access_and_invalidation.sql",
                 "0114_personal_record_ownership.sql",
                 "0116_learning_context_indexes.sql",
+                "0117_account_identity.sql",
             ]
             verify_graph_release()
             backups = list(result.glob("before-0102.dump"))
             assert len(backups) == 1 and all(
                 path.stat().st_mode & 0o777 == 0o600 for path in backups
             )
-            assert run_pending_migrations(graph_startup=start_graph_release) == []
+            assert run_pending_migrations(graph_startup=start_graph_release, account_binding=binding) == []
             assert list(result.glob("before-0102.dump")) == backups
             # Exercise the image's actual shell entrypoint with a stand-in
             # server so the rehearsal cannot start workers or call a model.

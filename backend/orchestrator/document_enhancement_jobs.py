@@ -89,7 +89,7 @@ def process_due_once() -> bool:
     revision = int(job["revision"])
     payload = dict(job.get("payload") or {})
     document_id = str(payload.get("document_id") or "").strip()
-    user_email = str(payload.get("user_email") or "").strip() or None
+    user_email = job["user_email"] if payload.get("user_email") else None
     try:
         with as_viewer(job["user_email"]):
             if not document_id:

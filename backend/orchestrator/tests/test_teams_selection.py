@@ -266,7 +266,7 @@ def test_background_sync_discovers_and_enables_new_direct_chats(database, monkey
     monkeypatch.setattr(messaging_sources, "get_conn", database)
     monkeypatch.setattr(teams_sync, "get_conn", database)
     owner = "owner@example.com"
-    monkeypatch.setattr(auth, "ALLOWED_USERS", {owner})
+    monkeypatch.setattr(auth, "allowed_account_ids", lambda: {owner})
     account = archive.set_connection(owner, True, Provider.TEAMS)
     with database() as conn:
         conn.execute("""INSERT INTO teams_connections(account_id,tenant_id,microsoft_user_id,connected_email)
@@ -308,7 +308,7 @@ def test_mobile_teams_identity_search_link_and_unlink_are_owner_scoped(database,
     messaging_sources.replace_discovery(owner, account["account_id"], sources, generation=account["generation"])
     app = FastAPI()
     app.include_router(create_messaging_router())
-    app.dependency_overrides[get_current_user] = lambda: {"email": owner}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": owner}
     client = TestClient(app)
     url = "/mobile/messaging/identities"
     result = client.get(url, params={"provider": "teams", "q": "colleague"})
@@ -319,10 +319,10 @@ def test_mobile_teams_identity_search_link_and_unlink_are_owner_scoped(database,
     assert client.put(path, json={"contact_id": "sample-contact", "expected_contact_id": None}).status_code == 200
     assert client.get(url, params={"provider": "teams", "contact_id": "sample-contact"}).json()["identities"][0]["identity_id"] == identity["identity_id"]
     assert client.put(path, json={"contact_id": None, "expected_contact_id": None}).status_code == 409
-    app.dependency_overrides[get_current_user] = lambda: {"email": "other@example.com"}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": "other@example.com"}
     assert client.get(url, params={"provider": "teams"}).json()["identities"] == []
     assert client.put(path, json={"contact_id": None, "expected_contact_id": "sample-contact"}).status_code == 404
-    app.dependency_overrides[get_current_user] = lambda: {"email": owner}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": owner}
     assert client.put(path, json={"contact_id": None, "expected_contact_id": "sample-contact"}).status_code == 200
 
 
@@ -355,7 +355,7 @@ def test_existing_connected_teams_self_is_linkable_before_chat_discovery(databas
     assert archive.identities("other@example.com", provider=Provider.TEAMS) == []
     app = FastAPI()
     app.include_router(create_messaging_router())
-    app.dependency_overrides[get_current_user] = lambda: {"email": owner}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": owner}
     client = TestClient(app)
     path = f"/mobile/messaging/identities/{identity['identity_id']}/contact?provider=teams"
     found = client.get("/mobile/messaging/identities", params={"provider": "teams", "q": "owner"})

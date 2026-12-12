@@ -14,7 +14,7 @@ import graph_projects
 import llm_admission
 import project_brief_evidence as evidence
 import project_brief_model as model
-from auth import ALLOWED_USERS, DEV_BYPASS_AUTH, DEV_USER_EMAIL
+from auth import allowed_account_ids
 from observability import learning_activity
 from observability.logger import get_runtime_logger
 
@@ -270,7 +270,7 @@ def edit(owner, trial_id, project_id, kind, ident, version, *, text, pinned):
 
 @learning_activity.stage("brief_claim")
 def claim():
-    owners = [DEV_USER_EMAIL] if DEV_BYPASS_AUTH else sorted(ALLOWED_USERS)
+    owners = sorted(allowed_account_ids())
     token = uuid4()
     with db.get_conn() as conn, conn.cursor() as cur:
         cur.execute(

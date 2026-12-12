@@ -107,7 +107,7 @@ def test_snapshot_lifecycle_and_scope(database, client):  # noqa: F811
         )
     url = "/mobile/intelligence/top-of-mind"
     assert client.post(url).status_code in (401, 403)
-    client.app.dependency_overrides[get_current_user] = lambda: {"email": OWNER}
+    client.app.dependency_overrides[get_current_user] = lambda: {"account_id": OWNER}
     assert client.post(url, params={"timezone": "bad/timezone"}).status_code == 422
     response = client.post(url)
     assert response.status_code == 200 and "no-store" in response.headers["cache-control"]
@@ -267,7 +267,7 @@ def test_teams_backfill_uses_source_time_and_current_work(database, client, monk
                     Jsonb(proof),
                 ),
             )
-    client.app.dependency_overrides[get_current_user] = lambda: {"email": OWNER}
+    client.app.dependency_overrides[get_current_user] = lambda: {"account_id": OWNER}
     result = client.post("/mobile/intelligence/top-of-mind").json()
     attention = {g["item"]["id"]: g for g in result["attention"]}
     assert set(attention) == {
@@ -305,7 +305,7 @@ def test_source_time_before_candidate_limit(database, client, monkeypatch):  # n
             (OWNER,),
         )
         conn.execute("UPDATE documents SET content='Revised' WHERE document_id='edited'")
-    client.app.dependency_overrides[get_current_user] = lambda: {"email": OWNER}
+    client.app.dependency_overrides[get_current_user] = lambda: {"account_id": OWNER}
     result = client.post("/mobile/intelligence/top-of-mind").json()
     assert [g["item"]["id"] for g in result["following"]] == ["knowledge:current"]
     assert result["limited"] == ["knowledge"]

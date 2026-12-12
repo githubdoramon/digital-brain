@@ -15,6 +15,11 @@ from tools.handlers.pdf import handle_create_pdf
 pymupdf = pytest.importorskip("pymupdf")
 
 
+@pytest.fixture(autouse=True)
+def file_account_profiles(monkeypatch):
+    monkeypatch.setattr("personal_accounts.account_profile", lambda owner: {"storage_namespace": owner})
+
+
 def test_create_generated_pdf_stores_owner_scoped_downloadable_artifact(tmp_path, monkeypatch):
     monkeypatch.setattr(generated_pdfs, "PDF_STORAGE_DIR", tmp_path)
 

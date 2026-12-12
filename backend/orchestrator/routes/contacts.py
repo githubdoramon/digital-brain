@@ -225,7 +225,7 @@ def create_contacts_router() -> APIRouter:
                     include_voice_profile=include_voice_profile,
                     include_relationships=include_relationships,
                     include_knowledge=include_knowledge,
-                    user_email=user["email"],
+                    user_email=user["account_id"],
                 )
             }
         return {
@@ -237,18 +237,18 @@ def create_contacts_router() -> APIRouter:
     @router.get("/contact-groups")
     @router.get("/mobile/contact-groups")
     def list_contact_groups(user: dict = Depends(get_current_user)):
-        user_email = user.get("email")
+        user_email = user.get("account_id")
         if not user_email:
-            raise HTTPException(status_code=400, detail="Authenticated user email missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
         groups = contact_groups_service.list_contact_groups(user_email)
         return {"groups": groups}
 
     @router.post("/contact-groups", response_model=ContactGroupOut)
     @router.post("/mobile/contact-groups", response_model=ContactGroupOut)
     def create_contact_group(payload: ContactGroupIn, user: dict = Depends(get_current_user)):
-        user_email = user.get("email")
+        user_email = user.get("account_id")
         if not user_email:
-            raise HTTPException(status_code=400, detail="Authenticated user email missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
 
         group = contact_groups_service.create_contact_group(
             user_email=user_email,
@@ -271,9 +271,9 @@ def create_contacts_router() -> APIRouter:
     @router.get("/contact-groups/{group_id}", response_model=ContactGroupOut)
     @router.get("/mobile/contact-groups/{group_id}", response_model=ContactGroupOut)
     def get_contact_group(group_id: str, user: dict = Depends(get_current_user)):
-        user_email = user.get("email")
+        user_email = user.get("account_id")
         if not user_email:
-            raise HTTPException(status_code=400, detail="Authenticated user email missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
         group = contact_groups_service.get_contact_group(user_email, group_id)
         if not group:
             raise HTTPException(status_code=404, detail="Contact group not found")
@@ -284,9 +284,9 @@ def create_contacts_router() -> APIRouter:
     def update_contact_group(
         group_id: str, payload: ContactGroupIn, user: dict = Depends(get_current_user)
     ):
-        user_email = user.get("email")
+        user_email = user.get("account_id")
         if not user_email:
-            raise HTTPException(status_code=400, detail="Authenticated user email missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
         group = contact_groups_service.update_contact_group(
             user_email=user_email,
             group_id=group_id,
@@ -300,9 +300,9 @@ def create_contacts_router() -> APIRouter:
     @router.delete("/contact-groups/{group_id}")
     @router.delete("/mobile/contact-groups/{group_id}")
     def delete_contact_group(group_id: str, user: dict = Depends(get_current_user)):
-        user_email = user.get("email")
+        user_email = user.get("account_id")
         if not user_email:
-            raise HTTPException(status_code=400, detail="Authenticated user email missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
         deleted = contact_groups_service.delete_contact_group(user_email, group_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="Contact group not found")
@@ -343,7 +343,7 @@ def create_contacts_router() -> APIRouter:
             import intelligence
 
             contact["knowledge"] = intelligence.knowledge_for(
-                user.get("email") or user.get("user_email"), contact_id=contact_id
+                user.get("account_id"), contact_id=contact_id
             )
         return contact
 
@@ -433,9 +433,9 @@ def create_contacts_router() -> APIRouter:
     ):
         from commands.contact import confirm_contact_command
 
-        user_email = user.get("email")
+        user_email = user.get("account_id")
         if not user_email:
-            raise HTTPException(status_code=400, detail="Authenticated user email missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
         return confirm_contact_command(payload, user_email)
 
     @router.delete("/mobile/contacts/{contact_id}/relationships/{relationship_id}")
@@ -464,9 +464,9 @@ def create_contacts_router() -> APIRouter:
     ):
         from contact_resolution_service import resolve_contacts_request
 
-        user_email = user.get("email")
+        user_email = user.get("account_id")
         if not user_email:
-            raise HTTPException(status_code=400, detail="Authenticated user email missing")
+            raise HTTPException(status_code=400, detail="Authenticated account missing")
 
         request_data["user_email"] = user_email
         try:

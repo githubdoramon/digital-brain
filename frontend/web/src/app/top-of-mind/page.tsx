@@ -187,5 +187,5 @@ export default function TopOfMindPage() {
   const { data: session, status } = useSession();
   if (status === "loading") return <p role="status">Loading…</p>;
   if (status === "unauthenticated") return <Link href="/auth/signin">Sign in to see what’s top of mind.</Link>;
-  return <SnapshotPage key={session?.user?.email}/>;
+  return <SnapshotPage key={session?.googleSubject}/>;
 }

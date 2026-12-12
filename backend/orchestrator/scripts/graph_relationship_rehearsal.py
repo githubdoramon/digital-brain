@@ -55,7 +55,7 @@ def exercise():
         conn.commit()
     day = date(2080, 3, 5)
     routes["ingest_todo"](
-        TodoIn(todo_id=todo, description="synthetic", due_date=day), {"email": OWNER}
+        TodoIn(todo_id=todo, description="synthetic", due_date=day), {"account_id": OWNER}
     )
 
     def change(pid, add, key, pin=(None, None), actor=OWNER):
@@ -95,7 +95,7 @@ def exercise():
     with db.get_conn() as conn, conn.cursor() as cur:
         candidates = projects.records(cur, OWNER, first, kind="task", candidates=True)["records"]
         check("project_candidate_checks", not any(row["record_id"] == todo for row in candidates))
-    items = my_day(Response(), day, "UTC", False, False, 0, {"email": OWNER})["items"]
+    items = my_day(Response(), day, "UTC", False, False, 0, {"account_id": OWNER})["items"]
     check("agenda_checks", {r["project_id"] for r in items if r["id"] == todo} == {first, second})
     summary = handle_get_project({"project_id": first, "section": "overview"}, user_email=OWNER)
     check("project_context_checks", summary["member_counts"] == {"task": 1})
@@ -388,7 +388,7 @@ def exercise_associations():
         check("contact_detail_checks", [row["contact_name"] for row in children] == ["Child"])
         check("contact_detail_checks", not any(row["relationships"] for row in contacts.list_contacts(include_relationships=False)))
     detail_route = next(route.endpoint for route in create_todos_router().routes if route.name == "get_todo")
-    detail = detail_route(task, {"email": OWNER})
+    detail = detail_route(task, {"account_id": OWNER})
     check(
         "association_checks",
         len(detail["contacts"]) == len(detail["events"]) == len(detail["places"]) == 1,
@@ -396,7 +396,7 @@ def exercise_associations():
     check("task_detail_checks", detail["assignee_kind"] == "contact" and detail["assignee_name"] == "Parent")
     check("task_detail_checks", detail["analysis_evidence"][0]["evidence"] == proof)
     try:
-        outsider = detail_route(task, {"email": OTHER})
+        outsider = detail_route(task, {"account_id": OTHER})
     except HTTPException as exc:
         check("task_detail_checks", exc.status_code == 404)
     else:
@@ -517,7 +517,7 @@ def exercise_native_records():
         conn.commit()
     app = FastAPI()
     app.include_router(create_events_router())
-    app.dependency_overrides[get_current_user] = lambda: {"email": OWNER}
+    app.dependency_overrides[get_current_user] = lambda: {"account_id": OWNER}
     client = TestClient(app)
     response = client.get("/mobile/events/release-other-event")
     check("event_detail_checks", response.status_code == 200)
@@ -911,16 +911,16 @@ def exercise_erasure_and_embedded_references():
         )
         conn.commit()
     try:
-        erase(pinned["node_id"], {"email": OTHER})
+        erase(pinned["node_id"], {"account_id": OTHER})
     except HTTPException as error:
         check("erasure_permission_checks", error.status_code == 404)
     else:
         raise AssertionError("Another owner erased the message")
-    result = erase(pinned["node_id"], {"email": OWNER})
+    result = erase(pinned["node_id"], {"account_id": OWNER})
     check("erasure_rehearsal_checks", result == {"status": "held_for_review", "held_outputs": 3})
     check(
         "erasure_rehearsal_checks",
-        erase(pinned["node_id"], {"email": OWNER})["status"] == "already_erased",
+        erase(pinned["node_id"], {"account_id": OWNER})["status"] == "already_erased",
     )
     check(
         "erasure_rehearsal_checks",

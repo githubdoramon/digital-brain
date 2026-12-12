@@ -238,7 +238,7 @@ def test_authenticated_api_exposes_same_snapshot_without_evidence(database, monk
     app.include_router(intelligence_routes.create_intelligence_router())
     # Other suites reload auth; override the exact dependencies bound to each router.
     for dependency in (knowledge_routes.get_current_user, intelligence_routes.get_current_user):
-        app.dependency_overrides[dependency] = lambda: {"email": OWNER}
+        app.dependency_overrides[dependency] = lambda: {"account_id": OWNER}
     with TestClient(app) as client:
         response = client.get("/mobile/knowledge/progress")
         assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"

@@ -14,7 +14,11 @@ class GlassesMediaUpload(private val c: Context, private val owner: String) {
   fun request(path: String, body: ByteArray? = null, method: String = if (body == null) "GET" else "POST"): JSONObject {
     repeat(2) { attempt ->
       check(eligible()) { "Glasses sync paused" }
-      if (token == null) token = RuntimeGoogleIdTokenProvider.getFreshIdToken(c, config.googleWebClientId)
+      if (token == null) {
+        val subject = com.google.android.gms.auth.api.signin.GoogleSignIn.getLastSignedInAccount(c)?.id
+        check(subject != null && GlassesMediaStore.hash(subject) == owner) { "Glasses sync paused" }
+        token = RuntimeGoogleIdTokenProvider.getFreshIdToken(c, config.googleWebClientId, subject)
+      }
       check(eligible() && token != null) { "Sign in to upload glasses media" }
       val connection = URL(config.apiBaseUrl.trimEnd('/') + "/mobile/glasses/media" + path).openConnection() as HttpURLConnection
       try {

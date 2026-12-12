@@ -151,7 +151,7 @@ def create_places_router() -> APIRouter:
                     contact_ids=clean_contact_ids,
                     event_ids=clean_event_ids,
                     project_ids=project_ids,
-                    user_email=user["email"],
+                    user_email=user["account_id"],
                 )
             }
         return {"places": places_service.list_places(q, limit=limit)}

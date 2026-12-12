@@ -111,7 +111,7 @@ class MyDayWidget : AppWidgetProvider() {
     private fun account(c: Context) = c.getSharedPreferences("my_day_account", Context.MODE_PRIVATE)
     internal fun state(c: Context, id: Int) = c.getSharedPreferences("my_day_widget_$id", Context.MODE_PRIVATE)
     internal fun session(c: Context) = account(c).getString("session", "").orEmpty()
-    internal fun owner(c: Context) = account(c).getString("owner", null)
+    internal fun owner(c: Context) = RuntimeAccount.current(c)?.takeIf { it.id == account(c).getString("owner", null) }?.subject
     internal fun day(c: Context, id: Int): LocalDate =
       state(c, id).getString("day", null)?.let(LocalDate::parse) ?: LocalDate.now()
     // Reuse the first page cached by widgets installed before the scrollable agenda.
@@ -144,10 +144,14 @@ class MyDayWidget : AppWidgetProvider() {
       }
     }
 
-    fun setAccount(c: Context, email: String?) = synchronized(MyDayWidget::class.java) {
-      if (email != owner(c)) {
+    internal fun setAccount(c: Context, binding: RuntimeAccount.Binding?) = synchronized(MyDayWidget::class.java) {
+      val previous = account(c).getString("owner", null)
+      val id = binding?.id
+      if (binding != null && previous != null && GlassesMediaStore.hash(previous.lowercase()) == binding.storageKey) {
+        account(c).edit().putString("owner", id).apply()
+      } else if (id != previous) {
         lastPublished.clear()
-        account(c).edit().putString("owner", email).putString("session", UUID.randomUUID().toString()).apply()
+        account(c).edit().putString("owner", id).putString("session", UUID.randomUUID().toString()).apply()
         ids(c).forEach { state(c, it).edit().clear().apply() }
       }
       syncRefreshSchedule(c)

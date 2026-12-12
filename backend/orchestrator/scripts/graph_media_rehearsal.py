@@ -23,14 +23,18 @@ def run():
     with local_rehearsal("graph_release_fixture_", (OWNER, OTHER), empty=True, graph_schema="brain_graph") as (params, target):
         from db_migrations import run_pending_migrations
         install(params, target, convert_now=False)
-        applied = run_pending_migrations(graph_startup=lambda _conn, _migration: None)
+        from personal_accounts import GOOGLE_ISSUER, resolve
+        applied = run_pending_migrations(graph_startup=lambda _conn, _migration: None,
+                                         account_binding=(OWNER, GOOGLE_ISSUER, "fixture-owner", OWNER, 1))
+        owner, _ = resolve(GOOGLE_ISSUER, "fixture-owner", OWNER, 1)
+        other, _ = resolve(GOOGLE_ISSUER, "fixture-other", OTHER, 1)
         assert "0107_messaging_media_evidence.sql" in applied
         import db
         import messaging_archive as archive
         import messaging_media_jobs as jobs
         from graph_request_context import as_viewer
 
-        account = archive.set_connection(OWNER, True)
+        account = archive.set_connection(owner, True)
         now = datetime.now(timezone.utc).isoformat()
         record = {"kind": "message", "origin": "live", "chat": "123@s.whatsapp.net",
                   "sender": "123@s.whatsapp.net", "id": "example", "sent_at": now,
@@ -46,18 +50,18 @@ def run():
         assert job is not None
         result = SimpleNamespace(kind="transcript", text="rare graph media transcript", model="fixture", inspection_status="not_checked")
         assert jobs.complete(job, result)
-        with as_viewer(OWNER):
-            hits = archive.search(OWNER, "rare graph media transcript")
+        with as_viewer(owner):
+            hits = archive.search(owner, "rare graph media transcript")
             assert len(hits) == 1 and "[Audio transcript]" in hits[0]["body"]
-            assert "rare graph media transcript" in archive.message_context(OWNER, hits[0]["message_id"])["messages"][0]["body"]
-        with as_viewer(OTHER):
-            assert not archive.search(OTHER, "rare graph media transcript")
+            assert "rare graph media transcript" in archive.message_context(owner, hits[0]["message_id"])["messages"][0]["body"]
+        with as_viewer(other):
+            assert not archive.search(other, "rare graph media transcript")
         with db.get_conn() as conn, conn.cursor() as cur:
             cur.execute("""SELECT s.fingerprint=md5(intelligence_message_payload(m)::text) AS current
                 FROM intelligence_sources s JOIN messaging_messages m ON m.message_id=s.entity_id
                 WHERE s.kind='message' AND s.entity_id=%s ORDER BY s.source_id DESC LIMIT 1""", (job["message_id"],))
             assert cur.fetchone()["current"]
-        with as_viewer(OWNER), db.get_conn() as conn, conn.cursor() as cur:
+        with as_viewer(owner), db.get_conn() as conn, conn.cursor() as cur:
             cur.execute("""SELECT graph_explicit_erase(o.node_id) AS receipt FROM intelligence_sources s
                 JOIN graph_node_origins o ON o.relation='intelligence_sources'
                   AND o.row_key=jsonb_build_array(s.source_id::text)
@@ -65,8 +69,8 @@ def run():
                 (job["message_id"],))
             assert cur.fetchone()["receipt"]["status"] in {"erased", "held_for_review"}
             conn.commit()
-        with as_viewer(OWNER):
-            assert not archive.search(OWNER, "rare graph media transcript")
+        with as_viewer(owner):
+            assert not archive.search(owner, "rare graph media transcript")
         with db.get_conn() as conn, conn.cursor() as cur:
             cur.execute("SELECT count(*) AS n FROM messaging_media_jobs WHERE message_id=%s", (job["message_id"],))
             assert cur.fetchone()["n"] == 0
@@ -74,7 +78,7 @@ def run():
             cur.execute("SELECT count(*) AS n FROM messaging_media_jobs WHERE message_id=%s", (job["message_id"],))
             assert cur.fetchone()["n"] == 0
             conn.commit()
-        with as_viewer(OWNER), db.get_conn() as conn, conn.cursor() as cur:
+        with as_viewer(owner), db.get_conn() as conn, conn.cursor() as cur:
             cur.execute("""SELECT graph_explicit_erase(node_id) AS receipt FROM graph_node_origins
                 WHERE relation='messaging_messages' AND row_key=jsonb_build_array(%s::text)""", (job["message_id"],))
             assert cur.fetchone()["receipt"]["status"] in {"erased", "held_for_review"}

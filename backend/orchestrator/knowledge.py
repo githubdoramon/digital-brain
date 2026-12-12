@@ -294,6 +294,8 @@ def list_items(
         )
         if manifest and not include_evidence:
             columns += ",assertion_id"
+        self_contact = ("c.contact_id=brain.account_self_contact(%(owner)s)" if graph
+                        else "EXISTS(SELECT FROM unnest(c.emails) address WHERE lower(address)=lower(%(owner)s))")
         rank_fields = {
             "oldest": ("updated_at ASC", "knowledge_id"),
             "newest": ("updated_at DESC", "knowledge_id"),
@@ -314,9 +316,9 @@ def list_items(
                         FROM {graph_archive.IDENTITIES} i JOIN messaging_accounts a USING(account_id)
                         WHERE %(subject)s LIKE 'contact:%%' AND a.user_email=%(owner)s
                           AND i.contact_id=substr(%(subject)s,9))
-                    OR (s.subject_ref='self' AND EXISTS(SELECT FROM contacts c,unnest(c.emails) address
+                    OR (s.subject_ref='self' AND EXISTS(SELECT FROM contacts c
                         WHERE %(subject)s LIKE 'contact:%%' AND c.contact_id=substr(%(subject)s,9)
-                          AND lower(address)=lower(%(owner)s)))))
+                          AND {self_contact}))))
                 OFFSET 0
             ), matched AS MATERIALIZED (
                 SELECT k.knowledge_id,k.manual,k.importance,k.updated_at{graph_fields},

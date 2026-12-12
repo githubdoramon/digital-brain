@@ -69,8 +69,7 @@ def database(monkeypatch, request):
             )
             conn.commit()
         monkeypatch.setattr(trials.db, "get_conn", connect)
-        monkeypatch.setattr(trials, "DEV_BYPASS_AUTH", False)
-        monkeypatch.setattr(trials, "ALLOWED_USERS", {OWNER})
+        monkeypatch.setattr(trials, "allowed_account_ids", lambda: {OWNER})
         monkeypatch.setattr(trials.evidence, "inputs_readable", lambda *_: True)
         yield connect
     finally:

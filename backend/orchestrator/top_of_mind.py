@@ -189,11 +189,13 @@ EVENTS = f"""
     ORDER BY e.day,e.start_date,e.id
 """
 
+SELF_CONTACT = ("me.contact_id=brain.account_self_contact(%(owner)s)" if db.GRAPH_TASK_SCHEMA else
+                "EXISTS (SELECT 1 FROM unnest(me.emails) email WHERE lower(email)=lower(%(owner)s))")
 BIRTHDAYS = f"""
     WITH close_contacts AS (
       SELECT DISTINCT CASE WHEN r.from_contact_id=me.contact_id THEN r.to_contact_id ELSE r.from_contact_id END AS id
       FROM contacts me JOIN {graph_contacts.RELATIONSHIPS} r ON me.contact_id IN (r.from_contact_id,r.to_contact_id)
-      WHERE EXISTS (SELECT 1 FROM unnest(me.emails) email WHERE lower(email)=lower(%(owner)s))
+      WHERE {SELF_CONTACT}
         AND lower(r.relationship_type) = ANY(%(relationships)s)
     )
     SELECT c.contact_id AS id, c.display_name || '’s birthday' AS title,
@@ -584,9 +586,8 @@ def _snapshot(owner, zone: ZoneInfo, deadline, request_id):
             ],
         }
         cur.execute(
-            """SELECT 'contact:'||contact_id AS ref FROM contacts
-            WHERE EXISTS (SELECT 1 FROM unnest(emails) addr WHERE lower(addr)=lower(%s))""",
-            (owner,),
+            f"SELECT 'contact:'||me.contact_id AS ref FROM contacts me WHERE {SELF_CONTACT}",
+            params,
         )
         params["self_refs"] = [r["ref"] for r in cur.fetchall()]
         records, limited = [], []
