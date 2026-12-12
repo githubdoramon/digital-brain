@@ -16,6 +16,12 @@ and receipts saved or superseded before saving. A send receipt means Tryx
 submitted the request. The chunk counters show whether history arrived and
 whether it advanced an archive cursor.
 
+`history_outcomes` groups handled chunks by provider sync type. It shows when
+chunks contain no conversations, match chats with outstanding requests, or
+contain missing or same-or-newer anchors for those chats. It also counts
+provider transfer-end signals and projections accepted by the inbox. The
+counts carry no chat or request identifiers.
+
 `history_cursors_advanced` counts existing conversation anchors moved by
 successfully handled history chunks, including a new anchor at the same timestamp.
 Duplicate pages do not increment it. The 15-minute learning progress log groups

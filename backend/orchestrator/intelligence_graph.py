@@ -7,7 +7,6 @@ import graph_associations as graph_assoc
 import graph_knowledge
 import graph_projects
 import graph_tasks
-import messenger_reads
 from db import CHAT_MESSAGES
 from evidence_provenance import is_app_generated
 from observability import learning_activity
@@ -45,10 +44,28 @@ def project_context(cur, owner, projects, query):
         """
         facts_filter = ""
         facts_args = (ids, owner)
-        records_from = f"""
-            ({members}) m CROSS JOIN LATERAL (
-                SELECT title,record_date FROM {graph_projects.RECORDS}
-                WHERE kind=m.kind AND record_id=m.record_id AND (owner_email IS NULL OR owner_email=%s)
+        # Memberships resolve the readable graph endpoints first. Look up
+        # metadata by those native keys before ranking the project records.
+        record_scope = f"""WITH scoped_members AS MATERIALIZED (
+            SELECT kind,record_id,project_id FROM ({members}) m
+            WHERE (m.owner_email IS NULL OR m.owner_email=%s) AND m.kind<>'task'
+        )"""
+        records_from = """
+            scoped_members m CROSS JOIN LATERAL (
+                SELECT coalesce(nullif(title,''),'Untitled event') AS title, start_date AS record_date
+                FROM events WHERE m.kind='event' AND id=m.record_id
+                UNION ALL
+                SELECT title,coalesce(document_date,created_at)
+                FROM documents WHERE m.kind='document' AND document_id=m.record_id
+                UNION ALL
+                SELECT coalesce(nullif(title,''),'Untitled chat'),updated_at
+                FROM conversation_threads WHERE m.kind='thread' AND id=m.record_id
+                UNION ALL
+                SELECT coalesce(nullif(title,''),external_id),NULL
+                FROM messaging_conversations WHERE m.kind='conversation' AND conversation_id=m.record_id
+                UNION ALL
+                SELECT display_name,NULL
+                FROM contacts WHERE m.kind='contact' AND contact_id=m.record_id
                 OFFSET 0
             ) r
         """
@@ -64,8 +81,9 @@ def project_context(cur, owner, projects, query):
         facts_filter = f"""AND EXISTS (SELECT FROM {graph_knowledge.SUBJECTS} s
             WHERE s.knowledge_id=k.knowledge_id AND s.subject_ref=ANY(%s))"""
         facts_args = (owner, ["project:" + p for p in ids])
+        record_scope = ""
         records_from = f"""({members}) m JOIN {graph_projects.RECORDS} r USING(kind,record_id)
-            WHERE (r.owner_email IS NULL OR r.owner_email=%s)"""
+            WHERE (r.owner_email IS NULL OR r.owner_email=%s) AND m.kind<>'task'"""
     learning_activity.execute(
         cur, "context_linked_project_tasks",
         f"""SELECT {task_fields}, TRUE AS graph_link FROM {tasks_from}
@@ -86,26 +104,54 @@ def project_context(cur, owner, projects, query):
     facts = cur.fetchall()
     learning_activity.execute(
         cur, "context_linked_project_records",
-        messenger_reads.query(cur,owner,f"""WITH members AS (
-            SELECT m.kind,m.record_id,m.project_id,r.record_date
-            FROM {records_from}
-            {"WHERE" if graph_projects.enabled() else "AND"} m.kind<>'task'
-            ORDER BY (to_tsvector('simple',r.title) @@ to_tsquery('simple',%s)) DESC,
-                r.record_date DESC NULLS LAST,m.record_id LIMIT 24
-        ), records AS (
-            SELECT kind,record_id AS id,project_id FROM members WHERE kind IN ('event','document')
-            UNION ALL SELECT 'message',msg.message_id,m.project_id FROM members m
-            CROSS JOIN LATERAL (SELECT message_id FROM @messages
-                WHERE conversation_id=m.record_id AND NOT deleted AND sent_at<=now()
-                ORDER BY sent_at DESC,message_id LIMIT 3) msg WHERE m.kind='conversation'
-            UNION ALL SELECT 'chat',msg.message_id::text,m.project_id FROM members m
-            CROSS JOIN LATERAL (SELECT message_id FROM {CHAT_MESSAGES}
-                WHERE thread_id=m.record_id AND role='user' AND created_at<=now()
-                ORDER BY created_at DESC,message_id LIMIT 3) msg WHERE m.kind='thread'
-        ) SELECT * FROM records"""),
+        f"""{record_scope} SELECT m.kind,m.record_id,m.project_id
+        FROM {records_from}
+        ORDER BY (to_tsvector('simple',r.title) @@ to_tsquery('simple',%s)) DESC,
+            r.record_date DESC NULLS LAST,m.record_id LIMIT 24""",
         (ids, owner, query),
     )
-    return tasks, facts, cur.fetchall()
+    members = cur.fetchall()
+    records = [
+        {"kind": m["kind"], "id": m["record_id"], "project_id": m["project_id"]}
+        for m in members if m["kind"] in {"event", "document"}
+    ]
+    conversations = [m for m in members if m["kind"] == "conversation"]
+    if conversations:
+        # Keep the native chronology scan separate from project membership
+        # and authorize heads before the per-conversation limit.
+        graph = graph_projects.enabled()
+        heads = "messaging_current_messages" if graph else "messaging_messages"
+        visible = """
+            AND NOT m.provisional_sender
+            AND graph_read_origin('message','messaging_messages',jsonb_build_array(m.message_id)) IS NOT NULL
+        """ if graph else ""
+        learning_activity.execute(
+            cur, "context_linked_project_messages",
+            f"""SELECT 'message' AS kind,msg.message_id AS id,member.project_id
+            FROM jsonb_to_recordset(%s) AS member(record_id text,project_id text)
+            CROSS JOIN LATERAL (
+                SELECT m.message_id FROM {heads} m
+                WHERE m.conversation_id=member.record_id AND NOT m.deleted AND m.sent_at<=now() {visible}
+                ORDER BY m.sent_at DESC,m.message_id LIMIT 3
+            ) msg""",
+            (Jsonb(conversations),),
+        )
+        records.extend(cur.fetchall())
+    threads = [m for m in members if m["kind"] == "thread"]
+    if threads:
+        learning_activity.execute(
+            cur, "context_linked_project_chat",
+            f"""SELECT 'chat' AS kind,msg.message_id::text AS id,member.project_id
+            FROM jsonb_to_recordset(%s) AS member(record_id text,project_id text)
+            CROSS JOIN LATERAL (
+                SELECT m.message_id FROM {CHAT_MESSAGES} m
+                WHERE m.thread_id=member.record_id AND m.role='user' AND m.created_at<=now()
+                ORDER BY m.created_at DESC,m.message_id LIMIT 3
+            ) msg""",
+            (Jsonb(threads),),
+        )
+        records.extend(cur.fetchall())
+    return tasks, facts, records
 
 
 def document_excerpt_offset(body, query):

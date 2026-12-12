@@ -154,6 +154,108 @@ def exercise():
     check("multi_project_read_checks", len(todos.get_todo(todo, user_email=OWNER)["projects"]) == 2)
 
 
+def exercise_learning_context():
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import patch
+
+    import db
+    import graph_projects
+    import intelligence
+    import intelligence_graph
+    import intelligence_jobs
+    import knowledge_jobs
+    import messaging_archive
+
+    reader = "scheduled-context-fixture@example.invalid"
+    first = "release-project-learning-context"
+    with db.get_conn() as conn:
+        conn.execute("""INSERT INTO intelligence_projects(project_id,user_email,title,description)
+                       VALUES(%s,%s,'Synthetic pilot','')""", (first, reader))
+        conn.commit()
+    account = messaging_archive.set_connection(reader, True)
+    records = []
+    for offset in range(1, 6):
+        stamp = (datetime.now(timezone.utc) - timedelta(minutes=offset)).isoformat()
+        records.append({
+            "kind": "message", "origin": "live", "chat": "99991@g.us", "sender": "15555550199@s.whatsapp.net",
+            "id": f"context-{offset}", "sent_at": stamp, "effective_at": stamp, "outgoing": False,
+            "name": "", "title": "Synthetic group", "self_jid": "15555550198@s.whatsapp.net",
+            "body": "Synthetic message", "attachments": [], "reply_id": None,
+        })
+    messaging_archive.stage_records(account["account_id"], account["generation"], records)
+    messaging_archive.drain_once(account["account_id"])
+    with db.get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur, reader)
+        cur.execute("INSERT INTO events(id,start_date,title) VALUES('project-context-event',now(),'Synthetic meeting')")
+        cur.execute("INSERT INTO conversation_threads(id,user_email,title) VALUES('project-context-thread',%s,'Synthetic chat')",
+                    (reader,))
+        cur.execute("""INSERT INTO conversation_messages(thread_id,role,content,created_at)
+                    SELECT 'project-context-thread','user','Synthetic message',now()-n*interval '1 minute'
+                    FROM generate_series(1,5) n RETURNING message_id""")
+        messages = [str(row["message_id"]) for row in cur.fetchall()]
+        cur.execute("INSERT INTO conversation_messages(thread_id,role,content) VALUES('project-context-thread','assistant','Synthetic reply')")
+        for kind, record in (("event", "project-context-event"), ("thread", "project-context-thread")):
+            graph_projects.change(cur, reader, first, kind, record, True)
+        cur.execute("""SELECT conversation_id,message_id,sender_identity_id FROM messaging_messages
+                       WHERE account_id=%s ORDER BY sent_at DESC""", (account["account_id"],))
+        latest, *previous = cur.fetchall()
+        graph_projects.change(cur, reader, first, "conversation", latest["conversation_id"], True)
+        cur.execute("UPDATE messaging_messages SET head_conflict=true WHERE message_id=%s", (latest["message_id"],))
+        _, _, evidence = intelligence_graph.project_context(cur, reader, [{"project_id": first}], "synthetic")
+        check("project_context_checks", {row["id"] for row in evidence} == {
+            "project-context-event", *messages[:3], *(row["message_id"] for row in previous[:3]),
+        })
+        _, _, hidden = intelligence_graph.project_context(cur, OTHER, [{"project_id": first}], "synthetic")
+        check("project_context_checks", not hidden)
+        conn.commit()
+
+    knowledge_jobs.initialize_owner(reader)
+    with db.get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur, reader)
+        cur.execute("""SELECT source_id FROM intelligence_sources
+                       WHERE kind='message' AND entity_id=%s AND owner_email=%s ORDER BY source_id DESC LIMIT 1""",
+                    (previous[0]["message_id"], reader))
+        deferred = cur.fetchone()["source_id"]
+        cur.execute("""UPDATE knowledge_learning SET status='deferred',attempts=2,next_attempt_at=clock_timestamp()
+                       WHERE user_email=%s AND source_id=%s""", (reader, deferred))
+        cur.execute("INSERT INTO contacts(contact_id,display_name) VALUES('context-messenger-contact','Synthetic contact')")
+        cur.execute("SELECT graph_link_identity(%s,'context-messenger-contact','manual')", (previous[0]["sender_identity_id"],))
+        conn.commit()
+    knowledge_jobs.initialize_owner(reader)
+    with db.get_conn() as conn:
+        row = conn.execute("SELECT status,attempts FROM knowledge_learning WHERE user_email=%s AND source_id=%s",
+                           (reader, deferred)).fetchone()
+        check("deferred_revisit_checks", row == {"status": "pending", "attempts": 0})
+
+    intelligence.initialize(reader)
+    with db.get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur, reader)
+        cur.execute("""INSERT INTO events(id,start_date,title,summary) VALUES
+                       ('proposal-context-event',now(),'Pilot follow-up','Send the pilot checklist')""")
+        graph_projects.change(cur, reader, first, "event", "proposal-context-event", True)
+        conn.commit()
+
+    def analyze(owner, batch, **_kwargs):
+        context = intelligence.context_for(owner, batch, work_graph=True)
+        source = next(row for row in batch if row["entity_id"] == "proposal-context-event")
+        evidence = [{"source_id": source["source_id"], "part": source["part"], "quote": "Send the pilot checklist"}]
+        return context, [{
+            "kind": "task", "statement": "Send the pilot checklist", "subject_ref": "self",
+            "assignee_kind": "user", "project_id": first, "work_basis": "owner_task",
+            "evidence": evidence, "review_evidence": evidence,
+        }]
+
+    intelligence_jobs.enqueue_due(reader, now=intelligence.utcnow() + timedelta(days=1))
+    with patch.object(intelligence_jobs.intelligence_model, "analyze", analyze):
+        check("scheduled_proposal_checks", intelligence_jobs.process_once({reader}))
+    check("scheduled_proposal_checks", any(
+        p["suggested_value"] == "Send the pilot checklist" for p in intelligence.list_proposals(reader)
+    ))
+    check("scheduled_proposal_checks", not any(
+        p["suggested_value"] == "Send the pilot checklist" for p in intelligence.list_proposals(OTHER)
+    ))
+
+
 def exercise_associations():
     from fastapi import HTTPException
     from psycopg.types.json import Jsonb

@@ -23,6 +23,7 @@ from graph_relationship_rehearsal import (
     exercise_delivery,
     exercise_delivery_recovery,
     exercise_erasure_and_embedded_references,
+    exercise_learning_context,
     exercise_merge_history,
     exercise_native_records,
     exercise_private_challenge,
@@ -347,6 +348,7 @@ def run(empty, restore, followups=False, wal=False, providers=False):
 
             archive.exercise()
             counts.update({"archive_" + k: v for k, v in archive.counts.items()})
+        exercise_learning_context()
         if followups:
             import graph_wait_rehearsal as replay
 

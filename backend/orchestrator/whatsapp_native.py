@@ -70,6 +70,7 @@ def run(account_id: str, generation: int, session_path: str, pipe, parent_pid: i
             "history_no_request_due", "history_send", "history_sent", "history_no_send_receipt",
             "history_receipt_saved", "history_receipt_no_longer_current",
         ), 0))
+        history_outcomes = Counter()
         last_staged = None
         history_request_stage = None
         history_capture_at = None
@@ -166,11 +167,13 @@ def run(account_id: str, generation: int, session_path: str, pipe, parent_pid: i
                     proto = event.proto
                     if proto.ByteSize() > 32 * 1024 * 1024:
                         raise ValueError("history_chunk_too_large")
+                    outcomes = Counter()
                     advanced = await asyncio.to_thread(
-                        capture_history, account_id, generation, proto, own_jid(client)
+                        capture_history, account_id, generation, proto, own_jid(client), outcomes=outcomes,
                     )
                     counters["history_chunks_completed"] += 1
                     counters["history_cursors_advanced"] += advanced
+                    history_outcomes.update(outcomes)
                 except Exception as exc:
                     counters["history_chunks_failed"] += 1
                     report_failure(pipe, "history_capture", exc)
@@ -232,6 +235,7 @@ def run(account_id: str, generation: int, session_path: str, pipe, parent_pid: i
                     pipe.send(health_event(
                         counters, connected_event.is_set(), last_staged, time.monotonic(),
                         history_request=history_request_stage, history_capture_at=history_capture_at,
+                        history_outcomes=history_outcomes,
                     ))
 
         requester = asyncio.create_task(request_history())

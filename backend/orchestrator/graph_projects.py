@@ -21,16 +21,20 @@ MESSAGES = "graph_reader_messages" if db.GRAPH_TASK_SCHEMA else "messaging_messa
 # Resolve exact project endpoints before reading memberships or claim participants.
 def scoped_members(project_keys):
     return f"""
-    SELECT p.project_id,n.kind,r.row_key->>0 AS record_id,s.owner_email,n.node_id AS record_node_id,
+    WITH project_links AS MATERIALIZED (
+        SELECT p.project_id,member.subject_id,member.basis_id,member.basis_version
+        FROM {project_keys} p(project_id)
+        JOIN graph_node_origins project_origin
+          ON project_origin.relation='intelligence_projects' AND project_origin.row_key=jsonb_build_array(p.project_id)
+        CROSS JOIN LATERAL (
+            SELECT e.subject_id,e.basis_id,e.basis_version FROM graph_readable_binary e
+            WHERE e.object_id=project_origin.node_id AND e.predicate IN ('IN_PROJECT','WORKS_ON')
+            OFFSET 0
+        ) member
+    )
+    SELECT member.project_id,n.kind,r.row_key->>0 AS record_id,s.owner_email,n.node_id AS record_node_id,
         member.basis_id AS membership_id,member.basis_version AS membership_version
-    FROM {project_keys} p(project_id)
-    JOIN graph_node_origins project_origin
-      ON project_origin.relation='intelligence_projects' AND project_origin.row_key=jsonb_build_array(p.project_id)
-    CROSS JOIN LATERAL (
-        SELECT e.subject_id,e.basis_id,e.basis_version FROM graph_readable_binary e
-        WHERE e.object_id=project_origin.node_id AND e.predicate IN ('IN_PROJECT','WORKS_ON')
-        OFFSET 0
-    ) member
+    FROM project_links member
     JOIN graph_nodes n ON n.node_id=member.subject_id JOIN graph_scopes s USING(scope_id)
     JOIN graph_node_origins r ON r.node_id=n.node_id AND r.relation=CASE n.kind
         WHEN 'task' THEN 'todos' WHEN 'event' THEN 'events' WHEN 'document' THEN 'documents'

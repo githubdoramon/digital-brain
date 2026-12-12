@@ -1347,6 +1347,35 @@ def test_whatsapp_history_same_second_cursor_progress_and_cutoff(database, proto
     assert not any(row["body"] == "History too-old" for row in archive.search(OWNER))
 
 
+def test_whatsapp_history_reports_why_waiting_cursors_did_not_advance(database, proto):
+    from collections import Counter
+
+    import whatsapp_history as history
+
+    account = ingest()
+    account_id, generation = account["account_id"], account["generation"]
+    history.claim_request(account_id, generation)
+    stats = Counter()
+    history.capture_history(
+        account_id, generation, proto.HistorySync(syncType=5), "15550000000@s.whatsapp.net", outcomes=stats,
+    )
+    blank = whatsapp_history_proto(proto, [])
+    history.capture_history(account_id, generation, blank, "15550000000@s.whatsapp.net", outcomes=stats)
+    duplicate = whatsapp_history_proto(proto, [("ABC", "2026-01-01T12:00:00+00:00")])
+    assert history.capture_history(
+        account_id, generation, duplicate, "15550000000@s.whatsapp.net", outcomes=stats,
+    ) == 0
+    older = whatsapp_history_proto(proto, [("older", "2025-12-01T00:00:00+00:00")])
+    assert history.capture_history(
+        account_id, generation, older, "15550000000@s.whatsapp.net", outcomes=stats,
+    ) == 1
+    assert stats["chunks_non_blocking_data"] == stats["chunks_without_conversations"] == 1
+    assert stats["chunks_on_demand"] == stats["waiting_conversations_matched"] == 3
+    assert stats["waiting_conversations_without_anchors"] == stats["waiting_conversations_without_new_anchors"] == 1
+    assert stats["waiting_conversations_advanced"] == 1 and stats["accepted_inbox_projections"] == 2
+    assert "15550000001" not in repr(stats) and "ABC" not in repr(stats)
+
+
 @pytest.mark.parametrize("terminal, expected", [(1, "complete"), (2, "waiting"), (3, "stalled")])
 def test_whatsapp_history_empty_response_distinguishes_source_end_and_no_access(
     database, proto, terminal, expected

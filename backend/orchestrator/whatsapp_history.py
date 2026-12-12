@@ -29,6 +29,15 @@ class TransferEnd(IntEnum):
 
 REQUEST_COUNT = 100
 MAX_ATTEMPTS = 3
+SYNC_TYPES = {
+    0: "initial_bootstrap",
+    1: "initial_status",
+    2: "full",
+    3: "recent",
+    4: "push_name",
+    5: "non_blocking_data",
+    6: "on_demand",
+}
 
 
 def _eligible(cur, account_id: str, generation: int) -> bool:
@@ -49,14 +58,10 @@ def _observe(
     stamp: int,
     cutoff_ms: int,
     *,
+    old: dict | None,
     terminal: TransferEnd | None = None,
     on_demand: bool = False,
 ):
-    cur.execute(
-        "SELECT * FROM whatsapp_history_cursors WHERE account_id = %s AND external_chat_id = %s",
-        (account_id, chat),
-    )
-    old = cur.fetchone()
     seen = old["seen_anchor_ids"] if old else []
     progress = (
         not old
@@ -103,20 +108,27 @@ def _observe(
     return bool(old and progress)
 
 
-def observe_history(account_id: str, generation: int, proto):
+def observe_history(account_id: str, generation: int, proto, *, outcomes=None):
     """Call only after every accepted projection in the chunk has committed."""
     cutoff_ms = int(history_cutoff().timestamp() * 1000)
     advanced = 0
-    on_demand = present(proto, "syncType") and proto.syncType == 6
+    counts = outcomes if outcomes is not None else Counter()
+    sync_type = SYNC_TYPES.get(proto.syncType, "unknown") if present(proto, "syncType") else "missing"
+    counts[f"chunks_{sync_type}"] += 1
+    if not proto.conversations:
+        counts["chunks_without_conversations"] += 1
+    on_demand = sync_type == "on_demand"
     with get_conn() as conn, conn.cursor() as cur:
         if not _eligible(cur, account_id, generation):
+            counts["chunks_inactive_session"] += 1
             return 0
         for conversation in proto.conversations:
             try:
                 chat = jid(conversation.id)
-                if not chat:
-                    continue
             except ValueError:
+                chat = None
+            if not chat:
+                counts["conversations_unsupported"] += 1
                 continue
             anchors = [
                 (
@@ -132,12 +144,23 @@ def observe_history(account_id: str, generation: int, proto):
                 value = conversation.endOfHistoryTransferType
                 if value in (TransferEnd.EXHAUSTED, TransferEnd.UNAVAILABLE):
                     terminal = TransferEnd(value)
+                    counts[f"transfer_{terminal.name.lower()}"] += 1
+            if not anchors:
+                counts["conversations_without_anchors"] += 1
+                if not on_demand and terminal is None:
+                    continue
+            cur.execute(
+                """SELECT oldest_timestamp_ms,oldest_message_id,oldest_from_me,seen_anchor_ids,state
+                   FROM whatsapp_history_cursors WHERE account_id = %s AND external_chat_id = %s""",
+                (account_id, chat),
+            )
+            current = cur.fetchone()
+            waiting = bool(current and current["state"] == HistoryState.WAITING.value)
+            if waiting:
+                counts["waiting_conversations_matched"] += 1
+                if not anchors:
+                    counts["waiting_conversations_without_anchors"] += 1
             if anchors:
-                cur.execute(
-                    "SELECT oldest_timestamp_ms, seen_anchor_ids FROM whatsapp_history_cursors WHERE account_id = %s AND external_chat_id = %s",
-                    (account_id, chat),
-                )
-                current = cur.fetchone()
                 fresh = [
                     item
                     for item in anchors
@@ -152,7 +175,15 @@ def observe_history(account_id: str, generation: int, proto):
                     )
                 ]
                 stamp, key, outgoing = min(fresh or anchors)
-                advanced += _observe(
+                if current is None:
+                    counts["new_conversation_cursors"] += 1
+                elif not fresh:
+                    counts["conversations_without_new_anchors"] += 1
+                    if waiting:
+                        counts["waiting_conversations_without_new_anchors"] += 1
+                if stamp < cutoff_ms:
+                    counts["conversations_with_anchor_before_cutoff"] += 1
+                moved = _observe(
                     cur,
                     account_id,
                     chat,
@@ -160,9 +191,13 @@ def observe_history(account_id: str, generation: int, proto):
                     outgoing,
                     stamp,
                     cutoff_ms,
+                    old=current,
                     terminal=terminal,
                     on_demand=on_demand,
                 )
+                advanced += moved
+                if waiting and moved:
+                    counts["waiting_conversations_advanced"] += 1
             elif terminal:
                 cur.execute(
                     """UPDATE whatsapp_history_cursors SET state = %s, reason = %s,
@@ -182,18 +217,21 @@ def observe_history(account_id: str, generation: int, proto):
     return advanced
 
 
-def capture_history(account_id: str, generation: int, proto, self_jid: str):
+def capture_history(account_id: str, generation: int, proto, self_jid: str, *, outcomes=None):
     from messaging_archive import stage_records
     from messaging_normalization import MAX_BATCH, history_records
 
     batch = []
     errors = []
+    counts = outcomes if outcomes is not None else Counter()
+    accepted_records = 0
     for record, message_proto in history_records(
         proto, self_jid, on_error=lambda: errors.append(True), cutoff=history_cutoff(), include_proto=True
     ):
         batch.append((record, message_proto))
         if len(batch) == MAX_BATCH:
             accepted = stage_records(account_id, generation, [record for record, _ in batch])
+            accepted_records += accepted
             if accepted:
                 from whatsapp_media import store_seed
                 for record, source in batch:
@@ -201,13 +239,15 @@ def capture_history(account_id: str, generation: int, proto, self_jid: str):
             batch = []
     if batch:
         accepted = stage_records(account_id, generation, [record for record, _ in batch])
+        accepted_records += accepted
         if accepted:
             from whatsapp_media import store_seed
             for record, source in batch:
                 store_seed(account_id, record, source)
     if errors:
         raise ValueError("history_incomplete")
-    advanced = observe_history(account_id, generation, proto)
+    counts["accepted_inbox_projections"] += accepted_records
+    advanced = observe_history(account_id, generation, proto, outcomes=counts)
     from whatsapp_media import recover_history_seeds
     recover_history_seeds(account_id, generation, proto, self_jid, connect=get_conn)
     return advanced

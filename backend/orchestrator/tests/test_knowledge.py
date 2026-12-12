@@ -278,6 +278,43 @@ def test_chat_clarification_retries_deferred_source_with_original_evidence(datab
     assert knowledge.list_items(OWNER)[0]["evidence"][0]["source_id"] == first[0]["source_id"]
 
 
+def test_deferred_revisit_requires_new_context_in_same_owner_scope(database):
+    jobs.initialize_owner(OWNER)
+    with database() as conn:
+        conn.execute(
+            """INSERT INTO intelligence_sources(kind,entity_id,owner_email,fingerprint,payload,observed_at)
+               VALUES ('message','old-msg',%s,'m','{"text":"first","conversation_id":"conversation"}',now()-interval '2 hours'),
+                      ('chat','old-chat',%s,'c','{"text":"first","thread_id":"thread"}',now()-interval '2 hours'),
+                      ('event','same-event',NULL,'e','{"text":"first"}',now()-interval '2 hours'),
+                      ('chat','unresolved',%s,'u','{"text":"first","thread_id":"unrelated"}',now()-interval '2 hours')""",
+            (OWNER, OWNER, OWNER),
+        )
+        conn.execute(
+            """INSERT INTO knowledge_learning(user_email,source_id,part,status,attempts,next_attempt_at,historical)
+               SELECT %s,source_id,0,'deferred',2,now()-interval '1 hour',true FROM intelligence_sources""",
+            (OWNER,),
+        )
+        conn.execute(
+            """INSERT INTO intelligence_sources(kind,entity_id,owner_email,fingerprint,payload,observed_at)
+               VALUES ('message','reply',NULL,'mr','{"text":"new","conversation_id":"conversation"}',now()),
+                      ('chat','followup',%s,'cr','{"text":"new","thread_id":"thread"}',now()),
+                      ('event','same-event',NULL,'er','{"text":"new"}',now()),
+                      ('chat','foreign',%s,'f','{"text":"new","thread_id":"unrelated"}',now()),
+                      ('chat','older',%s,'o','{"text":"old","thread_id":"unrelated"}',now()-interval '90 minutes')""",
+            (OWNER, OTHER, OWNER),
+        )
+    jobs.initialize_owner(OWNER)
+    with database() as conn:
+        rows = conn.execute(
+            """SELECT s.fingerprint,j.status,j.attempts FROM knowledge_learning j JOIN intelligence_sources s USING(source_id)
+               WHERE j.user_email=%s AND s.fingerprint IN ('m','c','e','u') ORDER BY s.fingerprint""",
+            (OWNER,),
+        ).fetchall()
+    assert [(r["fingerprint"], r["status"], r["attempts"]) for r in rows] == [
+        ("c", "pending", 0), ("e", "pending", 0), ("m", "pending", 0), ("u", "deferred", 2),
+    ]
+
+
 def test_ambiguous_person_is_skipped_without_dropping_clear_fact(database):
     setup_owner(database)
     ingest(database, body="Alex likes quiet keyboards and I prefer small laptops.")

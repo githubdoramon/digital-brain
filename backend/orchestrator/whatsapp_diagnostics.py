@@ -87,7 +87,9 @@ def report_failure(pipe, stage: str, error: Exception):
         pipe.send(failure_event(stage, error))
 
 
-def health_event(counters, connected, last_staged, now, *, history_request=None, history_capture_at=None):
+def health_event(
+    counters, connected, last_staged, now, *, history_request=None, history_capture_at=None, history_outcomes=None,
+):
     return {
         "kind": "capture_health",
         "connected": bool(connected),
@@ -96,4 +98,5 @@ def health_event(counters, connected, last_staged, now, *, history_request=None,
         "history_request_stage": history_request[0] if history_request else None,
         "history_request_stage_age_s": int(now - history_request[1]) if history_request else None,
         "history_capture_age_s": int(now - history_capture_at) if history_capture_at is not None else None,
+        "history_outcomes": dict(history_outcomes or {}),
     }

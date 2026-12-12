@@ -91,21 +91,44 @@ def initialize_owner(owner):
         )
         # New context in the same thread/conversation, or a confirmed identity link, permits
         # reconsidering deferred assertions without inventing an unresolved knowledge record.
+        # Keep each lookup on its native key so an old deferral never scans the shared archive.
+        identities = f"({graph_archive.IDENTITY_LOOKUP})" if graph_archive.ENABLED else graph_archive.IDENTITIES
+        if graph_archive.ENABLED:
+            identity_changes = """
+                SELECT FROM graph_node_origins o
+                JOIN graph_identity_transitions t ON t.identity_node=o.node_id
+                WHERE o.relation='messaging_identities' AND o.row_key=jsonb_build_array(i.identity_id)
+                  AND t.changed_at>j.next_attempt_at
+                  AND graph_can_read_nodes(array_remove(ARRAY[t.transition_id,t.identity_node,t.old_contact,t.new_contact],NULL))
+            """
+        else:
+            identity_changes = """
+                SELECT FROM messaging_identity_links l
+                WHERE l.identity_id=i.identity_id AND l.changed_at>j.next_attempt_at
+            """
         learning_activity.execute(
             cur, "revisit_deferred_parts",
             f"""UPDATE knowledge_learning j SET status='pending',attempts=0,next_attempt_at=NOW()
             FROM intelligence_sources s WHERE j.user_email=%s AND j.source_id=s.source_id AND j.status='deferred'
             AND s.duplicate_of_source_id IS NULL
-            AND (EXISTS(SELECT 1 FROM intelligence_sources n WHERE n.source_id>s.source_id
-                AND (n.owner_email IS NULL OR n.owner_email=%s)
-                AND n.duplicate_of_source_id IS NULL
-                AND n.observed_at>j.next_attempt_at
-                AND ((n.kind=s.kind AND n.entity_id=s.entity_id) OR (s.kind='chat' AND n.kind='chat' AND n.payload->>'thread_id'=s.payload->>'thread_id')
-                    OR (s.kind='message' AND n.kind='message' AND n.payload->>'conversation_id'=s.payload->>'conversation_id')))
-                OR EXISTS(SELECT 1 FROM {graph_archive.IDENTITIES} i JOIN messaging_accounts a USING(account_id)
-                    WHERE a.user_email=%s AND i.identity_id=s.payload->>'identity_id'
-                    AND i.contact_id IS NOT NULL AND EXISTS(SELECT 1 FROM {graph_archive.HISTORY} l WHERE l.identity_id=i.identity_id AND l.changed_at>j.next_attempt_at)))""",
-            (owner, owner, owner),
+            AND (
+                EXISTS(SELECT FROM intelligence_sources n
+                    WHERE n.kind=s.kind AND n.entity_id=s.entity_id AND n.source_id>s.source_id
+                      AND (n.owner_email IS NULL OR n.owner_email=j.user_email)
+                      AND n.duplicate_of_source_id IS NULL AND n.observed_at>j.next_attempt_at)
+                OR (s.kind='chat' AND EXISTS(SELECT FROM intelligence_sources n
+                    WHERE n.kind='chat' AND n.payload->>'thread_id'=s.payload->>'thread_id'
+                      AND (n.owner_email IS NULL OR n.owner_email=j.user_email)
+                      AND n.source_id>s.source_id AND n.duplicate_of_source_id IS NULL AND n.observed_at>j.next_attempt_at))
+                OR (s.kind='message' AND EXISTS(SELECT FROM intelligence_sources n
+                    WHERE n.kind='message' AND n.payload->>'conversation_id'=s.payload->>'conversation_id'
+                      AND (n.owner_email IS NULL OR n.owner_email=j.user_email)
+                      AND n.source_id>s.source_id AND n.duplicate_of_source_id IS NULL AND n.observed_at>j.next_attempt_at))
+                OR EXISTS(SELECT FROM {identities} i JOIN messaging_accounts a USING(account_id)
+                    WHERE a.user_email=j.user_email AND i.identity_id=s.payload->>'identity_id'
+                      AND i.contact_id IS NOT NULL AND EXISTS({identity_changes})
+                    OFFSET 0))""",
+            (owner,),
         )
         conn.commit()
 
