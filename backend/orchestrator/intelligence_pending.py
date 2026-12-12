@@ -112,7 +112,8 @@ def review_next(run):
         if not cur.fetchone():
             raise ValueError("lease_expired")
         cur.execute(
-            f"""SELECT status FROM {graph_projects.PROPOSALS} WHERE proposal_id=%s AND user_email=%s FOR UPDATE""",
+            f"""SELECT v.status FROM {graph_projects.PENDING_PROPOSALS}
+            WHERE v.proposal_id=%s AND v.user_email=%s FOR UPDATE OF locked""",
             (proposal["proposal_id"], owner),
         )
         live_proposal = cur.fetchone()

@@ -104,10 +104,17 @@ def _observe(
         ON CONFLICT (account_id, external_chat_id) DO UPDATE SET
             oldest_message_id = EXCLUDED.oldest_message_id, oldest_from_me = EXCLUDED.oldest_from_me,
             oldest_timestamp_ms = EXCLUDED.oldest_timestamp_ms, seen_anchor_ids = EXCLUDED.seen_anchor_ids,
-            state = EXCLUDED.state, reason = EXCLUDED.reason, attempts = 0,
+            state = EXCLUDED.state, reason = EXCLUDED.reason, attempts = 0, recovery_proof = NULL,
             request_token = NULL, next_attempt_at = NOW() + INTERVAL '10 seconds'""",
         (account_id, chat, message_id, outgoing, stamp, seen, state.value, reason),
     )
+    if reason == "cutoff_reached" and old and old["state"] != "complete":
+        # A previously incomplete counterpart may now bridge the two archives.
+        cur.execute("""UPDATE whatsapp_history_cursors h SET recovery_proof=NULL
+                       FROM messaging_identity_mappings m WHERE m.account_id=%s AND NOT m.conflicted
+                         AND %s IN (m.lid,m.phone) AND h.account_id=m.account_id
+                         AND h.external_chat_id IN (m.lid,m.phone) AND h.state='stalled'
+                         AND h.recovery_proof='peer_not_covered'""", (account_id, chat))
     return bool(old and progress)
 
 
@@ -231,28 +238,102 @@ def _sequence_overlap(cur, account_id, chat, row):
     return "sequence_overlap"
 
 
+def _archive_overlap(cur, account_id, chat, row):
+    """Compare the whole retained direct pair. Only aggregates leave Postgres."""
+    guard = """AND NOT (m.revision_conflict OR m.head_conflict OR m.provisional_sender)
+               AND m.thread_parent=''""" if db.GRAPH_TASK_SCHEMA else ""
+    cur.execute(
+        f"""WITH originals AS MATERIALIZED (
+            SELECT c.external_id=%(local)s AS local_side, m.outgoing, m.sent_at,
+                   m.body, NOT m.forwarded AND m.reply_id IS NULL AND m.attachments='[]'
+                      AND btrim(m.body)<>'' AS usable
+            FROM messaging_conversations c JOIN messaging_messages m USING(account_id,conversation_id)
+            JOIN messaging_identities i ON i.account_id=m.account_id AND i.identity_id=m.sender_identity_id
+            WHERE c.account_id=%(account)s AND c.external_id IN (%(local)s,%(peer)s) AND c.kind='direct'
+              AND NOT m.deleted AND m.revision_priority=0 AND i.is_self=m.outgoing
+              AND (m.outgoing OR i.external_id IN (%(local)s,%(peer)s)) {guard}
+        ), bounds AS (
+            SELECT count(*) FILTER (WHERE local_side) AS local_rows,
+                   count(*) FILTER (WHERE NOT local_side) AS peer_rows,
+                   count(*) FILTER (WHERE local_side AND usable) AS local_texts,
+                   count(*) FILTER (WHERE NOT local_side AND usable) AS peer_texts,
+                   min(sent_at) FILTER (WHERE local_side) AS first_local,
+                   max(sent_at) FILTER (WHERE local_side) AS last_local,
+                   min(sent_at) FILTER (WHERE NOT local_side) AS first_peer,
+                   max(sent_at) FILTER (WHERE NOT local_side) AS last_peer
+            FROM originals
+        ), unique_text AS (
+            SELECT body, min(sent_at) FILTER (WHERE local_side) AS here,
+                   min(sent_at) FILTER (WHERE NOT local_side) AS there
+            FROM originals WHERE usable GROUP BY body
+            HAVING count(*)=2 AND bool_or(local_side) AND NOT bool_and(local_side)
+                AND bool_and(outgoing)=bool_or(outgoing)
+        ), matches AS (
+            SELECT count(DISTINCT here) AS matched_times, count(DISTINCT there-here) AS offsets,
+                   bool_and(abs(extract(epoch FROM there-here))<=2) AS consistent
+            FROM unique_text WHERE here>=to_timestamp(%(stamp)s / 1000.0)
+        )
+        SELECT b.local_rows,b.peer_rows,b.local_texts,b.peer_texts,
+               ceil(extract(epoch FROM (greatest(b.first_local,b.first_peer)-least(b.last_local,b.last_peer)))
+                    /86400)::int AS gap_days,
+               b.first_local>b.last_peer+interval '2 seconds' OR
+                   b.first_peer>b.last_local+interval '2 seconds' AS disjoint,
+               m.matched_times, m.offsets, m.consistent
+        FROM bounds b CROSS JOIN matches m""",
+        {"local": row["external_chat_id"], "peer": chat, "account": account_id, "stamp": row["oldest_timestamp_ms"]},
+    )
+    stats = dict(cur.fetchone())
+    if not stats["local_rows"] or not stats["peer_rows"]:
+        proof = "missing_archive"
+    elif stats["disjoint"]:
+        proof = "disjoint_archives"
+    elif stats["matched_times"] < 3:
+        proof = "insufficient_overlap"
+    elif stats["offsets"] != 1 or not stats["consistent"]:
+        proof = "inconsistent_timing"
+    else:
+        proof = "archive_sequence"
+    return proof, stats
+
+
 def _already_covered(cur, account_id, row, cutoff_ms, traces):
     # The second identity may already have the entire requested range.
     # Preserve the original anchor so a disputed mapping can be undone.
     cur.execute(
-        """SELECT h.external_chat_id FROM messaging_identity_mappings m
-           JOIN whatsapp_history_cursors h ON h.account_id=m.account_id
+        """SELECT m.conflicted,h.external_chat_id,h.state,h.reason,h.oldest_timestamp_ms
+           FROM messaging_identity_mappings m LEFT JOIN whatsapp_history_cursors h ON h.account_id=m.account_id
              AND h.external_chat_id=CASE WHEN m.lid=%s THEN m.phone ELSE m.lid END
-           WHERE m.account_id=%s AND NOT m.conflicted AND %s IN (m.lid,m.phone)
-             AND h.state='complete' AND h.reason='cutoff_reached' AND h.oldest_timestamp_ms<%s""",
-        (row["external_chat_id"], account_id, row["external_chat_id"], cutoff_ms),
+           WHERE m.account_id=%s AND %s IN (m.lid,m.phone) ORDER BY m.conflicted DESC LIMIT 1""",
+        (row["external_chat_id"], account_id, row["external_chat_id"]),
     )
-    other = cur.fetchone()
-    if not other:
-        return False
-    proof = _shared_boundary(cur, account_id, other["external_chat_id"], row)
-    boundary = proof
-    if proof in {"missing_boundary", "no_timestamp_match", "no_content_match", "unsupported_content"}:
-        proof = _sequence_overlap(cur, account_id, other["external_chat_id"], row)
-    covered = proof in {"archive_overlap", "content_overlap", "sequence_overlap"}
+    peer = cur.fetchone()
+    details = {}
+    if not peer or peer["conflicted"] or peer["state"] != "complete" or (
+        peer["reason"] != "cutoff_reached" or peer["oldest_timestamp_ms"] >= cutoff_ms
+    ):
+        if row["state"] != "stalled":
+            return False
+        proof = "unmapped" if not peer else "conflicted" if peer["conflicted"] else "peer_not_covered"
+        details = {"peer_state": peer["state"] if peer else None,
+                   "peer_reason": _reason(peer["reason"]) if peer else None}
+    else:
+        chat = peer["external_chat_id"]
+        proof = _shared_boundary(cur, account_id, chat, row)
+        details["boundary"] = proof
+        if proof in {"missing_boundary", "no_timestamp_match", "no_content_match", "unsupported_content"}:
+            proof = _sequence_overlap(cur, account_id, chat, row)
+        if row["state"] == "stalled" and proof in {"sparse_sequence", "disjoint_windows", "insufficient_overlap"}:
+            details["near_boundary"] = proof
+            proof, stats = _archive_overlap(cur, account_id, chat, row)
+            details.update(stats)
+    if row["state"] == "stalled":
+        cur.execute("""UPDATE whatsapp_history_cursors SET recovery_proof=%s
+                       WHERE account_id=%s AND external_chat_id=%s""",
+                    (proof, account_id, row["external_chat_id"]))
+    covered = proof in {"archive_overlap", "content_overlap", "sequence_overlap", "archive_sequence"}
     if traces is not None:
         traces.append({"kind": "history_attempt", "stage": "alias_coverage", "proof": proof,
-                       "boundary": boundary, "covered": covered})
+                       "covered": covered, **details})
     if not covered:
         return False
     cur.execute("""UPDATE whatsapp_history_cursors SET state='complete',reason='alias_covered',
@@ -506,7 +587,7 @@ def capture_history(account_id: str, generation: int, proto, self_jid: str, *, o
     return advanced
 
 
-def _request_anchor(cur, account_id, row):
+def _request_anchor(cur, account_id, row, *, recovery=False):
     """Retry from a real nearby message without moving the durable boundary."""
     if not row["attempts"] or row["reason"] == "request_failed":
         return
@@ -518,15 +599,39 @@ def _request_anchor(cur, account_id, row):
            WHERE c.account_id=%s AND c.external_id=%s AND NOT m.deleted
              AND m.revision_priority=0 AND m.external_id<>%s
              AND m.sent_at>=to_timestamp(%s / 1000.0)
-           ORDER BY m.sent_at,m.message_id LIMIT 2""",
-        (account_id, row["external_chat_id"], row["oldest_message_id"], row["oldest_timestamp_ms"]),
+           ORDER BY m.sent_at,m.message_id LIMIT %s""",
+        (account_id, row["external_chat_id"], row["oldest_message_id"], row["oldest_timestamp_ms"],
+         REQUEST_COUNT // 4 if recovery else 2),
     )
     nearby = cur.fetchall()
+    if recovery and len(nearby) < 3:
+        return
     if nearby:
-        index = min(row["attempts"], len(nearby)) - 1
+        index = len(nearby) - 1 if recovery else min(row["attempts"], len(nearby)) - 1
         candidate = nearby[index]
         row.update(oldest_message_id=candidate["external_id"], oldest_from_me=candidate["outgoing"],
                    oldest_timestamp_ms=candidate["stamp"], overlap=index + 1)
+
+
+def _recover_stalled(cur, account_id, cutoff_ms, traces):
+    # Revisit one exhausted boundary per idle poll. A fourth request is
+    # justified only when a different real anchor can span the old boundary.
+    cur.execute(
+        """SELECT * FROM whatsapp_history_cursors WHERE account_id=%s AND state='stalled'
+           AND recovery_proof IS NULL AND reason IN ('empty_response','repeated_page','response_timeout')
+           ORDER BY external_chat_id LIMIT 1 FOR UPDATE""", (account_id,),
+    )
+    row = cur.fetchone()
+    if not row:
+        return None
+    if _already_covered(cur, account_id, row, cutoff_ms, traces) or row["attempts"] > MAX_ATTEMPTS:
+        return None
+    _request_anchor(cur, account_id, row, recovery=True)
+    if traces is not None:
+        traces.append({"kind": "history_attempt", "stage": "archive_recovery",
+                       "previous_reason": _reason(row["reason"]), "overlap": row.get("overlap", 0),
+                       "outcome": "new_anchor" if row.get("overlap") else "no_new_anchor"})
+    return row if row.get("overlap") else None
 
 
 def claim_request(account_id: str, generation: int, *, traces=None) -> dict | None:
@@ -584,10 +689,14 @@ def claim_request(account_id: str, generation: int, *, traces=None) -> dict | No
             return None
         if row:
             _request_anchor(cur, account_id, row)
+        else:
+            row = _recover_stalled(cur, account_id, cutoff_ms, traces)
+        if row:
             row["request_token"] = uuid4().hex
             cur.execute(
                 """UPDATE whatsapp_history_cursors SET state = 'waiting', attempts = attempts + 1,
                 request_token = %s, request_id = NULL, reason = NULL,
+                recovery_proof = NULL,
                 next_attempt_at = NOW() + INTERVAL '2 minutes'
                 WHERE account_id = %s AND external_chat_id = %s""",
                 (row["request_token"], account_id, row["external_chat_id"]),
@@ -639,7 +748,8 @@ async def request_once(client, account_id: str, generation: int, *, on_progress=
     # Sparse chats may run out of alternative anchors. Try smaller pages
     # without changing the boundary or inferring that the chat is exhausted.
     count = REQUEST_COUNT
-    if request["attempts"] > request.get("overlap", 0) and request["reason"] != "request_failed":
+    if (request["state"] != "stalled" and request["attempts"] > request.get("overlap", 0)
+            and request["reason"] != "request_failed"):
         count = 50 if request["attempts"] == 1 else 25
     try:
         if on_progress:
@@ -706,7 +816,7 @@ def retry(owner: str):
                 JOIN messaging_accounts a USING(account_id)
                 WHERE a.user_email=%s AND a.provider='whatsapp' AND h.state='stalled' FOR UPDATE OF h
             ), retried AS (
-                UPDATE whatsapp_history_cursors h SET state='ready',attempts=0,
+                UPDATE whatsapp_history_cursors h SET state='ready',attempts=0,recovery_proof=NULL,
                     request_token=NULL,next_attempt_at=NOW(),reason=NULL
                 FROM stalled s WHERE h.account_id=s.account_id AND h.external_chat_id=s.external_chat_id
                 RETURNING s.reason

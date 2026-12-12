@@ -98,7 +98,7 @@ def run():
                        ('fixture','b','anchor',false,1700000000000,'stalled',3,'source_unavailable'),
                        ('fixture','c','anchor',false,1700000000000,'complete',1,'source_exhausted')""")
             conn.commit()
-        assert run_pending_migrations() == ["0120_calendar_and_history.sql", "0121_bounded_recovery.sql", "0122_history_and_recovery_turns.sql", "0123_review_and_alias_coverage.sql", "0124_learning_recovery.sql"]
+        assert run_pending_migrations() == ["0120_calendar_and_history.sql", "0121_bounded_recovery.sql", "0122_history_and_recovery_turns.sql", "0123_review_and_alias_coverage.sql", "0124_learning_recovery.sql", "0125_history_reconciliation.sql", "0126_proposal_reads.sql"]
         with as_viewer(OWNER), db.get_conn() as conn:
             import intelligence
 
@@ -139,6 +139,35 @@ def run():
             conn.commit()
             rows = read_proposals("intelligence", intelligence.list_proposals, OWNER)
             assert len(rows) == 1 and rows[0]["assignee_name"] == "Test assignee"
+            from graph_projects import PENDING_PROPOSALS
+
+            def lock_pending():
+                return conn.execute(f"""SELECT v.payload,v.evidence FROM {PENDING_PROPOSALS}
+                    WHERE v.user_email=%s AND v.proposal_id='sample' FOR UPDATE OF locked""", (OWNER,)).fetchone()
+
+            assert lock_pending()["payload"]["assignee_ref"] == "fixture-identity"
+            # A revoked decision hides the whole proposal, even from the owner.
+            conn.execute("""DELETE FROM graph_read_grants WHERE node_id IN (
+                SELECT decision_node FROM graph_proposal_decisions d JOIN graph_node_origins o
+                ON d.proposal_node=o.node_id WHERE o.relation='intelligence_proposals' AND o.row_key='["sample"]')""")
+            assert lock_pending() is None
+            conn.rollback()
+        # Reproduce the scheduled project-link check with the real projection,
+        # then verify that another mention retains the original proposal.
+        with as_viewer(OWNER), db.get_conn() as conn, conn.cursor() as cur:
+            project = cur.execute("""INSERT INTO intelligence_projects(project_id,user_email,title,description)
+                VALUES ('link-trial',%s,'Link trial','fixture') RETURNING version""", (OWNER,)).fetchone()
+            source = cur.execute("""SELECT source_id FROM intelligence_sources
+                WHERE kind='event' AND entity_id='legacy-event' ORDER BY source_id DESC LIMIT 1""").fetchone()
+            finding = {
+                "kind": "project_link", "statement": "Fixture", "subject_ref": "self",
+                "project_id": "link-trial", "project_version": project["version"],
+                "record_kind": "event", "record_id": "legacy-event",
+                "evidence": [{"source_id": source["source_id"], "part": 0, "quote": "Changed agenda"}],
+            }
+            assert intelligence._save_proposal(cur, OWNER, finding) == "proposals_created"
+            assert intelligence._save_proposal(cur, OWNER, finding) == "proposals_suppressed"
+            conn.rollback()
         with as_viewer(OTHER):
             assert read_proposals("intelligence", intelligence.list_proposals, OTHER) == []
         assert run_pending_migrations() == []
@@ -162,6 +191,9 @@ def run():
             assert conn.execute("SELECT count(*) AS n FROM graph_event_contacts").fetchone()["n"] == 1
             assert conn.execute("SELECT graph_can_read_nodes(ARRAY[%s]) AS allowed", (contact_node,)).fetchone()["allowed"]
             assert not conn.execute("SELECT graph_can_read_nodes(ARRAY[%s]) AS allowed", (task_node,)).fetchone()["allowed"]
+            # The first candidate is private to OTHER. Fill the page from later rows.
+            assert conn.execute("SELECT node_id FROM graph_readable_page(%s::bigint[],1)",
+                                ([task_node, contact_node],)).fetchall() == [{"node_id": contact_node}]
 
         with as_viewer(OTHER), db.get_conn() as conn:
             for table in ("contacts", "events", "graph_event_records", "documents", "intelligence_sources", "intelligence_source_parts"):

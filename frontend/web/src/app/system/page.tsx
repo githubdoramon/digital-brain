@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { mergeLogs, watchStream, type LogRow } from "./log-stream";
 import {
   api,
   getSystemLogs,
@@ -32,7 +33,6 @@ type ServiceVersionResponse = {
   fallback_count: number;
 };
 
-type LogRow = LogEntry & { rowKey: string };
 
 const LOG_LEVELS: LogLevel[] = ["debug", "info", "decision", "warning", "error"];
 const DEFAULT_LOG_LEVELS = LOG_LEVELS.filter((level) => level !== "debug");
@@ -51,7 +51,6 @@ const LOG_SERVICE_COLORS: Record<LogService, string> = {
 const LOG_HISTORY_MINUTES = 10 * 60;
 const LOG_MAX_ENTRIES_PER_SERVICE = 3000;
 const LOG_MAX_ENTRIES_TOTAL = LOG_MAX_ENTRIES_PER_SERVICE * LOG_SERVICES.length;
-const LOG_SEEN_KEY_LIMIT = LOG_MAX_ENTRIES_TOTAL * 5;
 const LOG_CONTENT_MAX_WIDTH = 1024;
 const HIDDEN_INDEX_STYLE = {
   position: "absolute",
@@ -64,39 +63,6 @@ const HIDDEN_INDEX_STYLE = {
   clip: "rect(0 0 0 0)",
   whiteSpace: "pre",
 } as const;
-
-function sortLogEntries(entries: LogRow[]): LogRow[] {
-  return [...entries].sort((left, right) => {
-    const leftTime = Date.parse(left.timestamp) || 0;
-    const rightTime = Date.parse(right.timestamp) || 0;
-    if (leftTime === rightTime) {
-      const leftKey = typeof left.id === "number" ? left.id.toString() : left.rowKey;
-      const rightKey = typeof right.id === "number" ? right.id.toString() : right.rowKey;
-      return leftKey.localeCompare(rightKey);
-    }
-    return leftTime - rightTime;
-  });
-}
-
-function toLogRow(entry: LogEntry): LogRow {
-  const service = entry.service ?? "orchestrator";
-  const rowKey =
-    typeof entry.id === "number"
-      ? `${service}:id:${entry.id}`
-      : `${service}:${entry.timestamp}-${Math.random().toString(36).slice(2)}`;
-  return {
-    ...entry,
-    rowKey,
-  };
-}
-
-function getLogKey(entry: LogEntry): string {
-  const service = entry.service ?? "orchestrator";
-  if (typeof entry.id === "number") {
-    return `${service}:id:${entry.id}`;
-  }
-  return `${service}|${entry.timestamp}|${entry.level}|${entry.message}`;
-}
 
 function formatDate(input?: string | null): string {
   if (!input) {
@@ -561,7 +527,9 @@ export default function SystemStatusPage() {
   >({});
   const [isLogFullscreen, setIsLogFullscreen] = useState(false);
   const logContainerRef = useRef<HTMLDivElement | null>(null);
-  const seenLogKeysRef = useRef<Set<string>>(new Set());
+  const [versionRefresh, setVersionRefresh] = useState(0);
+  const [streamEpoch, setStreamEpoch] = useState(0);
+  const pendingLogs = useRef<LogEntry[]>([]);
   const logRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 
   const frontendMetadata = {
@@ -578,11 +546,12 @@ export default function SystemStatusPage() {
       try {
         const response = await api.get<ServiceVersionResponse>("/system/versions");
         if (!cancelled) {
+          setError(null);
           setData(response);
         }
       } catch (err) {
         if (!cancelled) {
-          console.error("Failed to load service version data", err);
+          setData(null);
           setError(err instanceof Error ? err.message : "Failed to load system version data.");
         }
       } finally {
@@ -595,6 +564,14 @@ export default function SystemStatusPage() {
     return () => {
       cancelled = true;
     };
+  }, [versionRefresh]);
+
+  useEffect(() => {
+    const resume = () => {
+      if (!document.hidden) setStreamEpoch(epoch => epoch + 1);
+    };
+    document.addEventListener("visibilitychange", resume);
+    return () => document.removeEventListener("visibilitychange", resume);
   }, []);
 
   useEffect(() => {
@@ -605,21 +582,19 @@ export default function SystemStatusPage() {
       )
     ).then((results) => {
       if (!mounted) return;
-      const allEntries: LogRow[] = [];
+      const allEntries: LogEntry[] = [];
       const errors: Partial<Record<LogService, string>> = {};
       results.forEach((result, index) => {
         const service = LOG_SERVICES[index].id;
         if (result.status === "fulfilled") {
-          allEntries.push(...result.value.map(toLogRow));
+          allEntries.push(...result.value);
         } else {
           const reason = result.reason;
           errors[service] =
             reason instanceof Error ? reason.message : "Failed to fetch logs.";
         }
       });
-      const sorted = sortLogEntries(allEntries);
-      seenLogKeysRef.current = new Set(sorted.map((row) => getLogKey(row)));
-      setLogEntries(sorted);
+      setLogEntries(current => mergeLogs(current, allEntries, LOG_MAX_ENTRIES_TOTAL));
       setLogErrors((prev) => ({ ...prev, ...errors }));
     });
     return () => {
@@ -646,44 +621,37 @@ export default function SystemStatusPage() {
         reconnectTimers.add(timer);
       });
 
+    // A reconnect replays the buffer. Merge in batches, including any
+    // events delivered while the initial history request was in flight.
+    const flush = () => {
+      const incoming = pendingLogs.current;
+      if (!incoming.length) return;
+      pendingLogs.current = [];
+      setLogEntries(current => mergeLogs(current, incoming, LOG_MAX_ENTRIES_TOTAL));
+    };
+    const flushTimer = setInterval(flush, 150);
     const runStreamLoop = async (service: LogService) => {
       let reconnectAttempt = 0;
 
       while (!cancelled && !controller.signal.aborted) {
-        setLogErrors((prev) => {
-          if (!prev[service]) return prev;
-          const next = { ...prev };
-          delete next[service];
-          return next;
-        });
-        setServiceConnected((prev) => ({ ...prev, [service]: true }));
-
+        setServiceConnected(prev => ({ ...prev, [service]: false }));
         try {
-          await streamSystemLogs(
-            "all",
-            (entry) => {
-              const key = getLogKey(entry);
-              if (seenLogKeysRef.current.has(key)) {
-                return;
-              }
-              seenLogKeysRef.current.add(key);
-              setLogEntries((current) => {
-                const next = sortLogEntries([...current, toLogRow(entry)]);
-                const trimmed =
-                  next.length > LOG_MAX_ENTRIES_TOTAL
-                    ? next.slice(-LOG_MAX_ENTRIES_TOTAL)
-                    : next;
-                if (seenLogKeysRef.current.size > LOG_SEEN_KEY_LIMIT) {
-                  seenLogKeysRef.current = new Set(trimmed.map((row) => getLogKey(row)));
-                }
-                return trimmed;
-              });
-            },
-            (message) => {
-              setLogErrors((prev) => ({ ...prev, [service]: message }));
-            },
+          await watchStream(
             controller.signal,
-            service
+            (signal, activity) => streamSystemLogs(
+              "all",
+              entry => { if (!signal.aborted) pendingLogs.current.push(entry); },
+              message => { if (!signal.aborted) setLogErrors(prev => ({ ...prev, [service]: message })); },
+              signal,
+              service,
+              activity
+            ),
+            () => {
+              reconnectAttempt = 0;
+              setLogErrors(prev => ({ ...prev, [service]: undefined }));
+              setServiceConnected(prev => ({ ...prev, [service]: true }));
+              if (service === "orchestrator") setVersionRefresh(value => value + 1);
+            }
           );
 
           if (cancelled || controller.signal.aborted) {
@@ -721,10 +689,12 @@ export default function SystemStatusPage() {
     return () => {
       cancelled = true;
       controller.abort();
+      clearInterval(flushTimer);
+      flush();
       reconnectTimers.forEach((timer) => clearTimeout(timer));
       reconnectTimers.clear();
     };
-  }, [isLogPaused]);
+  }, [isLogPaused, streamEpoch]);
 
   const toggleLevel = (level: LogLevel) => {
     setSelectedLevels((current) => {
@@ -798,30 +768,32 @@ export default function SystemStatusPage() {
     message: logErrors[id],
   })).filter((item): item is { label: string; message: string } => Boolean(item.message));
 
-  const exportableLogsText = [
-    "System Logs Export",
-    `Generated: ${new Date().toISOString()}`,
-    `Frontend commit: ${frontendMetadata.gitSha ?? "unknown"}`,
-    ...(data?.services.map((service) => `${service.id} commit: ${service.git_sha ?? "unknown"}`) ?? [
-      "Service commits: unavailable",
-    ]),
-    `Visible entries: ${filteredLogs.length} of ${logEntries.length}`,
-    `Status: ${statusText}`,
-    `Services: ${
-      selectedServices.length
-        ? selectedServices.map((id) => LOG_SERVICE_LABELS[id]).join(", ")
-        : "none"
-    }`,
-    `Levels: ${selectedLevels.length ? selectedLevels.join(", ") : "none"}`,
-    `Search query: ${logSearchQuery || "(none)"}`,
-    ...errorEntries.map((item) => `Error (${item.label}): ${item.message}`),
-    "",
-    ...filteredLogs.map(formatLogEntryForExport),
-  ]
-    .filter((line): line is string => line !== null)
-    .join("\n");
-
   const downloadVisibleLogs = () => {
+    const exportableLogsText = [
+      "System Logs Export",
+      `Generated: ${new Date().toISOString()}`,
+      `Latest visible entry: ${filteredLogs.at(-1)?.timestamp ?? "none"}`,
+      `Versions checked: ${data?.generated_at ?? "unavailable"}`,
+      `Loaded web bundle: ${frontendMetadata.gitSha ?? "unknown"}`,
+      ...(data?.services.map((service) => `${service.id} commit: ${service.git_sha ?? "unknown"}`) ?? [
+        "Service commits: unavailable",
+      ]),
+      `Visible entries: ${filteredLogs.length} of ${logEntries.length}`,
+      `Status: ${statusText}`,
+      `Services: ${
+        selectedServices.length
+          ? selectedServices.map((id) => LOG_SERVICE_LABELS[id]).join(", ")
+          : "none"
+      }`,
+      `Levels: ${selectedLevels.length ? selectedLevels.join(", ") : "none"}`,
+      `Search query: ${logSearchQuery || "(none)"}`,
+      ...errorEntries.map((item) => `Error (${item.label}): ${item.message}`),
+      "",
+      ...filteredLogs.map(formatLogEntryForExport),
+    ]
+      .filter((line): line is string => line !== null)
+      .join("\n");
+
     const blob = new Blob([exportableLogsText], { type: "text/plain;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
@@ -1086,7 +1058,7 @@ export default function SystemStatusPage() {
             type="button"
             onClick={() => {
               setLogEntries([]);
-              seenLogKeysRef.current.clear();
+              pendingLogs.current = [];
             }}
             style={{
               border: "1px solid #d1d5db",

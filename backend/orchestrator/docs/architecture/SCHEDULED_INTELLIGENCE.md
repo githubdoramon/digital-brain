@@ -528,3 +528,22 @@ before resolving graph labels. Rank linked claim keys before reading the
 first twelve visible claims. Final results still come through the viewer's
 graph access and currentness checks. Scheduled assignee choices use the
 opaque IDs in the fitted model context.
+
+### Bounded model recovery and graph reads
+
+Reconciliation uses low reasoning effort and balanced groups of up to eight
+candidates, with smaller groups when the configured output budget falls below
+2,400 tokens per candidate. This is a sizing heuristic. The response schema
+limits the result to the group's size plus the existing allowance for an
+overlooked project. On output exhaustion, split multi-source extraction or
+multi-candidate reconciliation immediately. Singletons retain one compact
+retry. The `output_limit` event records stage, width, time and recovery action.
+
+Project link deduplication, proposed-task completion and pending review lock
+only the pending owner row in `intelligence_proposals`. All three read the
+visible graph projection and recheck status on the locked row. Migration 0126
+checks the proposal, target, active decisions and citations in one dependency
+walk. Embedded references retain their own visibility checks. Only assertion
+heads require version and participant traversal. Task context checks ordered
+candidate pages until 80 visible records are available or the candidates run
+out. Assignment lookup time appears separately as `context_task_assignments`.

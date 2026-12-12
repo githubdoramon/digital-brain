@@ -511,10 +511,15 @@ def _ask_validated(payload, *, phase):
         }}
 
     def format_for(request):
-        return build_json_schema_response_format(
-            name="scheduled_intelligence",
-            schema=request_schema(knowledge_only, request.get("sources", []), request.get("context")),
-        )
+        schema = request_schema(knowledge_only, request.get("sources", []), request.get("context"))
+        if "candidates" in request:
+            candidates = request["candidates"]
+            extra_project = not knowledge_only and not any(
+                f.get("kind") in {"project", "project_link"} for f in candidates
+            )
+            findings = schema["properties"]["findings"]
+            findings["maxItems"] = min(findings["maxItems"], len(candidates) + int(extra_project))
+        return build_json_schema_response_format(name="scheduled_intelligence", schema=schema)
 
     full_format = format_for(payload)
     context_rejected = False
@@ -546,7 +551,7 @@ def _ask_validated(payload, *, phase):
                     use_fast_model=False,
                     temperature=0.1,
                     stream=True,
-                    reasoning_effort="medium",
+                    reasoning_effort="low" if stage == "reconciliation" else "medium",
                     timeout=300,
                     max_tokens=output,
                     sensitive_payload=True,
@@ -588,7 +593,15 @@ def _ask_validated(payload, *, phase):
                 elapsed_seconds=round(time.monotonic() - started, 1),
             )
             diagnostic("intelligence_output_exhausted", **exc.details)
-            if attempt:
+            # Splittable requests already have a lossless recovery path in
+            # _reconcile / _analyze_batch. Never repeat the entire large call.
+            width = len(fitted.get("candidates" if stage == "reconciliation" else "primary_refs", []))
+            logger.info(
+                "[intelligence] output_limit stage=%s width=%d attempt=%d elapsed_s=%.1f next=%s",
+                stage, width, attempt + 1, time.monotonic() - started,
+                "split" if width > 1 else "fail" if attempt else "compact_retry",
+            )
+            if attempt or width > 1:
                 raise
             logger.info(
                 "[intelligence] stage_retry stage=%s reason=%s input_budget=%d",
@@ -1326,12 +1339,21 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
         if len(candidates["findings"]) > intelligence.MAX_FINDINGS:
             raise ValueError("too_many_findings")
         reconciled = {"findings": [], "deferred_refs": list(candidates.get("deferred_refs", []))}
-        for offset in range(0, len(candidates["findings"]), intelligence.MAX_FINDINGS):
+        # Reserve output for the full structured findings, including evidence
+        # and entity declarations. Balance groups to avoid a tiny final call.
+        _, output = request_limits()
+        limit = max(1, min(8, output // 2400))
+        count = len(candidates["findings"])
+        groups = (count + limit - 1) // limit
+        width = (count + groups - 1) // groups
+        if groups > 1:
+            logger.info("[intelligence] reconciliation_groups candidates=%d width=%d", count, width)
+        for offset in range(0, count, width):
             result = _reconcile(
                 owner,
                 eligible,
                 payload,
-                candidates["findings"][offset : offset + intelligence.MAX_FINDINGS],
+                candidates["findings"][offset : offset + width],
                 context,
                 snapshot=snapshot,
             )

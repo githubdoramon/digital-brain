@@ -69,6 +69,7 @@ def database(monkeypatch, request):
                 "0073_messaging_archive.sql",
                 "0074_telegram_archive.sql",
                 "0075_whatsapp_history_requests.sql",
+                "0125_history_reconciliation.sql",
                 "0076_scheduled_intelligence.sql",
                 "0077_intelligence_failures.sql",
                 "0078_messaging_source_links.sql",
@@ -681,7 +682,8 @@ def test_subject_repair_receives_rejected_ref_and_commits_supported_result(datab
     assert len(store.knowledge_for(OWNER)) == 1
 
 
-def test_reconciliation_groups_candidates_with_only_their_cited_source_text(database, monkeypatch):
+@pytest.mark.parametrize("count, widths", [(7, [7]), (9, [5, 4]), (20, [7, 7, 6])])
+def test_reconciliation_groups_candidates_with_only_their_cited_source_text(database, monkeypatch, count, widths):
     import json
 
     setup_owner(database)
@@ -693,7 +695,7 @@ def test_reconciliation_groups_candidates_with_only_their_cited_source_text(data
             "predicate": f"observation_{index}",
             "evidence": [{"ref": batch[0]["ref"], "span_index": 0, "quote": None}],
         }
-        for index in range(7)
+        for index in range(count)
     ]
     requests = []
 
@@ -712,8 +714,8 @@ def test_reconciliation_groups_candidates_with_only_their_cited_source_text(data
 
     monkeypatch.setattr(model, "call_llm_json", ask)
     _, findings = model.analyze(OWNER, batch, knowledge_only=True)
-    assert len(findings) == 7
-    assert [len(request["candidates"]) for request in requests[1:]] == [7]
+    assert len(findings) == count
+    assert [len(request["candidates"]) for request in requests[1:]] == widths
 
 
 def test_rejected_batches_defer_without_receipts_then_pause_and_allow_other_sources(

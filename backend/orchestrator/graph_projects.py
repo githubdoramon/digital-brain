@@ -18,6 +18,14 @@ TASKS = "graph_visible_tasks" if db.GRAPH_TASK_SCHEMA else "todos"
 PROPOSALS = "graph_proposals" if db.GRAPH_TASK_SCHEMA else "intelligence_proposals"
 MESSAGES = "graph_reader_messages" if db.GRAPH_TASK_SCHEMA else "messaging_messages"
 
+# Lock only the base row. The visible projection includes optional targets
+# (Postgres rejects row locks on their nullable side). Match current status
+# on the locked row too, in case another reviewer acted during the wait.
+PENDING_PROPOSALS = f"""{PROPOSALS} v JOIN intelligence_proposals locked
+    ON locked.proposal_id=v.proposal_id AND locked.user_email=v.user_email
+    AND locked.status=v.status AND locked.status='pending'"""
+
+
 # Resolve exact project endpoints before reading memberships or claim participants.
 def scoped_members(project_keys):
     return f"""

@@ -10,6 +10,7 @@ from psycopg.types.json import Jsonb
 
 import db
 import graph_task_link_reads as task_links
+from observability import learning_activity
 
 
 class TaskConflict(Exception):
@@ -300,13 +301,16 @@ def assignment_reads(cur, owner, ids):
     if not owner or not ids:
         return {}
     bind(cur, owner)
-    cur.execute(
-        """WITH visible AS MATERIALIZED (
+    learning_activity.execute(
+        cur, "context_task_assignments",
+        """WITH candidates AS MATERIALIZED (
         SELECT requested.todo_id,o.node_id
         FROM (SELECT DISTINCT unnest(%s::text[]) AS todo_id) requested
         JOIN graph_node_origins o
           ON o.relation='todos' AND o.row_key=jsonb_build_array(requested.todo_id)
-        WHERE graph_can_read_nodes(ARRAY[o.node_id])
+      ), visible AS MATERIALIZED (
+        SELECT c.* FROM candidates c
+        JOIN graph_readable_roots(ARRAY(SELECT node_id FROM candidates)) v USING(node_id)
       )
       SELECT t.todo_id,e.basis_id AS assignment_id,e.basis_version AS assignment_version,
         CASE WHEN n.kind='principal' THEN 'user' ELSE n.kind END AS assignee_kind,

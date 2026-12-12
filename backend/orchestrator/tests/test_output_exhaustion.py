@@ -127,7 +127,7 @@ def test_reconciliation_exhaustion_splits_without_reextracting(database, monkeyp
     _, findings = model.analyze(OWNER, batch, knowledge_only=True)
     assert len(findings) == 2
     assert sum("candidates" not in call for call in calls) == 1
-    assert [len(call["candidates"]) for call in calls if "candidates" in call] == [2, 2, 1, 1]
+    assert [len(call["candidates"]) for call in calls if "candidates" in call] == [2, 1, 1]
 
 
 def test_extraction_exhaustion_splits_primary_sources_without_losing_coverage(
@@ -138,9 +138,11 @@ def test_extraction_exhaustion_splits_primary_sources_without_losing_coverage(
         ingest(database, ident=f"source-{i}", body=f"A synthetic observation number {i}.")
     batch = store.next_batch(OWNER, FUTURE)
     succeeded = []
+    widths = []
 
     def ask(prompt, **kwargs):
         payload = json.loads(prompt)
+        widths.append(len(payload["primary_refs"]))
         if len(payload["primary_refs"]) > 1:
             raise llm_helpers.LLMOutputExhaustedError()
         succeeded.extend(payload["primary_refs"])
@@ -149,6 +151,7 @@ def test_extraction_exhaustion_splits_primary_sources_without_losing_coverage(
     monkeypatch.setattr(model, "call_llm_json", ask)
     _, findings = model.analyze(OWNER, batch, knowledge_only=True)
     assert not findings
+    assert sorted(widths) == [1, 1, 1, 2, 3]
     assert sorted(succeeded) == sorted(row["ref"] for row in batch)
 
 

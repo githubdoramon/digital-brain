@@ -460,9 +460,22 @@ def log_delivery_sample(owner):
                           count(*) FILTER (WHERE h.state='stalled' AND h.reason='send_unconfirmed') AS stalled_unconfirmed,
                           count(*) FILTER (WHERE h.state='stalled' AND h.reason='source_unavailable') AS source_unavailable,
                           count(*) FILTER (WHERE h.state='complete') AS complete,
+                          count(*) FILTER (WHERE h.reason='alias_covered') AS alias_covered,
+                          count(*) FILTER (WHERE h.state='stalled' AND h.recovery_proof IS NULL
+                             AND h.reason IN ('empty_response','repeated_page','response_timeout')) AS archive_checks_due,
+                          count(*) FILTER (WHERE h.state='stalled' AND h.recovery_proof IS NOT NULL) AS checked_stalled,
                           min(h.next_attempt_at) FILTER (WHERE h.state IN ('ready','waiting')) AS next_check_at
                    FROM whatsapp_history_cursors h JOIN messaging_accounts a USING(account_id)
                    WHERE a.user_email=%s AND a.provider='whatsapp'""",
+                (owner,),
+            ),
+            "whatsapp_recovery": (
+                """SELECT coalesce(jsonb_object_agg(proof,n),'{}') AS stalled_by_proof FROM (
+                       SELECT h.recovery_proof AS proof,count(*) AS n
+                       FROM whatsapp_history_cursors h JOIN messaging_accounts a USING(account_id)
+                       WHERE a.user_email=%s AND a.provider='whatsapp' AND h.state='stalled'
+                         AND h.recovery_proof IS NOT NULL GROUP BY h.recovery_proof
+                   ) groups_by_proof""",
                 (owner,),
             ),
             "whatsapp_inbox": (

@@ -570,7 +570,8 @@ export async function streamSystemLogs(
   onEntry: (entry: LogEntry) => void,
   onError: (message: string) => void,
   signal?: AbortSignal,
-  service: LogService = "orchestrator"
+  service: LogService = "orchestrator",
+  onActivity?: () => void
 ): Promise<void> {
   const params = new URLSearchParams();
   if (level !== "all") {
@@ -603,6 +604,7 @@ export async function streamSystemLogs(
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
+    onActivity?.(); // Includes the five-second SSE keep-alive comments.
 
     buffer += decoder.decode(value, { stream: true });
     const lines = buffer.split("\n");
@@ -643,6 +645,7 @@ export async function getSystemLogs(
   const base = LOG_SERVICE_BASES[service];
   const response = await fetch(`${base}/system/logs?${params.toString()}`, {
     method: "GET",
+    cache: "no-store",
     headers: { "Content-Type": "application/json" },
   });
   if (!response.ok) {

@@ -630,3 +630,30 @@ address cannot block the active request's grace period. Migration 0124
 rechecks exhausted pairs with a cutoff-complete counterpart and permits
 one final request if the evidence is insufficient. It preserves live
 attempts, access refusals and completed cursors.
+
+### Recovery of exhausted history requests
+
+Migration 0125 leaves the existing cursor and attempts intact. On idle polls the
+worker picks one previously unchecked stall caused by an empty reply, repeated
+page or response timeout. A verified, conflict-free direct alias in the same
+account must have reached the import cutoff. If the short sequence was sparse,
+disjoint or insufficient, PostgreSQL compares all retained eligible originals
+from the pair. Three unique, direction-matched texts at separate times at or
+after the requested boundary must share a single offset within two seconds.
+A shared later sequence connects the two retained ranges. A conflict at the
+boundary, disjoint archives, a phone refusal or a mapping by itself cannot
+establish coverage. The original conversation, cursor and message keys survive.
+
+If the check fails, the worker can request one overlapping page of 100 only
+when a distinct third or later nearby message is available as an anchor. It
+uses at most the 25th following message. A stalled fourth request triggers a final local check for new evidence.
+The cursor moves only on real progress. New verified mappings and peers reaching the cutoff can reopen a
+local check without renewing a spent fourth attempt.
+
+The attempt trace reports comparisons, counts and approximate range gaps in
+days. No text, addresses or message keys enter these diagnostics. Every
+delivery sample includes `archive_checks_due`, `checked_stalled`,
+`alias_covered` and `whatsapp_recovery.stalled_by_proof`. The latter persists
+across restarts and distinguishes absent mappings, incomplete counterparts,
+disjoint ranges and inconclusive content comparisons. A zero due count only
+means all eligible stalls have been checked.

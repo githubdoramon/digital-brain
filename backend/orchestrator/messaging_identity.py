@@ -118,6 +118,10 @@ def retain_mapping(cur, account_id, mapping):
     if db.GRAPH_TASK_SCHEMA and (conflict or not already_verified):
         from messenger_revisions import reconcile_mapping
         reconcile_mapping(cur, account_id, mapping)
+    if not conflicted and not already_verified:
+        cur.execute("""UPDATE whatsapp_history_cursors SET recovery_proof=NULL
+                       WHERE account_id=%s AND external_chat_id IN (%s,%s) AND state='stalled'
+                         AND recovery_proof='unmapped'""", (account_id, lid, pn))
     if conflicted:
         cur.execute("""UPDATE whatsapp_history_cursors h SET state='ready',reason=NULL,
                        attempts=0,next_attempt_at=now()

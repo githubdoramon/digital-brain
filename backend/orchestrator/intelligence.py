@@ -478,18 +478,22 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
                     ) e
                 ), matches AS (
                     SELECT todo_id FROM todos WHERE learning_words @@ to_tsquery('simple',%s)
+                        AND owner_email=%s
                     UNION SELECT todo_id FROM todos WHERE owner_email=%s AND status='pending' AND due_date<=CURRENT_DATE+14
                     UNION SELECT o.row_key->>0 FROM linked l JOIN graph_node_origins o
                         ON o.node_id=l.subject_id AND o.relation='todos'
                 ), candidates AS MATERIALIZED (
-                    SELECT o.node_id,{intelligence_graph.TASK_FIELDS} FROM matches JOIN todos t USING(todo_id)
+                    SELECT o.node_id,t.todo_id,t.updated_at FROM matches JOIN todos t USING(todo_id)
                     JOIN graph_node_origins o ON o.relation='todos' AND o.row_key=jsonb_build_array(t.todo_id)
                     JOIN graph_nodes n USING(node_id) JOIN graph_scopes s USING(scope_id)
                     WHERE (t.analysis_owner IS NULL OR t.analysis_owner=%s) AND s.owner_email=%s
-                ) SELECT {intelligence_graph.TASK_FIELDS} FROM candidates t
-                JOIN graph_readable_roots(ARRAY(SELECT node_id FROM candidates)) visible USING(node_id)
-                ORDER BY t.updated_at DESC LIMIT 80""",
-                (contact_ids, query, owner, owner, owner),
+                ) SELECT {intelligence_graph.TASK_FIELDS} FROM candidates c
+                JOIN graph_readable_page(ARRAY(
+                    SELECT node_id FROM candidates ORDER BY updated_at DESC,todo_id
+                ),80) visible USING(node_id)
+                JOIN todos t ON t.todo_id=c.todo_id
+                ORDER BY t.updated_at DESC,t.todo_id""",
+                (contact_ids, query, owner, owner, owner, owner),
             )
             tasks = intelligence_graph.task_assignments(cur, owner, cur.fetchall())
         else:
@@ -1310,10 +1314,10 @@ def _save_proposal(cur, owner, f):
         )
         learning_activity.execute(
             cur, "proposal_check_existing_link",
-            f"""SELECT proposal_id, payload, evidence FROM {graph_projects.PROPOSALS}
-            WHERE user_email=%s AND kind='project_link' AND status='pending'
-            AND payload->>'project_id'=%s AND payload->>'record_kind'=%s AND payload->>'record_id'=%s
-            FOR UPDATE""",
+            f"""SELECT v.proposal_id, v.payload, v.evidence FROM {graph_projects.PENDING_PROPOSALS}
+            WHERE v.user_email=%s AND v.kind='project_link'
+            AND v.payload->>'project_id'=%s AND v.payload->>'record_kind'=%s AND v.payload->>'record_id'=%s
+            FOR UPDATE OF locked""",
             (owner, f["project_id"], f["record_kind"], f["record_id"]),
         )
         pending = cur.fetchone()
@@ -1363,9 +1367,9 @@ def _complete_task(cur, owner, f, task, batch, _context):
     refs = {(r["source_id"],r["part"]): r for r in batch}
     boundary = task["created_at"]
     if task.get("is_proposal"):
-        cur.execute(f"""SELECT evidence,created_at FROM {graph_projects.PROPOSALS}
-            WHERE proposal_id=%s AND user_email=%s AND status='pending'
-            AND created_at=%s FOR SHARE""", (task["todo_id"], owner, task["created_at"]))
+        cur.execute(f"""SELECT v.evidence,v.created_at FROM {graph_projects.PENDING_PROPOSALS}
+            WHERE v.proposal_id=%s AND v.user_email=%s
+            AND v.created_at=%s FOR UPDATE OF locked""", (task["todo_id"], owner, task["created_at"]))
         proposal = cur.fetchone()
         if not proposal:
             return

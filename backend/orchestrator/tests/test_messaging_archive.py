@@ -246,6 +246,7 @@ def database(monkeypatch):
         conn.execute(migration.read_text())
         conn.execute(migration.with_name("0074_telegram_archive.sql").read_text())
         conn.execute(migration.with_name("0075_whatsapp_history_requests.sql").read_text())
+        conn.execute(migration.with_name("0125_history_reconciliation.sql").read_text())
         conn.execute(migration.with_name("0078_messaging_source_links.sql").read_text())
         conn.execute(migration.with_name("0092_messenger_identity_profiles.sql").read_text())
         # This fixture intentionally models only archive tables. Full migration
@@ -2038,3 +2039,76 @@ def test_late_waiting_cursor_does_not_block_active_alias_grace(database, proto):
         assert conn.execute("""SELECT count(*) n FROM whatsapp_history_cursors
             WHERE next_attempt_at>now() AND next_attempt_at<now()+interval '15 seconds'
               AND request_token=%s AND attempts=1""", (request["request_token"],)).fetchone()["n"] == 1
+
+
+@pytest.mark.parametrize("case", ["match", "gap", "duplicate", "skew", "conflict", "mismatched_sender", "refused"])
+def test_stalled_archive_search_beyond_first_sixteen(database, case):
+    import whatsapp_history as history
+
+    lid, phone = "987654@lid", "15550000001@s.whatsapp.net"
+    account = ingest(chat=lid, sender=lid)
+    account_id = account["account_id"]
+    for i in range(1, 21):
+        ingest(chat=lid, sender=lid, id=f"left-{i}", time=f"2026-01-01T12:00:{i:02}+00:00", body=f"Local {i}")
+    for i in range(18, 21):
+        day = "2025-12-30" if case == "gap" else "2026-01-01"
+        shift = 2 if case == "skew" and i == 19 else 1
+        ingest(id=f"right-{i}", time=f"{day}T12:00:{i+shift:02}+00:00", body=f"Local {i}")
+    if case == "duplicate":
+        ingest(id="duplicate", time="2026-01-01T12:00:25+00:00", body="Local 18")
+    with database() as conn:
+        conn.execute("UPDATE messaging_messages SET forwarded=false")
+        if case == "mismatched_sender":
+            conn.execute("UPDATE messaging_messages SET outgoing=true WHERE external_id='right-18'")
+        conn.execute("INSERT INTO messaging_identity_mappings(account_id,lid,phone,conflicted) VALUES (%s,%s,%s,%s)",
+                     (account_id, lid, phone, case == "conflict"))
+        conn.execute("""INSERT INTO whatsapp_history_cursors
+                     (account_id,external_chat_id,oldest_timestamp_ms,oldest_message_id,oldest_from_me,state,reason,attempts)
+                     VALUES (%s,%s,1700000000000,'past',false,'complete','cutoff_reached',0),
+                            (%s,%s,1767268800000,'ABC',false,'stalled',%s,3)""",
+                     (account_id, phone, account_id, lid, "source_unavailable" if case == "refused" else "repeated_page"))
+    traces = []
+    request = history.claim_request(account_id, account["generation"], traces=traces)
+    assert "Local " not in repr(traces) and lid not in repr(traces) and phone not in repr(traces)
+    if case == "match":
+        assert request is None and traces[0]["proof"] == "archive_sequence"
+        assert traces[0]["near_boundary"] == "disjoint_windows" and traces[0]["matched_times"] == 3
+    elif case == "refused":
+        assert request is None and not traces
+    else:
+        if case == "gap":
+            assert traces[0]["proof"] == "disjoint_archives" and traces[0]["gap_days"] == 2
+        assert request["oldest_message_id"] == "left-20"
+        assert history.finish_send(account_id, account["generation"], request, "receipt")
+        history_due(database, account_id)
+        assert history.claim_request(account_id, account["generation"]) is None
+    with database() as conn:
+        row = conn.execute("SELECT * FROM whatsapp_history_cursors WHERE external_chat_id=%s", (lid,)).fetchone()
+        assert row["oldest_message_id"] == "ABC"
+        assert row["state"] == ("complete" if case == "match" else "stalled")
+        assert row["recovery_proof"] == (None if case == "refused" else traces[0]["proof"])
+
+
+def test_archive_rechecks_new_mapping_without_repeating_exhausted_requests(database):
+    import messaging_identity
+    import whatsapp_history as history
+
+    lid, phone = "987654@lid", "15550000001@s.whatsapp.net"
+    account = ingest(chat=lid, sender=lid)
+    account_id = account["account_id"]
+    ingest()
+    with database() as conn:
+        conn.execute("""INSERT INTO whatsapp_history_cursors
+                     (account_id,external_chat_id,oldest_timestamp_ms,oldest_message_id,oldest_from_me,state,reason,attempts)
+                     VALUES (%s,%s,1700000000000,'past',false,'complete','cutoff_reached',0),
+                            (%s,%s,1767268800000,'ABC',false,'stalled','response_timeout',4)""",
+                     (account_id, phone, account_id, lid))
+    assert history.claim_request(account_id, account["generation"]) is None
+    with database() as conn:
+        assert conn.execute("SELECT recovery_proof FROM whatsapp_history_cursors WHERE external_chat_id=%s",
+                            (lid,)).fetchone()["recovery_proof"] == "unmapped"
+        messaging_identity.retain_mapping(conn.cursor(), account_id, {"lid": lid, "phone": phone})
+    assert history.claim_request(account_id, account["generation"]) is None
+    with database() as conn:
+        row = conn.execute("SELECT * FROM whatsapp_history_cursors WHERE external_chat_id=%s", (lid,)).fetchone()
+        assert row["reason"] == "alias_covered" and row["attempts"] == 4
