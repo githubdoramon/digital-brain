@@ -647,6 +647,14 @@ def exercise_claims():
         }) == "facts_created")
         conn.commit()
 
+        check("concept_scope_checks", any(
+            row["entity_ref"] == concept and row["label"] == "Violet"
+            for row in knowledge.entities_for(OWNER, query="Violet")
+        ))
+        check("concept_scope_checks", not any(
+            row["entity_ref"] == concept for row in knowledge.entities_for(OTHER, query="Violet")
+        ))
+
         # A summary can still depend on a superseded premise via its rendered pin.
         graph_projects.bind(cur, OWNER)
         contact = "contact:release-child"

@@ -163,6 +163,9 @@ see `backend/orchestrator/docs/architecture/TELEGRAM_INGESTION.md`.
 WhatsApp older-history requests use `whatsapp_history.py` with persisted anchors,
 a six-month import cutoff, bounded retries, and a patched native wheel built by
 `vendor/tryx` in the Docker build stage.
+Keep WhatsApp anchors in milliseconds in PostgreSQL and pass Unix seconds
+to the on-demand request despite the field suffix. Migration 0120 requeues
+affected attempts and records calendar skips separately from model extractions.
 Enable/pair explicitly through `/messaging/*` (frontend proxy required).
 Keep session keys private under `storage/whatsapp` and `storage/telegram`, excluded from Git/build contexts.
 Messages and revisions live in owner-scoped PostgreSQL tables. Audio and images are

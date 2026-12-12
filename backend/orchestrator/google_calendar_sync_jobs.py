@@ -90,7 +90,11 @@ def sync_once(*, now_utc: datetime | None = None) -> dict[str, int]:
                         time_max=window_end,
                     )
                     seen_ids: set[str] = set()
-                    for provider_event in provider_events:
+                    occurrences = events_service.calendar_occurrences(provider_events)
+                    if len(provider_events) > len(occurrences):
+                        logger.info("[calendar] overlapping_page_rows provider=%s ignored=%d",
+                                    "google", len(provider_events) - len(occurrences))
+                    for provider_event in occurrences:
                         provider_id = str(provider_event.get("id") or "").strip()
                         if not provider_id:
                             continue
@@ -137,7 +141,7 @@ def sync_once(*, now_utc: datetime | None = None) -> dict[str, int]:
         _LAST_ERROR = "; ".join(errors)[:1000] if errors else None
 
     logger.info(
-        "[google_calendar.sync] completed accounts=%d events=%d reconciled=%d weekly=%s errors=%d",
+        "[google_calendar.sync] completed accounts=%d occurrences_seen=%d reconciled=%d weekly=%s errors=%d",
         len(connections),
         synced_count,
         reconciled_count,

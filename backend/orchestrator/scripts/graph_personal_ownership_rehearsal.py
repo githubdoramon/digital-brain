@@ -83,8 +83,41 @@ def run():
             conn.execute("SELECT graph_change_association('EVENT_CONTACT','legacy-event','legacy-contact',true,'{}')")
             conn.commit()
 
-        assert run_pending_migrations() == ["0114_personal_record_ownership.sql", "0116_learning_context_indexes.sql", "0117_learning_query_paths.sql",
-              "0118_unaccent_search_triggers.sql", "0119_learning_throughput.sql"]
+        assert run_pending_migrations(through="0119") == [
+            "0114_personal_record_ownership.sql", "0116_learning_context_indexes.sql",
+            "0117_learning_query_paths.sql", "0118_unaccent_search_triggers.sql", "0119_learning_throughput.sql",
+        ]
+        with as_viewer(OWNER), db.get_conn() as conn:
+            conn.execute("INSERT INTO intelligence_state(user_email) VALUES(%s) ON CONFLICT DO NOTHING", (OWNER,))
+            conn.execute("UPDATE events SET start_date=now()+interval '1 day', summary=repeat('a',5100)")
+            conn.execute("UPDATE events SET summary='Changed agenda'")
+            conn.execute("INSERT INTO messaging_accounts(account_id,user_email,provider) VALUES('fixture',%s,'whatsapp')", (OWNER,))
+            conn.execute("""INSERT INTO whatsapp_history_cursors
+                (account_id,external_chat_id,oldest_message_id,oldest_from_me,oldest_timestamp_ms,state,attempts,reason)
+                VALUES ('fixture','a','anchor',false,1700000000000,'waiting',2,'empty_response'),
+                       ('fixture','b','anchor',false,1700000000000,'stalled',3,'source_unavailable'),
+                       ('fixture','c','anchor',false,1700000000000,'complete',1,'source_exhausted')""")
+            conn.commit()
+        assert run_pending_migrations() == ["0120_calendar_and_history.sql"]
+        with as_viewer(OWNER), db.get_conn() as conn:
+            import intelligence
+
+            cursor = conn.execute("""SELECT state,attempts,oldest_timestamp_ms FROM whatsapp_history_cursors
+                                     WHERE account_id='fixture' ORDER BY external_chat_id""").fetchall()
+            assert [(r["state"], r["attempts"]) for r in cursor] == [("ready",0),("stalled",3),("complete",1)]
+            assert all(r["oldest_timestamp_ms"] == 1700000000000 for r in cursor)
+            with conn.cursor() as cur:
+                now = cur.execute("SELECT now() AS stamp").fetchone()["stamp"]
+                report = intelligence.progress_with_cursor(cur, OWNER, now)
+                assert report["calendar_skips"] == {"superseded": 2}, report
+                assert report["calendar_backlog"][0]["occurrences"] == 1
+                cur.execute("UPDATE events SET is_cancelled=true")
+                cur.execute("UPDATE events SET is_cancelled=true")
+                cur.execute("UPDATE events SET is_cancelled=false")
+                report = intelligence.progress_with_cursor(cur, OWNER, now)
+                assert report["calendar_skips"] == {"superseded": 3, "cancelled": 1}, report
+                assert report["remaining_by_kind"]["event"] == 1
+            conn.commit()
         assert run_pending_migrations() == []
         with db.get_conn() as conn:
             check_part_projection(conn)

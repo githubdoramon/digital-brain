@@ -262,3 +262,34 @@ def test_calendar_routing_uses_occurrence_links_and_independent_project_work():
     previous = {**event}
     event["routing_text"] = "Cancelled"
     assert set(candidates(projects, event, [previous])) == {"aurora", "atlas"}
+
+
+def test_deferred_brief_keeps_turn_across_empty_retry_poll(monkeypatch):
+    import project_brief_trials as worker
+
+    gate = worker.llm_admission
+    endpoint = "https://fixture.invalid"
+    monkeypatch.setenv("LLM_BASE_URL", endpoint)
+    monkeypatch.setattr(gate, "_STATES", {})
+    job = {"state": {"projects": {"map": {"id": "map", "generated": False}}}}
+    claims = iter([job, None, job])
+    saved = []
+    monkeypatch.setattr(worker, "claim", lambda: next(claims))
+    monkeypatch.setattr(worker, "next_arrival", lambda *a, **kw: (True, None))
+    monkeypatch.setattr(worker, "finish", lambda _, **kw: saved.append(kw))
+
+    def generate(project):
+        with gate.request_slot(endpoint):
+            return {**project, "generated": True}
+
+    monkeypatch.setattr(worker.model, "generate", generate)
+    with gate.background_work("knowledge"), gate.request_slot(endpoint):
+        assert worker.process_once()
+        assert saved == [{"defer_seconds": 5}]
+        assert not worker.process_once()
+        with gate.background_work("summaries"):
+            assert not gate.background_ready()
+    assert gate.status()[0]["waiting_order"] == ["project_briefs", "summaries"]
+    assert worker.process_once()
+    assert saved[-1]["state"]["projects"]["map"]["generated"]
+    assert gate.status()[0]["waiting_order"] == ["summaries"]

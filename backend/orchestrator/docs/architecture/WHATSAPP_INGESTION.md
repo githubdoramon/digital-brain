@@ -153,8 +153,18 @@ existing archived messages are not purged.
 Upstream whatsapp-rust **does** expose
 [`Client::fetch_message_history`](https://github.com/oxidezap/whatsapp-rust/blob/main/src/pdo.rs).
 It asks the primary phone for older messages using chat JID, oldest known message
-ID, whether that message was outgoing, its timestamp in milliseconds, and a batch
-count. The method returns a request ID; history is delivered asynchronously.
+ID, whether that message was outgoing, its Unix timestamp in seconds, and a batch
+count. The stored cursor uses milliseconds. Convert once at the Tryx call.
+The pinned Rust implementation copies the integer into the wire field unchanged.
+Despite the field name, the [whatsmeow sender](https://github.com/tulir/whatsmeow/blob/main/send.go#L567-L568)
+uses seconds. Migration 0120 grants a fresh attempt budget to previously attempted
+nonterminal cursors and retryable transport or empty-page stalls. It preserves
+anchors, seen IDs, completed chats and explicit source denials.
+
+The send trace reports the wire unit, chat server type, outgoing flag and local
+send receipt. Compare the waiting-page older, same and newer counters with
+empty responses and cursor advances. A send receipt alone cannot establish
+that older history was received. The method returns a request ID; history is delivered asynchronously.
 This is an explicit protocol request, not a guarantee that all requested history
 will be returned.
 

@@ -444,3 +444,26 @@ processed count and success timestamp across samples emits
 `ready_without_progress`. Compare it with the active stages and run cutoff
 before diagnosing a stalled worker. System log exports include the frontend
 commit and the service commits available from the version manifest.
+
+### Calendar and queue recovery in 0120
+
+Provider sync collapses overlapping pages by occurrence ID within a calendar
+and rejects older timestamped changes. A series can contain many independent
+occurrences. A sync count measures occurrences seen. A source revision can
+itself yield multiple text parts. The existing meeting trigger compares the
+normalized meeting content independently of provider watermarks.
+
+Migration 0120 gives pending superseded and cancelled event parts explicit
+skip receipts. New event revisions apply the same check to the previous
+revision and to a newly cancelled head. Restoring an event creates eligible
+work again. This leaves source evidence, brief routing, commitments and
+historical knowledge intact. Coverage includes these receipts in processed
+parts and breaks them out under calendar_skips. The calendar_backlog probe
+counts pending revisions, occurrences, series and part sizes per provider.
+
+Knowledge-only analysis omits work tasks and proposals. Scheduled work
+keeps those checks. Once the source seeder finds no new work it waits one
+minute between maintenance passes. Queued learning and summary workers
+check admission in memory between database polls. A project brief enters
+its model session only after a successful database claim, so empty polls
+during a retry delay cannot withdraw the waiting request.

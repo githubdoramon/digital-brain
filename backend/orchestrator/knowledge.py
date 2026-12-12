@@ -375,14 +375,31 @@ def entities_for(owner, query=None, limit=100):
     with get_conn() as conn, conn.cursor() as cur:
         graph_knowledge.bind(cur, owner)
         graph = bool(graph_knowledge.db.GRAPH_TASK_SCHEMA)
-        subjects = "graph_claim_subject_rows" if graph else graph_knowledge.SUBJECTS
-        items = "graph_claim_rows" if graph else graph_knowledge.ITEMS
         identities = f"({graph_archive.IDENTITY_LOOKUP})" if graph else graph_archive.IDENTITIES
-        version = ",k.assertion_id,k.graph_version" if graph else ""
+        # Resolve subject references without expanding every claim's JSON or
+        # checking every alias. The final visible label and claim still have
+        # to pass the normal graph projections.
+        owned = """SELECT s.subject_ref,v.assertion_id,v.version AS graph_version
+            FROM graph_claim_subject_rows s JOIN graph_claim_keys k USING(knowledge_id)
+            JOIN graph_assertion_versions v ON v.assertion_id=k.assertion_id AND v.version=s.version
+            JOIN graph_scopes scope ON scope.scope_id=v.scope_id
+            WHERE scope.owner_email=%(owner)s AND v.qualifiers->>'deleted_at' IS NULL
+              AND s.subject_ref IS NOT NULL""" if graph else f"""
+            SELECT s.subject_ref FROM {graph_knowledge.SUBJECTS} s JOIN {graph_knowledge.ITEMS} k USING(knowledge_id)
+            WHERE k.user_email=%(owner)s AND k.deleted_at IS NULL AND s.subject_ref IS NOT NULL"""
+        candidate_labels = """WHERE %(query)s::text IS NULL
+            OR subject_ref LIKE 'contact:%%' OR subject_ref LIKE 'identity:%%'
+            OR to_tsvector('simple','Me') @@ to_tsquery('simple',%(words)s)
+            OR subject_ref IN (
+                SELECT a.entity_ref FROM graph_subject_aliases a JOIN graph_scopes scope USING(scope_id)
+                WHERE scope.owner_email=%(owner)s
+                  AND to_tsvector('simple',a.label) @@ to_tsquery('simple',%(words)s)
+            )""" if graph else ""
         readable = """
             WHERE EXISTS (
-                SELECT FROM owned o WHERE o.subject_ref=l.subject_ref
-                  AND graph_can_read_nodes(ARRAY[o.assertion_id])
+                SELECT FROM (SELECT assertion_id,graph_version FROM owned
+                             WHERE subject_ref=l.subject_ref OFFSET 0) o
+                WHERE graph_can_read_nodes(ARRAY[o.assertion_id])
                   AND graph_premises_current(o.assertion_id,o.graph_version)
                 OFFSET 0
             )
@@ -390,10 +407,9 @@ def entities_for(owner, query=None, limit=100):
         learning_activity.execute(
             cur, "context_entity_labels",
             f"""WITH owned AS MATERIALIZED (
-                SELECT s.subject_ref{version} FROM {subjects} s JOIN {items} k USING(knowledge_id)
-                WHERE k.user_email=%(owner)s AND k.deleted_at IS NULL AND s.subject_ref IS NOT NULL
+                {owned}
             ), refs AS MATERIALIZED (
-                SELECT DISTINCT subject_ref FROM owned
+                SELECT DISTINCT subject_ref FROM owned {candidate_labels}
             ), labels AS MATERIALIZED (
                 SELECT s.subject_ref,
                     CASE WHEN i.contact_id IS NOT NULL THEN 'contact:'||i.contact_id ELSE s.subject_ref END AS entity_ref,
@@ -402,7 +418,10 @@ def entities_for(owner, query=None, limit=100):
                     coalesce(e.kind,CASE WHEN s.subject_ref LIKE 'contact:%%' OR s.subject_ref LIKE 'identity:%%'
                       OR s.subject_ref='self' THEN 'person' ELSE 'topic' END) AS kind
                 FROM refs s
-                LEFT JOIN {graph_knowledge.ENTITIES} e ON e.user_email=%(owner)s AND e.entity_ref=s.subject_ref
+                LEFT JOIN LATERAL (
+                    SELECT label,kind FROM {graph_knowledge.ENTITIES}
+                    WHERE user_email=%(owner)s AND entity_ref=s.subject_ref OFFSET 0
+                ) e ON true
                 LEFT JOIN contacts c ON c.contact_id=CASE WHEN s.subject_ref LIKE 'contact:%%' THEN substr(s.subject_ref,9) END
                 LEFT JOIN LATERAL (
                     SELECT i.contact_id,i.display_name FROM {identities} i

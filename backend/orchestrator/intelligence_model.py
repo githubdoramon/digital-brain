@@ -831,7 +831,7 @@ def _reconcile(owner, batch, payload, candidates, context):
         owner,
         cited_batch,
         " ".join(f["statement"] + " " + (f.get("project_goal") or "") for f in candidates),
-        work_graph=not payload.get("knowledge_only"),
+        work_graph=not payload.get("knowledge_only"), knowledge_only=bool(payload.get("knowledge_only")),
     )
     # References already resolved during extraction must remain visible in phase 2.
     anchors = {
@@ -1101,7 +1101,7 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None):
     )
     if not eligible:
         return {}, []
-    context = intelligence.context_for(owner, eligible, work_graph=not knowledge_only)
+    context = intelligence.context_for(owner, eligible, work_graph=not knowledge_only, knowledge_only=knowledge_only)
     primary_refs = [r["ref"] for r in eligible if not r.get("supporting")]
     supplied = {r["ref"] for r in eligible}
     eligible = eligible + [r for r in context.get("graph_sources", []) if r["ref"] not in supplied][:8]

@@ -128,7 +128,9 @@ def requeue_deferred(owner):
                     AND NOT active.knowledge_only AND active.status<>'succeeded')
                 AND EXISTS(SELECT 1 FROM intelligence_failures f JOIN intelligence_sources s USING(source_id)
                     WHERE f.user_email=r.user_email AND f.knowledge_only=r.knowledge_only
-                    AND s.observed_at<=r.cutoff AND f.next_attempt_at<=NOW())
+                    AND s.observed_at<=r.cutoff AND f.next_attempt_at<=NOW()
+                    AND (f.review OR NOT EXISTS (SELECT FROM intelligence_processed done
+                        WHERE (done.user_email,done.source_id,done.part)=(f.user_email,f.source_id,f.part))))
                 ORDER BY r.cutoff DESC,r.run_id LIMIT 1)""",
             (owner,),
         )

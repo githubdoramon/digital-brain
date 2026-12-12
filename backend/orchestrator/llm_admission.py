@@ -153,6 +153,20 @@ def provider_paused():
         )
 
 
+def wait_for_poll(stop, lane, interval):
+    """Wake a queued worker promptly without repeatedly hitting PostgreSQL."""
+    endpoint = os.getenv("LLM_BASE_URL", "").rstrip("/")
+    deadline = time.monotonic() + interval
+    while (remaining := deadline - time.monotonic()) > 0:
+        with _LOCK:
+            state = _STATES.get(endpoint)
+            queued = state is not None and lane in state.waiting
+            if queued and not _blocked(state, time.monotonic(), lane):
+                return
+        if stop.wait(min(remaining, 0.25) if queued else remaining):
+            return
+
+
 def still_waiting():
     """Recheck a previously blocked lane without registering idle workers."""
     session = _SESSION.get()

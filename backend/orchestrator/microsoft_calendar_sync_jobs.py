@@ -81,7 +81,11 @@ def sync_once(*, now_utc: datetime | None = None) -> dict[str, int]:
                         owner, calendar_id, time_min=window_start, time_max=window_end
                     )
                     seen_ids: set[str] = set()
-                    for provider_event in provider_events:
+                    occurrences = events_service.calendar_occurrences(provider_events)
+                    if len(provider_events) > len(occurrences):
+                        logger.info("[calendar] overlapping_page_rows provider=%s ignored=%d",
+                                    "microsoft", len(provider_events) - len(occurrences))
+                    for provider_event in occurrences:
                         event_id = str(provider_event.get("id") or "").strip()
                         if not event_id:
                             continue
@@ -127,7 +131,7 @@ def sync_once(*, now_utc: datetime | None = None) -> dict[str, int]:
             _LAST_RECONCILIATION_WEEK = (week.year, week.week)
         _LAST_ERROR = "; ".join(errors)[:1000] if errors else None
     logger.info(
-        "[microsoft_calendar.sync] completed accounts=%d events=%d reconciled=%d weekly=%s errors=%d",
+        "[microsoft_calendar.sync] completed accounts=%d occurrences_seen=%d reconciled=%d weekly=%s errors=%d",
         len(connections), synced_count, reconciled_count, reconcile, len(errors),
     )
     return {"events_synced": synced_count, "events_reconciled": reconciled_count}

@@ -60,11 +60,21 @@ def save(cur, owner, finding):
     cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", ("knowledge:" + owner,))
     existing = finding.get("existing_id")
     ref, predicate = finding["subject_ref"], finding["predicate"]
-    cur.execute(
-        """SELECT k.* FROM graph_claim_rows k WHERE user_email=%s AND
-        ((%s::text IS NOT NULL AND knowledge_id=%s) OR (%s::text IS NULL AND subject_ref=%s AND predicate=%s))""",
-        (owner, existing, existing, existing, ref, predicate),
-    )
+    if existing is not None:
+        learning_activity.execute(cur, "claim_by_id",
+            "SELECT * FROM graph_claim_rows WHERE user_email=%s AND knowledge_id=%s", (owner, existing))
+    else:
+        # Match the indexed head before decoding the claim and collecting citations.
+        learning_activity.execute(cur, "claim_by_predicate", """
+            WITH matched AS MATERIALIZED (
+                SELECT k.knowledge_id FROM graph_assertion_versions v
+                JOIN graph_claim_keys k USING(assertion_id) JOIN graph_scopes scope ON scope.scope_id=v.scope_id
+                WHERE scope.owner_email=%s AND v.predicate='LEGACY_CLAIM' AND NOT v.archived_snapshot
+                  AND v.replaced_at IS NULL AND v.qualifiers->>'subject_ref'=%s AND v.qualifiers->>'predicate'=%s
+            )
+            SELECT claim.* FROM matched m CROSS JOIN LATERAL (
+                SELECT * FROM graph_claim_rows WHERE knowledge_id=m.knowledge_id OFFSET 0
+            ) claim""", (owner, ref, predicate))
     old = cur.fetchone()
     cur.execute(
         """SELECT 1 FROM graph_claim_keys k JOIN graph_nodes n ON n.node_id=k.assertion_id

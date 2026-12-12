@@ -353,3 +353,21 @@ def test_request_and_queue_seconds_cross_sampling_boundary(monkeypatch):
     clock[0] = 8
     row, = gate.drain_utilization()
     assert row["request.interactive"] == 1 and row["idle"] == 2 and row["queued.analysis"] == 3
+
+
+def test_queued_worker_wakes_on_release_before_database_poll(monkeypatch):
+    monkeypatch.setattr(gate, "_STATES", {})
+    stop = threading.Event()
+    calls = []
+
+    def release(delay):
+        calls.append(delay)
+        gate._state(ENDPOINT).background = False
+        return len(calls) > 1
+
+    monkeypatch.setattr(stop, "wait", release)
+    with gate.background_work("analysis"):
+        gate._state(ENDPOINT).background = True
+        assert not gate.background_ready()
+    gate.wait_for_poll(stop, "analysis", 10)
+    assert calls == [0.25]

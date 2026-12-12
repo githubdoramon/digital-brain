@@ -64,3 +64,23 @@ def test_calendar_poll_preserves_cancelled_state_and_can_restore(provider, monke
     assert len(states) == 4 and stored["title"] == "Pilot debrief" and stored["summary"] == "Notes from the pilot"
     events.ingest_calendar_event(provider, "calendar", {**poll, "start": {"dateTime": "2026-12-01T11:00:00Z"}})
     assert len(states) == 5 and stored["start_date"].hour == 11 and stored["title"] == "Pilot debrief"
+
+
+def test_calendar_overlapping_pages_choose_latest_per_occurrence():
+    first = {"id": "a", "recurringEventId": "series", "updated": "2026-02-01T10:00:00Z"}
+    second = {**first, "id": "b"}
+    cancelled = {**first, "updated": "2026-02-01T11:00:00Z", "status": "cancelled"}
+    assert list(events.calendar_occurrences([first, second, cancelled, first])) == [cancelled, second]
+
+
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+def test_delayed_calendar_response_cannot_restore_cancelled_occurrence(provider, monkeypatch):
+    monkeypatch.setattr(events, "_get_event_id_by_external_id", lambda _: "occurrence")
+    monkeypatch.setattr(events, "_get_event_by_id", lambda _: {
+        "is_cancelled": True, "raw": {"calendarUpdatedAt": "2026-02-01T11:00:00Z"},
+    })
+    monkeypatch.setattr(events, "ingest_event", lambda _: pytest.fail("stale update"))
+    assert events.ingest_calendar_event(provider, "calendar", {
+        "id": "a", "start": {"dateTime": "2026-02-01T16:00:00Z"},
+        "updated": "2026-02-01T11:30:00+01:00", "status": "confirmed",
+    }) == "occurrence"

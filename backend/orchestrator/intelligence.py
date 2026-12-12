@@ -141,6 +141,10 @@ def next_batch(
                 WHERE user_email=%(owner)s AND review=%(review)s AND knowledge_only=%(history)s
                 AND next_attempt_at<=NOW() OFFSET 0) due ON due.source_id=p.source_id AND due.part={part}"""
         elif review:
+            if indexed:
+                conditions.append("""NOT EXISTS (SELECT FROM intelligence_processed skip
+                    WHERE skip.user_email=p.owner_email AND skip.source_id=p.source_id
+                      AND skip.part=p.part AND skip.skip_reason IS NOT NULL)""")
             conditions.append(f"NOT p.historical AND {part}=0 AND p.observed_at >= %(cutoff)s::timestamptz-INTERVAL '2 days'")
         if not review:
             conditions.append("p.processed_at IS NULL" if indexed else f"""NOT EXISTS (
@@ -235,6 +239,31 @@ def progress_with_cursor(cur, owner, cutoff, *, knowledge_only=False):
     grouped = {row["kind"]: dict(row) for row in cur.fetchall()}
     counts = grouped.pop(None)
     counts.pop("kind")
+    if graph_tasks.enabled() and not knowledge_only:
+        cur.execute("""SELECT r.skip_reason, count(*) AS n FROM intelligence_processed r
+            JOIN intelligence_source_parts p ON (p.source_id,p.part)=(r.source_id,r.part)
+            WHERE r.user_email=%s AND r.skip_reason IS NOT NULL AND p.observed_at<=%s
+            GROUP BY r.skip_reason""", (owner, cutoff))
+        counts["calendar_skips"] = {r["skip_reason"]: r["n"] for r in cur.fetchall()}
+        learning_activity.execute(cur, "calendar_backlog", """
+            WITH pending AS MATERIALIZED (
+                SELECT p.source_id, count(*) AS parts FROM intelligence_source_parts p
+                JOIN intelligence_state st ON st.user_email=p.owner_email
+                WHERE p.owner_email=%s AND p.kind='event' AND NOT p.historical
+                  AND p.processed_at IS NULL AND p.observed_at BETWEEN st.started_at AND %s
+                  AND (p.sent_at IS NULL OR p.sent_at::timestamptz>=st.started_at)
+                GROUP BY p.source_id
+            )
+            SELECT CASE WHEN e.raw->>'calendarProvider' IN ('google','microsoft')
+                        THEN e.raw->>'calendarProvider' ELSE 'other' END AS provider,
+                   count(*) AS revisions, count(DISTINCT s.entity_id) AS occurrences,
+                   count(DISTINCT e.raw->>'recurringEventId') AS series,
+                   count(*) FILTER (WHERE e.raw->>'recurringEventId' IS NOT NULL) AS recurring,
+                   sum(p.parts)::bigint AS parts, max(p.parts) AS largest_revision_parts
+            FROM pending p JOIN intelligence_sources s USING(source_id)
+            LEFT JOIN events e ON e.id=s.entity_id AND e.owner_email=s.owner_email
+            GROUP BY 1""", (owner, cutoff))
+        counts["calendar_backlog"] = [dict(row) for row in cur.fetchall()]
     counts["remaining_by_kind"] = {kind: row["remaining_parts"] for kind, row in grouped.items()}
     cur.execute(
         """SELECT COUNT(*) FILTER (WHERE f.next_attempt_at IS NOT NULL) AS review_retrying,
@@ -258,7 +287,7 @@ def whatsapp_mentions(text):
 
 @learning_activity.stage("load_context")
 @bounded_graph_reads()
-def context_for(owner, batch, extra_text="", *, work_graph=False):
+def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only=False):
     """Bound related retrieval, including dismissed proposals and completed tasks."""
     query = _query(extra_text or " ".join(r["text"] for r in batch))
     identities = list({r["payload"].get("identity_id") for r in batch} - {None})
@@ -385,8 +414,13 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
             learning_activity.execute(
                 cur, "context_graph_knowledge",
                 """WITH matched AS MATERIALIZED (
-                    SELECT knowledge_id,assertion_id,graph_version,updated_at FROM graph_claim_rows
-                    WHERE user_email=%s AND (subject_ref=ANY(%s) OR search_text @@ to_tsquery('simple',%s))
+                    SELECT k.knowledge_id,v.assertion_id,v.version AS graph_version,
+                           (v.qualifiers->>'updated_at')::timestamptz AS updated_at
+                    FROM graph_assertion_versions v JOIN graph_claim_keys k USING(assertion_id)
+                    JOIN graph_scopes scope ON scope.scope_id=v.scope_id
+                    WHERE scope.owner_email=%s AND v.shape='claim' AND NOT v.archived_snapshot
+                      AND v.replaced_at IS NULL AND (v.qualifiers->>'subject_ref'=ANY(%s)
+                        OR to_tsvector('simple',v.qualifiers->>'statement') @@ to_tsquery('simple',%s))
                 ), page AS MATERIALIZED (
                     SELECT * FROM (SELECT * FROM matched ORDER BY updated_at DESC OFFSET 0) ranked
                     WHERE graph_can_read_nodes(ARRAY[assertion_id])
@@ -408,7 +442,9 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
                 (owner, subjects, query),
             )
         knowledge = [dict(r) for r in cur.fetchall()]
-        if graph_tasks.enabled():
+        if knowledge_only:
+            tasks = []
+        elif graph_tasks.enabled():
             learning_activity.execute(
                 cur, "context_graph_tasks",
                 f"""WITH linked AS MATERIALIZED (
@@ -448,7 +484,9 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
             )
             tasks = [dict(r) for r in cur.fetchall()]
         started = perf_counter()
-        if graph_tasks.enabled():
+        if knowledge_only:
+            proposals = []
+        elif graph_tasks.enabled():
             proposals = intelligence_graph.related_proposals(cur, owner, query, conversations)
         else:
             learning_activity.execute(
@@ -464,12 +502,18 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
                 (owner, query, conversations),
             )
             proposals = [dict(r) for r in cur.fetchall()]
-        logger.info("[learning] proposal_context_loaded results=%d conversations=%d elapsed_ms=%.0f",
+        if not knowledge_only:
+            logger.info("[learning] proposal_context_loaded results=%d conversations=%d elapsed_ms=%.0f",
                     len(proposals), len(conversations), (perf_counter()-started)*1000)
         proposal_sources = list({e["source_id"] for p in proposals for e in p["evidence"]})
-        learning_activity.execute(cur, "context_proposal_sources", "SELECT source_id,payload FROM intelligence_sources WHERE source_id=ANY(%s) AND (owner_email IS NULL OR owner_email=%s)",
-                    (proposal_sources, owner))
-        request_sources = cur.fetchall()
+        request_sources = []
+        if proposal_sources:
+            learning_activity.execute(
+                cur, "context_proposal_sources",
+                """SELECT source_id,payload FROM intelligence_sources WHERE source_id=ANY(%s)
+                   AND (owner_email IS NULL OR owner_email=%s)""", (proposal_sources, owner),
+            )
+            request_sources = cur.fetchall()
         for p in proposals:
             if p["kind"] == "task" and p["status"] == "pending":
                 tasks.append(

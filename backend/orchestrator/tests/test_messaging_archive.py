@@ -1384,6 +1384,7 @@ def test_whatsapp_history_reports_why_waiting_cursors_did_not_advance(database, 
     assert stats["chunks_non_blocking_data"] == stats["chunks_without_conversations"] == 1
     assert stats["chunks_on_demand"] == stats["waiting_conversations_matched"] == 3
     assert stats["waiting_conversations_without_anchors"] == stats["waiting_conversations_without_new_anchors"] == 1
+    assert stats["waiting_page_same"] == stats["waiting_page_older"] == 1
     assert stats["waiting_conversations_advanced"] == 1 and stats["accepted_inbox_projections"] == 2
     assert "15550000001" not in repr(stats) and "ABC" not in repr(stats)
 
@@ -1438,11 +1439,16 @@ async def test_whatsapp_requester_invokes_bound_method_with_cursor_and_safe_fail
     method = AsyncMock(return_value="request-id")
     client = SimpleNamespace(advanced=SimpleNamespace(fetch_message_history=method))
     stages = []
-    assert await history.request_once(client, account["account_id"], account["generation"], on_progress=stages.append)
+    traces = []
+    assert await history.request_once(
+        client, account["account_id"], account["generation"], on_progress=stages.append, on_trace=traces.append
+    )
+    assert traces[0]["timestamp_unit"] == "seconds" and traces[0]["send_receipt"]
+    assert "15550000001" not in repr(traces) and "request-id" not in repr(traces)
     assert stages == ["history_claim", "history_send", "history_sent", "history_save_receipt", "history_receipt_saved"]
     args = method.call_args.args
     assert str(args[0].user) == "15550000001" and str(args[0].server) == "s.whatsapp.net"
-    assert args[1:] == ("ABC", False, 1767268800000, 100)
+    assert args[1:] == ("ABC", False, 1767268800, 100)
     history_due(database, account["account_id"])
     method.side_effect = RuntimeError("private protocol error")
     stages.clear()

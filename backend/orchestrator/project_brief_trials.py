@@ -441,12 +441,17 @@ def extend_lease(job):
         return renewed
 
 
-@llm_admission.background_work("project_briefs", poll_seconds=5)
 def process_once():
+    # An empty poll during retry_at must not withdraw a queued model request.
+    # Only a claimed job can consume the turn. Abandoned waiters still expire.
     job = claim()
     if not job:
         return False
+    return _process_job(job)
 
+
+@llm_admission.background_work("project_briefs", poll_seconds=5)
+def _process_job(job):
     arrival = None
     generating = None
     stage = "arrival"

@@ -1753,3 +1753,23 @@ def test_newest_cutoff_gets_two_turns_then_rotates_and_review_cannot_acknowledge
         with database() as conn:
             conn.execute("UPDATE intelligence_runs SET next_attempt_at=NOW()")
             assert not conn.execute("SELECT 1 FROM intelligence_processed").fetchone()
+
+
+def test_knowledge_only_context_does_not_read_work_queues(database, monkeypatch):
+    setup_owner(database)
+    ingest(database)
+    batch = store.next_batch(OWNER, FUTURE)
+    calls = []
+    execute = store.learning_activity.execute
+
+    def track(cur, operation, *args, **kwargs):
+        calls.append(operation)
+        return execute(cur, operation, *args, **kwargs)
+
+    monkeypatch.setattr(store.learning_activity, "execute", track)
+    context = store.context_for(OWNER, batch, knowledge_only=True)
+    assert context["tasks"] == context["proposals"] == []
+    assert "context_knowledge" in calls
+    assert not {"context_tasks", "context_proposals", "context_proposal_sources"}.intersection(calls)
+    store.context_for(OWNER, batch, work_graph=True)
+    assert {"context_tasks", "context_proposals"}.issubset(calls)

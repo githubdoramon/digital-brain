@@ -229,6 +229,11 @@ def observe_history(account_id: str, generation: int, proto, *, outcomes=None, t
                         chat,
                     ),
                 )
+            if waiting and on_demand and anchors:
+                oldest = min(stamp for stamp, _, _ in anchors)
+                boundary = current["oldest_timestamp_ms"]
+                relation = "older" if oldest < boundary else "same" if oldest == boundary else "newer"
+                counts[f"waiting_page_{relation}"] += 1
             if waiting and on_demand and terminal is None and not moved:
                 # A matching page can be followed by more chunks. Leave a grace
                 # period without blocking unrelated chats for the full timeout.
@@ -390,6 +395,7 @@ async def request_once(client, account_id: str, generation: int, *, on_progress=
             on_progress("history_no_request_due")
         return False
     request_id = None
+    server = "unknown"
     try:
         if on_progress:
             on_progress("history_send")
@@ -399,7 +405,9 @@ async def request_once(client, account_id: str, generation: int, *, on_progress=
                 JID(user, server),
                 request["oldest_message_id"],
                 request["oldest_from_me"],
-                request["oldest_timestamp_ms"],
+                # Tryx forwards this integer unchanged. WhatsApp's on-demand
+                # field is named *Ms but takes Unix seconds (whatsmeow send.go).
+                request["oldest_timestamp_ms"] // 1000,
                 REQUEST_COUNT,
             ),
             timeout=30,
@@ -412,7 +420,9 @@ async def request_once(client, account_id: str, generation: int, *, on_progress=
         if on_trace:
             on_trace({"kind": "history_attempt", "stage": "send_result",
                       "attempt_ref": _attempt_ref(request["request_token"]), "attempt": request["attempts"] + 1,
-                      "phone_receipt": bool(request_id), "saved": saved})
+                      "timestamp_unit": "seconds", "chat_type": server,
+                      "anchor_outgoing": request["oldest_from_me"],
+                      "send_receipt": bool(request_id), "saved": saved})
         if on_progress:
             on_progress("history_receipt_saved" if saved else "history_receipt_no_longer_current")
     return True

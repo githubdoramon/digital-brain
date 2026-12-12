@@ -281,6 +281,27 @@ def ingest_external_event(payload: ExternalEventPayload) -> str:
     return event.id
 
 
+def _older_calendar_version(incoming, previous):
+    if not incoming or not previous or incoming == previous:
+        return False
+    try:
+        incoming_at = _parse_google_event_datetime({"dateTime": incoming})
+        previous_at = _parse_google_event_datetime({"dateTime": previous})
+    except ValueError:
+        return False  # Opaque revisions cannot be ordered.
+    return bool(incoming_at and previous_at and incoming_at < previous_at)
+
+
+def calendar_occurrences(rows):
+    """Collapse overlapping pages within one provider calendar, never across occurrences."""
+    latest = {}
+    for row in rows:
+        key = str(row.get("id") or "").strip()
+        if key and not _older_calendar_version(row.get("updated"), latest.get(key, {}).get("updated")):
+            latest[key] = row
+    return latest.values()
+
+
 def ingest_google_calendar_event(calendar_id: str, payload: dict[str, Any]) -> str:
     """Upsert one expanded Google Calendar occurrence using calendar-scoped identity."""
     return ingest_calendar_event("google", calendar_id, payload)
@@ -300,8 +321,21 @@ def ingest_calendar_event(provider: str, calendar_id: str, payload: dict[str, An
     existing_id = _get_event_id_by_external_id(external_identifier)
     if not existing_id and normalized_provider == "google":
         existing_id = _get_event_id_by_external_id(f"google:{provider_event_id}")
+    existing_event = _get_event_by_id(existing_id) if existing_id else None
+    if existing_id and not existing_event:
+        logger.warning("[calendar] existing occurrence unavailable for comparison provider=%s", normalized_provider)
+        return existing_id
+    existing_raw = (existing_event or {}).get("raw") or {}
+    if existing_id and existing_event.get("external_id") != external_identifier:
+        legacy_calendar = existing_raw.get("calendarId") or existing_raw.get("googleCalendarId")
+        if legacy_calendar and legacy_calendar != normalized_calendar_id:
+            existing_id, existing_event, existing_raw = None, None, {}
     normalized_event_id = existing_id or f"{external_identifier}:{uuid4().hex[:8]}"
-    existing_event = _get_event_by_id(normalized_event_id) if existing_id else None
+    # A late page must not restore a cancellation or undo a newer edit.
+    incoming = payload.get("updated")
+    previous = existing_raw.get("calendarUpdatedAt") or existing_raw.get("googleUpdatedAt")
+    if existing_id and _older_calendar_version(incoming, previous):
+        return existing_id
     cancelled = payload.get("status") == "cancelled"
     start_value = payload.get("start") or {}
     end_value = payload.get("end") or {}
@@ -313,9 +347,10 @@ def ingest_calendar_event(provider: str, calendar_id: str, payload: dict[str, An
     start_date = _parse_google_event_datetime(start_value)
     if start_date is None:
         return ""
-    description = str(payload.get("description") or "").strip()
-    existing_raw = (existing_event or {}).get("raw") or {}
     previous_description = str(existing_raw.get("calendarDescription") or existing_raw.get("googleCalendarDescription") or "")
+    description = str(payload.get("description") or "").strip()
+    if description.replace("\r\n", "\n") == previous_description.replace("\r\n", "\n"):
+        description = previous_description
     summary = str((existing_event or {}).get("summary") or "")
     if description != previous_description:
         summary = _append_google_calendar_description(
@@ -330,7 +365,7 @@ def ingest_calendar_event(provider: str, calendar_id: str, payload: dict[str, An
         "calendarEventId": provider_event_id,
         **calendar_days,
         "calendarStatus": payload.get("status") or "confirmed",
-        "calendarUpdatedAt": payload.get("updated"),
+        "calendarUpdatedAt": incoming or previous,
         "calendarDescription": description,
         "calendarLocation": payload.get("location"),
         "recurringEventId": payload.get("recurringEventId"),
@@ -343,7 +378,7 @@ def ingest_calendar_event(provider: str, calendar_id: str, payload: dict[str, An
             "googleCalendarId": normalized_calendar_id,
             "googleEventId": provider_event_id,
             "googleCalendarStatus": payload.get("status") or "confirmed",
-            "googleUpdatedAt": payload.get("updated"),
+            "googleUpdatedAt": incoming or previous,
             "googleCalendarDescription": description,
             "googleCalendarLocation": payload.get("location"),
         })
@@ -355,6 +390,11 @@ def ingest_calendar_event(provider: str, calendar_id: str, payload: dict[str, An
         if isinstance(attendee, dict) and attendee.get("email")
     ]
     previous_attendees = existing_raw.get("attendees")
+    if payload.get("attendeesOmitted") and isinstance(previous_attendees, list):
+        attendee_emails = [
+            str(item.get("email") or "") if isinstance(item, dict) else str(item)
+            for item in previous_attendees
+        ]
     if isinstance(previous_attendees, list) and all(isinstance(email, str) for email in previous_attendees):
         if {s.strip().casefold() for s in previous_attendees} == {s.casefold() for s in attendee_emails}:
             attendee_emails = previous_attendees
@@ -382,6 +422,7 @@ def ingest_calendar_event(provider: str, calendar_id: str, payload: dict[str, An
             end_date = existing_event.get("end_date")
     if (
         existing_event
+        and existing_event.get("external_id", external_identifier) == external_identifier
         and existing_event.get("title") == title
         and existing_event.get("summary") == summary
         and existing_event.get("start_date") == start_date

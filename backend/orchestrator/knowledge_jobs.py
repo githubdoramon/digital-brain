@@ -108,6 +108,7 @@ def initialize_owner(owner):
                 ON CONFLICT DO NOTHING""",
                 (owner, owner, intelligence.CHUNK_SIZE, owner, owner),
             )
+        seeded = cur.rowcount
         # A timed-out maintenance pass must still let the worker claim ready
         # parts, including work seeded above. Retry deferred checks on the next pass.
         try:
@@ -119,6 +120,7 @@ def initialize_owner(owner):
         except (LockNotAvailable, QueryCanceled) as exc:
             logger.warning("[learning] deferred_revisit_postponed sqlstate=%s", exc.sqlstate)
         conn.commit()
+        return seeded
 
 
 def revisit_deferred(cur, owner):
@@ -363,7 +365,7 @@ def process_once(owners):
             batch = knowledge_batching.sources(jobs, source_batch)
             needs_model = bool(intelligence_model.eligible_sources(batch))
             if needs_model and not llm_admission.background_ready():
-                raise llm_admission.BackgroundDeferred("background_wait", 10)
+                raise llm_admission.BackgroundDeferred("background_wait", 1)
             logger.info(
                 "[knowledge] learning_started owner=%s source_ref=%s:%s historical=%s attempt=%d parts=%d recovered=%d batch_limit=%d supporting_parts=%d source_chars=%d",
                 job["user_email"], job["source_id"], job["part"], job["historical"],
@@ -787,13 +789,13 @@ def _loop():
     owners = tuple(_owners())
     import time
 
-    last_refresh = 0.0
+    next_refresh = 0.0
     while not _STOP.is_set():
         try:
-            for owner in owners if time.monotonic() - last_refresh > 10 else ():
-                initialize_owner(owner)
-            if time.monotonic() - last_refresh > 10:
-                last_refresh = time.monotonic()
+            if time.monotonic() >= next_refresh:
+                seeded = [initialize_owner(owner) for owner in owners]
+                # Continue bounded imports promptly, back off on drained archives.
+                next_refresh = time.monotonic() + (10 if any(seeded) else 60)
             processed = process_once(owners)
             # Graph versions retain the recorded status and evaluate validity at read time.
             if not db.GRAPH_TASK_SCHEMA:
@@ -807,7 +809,7 @@ def _loop():
             logger.warning("[knowledge] worker_tick_failed error=%s sqlstate=%s",
                            type(exc).__name__, getattr(exc, "sqlstate", None))
             processed = False
-        _STOP.wait(0.2 if processed else 10)
+        llm_admission.wait_for_poll(_STOP, "knowledge", 0.2 if processed else 10)
 
 
 def _summary_loop():
@@ -821,7 +823,7 @@ def _summary_loop():
         except Exception:
             logger.warning("[knowledge] summary_worker_tick_failed")
             worked = False
-        _STOP.wait(0.5 if worked else 10)
+        llm_admission.wait_for_poll(_STOP, "summaries", 0.5 if worked else 10)
 
 
 @learning_activity.worker("graph_invalidation")
