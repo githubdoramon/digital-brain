@@ -44,7 +44,7 @@ def side_effects():
         return counts_by_table
 
 
-def run_case(case, order, index):
+def run_case(case, order, index, *, owner=None, outsider="other-graph-wait@example.invalid"):
     from tryx.waproto import whatsapp_pb2 as wa
 
     import db
@@ -55,7 +55,7 @@ def run_case(case, order, index):
     from agents.daily_briefing import executor
     from messaging_normalization import Origin, Provider, normalize_message
 
-    owner = f"graph-wait-{index}-{order}@example.invalid"
+    owner = owner or f"graph-wait-{index}-{order}@example.invalid"
     self_id = "15555550101@s.whatsapp.net"
     peer = "15555550102@s.whatsapp.net"
     teams_history = case["case_id"] == "followup-changed-rsvp" and order == "history_first"
@@ -322,7 +322,7 @@ def run_case(case, order, index):
     p = packet(ident)
     if not p:
         raise AssertionError("missing_packet")
-    check("owner_checks", packet(ident, "other-graph-wait@example.invalid") is None)
+    check("owner_checks", packet(ident, outsider) is None)
     if case["case_id"] == "followup-short-time" and order == "wait_first":
         with db.get_conn() as conn, conn.cursor() as cur:
             waits.viewer(cur, owner)

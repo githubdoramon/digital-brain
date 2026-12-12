@@ -155,7 +155,7 @@ def exercise():
     check("multi_project_read_checks", len(todos.get_todo(todo, user_email=OWNER)["projects"]) == 2)
 
 
-def exercise_learning_context():
+def exercise_learning_context(reader="scheduled-context-fixture@example.invalid"):
     from datetime import datetime, timedelta, timezone
     from unittest.mock import patch
 
@@ -167,7 +167,6 @@ def exercise_learning_context():
     import knowledge_jobs
     import messaging_archive
 
-    reader = "scheduled-context-fixture@example.invalid"
     first = "release-project-learning-context"
     with db.get_conn() as conn:
         conn.execute("""INSERT INTO intelligence_projects(project_id,user_email,title,description)
@@ -282,7 +281,7 @@ def exercise_learning_context():
 
 
 
-def exercise_associations():
+def exercise_associations(profile_email=None):
     from fastapi import HTTPException
     from psycopg.types.json import Jsonb
 
@@ -307,7 +306,7 @@ def exercise_associations():
         graph_projects.bind(cur, OWNER)
         cur.execute(
             "INSERT INTO contacts(contact_id,display_name,emails) VALUES(%s,'Parent',ARRAY[%s]),(%s,'Child','{}')",
-            (parent, OWNER, child),
+            (parent, profile_email or OWNER, child),
         )
         cur.execute(
             "INSERT INTO contact_groups(group_id,owner_contact_id,name) VALUES(%s,%s,'synthetic')",

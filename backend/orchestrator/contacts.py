@@ -1330,9 +1330,9 @@ def find_self_contact(account_id: str) -> dict[str, Any] | None:
     return get_contact(ident) if ident else None
 
 
-def get_self_contact_id(email: str) -> str | None:
-    """Return the current user's self-contact ID resolved by email."""
-    contact = get_self_identity(email)
+def get_self_contact_id(account_id: str) -> str | None:
+    """Return the self-contact resolved within this account."""
+    contact = get_self_identity(account_id)
     if not contact:
         return None
     contact_id = str(contact.get("contact_id") or "").strip()

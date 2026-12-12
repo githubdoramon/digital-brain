@@ -55,6 +55,15 @@ def run():
                 "INSERT INTO contacts(contact_id,display_name,emails) VALUES('private-contact','Fixture contact',ARRAY[%s]::text[])",
                 (OLD,),
             )
+            conn.execute(
+                "INSERT INTO contact_groups(group_id,owner_contact_id,name) VALUES('private-group','private-contact','Fixture group')"
+            )
+            group = conn.execute(
+                """SELECT node_id FROM graph_node_origins
+                   WHERE relation='contact_groups' AND row_key=jsonb_build_array('private-group'::text)"""
+            ).fetchone()["node_id"]
+            group_access = "SELECT graph_can_read_nodes(ARRAY[%s::bigint]) AS allowed"
+            assert conn.execute(group_access, (group,)).fetchone()["allowed"]
             scope = conn.execute(
                 "SELECT scope_id FROM graph_scopes WHERE owner_email=%s", (OLD,)
             ).fetchone()
@@ -113,9 +122,25 @@ def run():
             first_message = conn.execute("SELECT message_id FROM messaging_messages").fetchone()
             conn.commit()
         iat = int(time.time()) - 10
-        pdf = Path(files) / "pdf_00000000000000000000000000000000.json"
-        pdf.write_text(json.dumps({"owner_email": "file-only@example.invalid"}))
         os.environ["PDF_STORAGE_DIR"] = files
+        import generated_pdfs
+
+        with patch.object(generated_pdfs, "PDF_STORAGE_DIR", Path(files)):
+
+            def pdf_for(email):
+                return generated_pdfs.create_generated_pdf(
+                    title="Fixture", body_markdown="Synthetic content", user_email=email
+                ).artifact_id
+
+            owned_pdf = pdf_for(OLD)
+            file_only = "file-only@example.invalid"
+            separate_pdf = pdf_for(file_only)
+            unowned_pdf = pdf_for(None)
+            old_sidecar = Path(files) / (unowned_pdf.replace(":", "_") + ".json")
+            metadata_json = json.loads(old_sidecar.read_text())
+            del metadata_json["owner_email"]
+            old_sidecar.write_text(json.dumps(metadata_json))
+
         assert stored_owners() == {OLD, "file-only@example.invalid"}
         binding = (OLD, accounts.GOOGLE_ISSUER, "subject-a", OLD, iat)
         try:
@@ -133,6 +158,9 @@ def run():
         ]
         assert run_pending_migrations() == []
         with db.get_conn() as conn, conn.cursor() as cur:
+            accounts.bind_legacy(
+                cur, file_only, accounts.GOOGLE_ISSUER, "subject-file", file_only, iat
+            )
             accounts.bind_legacy(cur, OTHER, accounts.GOOGLE_ISSUER, "subject-b", OTHER, iat)
             conn.commit()
 
@@ -201,6 +229,20 @@ def run():
             conn.commit()
         assert accounts.account_profile(after["account_id"])["profile_email"] == NEW
         owner, namespace = after["account_id"], after["storage_namespace"]
+        file_id, _ = accounts.resolve(accounts.GOOGLE_ISSUER, "subject-file", file_only, iat)
+        with patch.object(generated_pdfs, "PDF_STORAGE_DIR", Path(files)):
+            for viewer, expected in (
+                (owner, {owned_pdf, unowned_pdf}),
+                (file_id, {separate_pdf}),
+                (other["account_id"], set()),
+            ):
+                with as_viewer(viewer):
+                    visible = {
+                        artifact
+                        for artifact in (owned_pdf, unowned_pdf, separate_pdf)
+                        if generated_pdfs.get_generated_pdf_file(artifact, user_email=viewer)
+                    }
+                    assert visible == expected
         with as_viewer(owner), db.get_conn() as conn:
             assert conn.execute("SELECT contact_id FROM contacts").fetchall() == [
                 {"contact_id": "private-contact"}
@@ -223,6 +265,7 @@ def run():
                 ]
                 == "private-contact"
             )
+            assert conn.execute(group_access, (group,)).fetchone()["allowed"]
             assert media.receipt(owner, "previous")["asset_id"] == "asset"
             assert media.create_session(owner, metadata, namespace=namespace)["offset"] == 3
             assert media.store_chunk(owner, session, 3, b"lo", namespace=namespace)["offset"] == 5
@@ -231,6 +274,7 @@ def run():
             assert conn.execute("SELECT contact_id FROM contacts").fetchall() == [
                 {"contact_id": "second-contact"}
             ]
+            assert not conn.execute(group_access, (group,)).fetchone()["allowed"]
             assert not media.receipt(other["account_id"], "previous")
             try:
                 media.session(other["storage_namespace"], session)

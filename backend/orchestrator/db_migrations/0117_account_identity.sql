@@ -13,6 +13,17 @@ CREATE TABLE personal_accounts (
     CHECK (issuer IS NULL OR issuer IN ('https://accounts.google.com','urn:brain:development')),
     CHECK (subject IS NULL OR length(subject) BETWEEN 1 AND 255)
 );
+CREATE FUNCTION brain.guard_personal_identity() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+BEGIN
+ IF (NEW.account_id,NEW.storage_namespace) IS DISTINCT FROM (OLD.account_id,OLD.storage_namespace)
+    OR (OLD.issuer IS NOT NULL AND (NEW.issuer,NEW.subject) IS DISTINCT FROM (OLD.issuer,OLD.subject)) THEN
+   RAISE EXCEPTION 'A bound personal identity cannot be reassigned' USING ERRCODE='23514';
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER immutable_personal_identity BEFORE UPDATE OF account_id,storage_namespace,issuer,subject
+ ON personal_accounts FOR EACH ROW EXECUTE FUNCTION brain.guard_personal_identity();
+
 -- The old file formats case-folded names. An ambiguous legacy namespace needs
 -- operator review before any of its files can be attributed.
 CREATE UNIQUE INDEX personal_namespace_folded ON personal_accounts(lower(storage_namespace));
@@ -102,10 +113,24 @@ GRANT EXECUTE ON FUNCTION brain.single_personal_installation() TO brain_personal
 -- to be checked even if a contact is deleted and its textual ID is reused.
 CREATE FUNCTION brain.account_self_contact(owner_id text) RETURNS text
 LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
- SELECT c.contact_id FROM brain.personal_accounts a JOIN brain.contacts c ON c.owner_email=a.account_id
+ SELECT CASE WHEN count(*) FILTER (WHERE c.contact_id=a.self_contact_id)=1 THEN max(a.self_contact_id)
+             WHEN count(*)=1 THEN min(c.contact_id) END
+ FROM brain.personal_accounts a JOIN brain.contacts c ON c.owner_email=a.account_id
  WHERE a.account_id=owner_id AND (c.contact_id=a.self_contact_id OR
    EXISTS(SELECT FROM unnest(c.emails) addr WHERE lower(addr) IN (lower(a.storage_namespace),lower(a.profile_email))))
- ORDER BY (c.contact_id IS NOT DISTINCT FROM a.self_contact_id) DESC, c.contact_id LIMIT 1
+$$;
+
+-- Older traversal functions live in brain_graph and use the group-owner contact.
+-- The later native messenger and saved-wait checks live in brain.
+CREATE OR REPLACE VIEW brain_graph.graph_group_denials AS
+ SELECT o.node_id FROM brain_graph.graph_node_origins o JOIN brain.contact_groups g
+ ON o.relation='contact_groups' AND o.row_key=jsonb_build_array(g.group_id)
+ WHERE g.owner_email IS DISTINCT FROM brain_graph.graph_session_owner()
+    OR g.owner_contact_id IS DISTINCT FROM brain.account_self_contact(g.owner_email);
+CREATE OR REPLACE FUNCTION brain_graph.graph_native_denies(target bigint) RETURNS boolean
+LANGUAGE sql STABLE STRICT SET jit=off SET search_path=pg_catalog AS $$
+ SELECT brain.graph_native_denies(target)
+   OR EXISTS(SELECT FROM brain_graph.graph_group_denials WHERE node_id=target)
 $$;
 
 CREATE OR REPLACE FUNCTION brain_graph.graph_source_snapshot(kind text, entity_key text, owner text, fingerprint text)

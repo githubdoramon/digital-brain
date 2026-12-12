@@ -7,6 +7,7 @@ import logging
 import os
 import sys
 import traceback
+from unittest.mock import patch
 from pathlib import Path
 from time import monotonic
 
@@ -236,7 +237,7 @@ def run(empty, restore, followups=False, wal=False, providers=False):
         raise ValueError("The isolated WAL check requires a clean synthetic database")
     with local_rehearsal(
         "graph_release_fixture_", (OWNER, OTHER), empty=empty, graph_schema="brain_graph"
-    ) as (params, target):
+    ) as (params, target), contextlib.ExitStack() as fixtures:
         from db_migrations import _MIGRATIONS_DIR, _load_migration_files
 
         migration = next(m for m in _load_migration_files(_MIGRATIONS_DIR) if m.version == "0102")
@@ -317,6 +318,19 @@ def run(empty, restore, followups=False, wal=False, providers=False):
             raise AssertionError("Unexpected post-cutover migration")
         if db_migrations.run_pending_migrations(through="0116"):
             raise AssertionError("Migration was reapplied on startup")
+        # Run application checks with the release that real application workers require.
+        import graph_relationship_rehearsal as relationships
+        from personal_accounts import GOOGLE_ISSUER, resolve
+
+        def fixture_account(email):
+            return resolve(GOOGLE_ISSUER, email, email, 1)[0]
+
+        db_migrations.run_pending_migrations(account_binding=(OWNER, GOOGLE_ISSUER, OWNER, OWNER, 1))
+        db.verify_graph_release()
+        profile_email = OWNER
+        for module in (relationships, sys.modules[__name__]):
+            for name in ("OWNER", "OTHER"):
+                fixtures.enter_context(patch.object(module, name, fixture_account(getattr(module, name))))
         counts["startup_checks"] += 2
         if empty:
             exercise_chat_workspace()
@@ -334,7 +348,7 @@ def run(empty, restore, followups=False, wal=False, providers=False):
             else:
                 raise AssertionError("Private event draft leaked")
         exercise()
-        exercise_associations()
+        exercise_associations(profile_email)
         exercise_native_records()
         exercise_claims()
         exercise_delivery()
@@ -349,16 +363,20 @@ def run(empty, restore, followups=False, wal=False, providers=False):
         if providers:
             import graph_messenger_rehearsal as archive
 
+            for name in ("OWNER", "OTHER"):
+                fixtures.enter_context(patch.object(archive, name, fixture_account(getattr(archive, name))))
             archive.exercise()
             counts.update({"archive_" + k: v for k, v in archive.counts.items()})
-        exercise_learning_context()
+        exercise_learning_context(fixture_account("scheduled-context-fixture@example.invalid"))
         if followups:
             import graph_wait_rehearsal as replay
 
             cases = json.loads((SQL.parent / "tests/fixtures/graph_followups.json").read_text())
             for index, case in enumerate(cases):
                 for order in ("wait_first", "history_first"):
-                    replay.run_case(case, order, index)
+                    email = f"graph-wait-{index}-{order}@example.invalid"
+                    replay.run_case(case, order, index, owner=fixture_account(email),
+                                    outsider=fixture_account("other-graph-wait@example.invalid"))
             counts.update({"followup_" + k: v for k, v in replay.counts.items()})
             counts["followup_cases"] = len(cases)
         if empty:

@@ -110,14 +110,14 @@ def load_staged_chat_media_attachment(
 
 
 def attachment_owned_by(attachment: dict[str, Any], account_id: str) -> bool:
-    stored = str(attachment.get("user_email") or "").casefold()
+    stored = attachment.get("user_email")
     if not stored or not account_id:
         return False
-    if stored == account_id.casefold():
+    if stored == account_id:
         return True
     from personal_accounts import account_profile
 
-    return stored == account_profile(account_id)["storage_namespace"].casefold()
+    return stored == account_profile(account_id)["storage_namespace"]
 
 
 def load_staged_chat_image(attachment: dict[str, Any], user_email: str) -> bytes:

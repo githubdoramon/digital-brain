@@ -1,7 +1,7 @@
 import { GoogleSignin } from '@react-native-google-signin/google-signin';
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import * as SecureStore from 'expo-secure-store';
-import { Alert } from 'react-native';
+import { Alert, AppState } from 'react-native';
 
 import { API_BASE_URL, setAgendaChangeListener, apiFetch, setAuthDiagnosticsProvider, setAuthRefreshHandler, setAuthTokenProvider } from '@/api/client';
 import { configureGoogleSignIn } from '@/auth/googleSignin';
@@ -47,11 +47,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         account?.storageKey ?? null, account?.originalInstallationOwner === true, API_BASE_URL,
         process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID ?? '');
     };
-    void sync().catch(() => console.warn('Could not sync the signed-in account'));
+    let needsBinding = true;
+    const installBinding = () => {
+      if (!active || !needsBinding) return;
+      needsBinding = false;
+      void sync().catch(() => {
+        needsBinding = true;
+        console.warn('Could not sync the signed-in account');
+      });
+    };
+    installBinding();
+    const foreground = AppState.addEventListener('change', state => {
+      if (state === 'active') installBinding();
+    });
     setAgendaChangeListener(() => {
       void RuntimeNative?.refreshMyDay?.().catch(() => console.warn('My Day could not refresh'));
     });
-    return () => { active = false; setAgendaChangeListener(null); };
+    return () => { active = false; foreground.remove(); setAgendaChangeListener(null); };
   }, [isLoading, token]);
 
   const refreshToken = useCallback(() => {

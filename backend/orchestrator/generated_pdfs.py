@@ -264,6 +264,7 @@ def _load_artifact(artifact_id: str) -> GeneratedPdfArtifact | None:
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
+        data.setdefault("owner_email", None)
         return GeneratedPdfArtifact(**data)
     except Exception:
         logger.exception("[generated_pdfs] Failed to load artifact metadata id=%s", normalized_id)
