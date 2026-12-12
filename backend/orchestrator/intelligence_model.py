@@ -334,12 +334,27 @@ KNOWLEDGE_WIRE_DEFAULTS = {
 
 
 def _allowed_spans(sources, knowledge_only):
-    minimum = 8 if knowledge_only else 1
+    minimum = intelligence.MINIMUM_QUOTE if knowledge_only else 1
     return {
         source["ref"]: [i for i, span in enumerate(source.get("text_spans", []))
                         if span and len(span.strip()) >= minimum]
         for source in sources
     }
+
+
+def _span_choices(evidence, spans):
+    # Group identical index sets to keep long conversation schemas small.
+    groups = {}
+    for ref, indices in spans.items():
+        if indices:
+            groups.setdefault(tuple(indices), []).append(ref)
+    choices = []
+    for indices, allowed in groups.items():
+        choice = deepcopy(evidence)
+        choice["properties"]["ref"]["enum"] = allowed
+        choice["properties"]["span_index"]["enum"] = list(indices)
+        choices.append(choice)
+    return choices[0] if len(choices) == 1 else {"anyOf": choices}
 
 
 def request_schema(knowledge_only, sources=()):
@@ -348,23 +363,11 @@ def request_schema(knowledge_only, sources=()):
     evidence["properties"]["quote"] = {"type": "null"}
     evidence["properties"]["span_index"] = {"type": "integer", "minimum": 0, "maximum": 100}
     evidence["required"] = ["ref", "span_index", "quote"]
-    # Group identical index sets to keep long conversation schemas small.
-    # A span omitted during reconciliation must not become selectable again.
-    groups = {}
     spans = _allowed_spans(sources, knowledge_only)
-    for ref, indices in spans.items():
-        if indices:
-            groups.setdefault(tuple(indices), []).append(ref)
     if spans:
         schema["properties"]["deferred_refs"]["items"]["enum"] = list(spans)
-    if groups:
-        choices = []
-        for indices, allowed in groups.items():
-            choice = deepcopy(evidence)
-            choice["properties"]["ref"]["enum"] = allowed
-            choice["properties"]["span_index"]["enum"] = list(indices)
-            choices.append(choice)
-        schema["$defs"]["Evidence"] = choices[0] if len(choices) == 1 else {"anyOf": choices}
+    if any(spans.values()):
+        schema["$defs"]["Evidence"] = _span_choices(evidence, spans)
     elif spans and not any(s.get("exact_quotes") for s in sources):
         schema["properties"]["findings"]["maxItems"] = 0
     finding = schema["$defs"]["Finding"]
@@ -375,6 +378,19 @@ def request_schema(knowledge_only, sources=()):
         finding["required"] = [f for f in finding["required"] if f not in KNOWLEDGE_WIRE_DEFAULTS]
     else:
         finding["required"].extend(["confidence", "project_goal", "project_status"])
+        # Match evidence_for at generation time, including reconciliation.
+        # Only duplicate the finding grammar when short replies are present.
+        long_spans = _allowed_spans(sources, True)
+        if long_spans != spans:
+            kinds = finding["properties"]["kind"]
+            ordinary = [kind for kind in kinds["enum"] if kind not in intelligence.SHORT_REPLY_KINDS]
+            kinds["enum"] = list(intelligence.SHORT_REPLY_KINDS)
+            if any(long_spans.values()):
+                other = deepcopy(finding)
+                other["properties"]["kind"]["enum"] = ordinary
+                other["properties"]["evidence"]["items"] = {"$ref": "#/$defs/LongEvidence"}
+                schema["$defs"]["LongEvidence"] = _span_choices(evidence, long_spans)
+                schema["$defs"]["Finding"] = {"anyOf": [finding, other]}
     return schema
 
 
@@ -589,7 +605,7 @@ def _ask_validated(payload, *, phase):
 
 def source_spans(text):
     spans = [text[i : i + 1000] for i in range(0, len(text), 1000)]
-    if len(spans) > 1 and len(spans[-1]) < 8:
+    if len(spans) > 1 and len(spans[-1]) < intelligence.MINIMUM_QUOTE:
         spans[-2:] = [spans[-2] + spans[-1]]
     return spans
 

@@ -1,4 +1,4 @@
-/* global __dirname */
+/* global __dirname, AbortController */
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -121,4 +121,30 @@ test('attendance opens an editable event draft', () => {
   const suggestion = proposalAction({ kind: 'event' });
   assert.equal(suggestion.label, 'Review event');
   assert.equal(suggestion.supported, true);
+});
+
+test('one stalled list cannot hold a successful list open', async () => {
+  const parent = new AbortController();
+  let signal;
+  const slow = helpers.readProposalList(
+    (s) => {
+      signal = s;
+      return new Promise(() => {});
+    },
+    parent.signal,
+    20,
+  );
+  const fast = helpers.readProposalList(async () => ({ proposals: [1] }), parent.signal);
+  assert.deepEqual(await fast, [1]);
+  assert.equal(signal.aborted, false);
+  await assert.rejects(slow);
+  assert.equal(signal.aborted, true);
+});
+
+test('superseded reads and malformed lists do not return empty results', async () => {
+  const parent = new AbortController();
+  await assert.rejects(helpers.readProposalList(async () => ({}), parent.signal));
+  const read = helpers.readProposalList(() => new Promise(() => {}), parent.signal);
+  parent.abort();
+  await assert.rejects(read);
 });

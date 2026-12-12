@@ -105,3 +105,27 @@ export function proposalAction(
   // Never present an unfamiliar or incomplete action as a profession change.
   return { label: 'Review suggestion', supported: false };
 }
+
+// Cover authentication and response parsing too, even if a transport ignores abort.
+export async function readProposalList<T>(
+  read: (signal: AbortSignal) => Promise<unknown>,
+  parent: AbortSignal,
+  timeoutMs = 20000,
+): Promise<T[]> {
+  const request = new AbortController();
+  const cancel = () => request.abort();
+  if (parent.aborted) throw new Error('Cancelled');
+  parent.addEventListener('abort', cancel);
+  const timer = setTimeout(cancel, timeoutMs);
+  try {
+    const cancelled = new Promise<never>((_, reject) => {
+      request.signal.addEventListener('abort', () => reject(new Error('Read interrupted')));
+    });
+    const data = (await Promise.race([read(request.signal), cancelled])) as { proposals?: T[] };
+    if (!Array.isArray(data?.proposals)) throw new Error('Missing proposals');
+    return data.proposals;
+  } finally {
+    clearTimeout(timer);
+    parent.removeEventListener('abort', cancel);
+  }
+}

@@ -45,6 +45,8 @@ logger = get_runtime_logger(__name__)
 
 CHUNK_SIZE = 5000
 BATCH_SIZE = 12
+SHORT_REPLY_KINDS = ("complete", "event")
+MINIMUM_QUOTE = 8
 MAX_FINDINGS = 20
 
 
@@ -173,8 +175,15 @@ def next_batch(
             ORDER BY p.historical,p.source_id,p.part""", params,
         )
         rows = [dict(r) for r in cur.fetchall()]
-        if rows:
-            rows = rows[:min(row["batch_limit"] for row in rows)]
+        # Respect every included retry limit without letting a later
+        # singleton shrink an otherwise healthy prefix to a single part.
+        limit = len(rows)
+        for index, row in enumerate(rows):
+            if index >= limit or index >= row["batch_limit"]:
+                limit = index
+                break
+            limit = min(limit, row["batch_limit"])
+        rows = rows[:limit]
         for r in rows:
             r["ref"] = f"{r['source_id']}:{r['part']}"
             r["actionable"] = (
@@ -711,7 +720,7 @@ def evidence_for(finding, batch):
     if not isinstance(evidence, list) or not 1 <= len(evidence) <= 8:
         reject("invalid_evidence", "invalid_evidence_count", finding=finding)
     result = []
-    minimum_quote = 1 if finding.get("kind") in {"complete","event"} else 8
+    minimum_quote = 1 if finding.get("kind") in SHORT_REPLY_KINDS else MINIMUM_QUOTE
     for e in evidence:
         row = refs.get(e.get("ref"))
         quote = e.get("quote", "")
@@ -1424,17 +1433,32 @@ def _complete_task(cur, owner, f, task, batch, _context):
 def list_proposals(owner):
     with get_conn() as conn, conn.cursor() as cur:
         graph_projects.bind(cur, owner)
+        # Decode decisions only for pending keys. Keep visibility checks inside
+        # the limit so revoked proposals cannot crowd out readable ones.
+        identity_guard = """AND EXISTS (
+            SELECT FROM graph_node_origins o WHERE o.relation='messaging_identities'
+              AND o.row_key=jsonb_build_array(i.identity_id)
+              AND graph_can_read_nodes(ARRAY[o.node_id]) OFFSET 0
+        )""" if graph_projects.enabled() else ""
         cur.execute(
-            f"""SELECT p.*, COALESCE(c.display_name, i.display_name) AS assignee_name
-            FROM {graph_projects.PROPOSALS} p
-            LEFT JOIN contacts c ON p.payload->>'assignee_kind'='contact'
-                AND c.contact_id=p.payload->>'assignee_ref'
-            LEFT JOIN {graph_archive.IDENTITIES} i ON p.payload->>'assignee_kind'='identity'
-                AND i.identity_id=p.payload->>'assignee_ref'
-                AND i.account_id IN (SELECT account_id FROM messaging_accounts WHERE user_email=%s)
-            WHERE p.user_email = %s AND p.status = 'pending'
-            ORDER BY p.created_at DESC LIMIT 100""",
-            (owner, owner),
+            f"""WITH visible AS MATERIALIZED (
+                SELECT v.* FROM intelligence_proposals k CROSS JOIN LATERAL (
+                    SELECT * FROM {graph_projects.PROPOSALS} p
+                    WHERE p.proposal_id=k.proposal_id AND p.user_email=k.user_email OFFSET 0
+                ) v
+                WHERE k.user_email=%s AND k.status='pending'
+                ORDER BY k.created_at DESC LIMIT 100
+            )
+            SELECT p.*, CASE p.payload->>'assignee_kind'
+                WHEN 'contact' THEN (SELECT c.display_name FROM contacts c
+                    WHERE c.contact_id=p.payload->>'assignee_ref')
+                WHEN 'identity' THEN (SELECT i.display_name FROM messaging_identities i
+                    JOIN messaging_accounts a USING(account_id)
+                    WHERE i.identity_id=p.payload->>'assignee_ref' AND a.user_email=p.user_email
+                    {identity_guard})
+                END AS assignee_name
+            FROM visible p ORDER BY p.created_at DESC""",
+            (owner,),
         )
         return [
             {

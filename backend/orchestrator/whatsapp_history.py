@@ -7,6 +7,7 @@ from collections import Counter
 from enum import Enum, IntEnum
 from uuid import uuid4
 
+import db
 from db import get_conn
 from messaging_history import history_cutoff
 from messaging_normalization import jid, present
@@ -131,6 +132,86 @@ def _waiting_alias(cur, account_id, chat):
     return cur.fetchone()
 
 
+def _shared_boundary(cur, account_id, chat, alias):
+    """Match a verified direct pair without rewriting either message's provider key."""
+    guard = """AND NOT (m.revision_conflict OR m.head_conflict OR m.provisional_sender)
+               AND m.thread_parent=''""" if db.GRAPH_TASK_SCHEMA else ""
+    cur.execute(
+        f"""SELECT c.external_id AS chat,m.external_id,m.body,m.forwarded,m.reply_id,
+                   m.attachments,i.external_id AS sender,i.is_self
+            FROM messaging_conversations c JOIN messaging_messages m USING(account_id,conversation_id)
+            JOIN messaging_identities i ON i.account_id=m.account_id AND i.identity_id=m.sender_identity_id
+            WHERE c.account_id=%s AND c.external_id IN (%s,%s)
+              AND m.sent_at=to_timestamp(%s / 1000.0) AND m.outgoing=%s
+              AND NOT m.deleted AND m.revision_priority=0 {guard}""",
+        (account_id, chat, alias["external_chat_id"], alias["oldest_timestamp_ms"], alias["oldest_from_me"]),
+    )
+    rows = cur.fetchall()
+    here = [r for r in rows if r["chat"] == chat]
+    there = [r for r in rows if r["chat"] != chat and r["external_id"] == alias["oldest_message_id"]]
+    same_id = [r for r in here if r["external_id"] == alias["oldest_message_id"]]
+    if same_id:
+        if len(same_id) != 1 or len(there) > 1 or (there and same_id[0]["body"] != there[0]["body"]):
+            return "boundary_conflict"
+        return "archive_overlap"
+    if len(there) != 1:
+        return "missing_boundary"
+    if not here:
+        return "no_timestamp_match"
+    body = there[0]["body"]
+    matches = [r for r in rows if r["body"] == body]
+    if not body.strip() or not any(r["body"] == body for r in here):
+        return "no_content_match"
+    if len(matches) != 2:
+        return "ambiguous_content"
+    for r in matches:
+        if r["forwarded"] or r["reply_id"] or r["attachments"]:
+            return "unsupported_content"
+        if r["is_self"] != alias["oldest_from_me"] or (
+            not r["is_self"] and r["sender"] not in (chat, alias["external_chat_id"])
+        ):
+            return "sender_mismatch"
+    return "content_overlap"
+
+
+def _already_covered(cur, account_id, row, cutoff_ms, traces):
+    # The second identity may already have the entire requested range.
+    # Preserve the original anchor so a disputed mapping can be undone.
+    cur.execute(
+        """SELECT h.external_chat_id FROM messaging_identity_mappings m
+           JOIN whatsapp_history_cursors h ON h.account_id=m.account_id
+             AND h.external_chat_id=CASE WHEN m.lid=%s THEN m.phone ELSE m.lid END
+           WHERE m.account_id=%s AND NOT m.conflicted AND %s IN (m.lid,m.phone)
+             AND h.state='complete' AND h.reason='cutoff_reached' AND h.oldest_timestamp_ms<%s""",
+        (row["external_chat_id"], account_id, row["external_chat_id"], cutoff_ms),
+    )
+    other = cur.fetchone()
+    if not other:
+        return False
+    proof = _shared_boundary(cur, account_id, other["external_chat_id"], row)
+    if traces is not None:
+        traces.append({"kind": "history_attempt", "stage": "alias_coverage", "proof": proof,
+                       "covered": proof in {"archive_overlap", "content_overlap"}})
+    if proof not in {"archive_overlap", "content_overlap"}:
+        return False
+    cur.execute("""UPDATE whatsapp_history_cursors SET state='complete',reason='alias_covered',
+                   request_token=NULL,request_id=NULL WHERE account_id=%s AND external_chat_id=%s""",
+                (account_id, row["external_chat_id"]))
+    return True
+
+
+def _response_grace(cur, account_id, chat, token, anchors):
+    # Leave room for another chunk without extending a stale attempt.
+    cur.execute(
+        """UPDATE whatsapp_history_cursors SET reason=%s,
+           next_attempt_at=least(next_attempt_at,NOW()+INTERVAL '10 seconds')
+           WHERE account_id=%s AND external_chat_id=%s AND state='waiting'
+           AND request_token=%s AND next_attempt_at>NOW()""",
+        ("repeated_page" if anchors else "empty_response", account_id, chat, token),
+    )
+    return cur.rowcount
+
+
 def _advance_alias(cur, account_id, chat, current, alias, anchors, cutoff_ms, terminal):
     """Only bridge a page that overlaps the waiting thread at a known message."""
     if not anchors:
@@ -149,17 +230,9 @@ def _advance_alias(cur, account_id, chat, current, alias, anchors, cutoff_ms, te
         # and the exact boundary stored in that same account and conversation.
         if not current or current["oldest_timestamp_ms"] > oldest[0]:
             return "no_overlap"
-        cur.execute(
-            """SELECT 1 FROM messaging_conversations c JOIN messaging_messages m
-                 USING(account_id,conversation_id)
-               WHERE c.account_id=%s AND c.external_id=%s AND m.external_id=%s
-                 AND m.sent_at=to_timestamp(%s / 1000.0) AND m.outgoing=%s
-                 AND NOT m.deleted AND m.revision_priority=0 LIMIT 1""",
-            (account_id, chat, boundary[1], boundary[0], boundary[2]),
-        )
-        if not cur.fetchone():
-            return "no_overlap"
-        proof = "archive_overlap"
+        proof = _shared_boundary(cur, account_id, chat, alias)
+        if proof not in {"archive_overlap", "content_overlap"}:
+            return proof
     # Never copy a different thread's access status or a stale terminal flag.
     stamp, key, outgoing = oldest
     _observe(cur, account_id, alias["external_chat_id"], key, outgoing, stamp, cutoff_ms,
@@ -229,9 +302,13 @@ def observe_history(account_id: str, generation: int, proto, *, outcomes=None, t
             if alias:
                 alias_result = _advance_alias(cur, account_id, chat, current, alias, anchors, cutoff_ms, terminal)
                 counts[f"alias_{alias_result}"] += 1
-                if alias_result in {"page_overlap", "archive_overlap"}:
+                if alias_result in {"page_overlap", "archive_overlap", "content_overlap"}:
                     advanced += 1
                     counts["alias_cursors_advanced"] += 1
+                elif not waiting:
+                    counts["alias_grace"] += _response_grace(
+                        cur, account_id, alias["external_chat_id"], alias["request_token"], anchors
+                    )
             if on_demand and not waiting:
                 state = current["state"] if current else "new"
                 counts[f"unmatched_{state}_chunks"] += 1
@@ -310,15 +387,7 @@ def observe_history(account_id: str, generation: int, proto, *, outcomes=None, t
                 relation = "older" if oldest < boundary else "same" if oldest == boundary else "newer"
                 counts[f"waiting_page_{relation}"] += 1
             if waiting and on_demand and terminal is None and not moved:
-                # A matching page can be followed by more chunks. Leave a grace
-                # period without blocking unrelated chats for the full timeout.
-                cur.execute(
-                    """UPDATE whatsapp_history_cursors SET reason=%s,
-                       next_attempt_at=least(next_attempt_at,NOW()+INTERVAL '10 seconds')
-                       WHERE account_id=%s AND external_chat_id=%s AND state='waiting'
-                       AND request_token=%s AND next_attempt_at>NOW()""",
-                    ("repeated_page" if anchors else "empty_response", account_id, chat, current["request_token"]),
-                )
+                _response_grace(cur, account_id, chat, current["request_token"], anchors)
             if waiting:
                 counts[f"waiting_transfer_{marker}"] += 1
                 if traces is not None and len(traces) < 12:
@@ -397,7 +466,7 @@ def _request_anchor(cur, account_id, row):
                    oldest_timestamp_ms=candidate["stamp"], overlap=index + 1)
 
 
-def claim_request(account_id: str, generation: int) -> dict | None:
+def claim_request(account_id: str, generation: int, *, traces=None) -> dict | None:
     cutoff_ms = int(history_cutoff().timestamp() * 1000)
     with get_conn() as conn, conn.cursor() as cur:
         if not _eligible(cur, account_id, generation):
@@ -447,6 +516,9 @@ def claim_request(account_id: str, generation: int) -> dict | None:
             (account_id, MAX_ATTEMPTS),
         )
         row = cur.fetchone()
+        if row and _already_covered(cur, account_id, row, cutoff_ms, traces):
+            conn.commit()
+            return None
         if row:
             _request_anchor(cur, account_id, row)
             row["request_token"] = uuid4().hex
@@ -490,7 +562,11 @@ async def request_once(client, account_id: str, generation: int, *, on_progress=
 
     if on_progress:
         on_progress("history_claim")
-    request = await asyncio.to_thread(claim_request, account_id, generation)
+    traces = []
+    request = await asyncio.to_thread(claim_request, account_id, generation, traces=traces)
+    if on_trace:
+        for trace in traces:
+            on_trace(trace)
     if not request:
         if on_progress:
             on_progress("history_no_request_due")
@@ -538,7 +614,7 @@ async def request_once(client, account_id: str, generation: int, *, on_progress=
 
 def _reason(value):
     return value if value in {
-        "empty_response", "repeated_page",
+        "empty_response", "repeated_page", "alias_covered",
         "response_timeout", "send_unconfirmed", "source_unavailable", "request_failed", "source_exhausted", "cutoff_reached"
     } else "unspecified"
 

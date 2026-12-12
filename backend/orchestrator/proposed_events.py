@@ -42,7 +42,7 @@ DRAFT_COLUMNS = (
 )
 DRAFT_VISIBLE = (
     "AND EXISTS(SELECT FROM graph_node_origins o WHERE o.relation='proposed_events' "
-    "AND o.row_key=jsonb_build_array(pe.proposal_id) AND graph_can_read_nodes(ARRAY[o.node_id]))"
+    "AND o.row_key=jsonb_build_array(pe.proposal_id) AND graph_can_read_nodes(ARRAY[o.node_id]) OFFSET 0)"
     if graph_assoc.ENABLED else ""
 )
 
@@ -338,8 +338,9 @@ def get_day_timeline(
 
 
 def list_proposals(user_email: str, *, include_resolved: bool = False) -> list[dict[str, Any]]:
-    expire_pending(user_email=user_email)
-    status_clause = "" if include_resolved else "AND pe.status = 'pending'"
+    if include_resolved:
+        expire_pending(user_email=user_email)
+    status_clause = "" if include_resolved else "AND pe.status = 'pending' AND pe.expires_at > NOW()"
     with get_conn() as conn, conn.cursor() as cur:
         bind_graph_viewer(cur,user_email)
         cur.execute(
@@ -381,6 +382,14 @@ def list_proposals(user_email: str, *, include_resolved: bool = False) -> list[d
             (user_email,),
         )
         rows = [dict(row) for row in cur.fetchall()]
+    try:
+        media = event_media_suggestions.list_media_by_proposal([row["proposal_id"] for row in rows])
+    except Exception as exc:
+        logger.warning("[proposals] media lookup failed error=%s sqlstate=%s",
+                       type(exc).__name__, getattr(exc, "sqlstate", None))
+        media = {}
+    for row in rows:
+        row["media_suggestions"] = media.get(row["proposal_id"], [])
     return [_serialize_proposal(row) for row in rows]
 
 

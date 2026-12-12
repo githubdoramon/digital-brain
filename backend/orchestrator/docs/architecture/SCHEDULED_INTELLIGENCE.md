@@ -498,3 +498,17 @@ and reference at both stages. The system log records the reason for rejected
 evidence, stage, attempt and numeric span or quote details. Migration 0122
 requeues paused invalid-evidence failures for one isolated attempt and retains
 deferred work, live leases and successful receipts.
+
+### Review recovery and mobile delivery in 0123
+
+Scheduled extraction and reconciliation restrict short citations to
+event and completion findings in the output schema. Migration 0123
+groups already-due review retries for request and output limit failures
+up to four parts per call. The retry budget is unchanged. Subsequent
+splits still persist, and an isolated part starts a separate batch.
+
+The mobile reader selects pending keys before graph projection and
+resolves only the selected assignee names. Event drafts use one grouped
+media lookup. The server records list duration, row count or error type
+and SQLSTATE for each section. The mobile screen displays each successful
+response immediately and offers retry after a failed or timed-out read.

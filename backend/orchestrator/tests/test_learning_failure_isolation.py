@@ -245,3 +245,22 @@ def test_alias_and_evidence_recovery_only_reopens_eligible_stalls(database):
             {"source_id": ids[0]}]
     rows = states(database)
     assert [rows[i]["status"] for i in ids] == ["pending", "deferred", "failed"]
+
+
+def test_review_replay_groups_provider_failures_without_swallowing_singletons(database):
+    setup_owner(database)
+    for i in range(7):
+        ingest(database, ident=str(i), body=f"Sample recovery source {i}")
+    batch = store.next_batch(OWNER, FUTURE)
+    migration = Path(__file__).parents[1] / "db_migrations/0123_review_and_alias_coverage.sql"
+    with database() as conn:
+        for i, row in enumerate(batch):
+            conn.execute("""INSERT INTO intelligence_failures
+                (user_email,source_id,part,review,knowledge_only,attempts,batch_limit,error_code,next_attempt_at)
+                VALUES (%s,%s,0,true,false,2,1,%s,now())""",
+                (OWNER, row["source_id"], "invalid_evidence" if i == 3 else "invalid_request"))
+        conn.execute(migration.read_text().split(";", 1)[1])
+    rows = store.next_batch(OWNER, FUTURE, review=True, retry_only=True)
+    assert [r["source_id"] for r in rows] == [r["source_id"] for r in batch[:3]]
+    rows = store.next_batch(OWNER, FUTURE, review=True, retry_only=True, after_source=rows[-1]["source_id"])
+    assert [r["source_id"] for r in rows] == [batch[3]["source_id"]]

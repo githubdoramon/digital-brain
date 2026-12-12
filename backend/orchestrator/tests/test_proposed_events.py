@@ -840,3 +840,22 @@ def test_place_description_append_preserves_existing_text(monkeypatch):
     assert places.append_place_description_note("place:cafe-alpha", "Cafe Alpha is a neighborhood cafe.") is True
     assert state["description"] == "User note: good pastries.\n\nCafe Alpha is a neighborhood cafe."
     assert places.append_place_description_note("place:cafe-alpha", "Cafe Alpha is a neighborhood cafe.") is False
+
+
+def test_pending_list_reads_all_media_once_without_expiration_write(monkeypatch):
+    from unittest.mock import MagicMock
+
+    connection = MagicMock()
+    cursor = connection.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+    cursor.fetchall.return_value = [{"proposal_id": "first"}, {"proposal_id": "second"}]
+    monkeypatch.setattr(proposed_events, "get_conn", connection)
+    media = MagicMock()
+    media_cursor = media.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+    media_cursor.fetchall.return_value = [{"proposal_id": "second", "immich_asset_id": "image"}]
+    monkeypatch.setattr(proposed_events.event_media_suggestions, "get_conn", media)
+    results = proposed_events.list_proposals("reader@example.com")
+    assert connection.call_count == media.call_count == 1
+    assert "pe.expires_at > NOW()" in cursor.execute.call_args.args[0]
+    assert media_cursor.execute.call_args.args[1] == (["first", "second"],)
+    assert results[0]["media_suggestions"] == []
+    assert results[1]["media_suggestions"][0]["asset_id"] == "image"

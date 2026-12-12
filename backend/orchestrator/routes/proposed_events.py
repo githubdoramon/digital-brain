@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 import proposed_event_jobs
 import proposed_events as proposed_events_service
 from auth import get_current_user
+from routes.proposal_reads import read_proposals
 
 
 class ProposedEventAcceptIn(BaseModel):
@@ -49,8 +50,8 @@ def create_proposed_events_router() -> APIRouter:
     ):
         email = _user_email(user)
         return {
-            "proposals": proposed_events_service.list_proposals(
-                email,
+            "proposals": read_proposals(
+                "events", proposed_events_service.list_proposals, email,
                 include_resolved=include_resolved,
             )
         }

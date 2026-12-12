@@ -592,3 +592,21 @@ Only direct page overlap permits an explicit exhaustion signal to cross addresse
 The heartbeat records `alias_cursors_advanced` and counts each overlap outcome.
 Migration 0122 reopens eligible verified-alias stalls for overlap retries.
 A verified mapping on its own does not establish historical coverage.
+
+### Shared history coverage in 0123
+
+For a verified phone/LID pair in one account, different message IDs can
+also establish an overlap. The original, plain text must match exactly
+and uniquely in both direct chats at the same timestamp and direction,
+with the expected sender. Exclude replies, forwards, media, deleted or
+edited records and ambiguous graph heads. Keep both original records
+for references, edits and revocations.
+
+Before requesting another page, check whether the other address has
+already reached the cutoff with a shared boundary. Record that result as
+`complete.alias_covered`, keeping the old anchor. A mapping conflict
+reopens that cursor. A phone refusal or empty page alone cannot establish
+coverage. Unproductive alternate-address responses use the same ten-second
+grace as direct responses. The attempt trace reports coverage proof or
+mismatch without message content. Migration 0123 gives eligible stalled
+pairs with a cutoff-complete counterpart one more attempt.

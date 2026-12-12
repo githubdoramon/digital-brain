@@ -9,6 +9,7 @@ import contact_enrichment_proposals
 import intelligence
 from auth import get_current_user
 from intelligence_events import EventEdits
+from routes.proposal_reads import read_proposals
 
 
 class ContactProposalAcceptance(BaseModel):
@@ -30,8 +31,8 @@ def create_proposals_router() -> APIRouter:
     def list_mobile_proposals(user: dict = Depends(get_current_user)):
         return {
             "proposals": (
-                contact_enrichment_proposals.list_proposals(_user_email(user))
-                + intelligence.list_proposals(_user_email(user))
+                read_proposals("contacts", contact_enrichment_proposals.list_proposals, _user_email(user))
+                + read_proposals("intelligence", intelligence.list_proposals, _user_email(user))
             )
         }
 

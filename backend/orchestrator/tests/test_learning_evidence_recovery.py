@@ -134,3 +134,19 @@ def test_wire_citations_bind_each_ref_to_its_supplied_usable_spans():
         assert allowed("c", 0) == allowed("a", 0) == (not knowledge_only)
     assert model.request_schema(True, sources[-1:])["properties"]["findings"]["maxItems"] == 0
     assert "enum" not in model.request_schema(True)["$defs"]["Evidence"]["properties"]["ref"]
+
+
+@pytest.mark.parametrize("kind", ["task", "knowledge", "contact_change", "complete", "event"])
+def test_scheduled_citations_allow_short_replies_only_for_completion_and_attendance(kind):
+    from tests.test_intelligence import finding
+
+    sources = [{"ref": "a", "text_spans": ["OK", "Confirmed at noon"]}]
+    item = finding({"ref": "a", "text": "OK"}, kind=kind, confidence="high", project_goal=None, project_status=None)
+    item["evidence"] = [{"ref": "a", "span_index": 0, "quote": None}]
+    output = {"findings": [item], "deferred_refs": []}
+    for spans in (["OK"], ["OK", "Confirmed at noon"]):
+        sources[0]["text_spans"] = spans
+        check = Draft202012Validator(model.request_schema(False, sources))
+        assert check.is_valid(output) == (kind in ("complete", "event"))
+    item["evidence"][0]["span_index"] = 1
+    assert check.is_valid(output)

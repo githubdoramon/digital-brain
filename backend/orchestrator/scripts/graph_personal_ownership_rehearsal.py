@@ -98,7 +98,7 @@ def run():
                        ('fixture','b','anchor',false,1700000000000,'stalled',3,'source_unavailable'),
                        ('fixture','c','anchor',false,1700000000000,'complete',1,'source_exhausted')""")
             conn.commit()
-        assert run_pending_migrations() == ["0120_calendar_and_history.sql", "0121_bounded_recovery.sql", "0122_history_and_recovery_turns.sql"]
+        assert run_pending_migrations() == ["0120_calendar_and_history.sql", "0121_bounded_recovery.sql", "0122_history_and_recovery_turns.sql", "0123_review_and_alias_coverage.sql"]
         with as_viewer(OWNER), db.get_conn() as conn:
             import intelligence
 
@@ -118,6 +118,24 @@ def run():
                 assert report["calendar_skips"] == {"superseded": 3, "cancelled": 1}, report
                 assert report["remaining_by_kind"]["event"] == 1
             conn.commit()
+        # Exercise the mobile reader under the real personal role, including
+        # the identity name projection and the alternate account boundary.
+        from routes.proposal_reads import read_proposals
+
+        with as_viewer(OWNER), db.get_conn() as conn:
+            conn.execute("""INSERT INTO messaging_identities(identity_id,account_id,external_id,display_name)
+                         VALUES ('fixture-identity','fixture','123@lid','Test assignee')""")
+            conn.execute("""SELECT graph_archive_node('messaging_identities',jsonb_build_array('fixture-identity'),
+                         'identity',graph_task_actor())""")
+            conn.execute("""INSERT INTO graph_proposals(proposal_id,user_email,kind,dedupe_key,payload,evidence,reason)
+                         VALUES ('sample',%s,'task','sample',
+                         '{"statement":"fixture","assignee_kind":"identity","assignee_ref":"fixture-identity"}',
+                         '[]','fixture')""", (OWNER,))
+            conn.commit()
+            rows = read_proposals("intelligence", intelligence.list_proposals, OWNER)
+            assert len(rows) == 1 and rows[0]["assignee_name"] == "Test assignee"
+        with as_viewer(OTHER):
+            assert read_proposals("intelligence", intelligence.list_proposals, OTHER) == []
         assert run_pending_migrations() == []
         with db.get_conn() as conn:
             check_part_projection(conn)

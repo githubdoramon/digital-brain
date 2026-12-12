@@ -1941,3 +1941,47 @@ def test_history_verified_alias_requires_shared_message_before_progress(database
         assert cursors[lid]["oldest_message_id"] == ("older" if accepted else "ABC")
         assert cursors[lid]["state"] == ("ready" if accepted else "waiting")
         assert cursors[lid]["attempts"] == (0 if accepted else 1)
+        if not accepted:
+            shortened = conn.execute("""SELECT next_attempt_at < now()+interval '15 seconds' AS shortened
+                FROM whatsapp_history_cursors WHERE external_chat_id=%s""", (lid,)).fetchone()
+            assert shortened["shortened"] == (case != "conflict")
+
+
+@pytest.mark.parametrize("case", ["match", "changed", "same_id_conflict", "duplicate", "forwarded", "different_time", "conflict"])
+def test_history_shared_content_requires_unique_verified_original(database, case):
+    import messaging_identity
+    import whatsapp_history as history
+
+    lid, phone = "987654@lid", "15550000001@s.whatsapp.net"
+    account = ingest(chat=lid, sender=lid)
+    account_id = account["account_id"]
+    ingest(id="ABC" if case == "same_id_conflict" else "OTHER",
+           body="Other message" if case in {"changed", "same_id_conflict"} else "The sample quote is ready",
+           time="2026-01-01T12:00:01+00:00" if case == "different_time" else "2026-01-01T12:00:00+00:00")
+    if case == "duplicate":
+        ingest(id="REPEAT")
+    with database() as conn:
+        if case != "forwarded":
+            conn.execute("UPDATE messaging_messages SET forwarded=false")
+        conn.execute("""INSERT INTO messaging_identity_mappings(account_id,lid,phone,conflicted)
+                        VALUES (%s,%s,%s,%s)""", (account_id, lid, phone, case == "conflict"))
+        conn.execute("""INSERT INTO whatsapp_history_cursors
+                     (account_id,external_chat_id,oldest_timestamp_ms,oldest_message_id,oldest_from_me,state,reason)
+                     VALUES (%s,%s,1700000000000,'past',false,'complete','cutoff_reached')""", (account_id, phone))
+    traces = []
+    request = history.claim_request(account_id, account["generation"], traces=traces)
+    assert (request is None) == (case == "match")
+    if case == "match":
+        assert traces == [{"kind": "history_attempt", "stage": "alias_coverage",
+                           "proof": "content_overlap", "covered": True}]
+    assert lid not in repr(traces) and phone not in repr(traces) and "sample quote" not in repr(traces)
+    with database() as conn:
+        row = conn.execute("SELECT * FROM whatsapp_history_cursors WHERE external_chat_id=%s", (lid,)).fetchone()
+        assert row["oldest_message_id"] == "ABC"
+        assert row["state"] == ("complete" if case == "match" else "waiting")
+        if case == "match":
+            assert row["reason"] == "alias_covered"
+            assert conn.execute("SELECT count(*) FROM messaging_messages").fetchone()["count"] == 2
+            messaging_identity.retain_mapping(conn.cursor(), account_id, {"lid": lid, "phone": "15550000002@s.whatsapp.net"})
+            assert conn.execute("SELECT state FROM whatsapp_history_cursors WHERE external_chat_id=%s",
+                                (lid,)).fetchone()["state"] == "ready"

@@ -119,6 +119,12 @@ def retain_mapping(cur, account_id, mapping):
         from messenger_revisions import reconcile_mapping
         reconcile_mapping(cur, account_id, mapping)
     if conflicted:
+        cur.execute("""UPDATE whatsapp_history_cursors h SET state='ready',reason=NULL,
+                       attempts=0,next_attempt_at=now()
+                       WHERE account_id=%s AND reason='alias_covered' AND EXISTS (
+                         SELECT FROM messaging_identity_mappings m WHERE m.account_id=h.account_id
+                           AND m.conflicted AND (m.lid=%s OR m.phone=%s)
+                           AND h.external_chat_id IN (m.lid,m.phone))""", (account_id, lid, pn))
         return
     cur.execute(f'''SELECT contact_id,is_self FROM {graph_archive.IDENTITIES}
         WHERE account_id=%s AND external_id IN (%s,%s)''', (account_id, lid, pn))

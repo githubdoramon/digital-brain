@@ -194,6 +194,12 @@ def list_proposal_media(proposal_id: str) -> list[dict[str, Any]]:
     normalized = str(proposal_id or "").strip()
     if not normalized:
         return []
+    return list_media_by_proposal([normalized]).get(normalized, [])
+
+
+def list_media_by_proposal(proposal_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+    if not proposal_ids:
+        return {}
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             """
@@ -202,16 +208,19 @@ def list_proposal_media(proposal_id: str) -> list[dict[str, Any]]:
                    distance_m, temporal_distance_seconds, has_gps, status,
                    metadata, created_at, updated_at
             FROM proposed_event_media
-            WHERE proposal_id = %s
+            WHERE proposal_id = ANY(%s)
             ORDER BY temporal_distance_seconds ASC,
                      distance_m ASC NULLS LAST,
                      captured_at ASC NULLS LAST,
                      immich_asset_id ASC
             """,
-            (normalized,),
+            (proposal_ids,),
         )
         rows = [dict(row) for row in cur.fetchall()]
-    return [_serialize_stored_suggestion(row) for row in rows]
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(row["proposal_id"], []).append(_serialize_stored_suggestion(row))
+    return grouped
 
 
 def persist_proposal_media(proposal_id: str, suggestions: list[dict[str, Any]]) -> None:

@@ -44,6 +44,7 @@ import { normalizeSearch } from '@/utils/text';
 import { formatBirthday } from '@/utils/birthdays';
 import { fetchContactGroups, type ContactGroup } from '@/utils/contactGroups';
 import {
+  readProposalList,
   proposalAction,
   pendingContactChoices,
   contactChoiceOptions,
@@ -93,7 +94,15 @@ type PlaceCandidate = {
 
 type ProposedEnrichment = {
   proposal_id: string;
-  kind: 'profession' | 'relationship' | 'event' | 'task' | 'project' | 'project_link' | 'task_change' | 'contact_change';
+  kind:
+    | 'profession'
+    | 'relationship'
+    | 'event'
+    | 'task'
+    | 'project'
+    | 'project_link'
+    | 'task_change'
+    | 'contact_change';
   contact_id: string;
   contact_name: string;
   related_contact_id?: string | null;
@@ -180,6 +189,11 @@ function placeOptionLabel(place: EventPlaceOption): string {
 }
 
 export default function ProposedEventsScreen() {
+  const { email } = useAuth();
+  return <ProposalList key={email} />;
+}
+
+function ProposalList() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const scrollY = React.useRef(new Animated.Value(0)).current;
@@ -187,7 +201,9 @@ export default function ProposedEventsScreen() {
   const { showError, showSuccess } = useAppNotice();
   const [proposals, setProposals] = React.useState<ProposedEvent[]>([]);
   const [enrichmentProposals, setEnrichmentProposals] = React.useState<ProposedEnrichment[]>([]);
-  const [loading, setLoading] = React.useState(false);
+  const [loading, setLoading] = React.useState(true);
+  const [failed, setFailed] = React.useState<string[]>([]);
+  const currentLoad = React.useRef<AbortController | null>(null);
   const [refreshing, setRefreshing] = React.useState(false);
   const [runningScan, setRunningScan] = React.useState(false);
   const [attendance, setAttendance] = React.useState<ProposedEnrichment | null>(null);
@@ -234,16 +250,19 @@ export default function ProposedEventsScreen() {
   );
 
   const loadProposals = React.useCallback(async () => {
+    currentLoad.current?.abort();
+    const controller = new AbortController();
+    currentLoad.current = controller;
+    const { signal } = controller;
     setLoading(true);
-    try {
-      const [eventResponse, enrichmentResponse] = (await Promise.all([
-        apiFetch('/mobile/proposed-events', { token }),
-        apiFetch('/mobile/proposals', { token }),
-      ])) as [{ proposals?: ProposedEvent[] }, { proposals?: ProposedEnrichment[] }];
-      const next = Array.isArray(eventResponse?.proposals) ? eventResponse.proposals : [];
-      setEnrichmentProposals(
-        Array.isArray(enrichmentResponse?.proposals) ? enrichmentResponse.proposals : [],
-      );
+    setFailed([]);
+    const read = <T,>(path: string) =>
+      readProposalList<T>((signal) => apiFetch(path, { token, signal }), signal);
+    const items = read<ProposedEnrichment>('/mobile/proposals').then((next) => {
+      if (!signal.aborted) setEnrichmentProposals(next);
+    });
+    const events = read<ProposedEvent>('/mobile/proposed-events').then((next) => {
+      if (signal.aborted) return;
       setProposals(next);
       setDraftTitleById((current) => {
         const merged = { ...current };
@@ -344,46 +363,52 @@ export default function ProposedEventsScreen() {
         });
         return merged;
       });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Could not load proposed items.';
-      showError(message);
-    } finally {
-      setLoading(false);
-    }
-  }, [showError, token]);
+    });
+    const results = await Promise.allSettled([items, events]);
+    if (signal.aborted) return;
+    setFailed(
+      ['other suggestions', 'event suggestions'].filter((_, i) => results[i].status === 'rejected'),
+    );
+    setLoading(false);
+  }, [token]);
 
   React.useEffect(() => {
     void loadProposals();
+    return () => currentLoad.current?.abort();
   }, [loadProposals]);
 
+  const needsOptions = !!activeId || !!attendance;
   React.useEffect(() => {
-    let mounted = true;
-    void Promise.all([
-      apiFetch('/mobile/contacts', { token }),
-      apiFetch('/mobile/places?limit=500', { token }),
-      fetchContactGroups().catch(() => []),
-    ])
-      .then(([contactsResponse, placesResponse, groupResponse]) => {
-        if (!mounted) return;
-        setAvailableContacts(
-          ((contactsResponse as { contacts?: EventContactOption[] }).contacts || []).filter(
-            (contact) => contact?.contact_id && contact?.display_name,
-          ),
-        );
-        setAvailablePlaces((placesResponse as { places?: EventPlaceOption[] }).places || []);
-        setContactGroups(groupResponse);
+    if (!needsOptions) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void apiFetch('/mobile/contacts', { token, signal })
+      .then((data) => {
+        if (!signal.aborted)
+          setAvailableContacts(
+            ((data as { contacts?: EventContactOption[] }).contacts || []).filter(
+              (contact) => contact?.contact_id && contact?.display_name,
+            ),
+          );
       })
       .catch(() => {
-        if (mounted) {
-          setAvailableContacts([]);
-          setAvailablePlaces([]);
-          setContactGroups([]);
-        }
+        if (!signal.aborted) showError('Could not load contacts.');
       });
-    return () => {
-      mounted = false;
-    };
-  }, [token]);
+    void apiFetch('/mobile/places?limit=500', { token, signal })
+      .then((data) => {
+        if (!signal.aborted)
+          setAvailablePlaces((data as { places?: EventPlaceOption[] }).places || []);
+      })
+      .catch(() => {
+        if (!signal.aborted) showError('Could not load places.');
+      });
+    void fetchContactGroups()
+      .then((groups) => {
+        if (!signal.aborted) setContactGroups(groups);
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [needsOptions, token, showError]);
 
   const addProposalContacts = React.useCallback((proposalId: string, contactIds: string[]) => {
     setDraftContactIdsById((current) => ({
@@ -665,10 +690,20 @@ export default function ProposedEventsScreen() {
             </View>
             <View style={styles.summaryText}>
               <Text style={styles.summaryTitle}>
-                {pendingCount === 1 ? '1 item to review' : `${pendingCount} items to review`}
+                {loading && !pendingCount
+                  ? 'Loading suggestions…'
+                  : failed.length && !pendingCount
+                    ? 'Suggestions unavailable'
+                    : pendingCount === 1
+                      ? '1 item to review'
+                      : `${pendingCount} items to review`}
               </Text>
               <Text style={styles.summarySubtitle}>
-                Review possible events and contact details suggested from your memories.
+                {failed.length
+                  ? `Couldn’t refresh ${failed.length === 2 ? 'your suggestions' : failed[0]}.`
+                  : loading
+                    ? 'Checking for suggestions…'
+                    : 'Review suggestions from your memories.'}
               </Text>
             </View>
           </Card>
@@ -683,7 +718,13 @@ export default function ProposedEventsScreen() {
             style={styles.scanButton}
           />
 
-          {!loading && proposals.length === 0 && enrichmentProposals.length === 0 ? (
+          {failed.length > 0 && (
+            <Button label="Try again" onPress={() => void loadProposals()} variant="secondary" />
+          )}
+          {!loading &&
+          !failed.length &&
+          proposals.length === 0 &&
+          enrichmentProposals.length === 0 ? (
             <Card style={styles.emptyCard}>
               <Text style={styles.emptyTitle}>Nothing to review</Text>
               <Text style={styles.emptyText}>
@@ -1052,7 +1093,9 @@ export default function ProposedEventsScreen() {
                 const isSaving = savingId === proposal.proposal_id;
                 const isRelationship = proposal.kind === 'relationship';
                 const isContactChange = proposal.kind === 'contact_change';
-                const isWork = ['event', 'task', 'project', 'project_link', 'task_change'].includes(proposal.kind);
+                const isWork = ['event', 'task', 'project', 'project_link', 'task_change'].includes(
+                  proposal.kind,
+                );
                 const graph = proposal.payload?.contact_changes;
                 const action = proposalAction(proposal, contactResolutions[proposal.proposal_id]);
                 const choices = proposal.payload?.contact_plan?.choices || [];
@@ -1068,7 +1111,9 @@ export default function ProposedEventsScreen() {
                           name={
                             isRelationship || isContactChange
                               ? 'people-outline'
-                              : proposal.kind === 'event' ? 'calendar-outline' : 'briefcase-outline'
+                              : proposal.kind === 'event'
+                                ? 'calendar-outline'
+                                : 'briefcase-outline'
                           }
                           size={18}
                           color={theme.colors.accentDeep}
@@ -1103,7 +1148,8 @@ export default function ProposedEventsScreen() {
                               ? `From ${proposal.source_event_title}`
                               : `${proposal.confidence} confidence`}
                           </Text>
-                        ) : isWork && (proposal.kind === 'task' || proposal.kind === 'task_change') ? (
+                        ) : isWork &&
+                          (proposal.kind === 'task' || proposal.kind === 'task_change') ? (
                           <Text style={styles.proposalMeta}>
                             {proposal.payload?.assignee_kind === 'user'
                               ? 'Assigned to you'
@@ -1135,7 +1181,9 @@ export default function ProposedEventsScreen() {
                       </View>
                     ) : null}
                     {proposal.kind === 'project' ? (
-                      <Text style={styles.proposalMeta}>{PROJECT_STATUSES[proposal.payload?.project_status ?? 'planned']}</Text>
+                      <Text style={styles.proposalMeta}>
+                        {PROJECT_STATUSES[proposal.payload?.project_status ?? 'planned']}
+                      </Text>
                     ) : null}
                     {proposal.kind === 'project' && proposal.payload?.project_goal ? (
                       <Text style={styles.reasonText}>Goal · {proposal.payload.project_goal}</Text>
