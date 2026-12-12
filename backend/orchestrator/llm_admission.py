@@ -47,6 +47,20 @@ class _State:
     last_background: float = field(default_factory=lambda: time.monotonic())
     waiting: dict = field(default_factory=dict)
 
+    measured_at: float = field(default_factory=lambda: time.monotonic())
+    active_requests: Counter = field(default_factory=Counter)
+    seconds: Counter = field(default_factory=Counter)
+
+    def account(self, now):
+        elapsed = max(0, now - self.measured_at)
+        if not self.active_requests:
+            self.seconds["idle"] += elapsed
+        for lane, count in self.active_requests.items():
+            self.seconds["request." + lane] += count * elapsed
+        for lane, deadline in self.waiting.items():
+            self.seconds["queued." + lane] += max(0, min(deadline, now) - self.measured_at)
+        self.measured_at = now
+
     @property
     def deferred(self):
         return self.denials.total()
@@ -98,7 +112,7 @@ def background_work(lane="background", *, poll_seconds=0, before_request=None):
     session = {
         "lane": lane,
         "held": None,
-        "ready": False,
+        "ready": None,
         "deferred": None,
         "request_lock": threading.RLock(),
         "endpoint": os.getenv("LLM_BASE_URL", ""),
@@ -117,10 +131,45 @@ def background_work(lane="background", *, poll_seconds=0, before_request=None):
                 session["held"].background = False
                 session["held"].holding_lane = None
                 session["held"].waiting.pop(lane, None)
-            elif session["ready"]:
-                _state(session["endpoint"]).waiting.pop(lane, None)
+            elif session["ready"] is not False and not session["deferred"]:
+                state = _state(session["endpoint"])
+                state.account(time.monotonic())
+                state.waiting.pop(lane, None)
         _SESSION.reset(session_token)
         _BACKGROUND.reset(token)
+
+
+def provider_paused():
+    """Skip housekeeping during cooldown or interactive priority without queuing."""
+    session = _SESSION.get()
+    if not session:
+        return False
+    with _LOCK:
+        state = _state(session["endpoint"])
+        now = time.monotonic()
+        return state.cooldown_until > now or (
+            bool(state.foreground or state.foreground_turns)
+            and now - state.last_background < RESERVATION_SECONDS
+        )
+
+
+def still_waiting():
+    """Recheck a previously blocked lane without registering idle workers."""
+    session = _SESSION.get()
+    with _LOCK:
+        if not session or session["lane"] not in _state(session["endpoint"]).waiting:
+            return False
+    return not background_ready()
+
+
+def release_after_inference():
+    """Let another lane infer while this worker validates and commits."""
+    session = _SESSION.get()
+    with _LOCK:
+        if session and (state := session["held"]) is not None:
+            state.background = False
+            state.holding_lane = None
+            session["held"] = None
 
 
 def current_deferral():
@@ -155,6 +204,7 @@ def _state(endpoint):
 
 
 def _register(state, lane, now):
+    state.account(now)
     for stale in [name for name, deadline in state.waiting.items() if deadline <= now]:
         state.waiting.pop(stale, None)
     session = _SESSION.get()
@@ -233,6 +283,9 @@ def request_slot(endpoint):
             raise _record_deferral(BackgroundDeferred("foreground_priority"))
         elif not background:
             state.foreground += 1
+        request_lane = (session["lane"] if session else "background") if background else "interactive"
+        state.account(time.monotonic())
+        state.active_requests[request_lane] += 1
     try:
         yield
     except Exception as exc:
@@ -257,6 +310,10 @@ def request_slot(endpoint):
             state.cooldown_until = 0
     finally:
         with _LOCK:
+            state.account(time.monotonic())
+            state.active_requests[request_lane] -= 1
+            if not state.active_requests[request_lane]:
+                del state.active_requests[request_lane]
             if background and session is None:
                 state.background = False
                 state.holding_lane = None
@@ -278,6 +335,16 @@ def admitted(endpoint):
         return call
 
     return decorate
+
+
+def drain_utilization():
+    with _LOCK:
+        result = []
+        for state in _STATES.values():
+            state.account(time.monotonic())
+            result.append({key: round(value, 2) for key, value in state.seconds.items()})
+            state.seconds.clear()
+        return result
 
 
 def status():

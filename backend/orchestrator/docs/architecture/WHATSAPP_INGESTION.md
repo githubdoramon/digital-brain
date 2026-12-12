@@ -178,7 +178,11 @@ leaves the previous cursor available for retry. Duplicate chunks do not reset th
 retry count or extend the deadline. Distinct older cursors at the same timestamp
 can advance without looping over a previously seen anchor.
 
-Each pending request has a two-minute response deadline. Send failures back off
+An unanswered request has a two-minute deadline. When an on-demand chunk
+matches a waiting chat but contains no anchors (`empty_response`) or no new
+anchor (`repeated_page`), allow up to ten more seconds for follow-up chunks.
+The deadline never extends and a later older page can still advance the cursor.
+Both reasons survive exhaustion of the retry budget. Send failures back off
 by one minute per attempt; at most three attempts are made per unchanged anchor.
 An unavailable or repeatedly unanswered page becomes stalled and can be retried
 from web System → Messengers → WhatsApp. Retry is owner-scoped. A source-exhausted

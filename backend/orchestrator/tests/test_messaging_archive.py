@@ -1363,6 +1363,10 @@ def test_whatsapp_history_reports_why_waiting_cursors_did_not_advance(database, 
     blank = whatsapp_history_proto(proto, [])
     blank.conversations[0].endOfHistoryTransfer = True
     history.capture_history(account_id, generation, blank, "15550000000@s.whatsapp.net", outcomes=stats, traces=traces)
+    with database() as conn:
+        row = conn.execute("""SELECT state,reason,next_attempt_at<=NOW()+interval '10 seconds' AS shortened
+                              FROM whatsapp_history_cursors""").fetchone()
+        assert dict(row) == {"state": "waiting", "reason": "empty_response", "shortened": True}
     assert traces == [{
         "kind": "history_attempt", "stage": "matched_chat_chunk", "attempt_ref": history._attempt_ref(request["request_token"]),
         "attempt": 1, "sync_type": "on_demand", "messages": 0, "anchors": 0, "missing_message_id": 0,

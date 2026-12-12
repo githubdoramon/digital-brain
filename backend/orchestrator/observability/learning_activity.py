@@ -1,7 +1,9 @@
 """Content-free samples of the learning workers, independent of their leases."""
 
+from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
+from math import ceil
 from threading import Lock
 from time import monotonic
 from uuid import uuid4
@@ -13,6 +15,34 @@ _worker = ContextVar("learning_worker", default=None)
 _instance = uuid4().hex[:12]
 _active = {}
 _lock = Lock()
+_timings = {}
+
+
+def record_query(lane, operation, elapsed):
+    ms = elapsed * 1000
+    with _lock:
+        item = _timings.setdefault((lane, operation), {"sum": 0, "max": 0, "bins": Counter()})
+        item["sum"] += ms
+        item["max"] = max(ms, item["max"])
+        item["bins"][(max(1, ceil(ms)) - 1).bit_length()] += 1
+
+
+def drain_queries():
+    with _lock:
+        snapshot = _timings.copy()
+        _timings.clear()
+    rows = []
+    for (lane, operation), item in snapshot.items():
+        count = sum(item["bins"].values())
+        target = ceil(count * 0.95)
+        for _power, frequency in sorted(item["bins"].items()):
+            target -= frequency
+            if target <= 0:
+                break
+        rows.append({"worker": lane, "operation": operation, "count": count, "total_ms": round(item["sum"], 2),
+                         "mean_ms": round(item["sum"] / count, 2), "max_ms": round(item["max"], 2),
+                         "p95_upper_ms": 2**_power})
+    return sorted(rows, key=lambda row: -row["total_ms"])
 
 
 @contextmanager
@@ -48,7 +78,7 @@ def stage(name, **details):
             else:
                 _active[lane] = previous
         elapsed = monotonic() - started
-        if elapsed >= 10:
+        if elapsed >= (1 if "database_pid" in details else 10):
             logger.info(
                 "[learning] slow_stage worker=%s stage=%s elapsed_s=%.1f", lane, name, elapsed
             )
@@ -68,6 +98,7 @@ def execute(cur, operation, statement, params=None):
     lane = _worker.get()
     if lane is None:
         return cur.execute(statement, params)
+    started = monotonic()
     with stage(operation, database_pid=cur.connection.info.backend_pid):
         try:
             return cur.execute(statement, params)
@@ -77,6 +108,8 @@ def execute(cur, operation, statement, params=None):
                 lane, operation, type(exc).__name__, getattr(exc, "sqlstate", None),
             )
             raise
+        finally:
+            record_query(lane, operation, monotonic() - started)
 
 
 def database_waits(cur, lanes):

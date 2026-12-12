@@ -207,7 +207,7 @@ def progress_with_cursor(cur, owner, cutoff, *, knowledge_only=False):
                 AND done.source_id=s.source_id AND done.part=p.part"""
     learning_activity.execute(
         cur, "scheduled_part_coverage",
-        f"""SELECT COUNT(*) AS total_parts,
+        f"""SELECT s.kind,COUNT(*) AS total_parts,
             COUNT(*) FILTER (WHERE {processed} IS NOT NULL) AS processed_parts,
             COUNT(*) FILTER (WHERE {processed} IS NULL) AS remaining_parts,
             COUNT(*) FILTER (WHERE {processed} IS NULL AND
@@ -228,10 +228,14 @@ def progress_with_cursor(cur, owner, cutoff, *, knowledge_only=False):
                 AND (s.owner_email IS NULL OR s.owner_email=st.user_email)
                 AND s.observed_at <= %(cutoff)s
                 AND (%(history)s = (s.historical OR s.observed_at < st.started_at
-                    OR COALESCE({stamp}::timestamptz < st.started_at, FALSE)))""",
+                    OR COALESCE({stamp}::timestamptz < st.started_at, FALSE)))
+            GROUP BY GROUPING SETS ((s.kind), ())""",
         {"owner": owner,"chunk": CHUNK_SIZE,"cutoff": cutoff,"history": knowledge_only},
     )
-    counts = dict(cur.fetchone())
+    grouped = {row["kind"]: dict(row) for row in cur.fetchall()}
+    counts = grouped.pop(None)
+    counts.pop("kind")
+    counts["remaining_by_kind"] = {kind: row["remaining_parts"] for kind, row in grouped.items()}
     cur.execute(
         """SELECT COUNT(*) FILTER (WHERE f.next_attempt_at IS NOT NULL) AS review_retrying,
             COUNT(*) FILTER (WHERE f.next_attempt_at IS NULL) AS review_paused
@@ -335,8 +339,6 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
             )
             - {None}
         )
-        # The installation's events/documents/tasks/contacts have shared access,
-        # just as their existing authenticated APIs do. Private derivations do not.
         learning_activity.execute(
             cur, "context_contacts",
             """SELECT contact_id, display_name, aliases, birthday, birthday_month, birthday_day, tags, comments FROM contacts
@@ -345,11 +347,23 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
             (contact_ids, query),
         )
         contacts = [dict(r) for r in cur.fetchall()]
+        relationships = f"""SELECT relationship_id,from_contact_id,to_contact_id,relationship_type,reciprocal_type
+            FROM {graph_contacts.RELATIONSHIPS} WHERE from_contact_id=ANY(%s) OR to_contact_id=ANY(%s)
+            ORDER BY relationship_id LIMIT 100"""
+        if graph_tasks.enabled():
+            relationships = """
+                WITH candidates AS MATERIALIZED (
+                    SELECT assertion_id FROM graph_binary_heads
+                    WHERE subject_kind='contact' AND object_kind='contact' AND qualifiers ? 'relationship_id'
+                    AND (qualifiers->>'from_contact_id'=ANY(%s) OR qualifiers->>'to_contact_id'=ANY(%s))
+                )
+                SELECT r.relationship_id,r.from_contact_id,r.to_contact_id,r.relationship_type,r.reciprocal_type
+                FROM candidates c CROSS JOIN LATERAL (
+                    SELECT * FROM graph_contact_relationships WHERE basis_id=c.assertion_id OFFSET 0
+                ) r ORDER BY r.relationship_id LIMIT 100"""
         learning_activity.execute(
             cur, "context_contact_relationships",
-            f"""SELECT relationship_id,from_contact_id,to_contact_id,relationship_type,reciprocal_type
-            FROM {graph_contacts.RELATIONSHIPS} WHERE from_contact_id=ANY(%s) OR to_contact_id=ANY(%s)
-            ORDER BY relationship_id LIMIT 100""",
+            relationships,
             ([c["contact_id"] for c in contacts], [c["contact_id"] for c in contacts]),
         )
         contact_relationships = [dict(r) for r in cur.fetchall()]
@@ -866,7 +880,8 @@ def apply_batch(owner, run, batch, context, findings, *, review=False, advance_r
         cited_ids = {
             e["source_id"] for f in findings for e in f["evidence"] + f.get("review_evidence", [])
         }
-        current = {r["source_id"] for r in evidence_rows if r["source_id"] in cited_ids and _current(cur, r, owner)}
+        with learning_activity.stage("commit_check_evidence"):
+            current = {r["source_id"] for r in evidence_rows if r["source_id"] in cited_ids and _current(cur, r, owner)}
         tasks = {t["todo_id"]: t for t in context.get("tasks", [])}
         for f in findings:
             if any(e["source_id"] not in current for e in f["evidence"] + f.get("review_evidence", [])):
@@ -919,6 +934,8 @@ def apply_batch(owner, run, batch, context, findings, *, review=False, advance_r
                 AND part=%s AND review=%s""",
                 (owner, r["source_id"], r["part"], review),
             )
+            if review:
+                continue
             cur.execute(
                 """INSERT INTO intelligence_processed(user_email, source_id, part)
                 VALUES (%s, %s, %s) ON CONFLICT DO NOTHING""",
@@ -935,7 +952,8 @@ def apply_batch(owner, run, batch, context, findings, *, review=False, advance_r
                 "UPDATE intelligence_runs SET review_cursor=GREATEST(review_cursor,%s) WHERE run_id=%s",
                 (max(r["source_id"] for r in batch), run["run_id"]),
             )
-        conn.commit()
+        with learning_activity.stage("commit_transaction"):
+            conn.commit()
     # Emit success only after commit; no owner, source IDs, predicates or content.
     logger.info(
         "[intelligence] batch_committed mode=%s cutoff=%s review=%s source_parts=%d messages_seen=%d findings=%d %s",
@@ -992,15 +1010,19 @@ def retry_failures(owner):
         count = cur.rowcount
         cur.execute(
             """UPDATE intelligence_runs r SET status='pending',next_attempt_at=NOW()
-            WHERE r.user_email=%s AND r.status IN ('failed','succeeded') AND EXISTS (
-                SELECT 1 FROM intelligence_failures f JOIN intelligence_sources s USING(source_id)
-                WHERE f.user_email=r.user_email AND f.knowledge_only=r.knowledge_only AND s.observed_at<=r.cutoff)""",
+            WHERE r.status IN ('failed','succeeded') AND r.run_id IN (
+                SELECT DISTINCT ON (x.knowledge_only) x.run_id FROM intelligence_runs x
+                WHERE x.user_email=%s AND EXISTS (
+                    SELECT 1 FROM intelligence_failures f JOIN intelligence_sources s USING(source_id)
+                    WHERE f.user_email=x.user_email AND f.knowledge_only=x.knowledge_only AND s.observed_at<=x.cutoff)
+                ORDER BY x.knowledge_only,x.cutoff DESC,x.run_id)""",
             (owner,),
         )
         conn.commit()
         return count
 
 
+@learning_activity.stage("commit_knowledge")
 def _save_knowledge(cur, owner, f):
     import knowledge
 

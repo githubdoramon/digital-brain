@@ -1735,3 +1735,21 @@ def test_meeting_revisions_compare_occurrence_content_before_enqueue(database):
         assert rows[-1]["entity_id"] != rows[-2]["entity_id"] and rows[-1]["payload"] == rows[-2]["payload"]
         passages = source_packet({**rows[-1], "node_id": 1})["passages"]
         assert "Location: Studio" in passages and "Attendees: b@example.test" in passages
+
+
+def test_newest_cutoff_gets_two_turns_then_rotates_and_review_cannot_acknowledge(database):
+    setup_owner(database)
+    ingest(database)
+    batch = store.next_batch(OWNER, FUTURE)
+    assert batch
+    with database() as conn:
+        conn.execute("""INSERT INTO intelligence_runs(run_id,user_email,slot,cutoff)
+            SELECT 'older',user_email,'older',cutoff-interval '1 day' FROM intelligence_runs""")
+    for older in (False, False, True):
+        run = jobs.claim_run({OWNER})
+        assert (run["run_id"] == "older") == older
+        store.apply_batch(OWNER, run, batch, {}, [], review=True)
+        jobs.finish_run(run, more=True)
+        with database() as conn:
+            conn.execute("UPDATE intelligence_runs SET next_attempt_at=NOW()")
+            assert not conn.execute("SELECT 1 FROM intelligence_processed").fetchone()

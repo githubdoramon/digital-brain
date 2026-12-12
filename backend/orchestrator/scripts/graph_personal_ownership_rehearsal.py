@@ -38,6 +38,27 @@ def check_part_projection(conn):
     assert_parity()
 
 
+def check_contact_ranking(conn):
+    """Denied newer associations must not consume the eight visible slots."""
+    import intelligence
+    import intelligence_graph
+
+    with conn.cursor() as cur:
+        for index in range(10):
+            event = f"rank-{index}"
+            cur.execute("""INSERT INTO events(id,start_date,title,summary)
+                VALUES(%s,now()+(%s+1)*interval '1 day','Fixture','Synthetic agenda')""", (event, index))
+            cur.execute("SELECT graph_change_association('EVENT_CONTACT',%s,'legacy-contact',true,'{}')", (event,))
+        cur.execute("""DELETE FROM graph_read_grants WHERE node_id=(
+            SELECT node_id FROM graph_node_origins WHERE relation='events' AND row_key='["rank-9"]')""")
+        assert cur.rowcount == 1
+        source = {"kind": "contact_note", "payload": {"contact_id": "legacy-contact"}}
+        _, _, related, _, _ = intelligence_graph.expand(
+            cur, OWNER, [source], "fixture", [], [], [], [], [], [], intelligence._current, intelligence.CHUNK_SIZE
+        )
+        assert [row["id"] for row in related] == [f"rank-{n}" for n in range(8, 0, -1)]
+
+
 def run():
     from graph_request_context import as_viewer
 
@@ -62,7 +83,8 @@ def run():
             conn.execute("SELECT graph_change_association('EVENT_CONTACT','legacy-event','legacy-contact',true,'{}')")
             conn.commit()
 
-        assert run_pending_migrations() == ["0114_personal_record_ownership.sql", "0116_learning_context_indexes.sql", "0117_learning_query_paths.sql"]
+        assert run_pending_migrations() == ["0114_personal_record_ownership.sql", "0116_learning_context_indexes.sql", "0117_learning_query_paths.sql",
+              "0118_unaccent_search_triggers.sql", "0119_learning_throughput.sql"]
         assert run_pending_migrations() == []
         with db.get_conn() as conn:
             check_part_projection(conn)
@@ -78,6 +100,7 @@ def run():
                 WHERE relation='todos' AND row_key='["explicit-task"]'""").fetchone()["node_id"]
 
         with as_viewer(OWNER), db.get_conn() as conn:
+            assert conn.execute("UPDATE documents SET title='Café' WHERE document_id='legacy-document'").rowcount == 1
             assert conn.execute("SELECT count(*) AS n FROM contacts").fetchone()["n"] == 1
             assert conn.execute("SELECT count(*) AS n FROM graph_event_records").fetchone()["n"] == 1
             assert conn.execute("SELECT count(*) AS n FROM graph_event_contacts").fetchone()["n"] == 1
@@ -131,6 +154,9 @@ def run():
                 assert conn.execute("SELECT owner_email FROM todos WHERE todo_id=%s", (private_task,)).fetchone()["owner_email"] == owner
                 assert events.get_event_by_id(created[foreign][1]) is None
                 assert google_place_cache.get_canonical_place_id("same-provider-place") == private_place
+
+        with as_viewer(OWNER), db.get_conn() as conn:
+            check_contact_ranking(conn)
 
     print("Personal ownership migration, graph constraints, imports, and two-account isolation passed")
 

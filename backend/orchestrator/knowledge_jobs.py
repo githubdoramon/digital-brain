@@ -203,7 +203,7 @@ def claim(owners, *, batched=False):
             (list(owners),),
         )
         schedule = cur.fetchone()
-        if not schedule:
+        if not schedule or llm_admission.still_waiting():
             return None
         cur.execute(
             f"""SELECT j.* FROM knowledge_learning j JOIN intelligence_sources s USING(source_id)
@@ -377,6 +377,7 @@ def process_once(owners):
             context, findings = intelligence_model.analyze(
                 job["user_email"], batch, knowledge_only=True, durable_splits=True
             )
+            llm_admission.release_after_inference()
             with learning_activity.stage("commit_batch"), get_conn() as conn, conn.cursor() as cur:
                 for item in jobs:
                     cur.execute(
@@ -470,7 +471,9 @@ def process_once(owners):
         if code in {"model_unavailable", "model_timeout", "model_rate_limited"}:
             _defer_learning(jobs, llm_admission.BackgroundDeferred("provider_unavailable", 30))
             return True
-        if code in {"invalid_evidence", "invalid_schema", "invalid_contact_change", "output_exhausted"} and len(jobs) > 1:
+        if len(jobs) > 1 and code in {
+            "invalid_evidence", "invalid_schema", "invalid_contact_change", "output_exhausted", "invalid_request",
+        }:
             _split_learning(jobs, max(1, len(jobs) // 2), code, rejection_details(exc, jobs))
             return True
         for item in jobs:
@@ -525,7 +528,7 @@ def _split_learning(jobs, size, reason, details=None):
 
 @llm_admission.background_work("summaries")
 def summarize_once(owners):
-    if not owners or not llm_admission.background_ready():
+    if not owners:
         return False
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
@@ -539,7 +542,7 @@ def summarize_once(owners):
             (list(owners),),
         )
         row = cur.fetchone()
-        if not row:
+        if not row or not llm_admission.background_ready():
             return False
         row = dict(row)
         row["lease_token"] = uuid4().hex
@@ -610,6 +613,7 @@ def summarize_once(owners):
                         break
                 else:
                     raise intelligence_model.InvalidModelOutput("invalid_summary")
+        llm_admission.release_after_inference()
         with get_conn() as conn, conn.cursor() as cur:
             graph_knowledge.bind(cur, row["user_email"])
             summary = knowledge_prose.clean_rows(

@@ -229,6 +229,16 @@ def observe_history(account_id: str, generation: int, proto, *, outcomes=None, t
                         chat,
                     ),
                 )
+            if waiting and on_demand and terminal is None and not moved:
+                # A matching page can be followed by more chunks. Leave a grace
+                # period without blocking unrelated chats for the full timeout.
+                cur.execute(
+                    """UPDATE whatsapp_history_cursors SET reason=%s,
+                       next_attempt_at=least(next_attempt_at,NOW()+INTERVAL '10 seconds')
+                       WHERE account_id=%s AND external_chat_id=%s AND state='waiting'
+                       AND request_token=%s AND next_attempt_at>NOW()""",
+                    ("repeated_page" if anchors else "empty_response", account_id, chat, current["request_token"]),
+                )
             if waiting:
                 counts[f"waiting_transfer_{marker}"] += 1
                 if traces is not None and len(traces) < 12:
@@ -311,7 +321,7 @@ def claim_request(account_id: str, generation: int) -> dict | None:
         )
         cur.execute(
             """UPDATE whatsapp_history_cursors SET state = 'stalled',
-            reason = CASE WHEN reason = 'request_failed' THEN reason
+            reason = CASE WHEN reason IN ('request_failed','empty_response','repeated_page') THEN reason
                           WHEN request_id IS NULL THEN 'send_unconfirmed' ELSE 'response_timeout' END,
             request_token = NULL WHERE account_id = %s AND state IN ('ready', 'waiting')
             AND attempts >= %s AND next_attempt_at <= NOW()""",
@@ -410,6 +420,7 @@ async def request_once(client, account_id: str, generation: int, *, on_progress=
 
 def _reason(value):
     return value if value in {
+        "empty_response", "repeated_page",
         "response_timeout", "send_unconfirmed", "source_unavailable", "request_failed", "source_exhausted", "cutoff_reached"
     } else "unspecified"
 

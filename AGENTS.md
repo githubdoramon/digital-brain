@@ -150,7 +150,11 @@ source revisions, scheduled receipts and knowledge jobs. Use these parts for que
 selection and coverage. Keep chunk boundaries consistent with `intelligence.CHUNK_SIZE`.
 Search scoring uses the visible corpus. Message-neighbor quotas apply after visibility
 checks and explicit replies can cross conversations. The graph rehearsals check these
-contracts against individual reads.
+contracts against individual reads. Migration 0119 caches query plans for graph
+checks and filters active contradictions before following their dependencies.
+Rank contact records by date and enforce visibility before consuming each slot.
+Only workers with due work should join the model queue. A scheduled review
+must never acknowledge an outstanding extraction part.
 
 **Messaging archive**: `whatsapp_runtime.py` supervises patched Tryx 1.5.0+digitalbrain.1 and Telethon
 1.45.0 Python children inside the orchestrator container and an independent

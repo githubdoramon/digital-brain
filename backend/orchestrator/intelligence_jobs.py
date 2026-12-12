@@ -74,7 +74,7 @@ def claim_run(owners):
         # Lock owner state before choosing a run: backlog and scheduled work for
         # the same owner cannot infer/apply concurrently across server instances.
         cur.execute(
-            """SELECT s.user_email,s.current_streak FROM intelligence_state s WHERE s.user_email = ANY(%s)
+            """SELECT s.user_email FROM intelligence_state s WHERE s.user_email = ANY(%s)
             AND EXISTS(SELECT 1 FROM intelligence_runs r WHERE r.user_email = s.user_email
                 AND NOT r.knowledge_only AND r.status <> 'succeeded' AND r.next_attempt_at <= NOW()
                 AND (r.lease_until IS NULL OR r.lease_until <= NOW()))
@@ -86,11 +86,15 @@ def claim_run(owners):
         owner = cur.fetchone()
         if not owner:
             return None
+        # Two committed batches favor the newest covering cutoff. Every
+        # third turn rotates older runs, independent of failed admission polls.
         cur.execute(
             """SELECT * FROM intelligence_runs WHERE user_email = %s AND NOT knowledge_only AND status <> 'succeeded'
             AND next_attempt_at <= NOW() AND (lease_until IS NULL OR lease_until <= NOW())
-            ORDER BY (knowledge_only=%s) DESC,started_at NULLS FIRST,cutoff,run_id FOR UPDATE LIMIT 1""",
-            (owner["user_email"], learning_fairness.history_first(owner["current_streak"])),
+            ORDER BY CASE WHEN (SELECT mod(coalesce(sum(batches),0),3) FROM intelligence_runs
+                WHERE user_email=%s AND NOT knowledge_only)<2 THEN cutoff END DESC,
+                started_at NULLS FIRST,cutoff,run_id FOR UPDATE LIMIT 1""",
+            (owner["user_email"], owner["user_email"]),
         )
         run = dict(cur.fetchone())
         token = uuid4().hex
@@ -173,6 +177,8 @@ def finish_run(run, *, more=False, failed=False):
 
 @llm_admission.background_work("intelligence", poll_seconds=POLL_SECONDS)
 def process_once(owners):
+    if llm_admission.still_waiting():
+        return True  # Poll promptly without rotating leases while the model is busy.
     run = claim_run(owners)
     if not run:
         return False
@@ -268,6 +274,7 @@ def _process_run(run):
                 except (QueryCanceled, LockNotAvailable) as exc:
                     _defer_database_batch(run, review_batch, exc, review=True)
                     break
+                llm_admission.release_after_inference()
                 intelligence.apply_batch(
                     run["user_email"],
                     run,
@@ -313,6 +320,7 @@ def _process_run(run):
         if _STOP.is_set():
             finish_run(run, more=True)
             return True
+        llm_admission.release_after_inference()
         intelligence.apply_batch(run["user_email"], run, batch, context, findings)
         if needs_model:
             if model_batches >= learning_fairness.INTELLIGENCE_BATCHES_PER_TURN:

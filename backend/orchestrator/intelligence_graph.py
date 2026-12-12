@@ -375,19 +375,31 @@ def expand(
         if db.GRAPH_TASK_SCHEMA:
             contact_records = """
                 WITH linked AS MATERIALIZED (
-                    SELECT DISTINCT e.subject_id,e.predicate FROM unnest(%s::text[]) contact(id)
+                    SELECT e.subject_id,e.predicate,array_agg(e.assertion_id) AS links
+                    FROM unnest(%s::text[]) contact(id)
                     JOIN graph_node_origins o ON o.relation='contacts' AND o.row_key=jsonb_build_array(contact.id)
                     CROSS JOIN LATERAL (
-                        SELECT subject_id,predicate FROM graph_readable_binary
+                        SELECT assertion_id,subject_id,predicate FROM graph_binary_heads
                         WHERE object_id=o.node_id AND predicate IN ('DOCUMENT_CONTACT','EVENT_CONTACT') OFFSET 0
-                    ) e
+                    ) e GROUP BY e.subject_id,e.predicate
+                ), candidates AS (
+                    SELECT 'document' AS kind,d.document_id AS id,d.document_date AS stamp,l.links
+                    FROM linked l JOIN graph_node_origins o ON o.node_id=l.subject_id AND o.relation='documents'
+                    JOIN documents d ON d.document_id=o.row_key->>0 WHERE l.predicate='DOCUMENT_CONTACT'
+                    UNION ALL SELECT 'event',e.id,e.start_date,l.links
+                    FROM linked l JOIN graph_node_origins o ON o.node_id=l.subject_id AND o.relation='events'
+                    JOIN events e ON e.id=o.row_key->>0 WHERE l.predicate='EVENT_CONTACT' AND NOT e.is_cancelled
                 )
-                SELECT 'document' AS kind,d.document_id AS id,d.document_date AS stamp
-                FROM linked l JOIN graph_node_origins o ON o.node_id=l.subject_id AND o.relation='documents'
-                JOIN documents d ON d.document_id=o.row_key->>0 WHERE l.predicate='DOCUMENT_CONTACT'
-                UNION ALL SELECT 'event',e.id,e.start_date
-                FROM linked l JOIN graph_node_origins o ON o.node_id=l.subject_id AND o.relation='events'
-                JOIN events e ON e.id=o.row_key->>0 WHERE l.predicate='EVENT_CONTACT' AND NOT e.is_cancelled
+                SELECT ranked.kind,ranked.id,ranked.stamp FROM (
+                    SELECT * FROM candidates ORDER BY stamp DESC NULLS LAST,id OFFSET 0
+                ) ranked CROSS JOIN LATERAL (
+                    SELECT 1 FROM unnest(ranked.links) link(aid)
+                    CROSS JOIN LATERAL (
+                        SELECT assertion_id FROM graph_readable_binary
+                        WHERE assertion_id=link.aid OFFSET 0
+                    ) b LIMIT 1
+                ) visible
+                ORDER BY ranked.stamp DESC NULLS LAST,ranked.id LIMIT 8
             """
             params = (list(anchors),)
         else:

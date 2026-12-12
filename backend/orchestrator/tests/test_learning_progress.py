@@ -386,3 +386,32 @@ def test_delivery_sample_distinguishes_stored_pending_from_visible(database, mon
     assert '"proposal_visibility": {"error": "UndefinedTable", "sqlstate": "42P01"}' in caplog.text
     assert '"pending": 2, "created_24h": 2' in caplog.text
     assert '"awaiting_dispatch": 3' in caplog.text
+
+
+def test_coverage_delta_separates_growth_from_stalls(monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    monkeypatch.setattr(progress, "_previous", {})
+    now = datetime.now(UTC)
+    step = timedelta(seconds=progress.LOG_INTERVAL_SECONDS)
+    counts = {"total": 10, "processed": 3, "ready": 7, "remaining": 7}
+    assert progress.coverage_delta(OWNER, "scheduled", now, counts) is None
+    assert progress.coverage_delta(OTHER, "scheduled", now, counts) is None
+    assert progress.coverage_delta(OWNER, "scheduled", now + step, counts)["ready_without_progress"]
+    counts.update(total=12, processed=6, remaining=6)
+    delta = progress.coverage_delta(OWNER, "scheduled", now + 2 * step, counts)
+    assert delta["total_delta"] == 2 and delta["processed_delta"] == 3
+    assert delta["remaining_delta"] == -1 and not delta["ready_without_progress"]
+
+
+def test_query_costs_include_repeated_short_queries(monkeypatch):
+    from observability import learning_activity as activity
+
+    monkeypatch.setattr(activity, "_timings", {})
+    for _ in range(500):
+        activity.record_query("worker", "lookup", 0.2)
+    activity.record_query("worker", "lookup", 2)
+    row, = activity.drain_queries()
+    assert row["count"] == 501 and row["total_ms"] == 102000
+    assert row["p95_upper_ms"] == 256 and row["max_ms"] == 2000
+    assert not activity.drain_queries()

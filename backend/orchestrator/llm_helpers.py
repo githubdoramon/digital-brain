@@ -755,6 +755,13 @@ def _post_chat_completion_stream(
     try:
         if response.status_code in {400, 413, 422}:
             rejected = request_rejection(response)
+            logger.warning(
+                "[llm_helpers] stream_rejected status=%s reason=%s messages=%d requested_tokens=%s "
+                "output_limit=%s input_limit=%s context_limit=%s structured=%s",
+                response.status_code, rejected.code, len(payload.get("messages") or []),
+                payload.get("max_tokens"), rejected.limit, rejected.input_limit, rejected.context_limit,
+                bool(payload.get("response_format")),
+            )
             remember_constraint(payload.get("model"), rejected)
             raise rejected from None
         response.raise_for_status()

@@ -310,3 +310,46 @@ def test_explicit_background_fairness_reservation_can_finish_its_phases(monkeypa
                 pass
             with gate.request_slot(ENDPOINT):
                 pass  # The bounded reservation covers the whole workflow.
+
+
+def test_idle_worker_withdraws_and_finished_inference_releases_before_commit(monkeypatch):
+    import async_jobs
+
+    monkeypatch.setattr(gate, "_STATES", {})
+    db = MagicMock()
+    cursor = db.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+    monkeypatch.setattr(async_jobs, "get_conn", db)
+
+    @async_jobs.background_worker("idle")
+    def poll():
+        return async_jobs.claim_due_job(job_type="fixture")
+
+    with gate.background_work("extract"):
+        with gate.request_slot(ENDPOINT):
+            pass
+        cursor.fetchone.return_value = {"job_id": "due"}
+        assert not poll()
+        assert "idle" in gate._state(ENDPOINT).waiting
+        cursor.fetchone.return_value = None
+        assert not poll()
+        assert "idle" not in gate._state(ENDPOINT).waiting
+        gate.release_after_inference()
+        with gate.background_work("next"):
+            assert gate.background_ready()
+
+
+def test_request_and_queue_seconds_cross_sampling_boundary(monkeypatch):
+    clock = [0]
+    monkeypatch.setattr(gate, "_STATES", {})
+    monkeypatch.setattr(gate.time, "monotonic", lambda: clock[0])
+    with gate.request_slot(ENDPOINT):
+        clock[0] = 2
+        with gate.background_work("analysis"):
+            assert not gate.background_ready()
+        clock[0] = 5
+        row, = gate.drain_utilization()
+        assert row["request.interactive"] == 5 and row["queued.analysis"] == 3
+        clock[0] = 6
+    clock[0] = 8
+    row, = gate.drain_utilization()
+    assert row["request.interactive"] == 1 and row["idle"] == 2 and row["queued.analysis"] == 3

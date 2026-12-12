@@ -302,9 +302,12 @@ ordinary two-day lookback; paused and not-yet-due parts remain excluded. Success
 retry commits remove only those failure receipts. Reopening a completed run preserves
 its successful normal-review flag, so it cannot repeatedly review unrelated first-page
 sources. Automatic recovery wakes at most one latest covering completed run, and
-only when there is no existing unfinished run for that owner. Pending runs rotate
-by their last claim (`started_at`), with never-started new runs first, rather than
-letting the oldest cutoff monopolize every turn. Historical action restrictions,
+only when there is no existing unfinished run for that owner. Two out of every three committed batches favor the newest due cutoff.
+The third rotates by earliest claim time, with never-started runs first.
+This is calculated from each owner's scheduled batch counts. A blocked model
+poll does not advance the count or repeatedly claim other runs. A review
+clears only its own failure and never writes an extraction receipt. Manual
+retry targets the newest covering run per mode. Historical action restrictions,
 leases, source freshness and manual-override checks are unchanged.
 
 ## WhatsApp mentions
@@ -410,3 +413,34 @@ proposal text vector. References shared by multiple proposals are searched once 
 target and reference kind. Graph visibility and the final text match
 are checked before the 60-result limit. The `proposal_context_loaded` diagnostic
 records result count, input conversation count and elapsed milliseconds.
+
+### Model admission and graph latency
+
+Async jobs and summaries check for due work before joining the background
+queue. Learning workers release their model slot after inference, before
+the guarded database write. The run lease still protects the write.
+The progress observer reports slow database stages starting at one second.
+Evidence checks, knowledge saves and the final commit have separate stages.
+
+Migration 0119 reuses plans across graph checks within a database session.
+Each check reads current owner, grant and dependency data. Only active
+contradictions trigger an access check for a challenge. Contact context
+ranks distinct linked records by date and tests associated links until
+eight readable records are found. A revoked link consumes no result slot.
+
+Every five minutes the observer drains process-local counters. The first
+sample after startup may cover a partial interval. `database_costs` counts
+instrumented learning SQL calls by operation and worker, including failed
+attempts. The P95 is the upper edge of a power-of-two millisecond bucket.
+`model_seconds` records client request durations, idle wall time and time in
+the admission queue. Concurrent requests and waiters can overlap. These
+numbers do not measure GPU usage.
+
+The existing 15-minute coverage snapshot groups outstanding parts by kind.
+Starting with the second snapshot, throughput reports signed changes in
+total, processed and remaining counts per owner and lane. Revisions and
+changes in eligibility can affect these deltas. A ready queue with unchanged
+processed count and success timestamp across samples emits
+`ready_without_progress`. Compare it with the active stages and run cutoff
+before diagnosing a stalled worker. System log exports include the frontend
+commit and the service commits available from the version manifest.

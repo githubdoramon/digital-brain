@@ -71,6 +71,33 @@ def test_knowledge_split_preserves_rejection_details(database, monkeypatch, code
     assert failed["failed_at"]
 
 
+def test_provider_rejection_isolates_sources_and_records_only_safe_metadata(database, monkeypatch, caplog):
+    import requests
+
+    import llm_helpers
+    from llm_policy import LLMRequestRejected
+
+    queue(database, 2)
+    response = requests.Response()
+    response.status_code = 422
+    response._content = b'{"error":"private-body"}'
+    monkeypatch.setattr(llm_helpers.requests, "post", lambda *a, **k: response)
+    with pytest.raises(LLMRequestRejected) as caught:
+        llm_helpers.call_llm_json("Fixture", stream=True, response_format={"type": "json_object"})
+    assert "stream_rejected status=422 reason=invalid_request" in caplog.text
+    assert "private-body" not in caplog.text
+
+    def reject(*args, **kwargs):
+        raise caught.value
+
+    monkeypatch.setattr(model, "analyze", reject)
+    assert knowledge_jobs.process_once([OWNER])
+    for row in states(database).values():
+        assert row["attempts"] == 0 and row["batch_limit"] == 1
+        assert row["error_details"]["http_status"] == 422
+        assert "private-body" not in str(row["error_details"])
+
+
 def test_failure_details_redact_credentials_and_bound_size(monkeypatch):
     monkeypatch.setenv("SYNTHETIC_TEST_KEY", "synthetic-secret-value")
     error = model.InvalidModelOutput(

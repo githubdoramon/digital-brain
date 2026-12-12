@@ -113,7 +113,7 @@ def _learning(cur, owner):
         learnable = "s.duplicate_of_source_id IS NULL AND knowledge_source_learnable(s.payload)"
     coverage = f"""WITH parts AS (
             SELECT {_HISTORY_SQL.format(stamp=stamp)} AS historical,
-                j.status,j.error_code,j.last_success_at,s.observed_at,
+                s.kind,j.status,j.error_code,j.last_success_at,s.observed_at,
                 {stamp}::timestamptz AS source_at,
                 CASE WHEN j.status='done' THEN 'processed'
                     WHEN NOT (COALESCE(j.on_demand,FALSE) OR {learning_ownership.automatic_source_sql(stamp)})
@@ -133,11 +133,11 @@ def _learning(cur, owner):
             WHERE (s.owner_email IS NULL OR s.owner_email=%(owner)s) AND {learnable} {bounds}
                 AND (j.source_id IS NOT NULL OR (b.version>=1 AND
                     {learning_ownership.seed_scope_sql(stamp)}))
-        ) SELECT historical,status,phase,error_code,COUNT(*) AS count,
+        ) SELECT kind,historical,status,phase,error_code,COUNT(*) AS count,
             MIN(observed_at) AS oldest_pending_observed_at,MIN(source_at) AS oldest_pending_source_at,
             MIN(next_attempt_at) FILTER (WHERE phase='retrying') AS next_retry_at,
             MAX(last_success_at) AS last_success_at
-        FROM parts GROUP BY historical,status,phase,error_code"""
+        FROM parts GROUP BY kind,historical,status,phase,error_code"""
     if db.GRAPH_TASK_SCHEMA:
         coverage = f"""SELECT result.* FROM (
             SELECT DISTINCT source_id/2048*2048 AS lo FROM intelligence_source_parts
@@ -151,6 +151,10 @@ def _learning(cur, owner):
     }
     counts = {}
     for row in rows:
+        lane = lanes["history" if row["historical"] else "ongoing"]
+        kinds = lane.setdefault("remaining_by_kind", {})
+        if row["phase"] not in ("processed", "available_on_demand"):
+            kinds[row["kind"]] = kinds.get(row["kind"], 0) + row["count"]
         if row["status"]:
             counts[row["status"]] = counts.get(row["status"], 0) + row["count"]
     cur.execute(
@@ -350,6 +354,25 @@ def snapshot(owner):
     }
 
 
+_previous = {}
+
+
+def coverage_delta(owner, name, stamp, counts):
+    key = (owner, name)
+    current = (stamp, counts["total"], counts["processed"], counts["remaining"],
+               counts["ready"], counts.get("last_success_at"))
+    prior = _previous.get(key)
+    _previous[key] = current
+    if not prior:
+        return None
+    elapsed = (stamp - prior[0]).total_seconds()
+    stalled = bool(elapsed >= LOG_INTERVAL_SECONDS and prior[4] and current[4]
+                   and current[5] == prior[5] and current[2] == prior[2])
+    return {"window_s": round(elapsed), "total_delta": current[1]-prior[1],
+                "processed_delta": current[2]-prior[2], "remaining_delta": current[3]-prior[3],
+                "ready_without_progress": stalled}
+
+
 def log_snapshot(owner):
     report = snapshot(owner)
     header = {
@@ -377,6 +400,13 @@ def log_snapshot(owner):
         "indexing": report["indexing"],
     }
     for name, counts in lanes.items():
+        if "ready" in counts and not counts.get("retired"):
+            delta = coverage_delta(owner, name, report["as_of"], counts)
+            if delta:
+                counts["throughput"] = delta
+                if delta["ready_without_progress"]:
+                    logger.warning("[learning] ready_without_progress lane=%s ready=%d window_s=%d active=%s",
+                                   name, counts["ready"], delta["window_s"], json.dumps(learning_activity.sample(), default=str))
         logger.info(
             "[learning] progress owner=%s lane=%s %s", owner, name, json.dumps(counts, default=str)
         )
@@ -489,6 +519,10 @@ def worker_sample_loop(stop):
         except Exception as exc:
             logger.warning("[learning] worker_sample_failed error=%s", type(exc).__name__)
         if monotonic() >= next_delivery_log:
+            logger.info("[learning] model_seconds %s", json.dumps(llm_admission.drain_utilization()))
+            queries = learning_activity.drain_queries()
+            for offset in range(0, len(queries), 10):
+                logger.info("[learning] database_costs %s", json.dumps(queries[offset:offset+10]))
             for owner in sorted(_owners()):
                 try:
                     log_delivery_sample(owner)

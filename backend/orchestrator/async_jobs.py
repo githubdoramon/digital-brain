@@ -30,7 +30,7 @@ def background_worker(lane, *, poll_seconds=0, check_claim=False):
                 poll_seconds=poll_seconds,
                 before_request=check_current_job if check_claim else None,
             ):
-                if not llm_admission.background_ready():
+                if llm_admission.provider_paused():
                     return False
                 tracker = {"job": None}
                 token = _ACTIVE_WORKER.set(tracker)
@@ -356,6 +356,8 @@ def claim_due_job(*, job_type: str, newest_first: bool = False) -> dict[str, Any
             conn.commit()
             return None
 
+        if _ACTIVE_WORKER.get() is not None and not llm_admission.background_ready():
+            return None
         row = dict(row_raw)
         cur.execute(
             """

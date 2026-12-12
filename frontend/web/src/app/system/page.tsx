@@ -801,6 +801,10 @@ export default function SystemStatusPage() {
   const exportableLogsText = [
     "System Logs Export",
     `Generated: ${new Date().toISOString()}`,
+    `Frontend commit: ${frontendMetadata.gitSha ?? "unknown"}`,
+    ...(data?.services.map((service) => `${service.id} commit: ${service.git_sha ?? "unknown"}`) ?? [
+      "Service commits: unavailable",
+    ]),
     `Visible entries: ${filteredLogs.length} of ${logEntries.length}`,
     `Status: ${statusText}`,
     `Services: ${
