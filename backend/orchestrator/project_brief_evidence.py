@@ -428,12 +428,11 @@ def arrival_context(cur, source_id, arrived_at, trial_started_at, owner):
     if row["kind"] not in ("message", "chat") or not packet["container"]:
         return packet, []
 
-    key = "conversation_id" if row["kind"] == "message" else "thread_id"
     cur.execute(
         f"""WITH recent AS MATERIALIZED (
             SELECT source_id,entity_id,observed_at FROM intelligence_sources
             WHERE owner_email=current_setting('brain.graph_viewer',true) AND kind=%s
-            AND payload->>%s=%s AND source_id<%s AND observed_at<=%s
+            AND learning_context_id=%s AND source_id<%s AND observed_at<=%s
             ORDER BY source_id DESC LIMIT 60
         ), heads AS (
             SELECT DISTINCT ON (entity_id) source_id,observed_at FROM recent ORDER BY entity_id,source_id DESC
@@ -441,7 +440,7 @@ def arrival_context(cur, source_id, arrived_at, trial_started_at, owner):
         {SOURCE_NODES} JOIN heads h USING(source_id)
         WHERE s.entity_id<>%s AND {READABLE.format(node="o.node_id")}
         ORDER BY h.observed_at DESC,s.source_id DESC LIMIT 10""",
-        (row["kind"], key, packet["container"], source_id, arrived_at, row["entity_id"]),
+        (row["kind"], packet["container"], source_id, arrived_at, row["entity_id"]),
     )
     context = [source_packet(r) for r in reversed(cur.fetchall()) if usable(r)]
     if row["kind"] == "chat":

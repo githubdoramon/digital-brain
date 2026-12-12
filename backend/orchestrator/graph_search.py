@@ -187,7 +187,7 @@ def _scope(request, allowed, thread, project_owner=None, memory_scope=None):
 
 # Eligibility is common to both rankers and to result hydration. PostgreSQL may
 # use the graph-backed membership and scope indexes before scoring candidates.
-ELIGIBLE = """
+SCOPED_DOCUMENTS = """
     SELECT d.*, CASE WHEN d.kind='task' THEN task.status END AS task_status, p.status AS project_status,
            p.archived, p.goal, p.description AS project_description, p.user_email,
            t.due_date, coalesce(t.created_at,p.created_at) AS created_at,
@@ -197,7 +197,7 @@ ELIGIBLE = """
     LEFT JOIN intelligence_projects p ON d.kind='project' AND p.project_id=d.record_id
     CROSS JOIN LATERAL (SELECT CASE WHEN lower(t.status)='cancelled' THEN 'cancelled'
            WHEN lower(t.status)=ANY(%(completed)s) THEN 'completed' ELSE 'pending' END AS status) task
-    WHERE d.kind=%(kind)s AND graph_can_read_nodes(ARRAY[d.node_id])
+    WHERE d.kind=%(kind)s
       AND (%(allowed)s::bigint[] IS NULL OR d.node_id=ANY(%(allowed)s))
       AND (%(status)s::text IS NULL OR CASE WHEN d.kind='task' THEN task.status ELSE p.status END=%(status)s)
       AND (%(project_owner)s::text IS NULL OR p.user_email=%(project_owner)s)
@@ -220,6 +220,7 @@ ELIGIBLE = """
           AND e.subject_id=contact.node_id AND e.predicate='WORKS_ON')
       ))
 """
+ELIGIBLE = SCOPED_DOCUMENTS + " AND graph_can_read_nodes(ARRAY[d.node_id])"
 
 
 def ranked_documents(
@@ -228,7 +229,21 @@ def ranked_documents(
     """Use BM25 (k1=1.2, b=0.75) and vector rank, with reciprocal rank fusion."""
     cur.execute(
         f"""
-        WITH eligible AS MATERIALIZED ({ELIGIBLE}),
+        WITH possible AS (
+            SELECT FROM graph_search_documents d WHERE d.kind=%(kind)s AND
+                (d.lexemes && tsvector_to_array(graph_search_tokens(%(query)s))
+                 OR (d.kind='project' AND strpos(lower(d.title),lower(%(query)s))>0))
+            LIMIT 1
+        ), scoped AS MATERIALIZED (
+            SELECT d.node_id,d.token_count,d.record_id,d.title,d.task_status,d.project_status,d.archived,
+                   d.due_date,d.created_at,d.record_date,left(d.goal,500) AS goal,
+                   left(d.project_description,300) AS description
+            FROM ({SCOPED_DOCUMENTS}) d
+            JOIN graph_nodes n USING(node_id) JOIN graph_scopes s USING(scope_id)
+            WHERE s.owner_email=graph_session_owner() AND (%(embedding)s::text IS NOT NULL OR EXISTS (SELECT FROM possible))
+        ), eligible AS MATERIALIZED (
+            SELECT s.* FROM scoped s JOIN graph_readable_roots(ARRAY(SELECT node_id FROM scoped)) v USING(node_id)
+        ),
         query_terms AS MATERIALIZED (
             SELECT q.lexeme FROM unnest(graph_search_tokens(%(query)s)) q
         ), corpus AS (
@@ -248,8 +263,8 @@ def ranked_documents(
             FROM term_hits h JOIN frequencies f USING(lexeme) CROSS JOIN corpus c
             GROUP BY h.node_id
         ), vector_scores AS MATERIALIZED (
-            SELECT node_id,1-(embedding <=> %(embedding)s::vector) AS similarity
-            FROM eligible WHERE %(embedding)s::text IS NOT NULL AND indexed_model=%(model)s
+            SELECT d.node_id,1-(d.embedding <=> %(embedding)s::vector) AS similarity
+            FROM eligible e JOIN graph_search_documents d USING(node_id) WHERE %(embedding)s::text IS NOT NULL AND indexed_model=%(model)s
               AND embedding IS NOT NULL
         ), lexical_rank AS (
             SELECT *,row_number() OVER(ORDER BY bm25 DESC,node_id) AS rank FROM lexical
@@ -264,16 +279,20 @@ def ranked_documents(
             SELECT node_id,bm25,similarity,score,false AS title_only FROM scores
             UNION ALL
             SELECT d.node_id,NULL,NULL,1.0/61.0,true FROM eligible d
-            WHERE d.kind='project' AND (lower(d.title)=lower(%(query)s) OR
+            WHERE %(kind)s='project' AND (lower(d.title)=lower(%(query)s) OR
                  strpos(lower(d.title),lower(%(query)s))>0)
             AND NOT EXISTS(SELECT FROM scores s WHERE s.node_id=d.node_id)
+        ), page AS MATERIALIZED (
+            SELECT d.*,s.bm25,s.similarity,s.score,s.title_only,
+                   (%(kind)s='project' AND lower(d.title)=lower(%(query)s)) AS exact_title
+            FROM hits s JOIN eligible d USING(node_id)
+            ORDER BY exact_title DESC,s.score DESC,d.node_id LIMIT %(cap)s
         )
-        SELECT d.node_id,d.record_id,left(d.title,500) AS title,left(d.body,500) AS snippet,
-            d.task_status,d.project_status,d.archived,d.due_date,d.created_at,d.record_date,left(d.goal,500) AS goal,
-            (d.kind='project' AND lower(d.title)=lower(%(query)s)) AS exact_title,
-            left(d.project_description,300) AS description,s.bm25::double precision,s.similarity,s.score::double precision,s.title_only
-        FROM hits s JOIN eligible d USING(node_id)
-        ORDER BY exact_title DESC,s.score DESC,d.node_id LIMIT %(cap)s
+        SELECT d.node_id,d.record_id,left(d.title,500) AS title,left(native.body,500) AS snippet,
+            d.task_status,d.project_status,d.archived,d.due_date,d.created_at,d.record_date,d.goal,
+            d.exact_title,d.description,d.bm25::double precision,d.similarity,d.score::double precision,d.title_only
+        FROM page d JOIN graph_search_documents native USING(node_id)
+        ORDER BY d.exact_title DESC,d.score DESC,d.node_id
     """,
         {
             **_scope(request, allowed, thread, project_owner, memory_scope),

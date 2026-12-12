@@ -183,23 +183,22 @@ def project_context(cur, owner, projects, query):
     ]
     conversations = [m for m in members if m["kind"] == "conversation"]
     if conversations:
-        # Keep the native chronology scan separate from project membership
-        # and authorize heads before the per-conversation limit.
-        graph = graph_projects.enabled()
-        heads = "messaging_current_messages" if graph else "messaging_messages"
-        visible = """
-            AND NOT m.provisional_sender
-            AND graph_read_origin('message','messaging_messages',jsonb_build_array(m.message_id)) IS NOT NULL
-        """ if graph else ""
+        ordered = """SELECT message_id,sent_at FROM messaging_messages
+            WHERE conversation_id=member.record_id AND NOT deleted AND sent_at<=now()
+            ORDER BY sent_at DESC,message_id"""
+        page = f"{ordered} LIMIT 3"
+        if graph_projects.enabled():
+            page = f"""SELECT c.message_id FROM ({ordered} OFFSET 0) c
+                CROSS JOIN LATERAL (
+                    SELECT FROM messaging_current_messages m WHERE m.message_id=c.message_id
+                    AND NOT m.provisional_sender AND graph_read_origin(
+                        'message','messaging_messages',jsonb_build_array(m.message_id)) IS NOT NULL OFFSET 0
+                ) visible ORDER BY c.sent_at DESC,c.message_id LIMIT 3"""
         learning_activity.execute(
             cur, "context_linked_project_messages",
             f"""SELECT 'message' AS kind,msg.message_id AS id,member.project_id
-            FROM jsonb_to_recordset(%s) AS member(record_id text,project_id text)
-            CROSS JOIN LATERAL (
-                SELECT m.message_id FROM {heads} m
-                WHERE m.conversation_id=member.record_id AND NOT m.deleted AND m.sent_at<=now() {visible}
-                ORDER BY m.sent_at DESC,m.message_id LIMIT 3
-            ) msg""",
+                FROM jsonb_to_recordset(%s) AS member(record_id text,project_id text)
+                CROSS JOIN LATERAL ({page}) msg""",
             (Jsonb(conversations),),
         )
         records.extend(cur.fetchall())

@@ -291,11 +291,16 @@ def claim_request(account_id: str, generation: int) -> dict | None:
         cur.execute(
             """INSERT INTO whatsapp_history_cursors
             (account_id, external_chat_id, oldest_message_id, oldest_from_me, oldest_timestamp_ms, seen_anchor_ids)
-            SELECT DISTINCT ON (c.external_id) m.account_id, c.external_id, m.external_id,
+            SELECT c.account_id, c.external_id, m.external_id,
                 m.outgoing, (extract(epoch FROM m.sent_at) * 1000)::bigint, ARRAY[m.external_id]
-            FROM messaging_messages m JOIN messaging_conversations c USING(conversation_id)
-            WHERE m.account_id = %s AND NOT m.deleted
-            ORDER BY c.external_id, m.sent_at, m.message_id ON CONFLICT DO NOTHING""",
+            FROM messaging_conversations c CROSS JOIN LATERAL (
+                SELECT external_id,outgoing,sent_at FROM messaging_messages
+                WHERE conversation_id=c.conversation_id AND account_id=c.account_id AND NOT deleted
+                ORDER BY sent_at,message_id LIMIT 1
+            ) m WHERE c.account_id=%s AND NOT EXISTS (
+                SELECT FROM whatsapp_history_cursors h WHERE h.account_id=c.account_id
+                AND h.external_chat_id=c.external_id
+            ) ON CONFLICT DO NOTHING""",
             (account_id,),
         )
         cur.execute(

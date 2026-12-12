@@ -564,6 +564,45 @@ def exercise():
                 (stored["message_id"],),
             )
             check("erasure_checks", cur.fetchone()["n"] == 0)
+        # Two anchors share tied timestamps, hidden neighbors and out-of-window replies.
+        test_chat = "6789@g.us"
+        records = []
+        for i in range(40):
+            parent = {18: 0, 30: 1, 39: 18}.get(i)
+            record = whatsapp(f"probe-{i}", "test", reply=f"probe-{parent}" if parent is not None else None)
+            offset = timedelta(days=-4 if i == 0 else 8) if i in (0, 39) else timedelta(seconds=i // 2)
+            record.update(chat=test_chat, sent_at=(now+offset).isoformat(), effective_at=(now+offset).isoformat())
+            records.append(record)
+        send("whatsapp", *records)
+        with db.get_conn() as conn, conn.cursor() as cur:
+            cur.execute("SELECT set_config('brain.graph_viewer',%s,true)", (OWNER,))
+            cur.execute("""DELETE FROM graph_read_grants g USING graph_node_origins o,messaging_messages m
+                WHERE g.node_id=o.node_id AND o.relation='messaging_messages' AND o.row_key=jsonb_build_array(m.message_id)
+                  AND m.account_id=%s AND m.external_id=ANY(%s)""",
+                        (accounts["whatsapp"]["account_id"], [f"probe-{i}" for i in (15,16,17,20,21,22)]))
+            cur.execute("""SELECT message_id,external_id,resolved_reply,sent_at FROM graph_context_messages
+                WHERE conversation_id=%s""", (row("whatsapp",test_chat,"probe-18")["conversation_id"],))
+            heads = cur.fetchall()
+            by_key = {h["external_id"]: h for h in heads}
+            check("reader_checks", by_key["probe-18"]["resolved_reply"] == by_key["probe-0"]["message_id"])
+            check("reader_checks", by_key["probe-39"]["resolved_reply"] == by_key["probe-18"]["message_id"])
+            anchors = [h for h in heads if h["external_id"] in {"probe-18","probe-19"}]
+            expected = []
+            for h in anchors:
+                stamp, mid = h["sent_at"], h["message_id"]
+                before = [m for m in heads if (m["sent_at"],m["message_id"])<(stamp,mid)
+                          and (m["sent_at"]>=stamp-timedelta(days=2) or m["message_id"]==h["resolved_reply"])]
+                before.sort(key=lambda m: (m["message_id"]!=h["resolved_reply"],-m["sent_at"].timestamp(),m["message_id"]))
+                after = [m for m in heads if (m["sent_at"],m["message_id"])>(stamp,mid)
+                         and (m["sent_at"]<=stamp+timedelta(days=7) or m["resolved_reply"]==mid)]
+                after.sort(key=lambda m: (m["resolved_reply"]!=mid,m["resolved_reply"] is None,m["sent_at"],m["message_id"]))
+                for side, neighbors in (("before",before[:6]),("after",after[:12])):
+                    expected.extend((rank,h["external_id"],side,m["message_id"]) for rank,m in enumerate(neighbors))
+            actual = intelligence_conversation.surrounding_messages(cur, OWNER, [
+                {"kind":"message","entity_id":h["message_id"],"ref":h["external_id"]} for h in anchors
+            ], now+timedelta(days=10))
+            check("reader_checks", len(expected)==36 and
+                  [(r["anchor_ref"],r["direction"],r["message_id"]) for r in actual]==[r[1:] for r in sorted(expected)])
     counts["providers_rehearsed"] = len(accounts)
 
 

@@ -78,24 +78,36 @@ def initialize_owner(owner):
                 "UPDATE knowledge_backfills SET version=1,seeded_at=NOW() WHERE user_email=%s",
                 (owner,),
             )
-        learning_activity.execute(
-            cur, "seed_unqueued_parts",
-            f"""INSERT INTO knowledge_learning(user_email,source_id,part,historical)
-            SELECT %s,s.source_id,p.part, s.historical OR s.kind NOT IN ('chat','contact_note')
-            FROM intelligence_sources s
-            JOIN knowledge_backfills b ON b.user_email=%s
-            JOIN intelligence_state st ON st.user_email=b.user_email
-            CROSS JOIN LATERAL generate_series(0,GREATEST(0,
-                (length(COALESCE(s.payload->>'text',''))-1)/%s)) p(part)
-            WHERE (s.owner_email IS NULL OR s.owner_email=%s)
-                AND s.duplicate_of_source_id IS NULL
-                AND {learning_ownership.ELIGIBLE_SOURCE_SQL}
-                AND {learning_ownership.automatic_source_sql()}
-                AND NOT EXISTS(SELECT 1 FROM knowledge_learning j WHERE j.user_email=%s AND j.source_id=s.source_id AND j.part=p.part)
-            ORDER BY s.source_id,p.part LIMIT 500
-            ON CONFLICT DO NOTHING""",
-            (owner, owner, intelligence.CHUNK_SIZE, owner, owner),
-        )
+        if db.GRAPH_TASK_SCHEMA:
+            stamp = "s.sent_at"
+            learning_activity.execute(cur, "seed_unqueued_parts", f"""
+                INSERT INTO knowledge_learning(user_email,source_id,part,historical)
+                SELECT s.owner_email,s.source_id,s.part,s.historical OR s.kind NOT IN ('chat','contact_note')
+                FROM intelligence_source_parts s JOIN knowledge_backfills b ON b.user_email=s.owner_email
+                JOIN intelligence_state st ON st.user_email=b.user_email
+                WHERE s.owner_email=%s AND s.learnable AND NOT s.knowledge_enqueued
+                    AND {learning_ownership.seed_scope_sql(stamp)}
+                    AND {learning_ownership.automatic_source_sql(stamp)}
+                ORDER BY s.source_id,s.part LIMIT 500 ON CONFLICT DO NOTHING""", (owner,))
+        else:
+            learning_activity.execute(
+                cur, "seed_unqueued_parts",
+                f"""INSERT INTO knowledge_learning(user_email,source_id,part,historical)
+                SELECT %s,s.source_id,p.part, s.historical OR s.kind NOT IN ('chat','contact_note')
+                FROM intelligence_sources s
+                JOIN knowledge_backfills b ON b.user_email=%s
+                JOIN intelligence_state st ON st.user_email=b.user_email
+                CROSS JOIN LATERAL generate_series(0,GREATEST(0,
+                    (length(COALESCE(s.payload->>'text',''))-1)/%s)) p(part)
+                WHERE (s.owner_email IS NULL OR s.owner_email=%s)
+                    AND s.duplicate_of_source_id IS NULL
+                    AND {learning_ownership.ELIGIBLE_SOURCE_SQL}
+                    AND {learning_ownership.automatic_source_sql()}
+                    AND NOT EXISTS(SELECT 1 FROM knowledge_learning j WHERE j.user_email=%s AND j.source_id=s.source_id AND j.part=p.part)
+                ORDER BY s.source_id,p.part LIMIT 500
+                ON CONFLICT DO NOTHING""",
+                (owner, owner, intelligence.CHUNK_SIZE, owner, owner),
+            )
         # A timed-out maintenance pass must still let the worker claim ready
         # parts, including work seeded above. Retry deferred checks on the next pass.
         try:

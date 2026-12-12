@@ -49,12 +49,12 @@ def message_counts(cur, owner, provider, conversation_ids=None):
     )
     SELECT conversation_id,sum(
         CASE WHEN graph_can_read_nodes(roots) THEN total
-        ELSE (SELECT count(*) FROM unnest(roots) AS node WHERE graph_can_read_nodes(ARRAY[node]))
+        ELSE (SELECT count(*) FROM graph_readable_roots(roots))
         END
     )::bigint AS visible
     FROM batches GROUP BY conversation_id""")
     # A fully readable batch shares the dependency walk across messages. If any
-    # dependency denies access, check each root so the rest can still be counted.
+    # dependency denies access, count the readable subset in one traversal.
     cur.execute(statement, (owner, provider, conversation_ids, conversation_ids))
     return {row["conversation_id"]: row["visible"] for row in cur.fetchall()}
 

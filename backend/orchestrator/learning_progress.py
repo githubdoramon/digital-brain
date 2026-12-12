@@ -7,6 +7,7 @@ from time import monotonic
 
 from psycopg import Error
 
+import db
 import graph_knowledge
 import graph_projects
 import intelligence
@@ -36,7 +37,7 @@ _PHASES = (
 # not change worker ordering or historical action permissions.
 _HISTORY_SQL = """(COALESCE(j.historical,s.historical OR s.kind NOT IN ('chat','contact_note'))
     OR s.historical OR COALESCE(s.observed_at<st.started_at,FALSE)
-    OR COALESCE((s.payload->>'sent_at')::timestamptz<st.started_at,FALSE))"""
+    OR COALESCE({stamp}::timestamptz<st.started_at,FALSE))"""
 
 
 def _empty(unit="source_parts"):
@@ -96,13 +97,26 @@ def _state(counts, initialized):
 def _learning(cur, owner):
     # Include eligible parts not yet enqueued by the bounded 500-part seeder.
     # Eligibility matches initialize_owner; reporting also recognizes old dates.
-    cur.execute(
-        f"""WITH parts AS (
-            SELECT {_HISTORY_SQL} AS historical,
+    jobs, bounds = "knowledge_learning", ""
+    if db.GRAPH_TASK_SCHEMA:
+        source_parts = "intelligence_source_parts s"
+        part, stamp, learnable = "s.part", "s.sent_at", "s.learnable"
+        # Aggregate occupied source-ID ranges independently. PostgreSQL can
+        # hash or sort each slice without spilling the entire archive to disk.
+        bounds = "AND s.source_id BETWEEN bucket.lo AND bucket.lo+2047"
+        jobs = """(SELECT * FROM knowledge_learning WHERE user_email=%(owner)s
+            AND source_id BETWEEN bucket.lo AND bucket.lo+2047 OFFSET 0)"""
+    else:
+        source_parts = """intelligence_sources s CROSS JOIN LATERAL generate_series(0,greatest(0,
+            (length(coalesce(s.payload->>'text',''))-1)/%(chunk)s)) p(part)"""
+        part, stamp = "p.part", learning_ownership.SOURCE_TIME
+        learnable = "s.duplicate_of_source_id IS NULL AND knowledge_source_learnable(s.payload)"
+    coverage = f"""WITH parts AS (
+            SELECT {_HISTORY_SQL.format(stamp=stamp)} AS historical,
                 j.status,j.error_code,j.last_success_at,s.observed_at,
-                (s.payload->>'sent_at')::timestamptz AS source_at,
+                {stamp}::timestamptz AS source_at,
                 CASE WHEN j.status='done' THEN 'processed'
-                    WHEN NOT (COALESCE(j.on_demand,FALSE) OR {learning_ownership.automatic_source_sql()})
+                    WHEN NOT (COALESCE(j.on_demand,FALSE) OR {learning_ownership.automatic_source_sql(stamp)})
                         AND NOT COALESCE(j.status='running' AND j.lease_until>NOW(),FALSE) THEN 'available_on_demand'
                     WHEN j.source_id IS NULL THEN 'not_enqueued'
                     WHEN j.status='deferred' THEN 'deferred'
@@ -112,23 +126,24 @@ def _learning(cur, owner):
                     WHEN j.next_attempt_at>NOW() THEN 'retrying'
                     ELSE 'ready' END AS phase,
                 j.next_attempt_at
-            FROM intelligence_sources s
-            CROSS JOIN LATERAL generate_series(0,GREATEST(0,
-                (length(COALESCE(s.payload->>'text',''))-1)/%s)) p(part)
-            LEFT JOIN knowledge_learning j ON j.user_email=%s AND j.source_id=s.source_id AND j.part=p.part
-            LEFT JOIN knowledge_backfills b ON b.user_email=%s
+            FROM {source_parts}
+            LEFT JOIN {jobs} j ON j.user_email=%(owner)s AND j.source_id=s.source_id AND j.part={part}
+            LEFT JOIN knowledge_backfills b ON b.user_email=%(owner)s
             LEFT JOIN intelligence_state st ON st.user_email=COALESCE(b.user_email,j.user_email)
-            WHERE (s.owner_email IS NULL OR s.owner_email=%s) AND s.duplicate_of_source_id IS NULL
-                AND knowledge_source_learnable(s.payload)
+            WHERE (s.owner_email IS NULL OR s.owner_email=%(owner)s) AND {learnable} {bounds}
                 AND (j.source_id IS NOT NULL OR (b.version>=1 AND
-                    {learning_ownership.ELIGIBLE_SOURCE_SQL}))
+                    {learning_ownership.seed_scope_sql(stamp)}))
         ) SELECT historical,status,phase,error_code,COUNT(*) AS count,
             MIN(observed_at) AS oldest_pending_observed_at,MIN(source_at) AS oldest_pending_source_at,
             MIN(next_attempt_at) FILTER (WHERE phase='retrying') AS next_retry_at,
             MAX(last_success_at) AS last_success_at
-        FROM parts GROUP BY historical,status,phase,error_code""",
-        (intelligence.CHUNK_SIZE, owner, owner, owner),
-    )
+        FROM parts GROUP BY historical,status,phase,error_code"""
+    if db.GRAPH_TASK_SCHEMA:
+        coverage = f"""SELECT result.* FROM (
+            SELECT DISTINCT source_id/2048*2048 AS lo FROM intelligence_source_parts
+            WHERE owner_email=%(owner)s AND learnable
+        ) bucket CROSS JOIN LATERAL ({coverage}) result"""
+    learning_activity.execute(cur, "knowledge_part_coverage", coverage, {"chunk": intelligence.CHUNK_SIZE, "owner": owner})
     rows = [dict(row) for row in cur.fetchall()]
     lanes = {
         name: _merge([r for r in rows if r["historical"] == historical])
@@ -139,7 +154,7 @@ def _learning(cur, owner):
         if row["status"]:
             counts[row["status"]] = counts.get(row["status"], 0) + row["count"]
     cur.execute(
-        f"""SELECT {_HISTORY_SQL} AS historical,j.historical AS queue_historical,
+        f"""SELECT {_HISTORY_SQL.format(stamp=learning_ownership.SOURCE_TIME)} AS historical,j.historical AS queue_historical,
             s.kind,j.source_id::text||':'||j.part::text AS source_ref,
             j.started_at,j.lease_until,j.attempts,
             EXTRACT(EPOCH FROM (NOW()-j.started_at))::bigint AS elapsed_s
@@ -268,6 +283,8 @@ def snapshot(owner):
 
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        if db.GRAPH_TASK_SCHEMA:
+            cur.execute("SET LOCAL jit=off")
         cur.execute(
             """SELECT NOW() AS as_of,st.started_at,st.seeded,b.version,b.seeded_at
             FROM (SELECT %s::text AS owner) o

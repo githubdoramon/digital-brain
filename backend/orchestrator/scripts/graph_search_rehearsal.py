@@ -517,7 +517,7 @@ def run():
               "0110_retry_project_brief_baselines.sql", "0111_project_brief_review_replay.sql",
               "0112_meeting_evidence_revisions.sql", "0113_scope_graph_access_and_invalidation.sql",
               "0114_personal_record_ownership.sql",
-              "0116_learning_context_indexes.sql"])
+              "0116_learning_context_indexes.sql", "0117_learning_query_paths.sql"])
         exercise()
         exercise_search_deadlines()
 

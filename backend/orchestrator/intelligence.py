@@ -118,56 +118,53 @@ def next_batch(
 ):
     stage = "select_review_retries" if retry_only else "select_review" if review else "select_batch"
     with learning_activity.stage(stage), bounded_graph_reads(), get_conn() as conn, conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT s.*, p.part, st.started_at,
-                COALESCE((SELECT f.batch_limit FROM intelligence_failures f
-                    WHERE f.user_email=st.user_email AND f.source_id=s.source_id
-                    AND f.part=p.part AND f.review=%s),%s) AS batch_limit,
-                substring(s.payload->>'text' FROM p.part * %s + 1 FOR %s) AS text
-            FROM intelligence_sources s CROSS JOIN intelligence_state st
-            CROSS JOIN LATERAL generate_series(0,
-                GREATEST(0, (length(COALESCE(s.payload->>'text', '')) - 1) / %s)) p(part)
-            WHERE s.kind IN ('message','event','document') AND st.user_email = %s AND (s.owner_email IS NULL OR s.owner_email = %s)
-              AND s.observed_at <= %s AND s.source_id > %s
-              AND (%s = (s.historical OR s.observed_at < st.started_at
-                   OR COALESCE((s.payload->>'sent_at')::timestamptz < st.started_at, FALSE)))
-              AND (%s = FALSE OR (%s OR (s.observed_at >= %s::timestamptz - INTERVAL '2 days'
-                  AND NOT s.historical AND p.part = 0)))
-              AND (NOT %s OR EXISTS (SELECT 1 FROM intelligence_failures retry
-                  WHERE retry.user_email=st.user_email AND retry.source_id=s.source_id
-                  AND retry.part=p.part AND retry.review=%s AND retry.knowledge_only=%s
-                  AND retry.next_attempt_at<=NOW()))
-              AND (%s OR NOT EXISTS (SELECT 1 FROM intelligence_processed done
-                  WHERE done.user_email = %s AND done.source_id = s.source_id AND done.part = p.part))
-              AND NOT EXISTS (SELECT 1 FROM intelligence_failures failed
-                  WHERE failed.user_email = st.user_email AND failed.source_id = s.source_id
-                    AND failed.part = p.part AND failed.review = %s
-                    AND (failed.next_attempt_at IS NULL OR failed.next_attempt_at > NOW()))
-            ORDER BY s.historical, s.source_id, p.part LIMIT %s
-        """,
-            (
-                review,
-                BATCH_SIZE,
-                CHUNK_SIZE,
-                CHUNK_SIZE + 400,
-                CHUNK_SIZE,
-                owner,
-                owner,
-                cutoff,
-                after_source,
-                knowledge_only,
-                review,
-                retry_only,
-                cutoff,
-                retry_only,
-                review,
-                knowledge_only,
-                review,
-                owner,
-                review,
-                BATCH_SIZE,
-            ),
+        params = {
+            "owner": owner, "cutoff": cutoff, "after": after_source, "history": knowledge_only,
+            "review": review, "size": BATCH_SIZE, "chunk": CHUNK_SIZE, "overlap": CHUNK_SIZE + 400,
+        }
+        indexed = graph_tasks.enabled()
+        if indexed:
+            parts = "intelligence_source_parts p"
+            scope = "p.owner_email=%(owner)s"
+            part = "p.part"
+            stamp = "p.sent_at"
+        else:
+            parts = """intelligence_sources p CROSS JOIN LATERAL generate_series(0,greatest(0,
+                (length(coalesce(p.payload->>'text',''))-1)/%(chunk)s)) chunks(part)"""
+            scope = "(p.owner_email IS NULL OR p.owner_email=%(owner)s)"
+            part = "chunks.part"
+            stamp = "(p.payload->>'sent_at')"
+        joins = ""
+        conditions = []
+        if retry_only:
+            joins = f"""JOIN (SELECT source_id,part FROM intelligence_failures
+                WHERE user_email=%(owner)s AND review=%(review)s AND knowledge_only=%(history)s
+                AND next_attempt_at<=NOW() OFFSET 0) due ON due.source_id=p.source_id AND due.part={part}"""
+        elif review:
+            conditions.append(f"NOT p.historical AND {part}=0 AND p.observed_at >= %(cutoff)s::timestamptz-INTERVAL '2 days'")
+        if not review:
+            conditions.append("p.processed_at IS NULL" if indexed else f"""NOT EXISTS (
+                SELECT FROM intelligence_processed done WHERE done.user_email=%(owner)s
+                AND done.source_id=p.source_id AND done.part={part})""")
+        learning_activity.execute(
+            cur, f"{stage}_parts",
+            f"""WITH page AS MATERIALIZED (
+                SELECT p.source_id,p.historical,{part} AS part,st.started_at,
+                       coalesce(f.batch_limit,%(size)s) AS batch_limit
+                FROM {parts} {joins} CROSS JOIN intelligence_state st
+                LEFT JOIN intelligence_failures f ON f.user_email=%(owner)s AND f.review=%(review)s
+                    AND f.source_id=p.source_id AND f.part={part}
+                WHERE st.user_email=%(owner)s AND {scope}
+                    AND p.kind IN ('message','event','document') AND p.observed_at<=%(cutoff)s
+                    AND p.source_id>%(after)s AND %(history)s=(p.historical OR p.observed_at<st.started_at
+                        OR coalesce({stamp}::timestamptz<st.started_at,FALSE))
+                    AND (f.source_id IS NULL OR f.next_attempt_at<=NOW())
+                    {"".join(" AND " + cond for cond in conditions)}
+                ORDER BY p.historical,p.source_id,{part} LIMIT %(size)s
+            ) SELECT s.*,p.part,p.started_at,p.batch_limit,
+                substring(s.payload->>'text' FROM p.part*%(chunk)s+1 FOR %(overlap)s) AS text
+            FROM page p JOIN intelligence_sources s USING(source_id)
+            ORDER BY p.historical,p.source_id,p.part""", params,
         )
         rows = [dict(r) for r in cur.fetchall()]
         if rows:
@@ -199,33 +196,40 @@ def progress(owner, cutoff, *, knowledge_only=False):
 
 def progress_with_cursor(cur, owner, cutoff, *, knowledge_only=False):
     """Use the caller's snapshot for API and periodic worker reports."""
-    cur.execute(
-        """SELECT COUNT(*) AS total_parts,
-            COUNT(*) FILTER (WHERE done.source_id IS NOT NULL) AS processed_parts,
-            COUNT(*) FILTER (WHERE done.source_id IS NULL) AS remaining_parts,
-            COUNT(*) FILTER (WHERE done.source_id IS NULL AND
-                (f.source_id IS NULL OR f.next_attempt_at <= NOW())) AS ready_parts,
-            COUNT(*) FILTER (WHERE done.source_id IS NULL AND
-                f.next_attempt_at > NOW()) AS retrying_parts,
-            COUNT(*) FILTER (WHERE done.source_id IS NULL AND
-                f.source_id IS NOT NULL AND f.next_attempt_at IS NULL) AS paused_parts,
-            MIN(s.observed_at) FILTER (WHERE done.source_id IS NULL) AS oldest_pending_observed_at,
-            MIN((s.payload->>'sent_at')::timestamptz) FILTER (WHERE done.source_id IS NULL) AS oldest_pending_source_at,
-            MIN(f.next_attempt_at) FILTER (WHERE done.source_id IS NULL AND f.next_attempt_at>NOW()) AS next_retry_at,
-            MAX(done.processed_at) AS last_success_at
-            FROM intelligence_sources s JOIN intelligence_state st ON st.user_email=%s
-            CROSS JOIN LATERAL generate_series(0, GREATEST(0,
-                (length(COALESCE(s.payload->>'text','')) - 1) / %s)) p(part)
+    if graph_tasks.enabled():
+        table, part, processed, stamp = "intelligence_source_parts", "s.part", "s.processed_at", "s.sent_at"
+        parts = ""
+    else:
+        table, part, processed, stamp = "intelligence_sources", "p.part", "done.processed_at", "(s.payload->>'sent_at')"
+        parts = """CROSS JOIN LATERAL generate_series(0, GREATEST(0,
+                (length(COALESCE(s.payload->>'text','')) - 1) / %(chunk)s)) p(part)
             LEFT JOIN intelligence_processed done ON done.user_email=st.user_email
-                AND done.source_id=s.source_id AND done.part=p.part
+                AND done.source_id=s.source_id AND done.part=p.part"""
+    learning_activity.execute(
+        cur, "scheduled_part_coverage",
+        f"""SELECT COUNT(*) AS total_parts,
+            COUNT(*) FILTER (WHERE {processed} IS NOT NULL) AS processed_parts,
+            COUNT(*) FILTER (WHERE {processed} IS NULL) AS remaining_parts,
+            COUNT(*) FILTER (WHERE {processed} IS NULL AND
+                (f.source_id IS NULL OR f.next_attempt_at <= NOW())) AS ready_parts,
+            COUNT(*) FILTER (WHERE {processed} IS NULL AND
+                f.next_attempt_at > NOW()) AS retrying_parts,
+            COUNT(*) FILTER (WHERE {processed} IS NULL AND
+                f.source_id IS NOT NULL AND f.next_attempt_at IS NULL) AS paused_parts,
+            MIN(s.observed_at) FILTER (WHERE {processed} IS NULL) AS oldest_pending_observed_at,
+            MIN({stamp}::timestamptz) FILTER (WHERE {processed} IS NULL) AS oldest_pending_source_at,
+            MIN(f.next_attempt_at) FILTER (WHERE {processed} IS NULL AND f.next_attempt_at>NOW()) AS next_retry_at,
+            MAX({processed}) AS last_success_at
+            FROM {table} s JOIN intelligence_state st ON st.user_email=%(owner)s
+            {parts}
             LEFT JOIN intelligence_failures f ON f.user_email=st.user_email
-                AND f.source_id=s.source_id AND f.part=p.part AND NOT f.review
+                AND f.source_id=s.source_id AND f.part={part} AND NOT f.review
             WHERE s.kind IN ('message','event','document')
                 AND (s.owner_email IS NULL OR s.owner_email=st.user_email)
-                AND s.observed_at <= %s
-                AND (%s = (s.historical OR s.observed_at < st.started_at
-                    OR COALESCE((s.payload->>'sent_at')::timestamptz < st.started_at, FALSE)))""",
-        (owner, CHUNK_SIZE, cutoff, knowledge_only),
+                AND s.observed_at <= %(cutoff)s
+                AND (%(history)s = (s.historical OR s.observed_at < st.started_at
+                    OR COALESCE({stamp}::timestamptz < st.started_at, FALSE)))""",
+        {"owner": owner,"chunk": CHUNK_SIZE,"cutoff": cutoff,"history": knowledge_only},
     )
     counts = dict(cur.fetchone())
     cur.execute(
@@ -400,18 +404,20 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
                         SELECT subject_id FROM graph_readable_binary
                         WHERE object_id=o.node_id AND predicate='TASK_CONTACT' OFFSET 0
                     ) e
-                )
-                SELECT {intelligence_graph.TASK_FIELDS} FROM todos t
-                JOIN graph_node_origins o ON o.relation='todos' AND o.row_key=jsonb_build_array(t.todo_id)
-                JOIN graph_nodes n USING(node_id) JOIN graph_scopes s USING(scope_id)
-                WHERE (t.analysis_owner IS NULL OR t.analysis_owner=%s)
-                  AND (s.owner_email IS NULL OR s.owner_email=%s)
-                  AND (to_tsvector('simple',t.description) @@ to_tsquery('simple',%s)
-                    OR (t.status='pending' AND t.due_date<=CURRENT_DATE+14)
-                    OR o.node_id IN (SELECT subject_id FROM linked))
-                  AND graph_can_read_nodes(ARRAY[o.node_id])
+                ), matches AS (
+                    SELECT todo_id FROM todos WHERE learning_words @@ to_tsquery('simple',%s)
+                    UNION SELECT todo_id FROM todos WHERE owner_email=%s AND status='pending' AND due_date<=CURRENT_DATE+14
+                    UNION SELECT o.row_key->>0 FROM linked l JOIN graph_node_origins o
+                        ON o.node_id=l.subject_id AND o.relation='todos'
+                ), candidates AS MATERIALIZED (
+                    SELECT o.node_id,{intelligence_graph.TASK_FIELDS} FROM matches JOIN todos t USING(todo_id)
+                    JOIN graph_node_origins o ON o.relation='todos' AND o.row_key=jsonb_build_array(t.todo_id)
+                    JOIN graph_nodes n USING(node_id) JOIN graph_scopes s USING(scope_id)
+                    WHERE (t.analysis_owner IS NULL OR t.analysis_owner=%s) AND s.owner_email=%s
+                ) SELECT {intelligence_graph.TASK_FIELDS} FROM candidates t
+                JOIN graph_readable_roots(ARRAY(SELECT node_id FROM candidates)) visible USING(node_id)
                 ORDER BY t.updated_at DESC LIMIT 80""",
-                (contact_ids, owner, owner, query),
+                (contact_ids, query, owner, owner, owner),
             )
             tasks = intelligence_graph.task_assignments(cur, owner, cur.fetchall())
         else:
@@ -494,18 +500,20 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
         )
         projects = [dict(r) for r in cur.fetchall()]
         lookback = surrounding_messages(cur, owner, batch, utcnow())
+        event_words = "learning_words" if graph_tasks.enabled() else "to_tsvector('simple', coalesce(title,'') || ' ' || coalesce(summary,''))"
         learning_activity.execute(
             cur, "context_events",
-            """SELECT 'event' AS kind, id AS id, title, start_date AS record_date, left(summary, 1200) AS text FROM events
-            WHERE NOT is_cancelled AND to_tsvector('simple', coalesce(title,'') || ' ' || coalesce(summary,''))
+            f"""SELECT 'event' AS kind, id AS id, title, start_date AS record_date, left(summary, 1200) AS text FROM events
+            WHERE NOT is_cancelled AND {event_words}
                 @@ to_tsquery('simple', %s) LIMIT 8""",
             (query,),
         )
         related = [dict(r) for r in cur.fetchall()]
+        document_words = "learning_words" if graph_tasks.enabled() else "to_tsvector('simple', title || ' ' || coalesce(content,''))"
         learning_activity.execute(
             cur, "context_documents",
-            """SELECT 'document' AS kind, document_id AS id, title, left(content, 2000) AS text FROM documents
-            WHERE to_tsvector('simple', title || ' ' || coalesce(content,''))
+            f"""SELECT 'document' AS kind, document_id AS id, title, left(content, 2000) AS text FROM documents
+            WHERE {document_words}
                 @@ to_tsquery('simple', %s) LIMIT 8""",
             (query,),
         )

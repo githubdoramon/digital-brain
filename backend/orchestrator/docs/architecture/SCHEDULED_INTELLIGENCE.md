@@ -96,6 +96,22 @@ derived knowledge is retained when a group is subsequently excluded.
 - Retrieval and inference are bounded; this is not a daily full-archive prompt.
   Semantic reconciliation is model-assisted, not a proof of perfect deduplication.
 
+### Indexed source parts and context reads
+
+Migration 0117 backfills one row per 5,000-character source part, including part zero for
+empty text. Source edits, receipt writes and knowledge-job insertion or deletion update
+the projection in the same transaction. Deleting a receipt makes its part eligible for
+replay. Activation time, source dates, retry delays and review cutoffs are evaluated at
+selection time. Full coverage includes eligible parts that have yet to enter a job.
+Coverage aggregates occupied source-ID ranges within a repeatable-read snapshot.
+
+Conversation context reads shortlist indexed message IDs per anchor, then resolve shared
+candidates once per batch. A visibility gap triggers a longer ordered read. Direct replies
+can fall outside the chronological window or come from another conversation. Task context
+filters on relevance before checking the graph. Event and document context use indexed
+versions of their original text-search expressions. Brief arrivals use the owner, source
+kind and stored conversation or thread ID to look up preceding revisions.
+
 ## Controller-owned effects
 
 `intelligence_model.py` extracts structured candidates, retrieves related existing

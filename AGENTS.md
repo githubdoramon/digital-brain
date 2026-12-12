@@ -145,6 +145,13 @@ Never copy diagnostic content into tests or examples. See
 Learning diagnostics measure proposal-context lookup and deferred source/identity rechecks separately.
 WhatsApp history diagnostics correlate send receipts with waiting-chat observations using a per-attempt reference.
 
+**Learning query paths**: Migration 0117 maintains owner-scoped source parts alongside
+source revisions, scheduled receipts and knowledge jobs. Use these parts for queue
+selection and coverage. Keep chunk boundaries consistent with `intelligence.CHUNK_SIZE`.
+Search scoring uses the visible corpus. Message-neighbor quotas apply after visibility
+checks and explicit replies can cross conversations. The graph rehearsals check these
+contracts against individual reads.
+
 **Messaging archive**: `whatsapp_runtime.py` supervises patched Tryx 1.5.0+digitalbrain.1 and Telethon
 1.45.0 Python children inside the orchestrator container and an independent
 sanitized-inbox worker. Telegram setup uses `TELEGRAM_API_ID`/`TELEGRAM_API_HASH`;

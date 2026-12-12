@@ -10,6 +10,34 @@ OWNER = "personal-owner@example.invalid"
 OTHER = "personal-other@example.invalid"
 
 
+def check_part_projection(conn):
+    """Cover migration, overlapping chunks, late receipts and replay eligibility."""
+    def assert_parity():
+        assert not conn.execute("""SELECT EXISTS(
+            (TABLE intelligence_part_projection EXCEPT TABLE intelligence_source_parts)
+            UNION ALL (TABLE intelligence_source_parts EXCEPT TABLE intelligence_part_projection)
+        ) AS mismatch""").fetchone()["mismatch"]
+
+    assert_parity()
+    conn.execute("INSERT INTO intelligence_state(user_email) VALUES (%s) ON CONFLICT DO NOTHING", (OWNER,))
+    source = conn.execute("""INSERT INTO intelligence_sources(kind,entity_id,owner_email,fingerprint,payload)
+        VALUES ('message','chunk-test',%s,'v1',jsonb_build_object('text',repeat('x',5001)))
+        RETURNING source_id""", (OWNER,)).fetchone()["source_id"]
+    assert conn.execute("SELECT array_agg(part ORDER BY part) AS parts FROM intelligence_source_parts WHERE source_id=%s",
+                        (source,)).fetchone()["parts"] == [0, 1]
+    conn.execute("INSERT INTO intelligence_processed(user_email,source_id,part) VALUES (%s,%s,1)", (OWNER,source))
+    conn.execute("INSERT INTO knowledge_learning(user_email,source_id,part) VALUES (%s,%s,1) ON CONFLICT DO NOTHING", (OWNER,source))
+    assert_parity()
+    conn.execute("DELETE FROM intelligence_processed WHERE source_id=%s", (source,))
+    conn.execute("DELETE FROM knowledge_learning WHERE source_id=%s", (source,))
+    assert_parity()
+    conn.execute("""UPDATE intelligence_sources SET historical=true,payload=jsonb_build_object('text','short')
+                    WHERE source_id=%s""", (source,))
+    assert_parity()
+    conn.execute("DELETE FROM intelligence_sources WHERE source_id=%s", (source,))
+    assert_parity()
+
+
 def run():
     from graph_request_context import as_viewer
 
@@ -34,9 +62,10 @@ def run():
             conn.execute("SELECT graph_change_association('EVENT_CONTACT','legacy-event','legacy-contact',true,'{}')")
             conn.commit()
 
-        assert run_pending_migrations() == ["0114_personal_record_ownership.sql", "0116_learning_context_indexes.sql"]
+        assert run_pending_migrations() == ["0114_personal_record_ownership.sql", "0116_learning_context_indexes.sql", "0117_learning_query_paths.sql"]
         assert run_pending_migrations() == []
         with db.get_conn() as conn:
+            check_part_projection(conn)
             assert conn.execute("SELECT count(*) AS n FROM graph_scopes WHERE owner_email IS NULL").fetchone()["n"] == 0
             assert {
                 r["owner_email"] for r in conn.execute(
@@ -56,7 +85,7 @@ def run():
             assert not conn.execute("SELECT graph_can_read_nodes(ARRAY[%s]) AS allowed", (task_node,)).fetchone()["allowed"]
 
         with as_viewer(OTHER), db.get_conn() as conn:
-            for table in ("contacts", "events", "graph_event_records", "documents", "intelligence_sources"):
+            for table in ("contacts", "events", "graph_event_records", "documents", "intelligence_sources", "intelligence_source_parts"):
                 assert conn.execute(f"SELECT count(*) AS n FROM {table}").fetchone()["n"] == 0
             assert conn.execute("SELECT graph_can_read_nodes(ARRAY[%s]) AS allowed", (task_node,)).fetchone()["allowed"]
             assert not conn.execute("SELECT graph_can_read_nodes(ARRAY[%s]) AS allowed", (contact_node,)).fetchone()["allowed"]

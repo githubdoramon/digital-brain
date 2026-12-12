@@ -313,6 +313,7 @@ def run(empty, restore, followups=False, wal=False, providers=False):
             "0113_scope_graph_access_and_invalidation.sql",
             "0114_personal_record_ownership.sql",
             "0116_learning_context_indexes.sql",
+            "0117_learning_query_paths.sql",
         ]:
             raise AssertionError("Unexpected post-cutover migration")
         if db_migrations.run_pending_migrations():
@@ -391,6 +392,15 @@ def run(empty, restore, followups=False, wal=False, providers=False):
                     raise AssertionError("Scoped reverse traversal changed its dependency set")
                 for owner in (OWNER, OTHER):
                     conn.execute("SELECT set_config('brain.graph_viewer',%s,true)", (owner,))
+                    mismatch = conn.execute("""WITH bulk AS MATERIALIZED (
+                            SELECT node_id FROM graph_readable_roots(ARRAY(SELECT node_id FROM graph_nodes))
+                        )
+                        SELECT EXISTS(SELECT FROM graph_nodes n LEFT JOIN bulk b USING(node_id)
+                            WHERE graph_can_read_nodes(ARRAY[n.node_id]) <> (b.node_id IS NOT NULL)) AS mismatch"""
+                    ).fetchone()["mismatch"]
+                    if mismatch:
+                        raise AssertionError("Bulk graph visibility disagrees with single-record reads")
+                    counts["bulk_visibility_checks"] = counts.get("bulk_visibility_checks", 0) + 1
                     mismatch = conn.execute("""WITH prior AS MATERIALIZED (
                             SELECT node_id FROM graph_messenger_denials UNION
                             SELECT node_id FROM graph_wait_denials
