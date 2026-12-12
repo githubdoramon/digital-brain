@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections import Counter
 from enum import Enum, IntEnum
 from uuid import uuid4
@@ -22,6 +23,7 @@ class HistoryState(str, Enum):
 
 
 class TransferEnd(IntEnum):
+    MORE_ON_PRIMARY = 0
     EXHAUSTED = 1
     MORE_AVAILABLE = 2
     UNAVAILABLE = 3
@@ -108,7 +110,13 @@ def _observe(
     return bool(old and progress)
 
 
-def observe_history(account_id: str, generation: int, proto, *, outcomes=None):
+def _attempt_ref(token):
+    # A new random token per local attempt. Never expose the token used by
+    # finish_send, the phone receipt, or a stable identifier for the chat.
+    return hashlib.sha256(token.encode()).hexdigest()[:12] if token else None
+
+
+def observe_history(account_id: str, generation: int, proto, *, outcomes=None, traces=None):
     """Call only after every accepted projection in the chunk has committed."""
     cutoff_ms = int(history_cutoff().timestamp() * 1000)
     advanced = 0
@@ -140,22 +148,30 @@ def observe_history(account_id: str, generation: int, proto, *, outcomes=None):
                 if item.message.messageTimestamp and item.message.key.id
             ]
             terminal = None
+            marker = "missing"
             if present(conversation, "endOfHistoryTransferType"):
                 value = conversation.endOfHistoryTransferType
-                if value in (TransferEnd.EXHAUSTED, TransferEnd.UNAVAILABLE):
-                    terminal = TransferEnd(value)
-                    counts[f"transfer_{terminal.name.lower()}"] += 1
+                try:
+                    transfer = TransferEnd(value)
+                except ValueError:
+                    marker = "unknown"
+                else:
+                    marker = transfer.name.lower()
+                    if transfer in (TransferEnd.EXHAUSTED, TransferEnd.UNAVAILABLE):
+                        terminal = transfer
+                        counts[f"transfer_{marker}"] += 1
             if not anchors:
                 counts["conversations_without_anchors"] += 1
                 if not on_demand and terminal is None:
                     continue
             cur.execute(
-                """SELECT oldest_timestamp_ms,oldest_message_id,oldest_from_me,seen_anchor_ids,state
+                """SELECT oldest_timestamp_ms,oldest_message_id,oldest_from_me,seen_anchor_ids,state,request_token,attempts
                    FROM whatsapp_history_cursors WHERE account_id = %s AND external_chat_id = %s""",
                 (account_id, chat),
             )
             current = cur.fetchone()
             waiting = bool(current and current["state"] == HistoryState.WAITING.value)
+            moved = False
             if waiting:
                 counts["waiting_conversations_matched"] += 1
                 if not anchors:
@@ -213,11 +229,24 @@ def observe_history(account_id: str, generation: int, proto, *, outcomes=None):
                         chat,
                     ),
                 )
+            if waiting:
+                counts[f"waiting_transfer_{marker}"] += 1
+                if traces is not None and len(traces) < 12:
+                    traces.append({
+                        "kind": "history_attempt", "stage": "matched_chat_chunk",
+                        "attempt_ref": _attempt_ref(current["request_token"]), "attempt": current["attempts"],
+                        "sync_type": sync_type, "messages": len(conversation.messages), "anchors": len(anchors),
+                        "missing_message_id": sum(not item.message.key.id for item in conversation.messages),
+                        "missing_timestamp": sum(not item.message.messageTimestamp for item in conversation.messages),
+                        "transfer": marker,
+                        "end_flag": conversation.endOfHistoryTransfer if present(conversation, "endOfHistoryTransfer") else None,
+                        "advanced": bool(moved),
+                    })
         conn.commit()
     return advanced
 
 
-def capture_history(account_id: str, generation: int, proto, self_jid: str, *, outcomes=None):
+def capture_history(account_id: str, generation: int, proto, self_jid: str, *, outcomes=None, traces=None):
     from messaging_archive import stage_records
     from messaging_normalization import MAX_BATCH, history_records
 
@@ -247,7 +276,7 @@ def capture_history(account_id: str, generation: int, proto, self_jid: str, *, o
     if errors:
         raise ValueError("history_incomplete")
     counts["accepted_inbox_projections"] += accepted_records
-    advanced = observe_history(account_id, generation, proto, outcomes=counts)
+    advanced = observe_history(account_id, generation, proto, outcomes=counts, traces=traces)
     from whatsapp_media import recover_history_seeds
     recover_history_seeds(account_id, generation, proto, self_jid, connect=get_conn)
     return advanced
@@ -333,7 +362,7 @@ def finish_send(account_id: str, generation: int, request: dict, request_id: str
         return saved
 
 
-async def request_once(client, account_id: str, generation: int, *, on_progress=None) -> bool:
+async def request_once(client, account_id: str, generation: int, *, on_progress=None, on_trace=None) -> bool:
     import asyncio
 
     from tryx.types import JID
@@ -365,6 +394,10 @@ async def request_once(client, account_id: str, generation: int, *, on_progress=
             on_progress("history_sent" if request_id else "history_no_send_receipt")
             on_progress("history_save_receipt")
         saved = await asyncio.to_thread(finish_send, account_id, generation, request, request_id)
+        if on_trace:
+            on_trace({"kind": "history_attempt", "stage": "send_result",
+                      "attempt_ref": _attempt_ref(request["request_token"]), "attempt": request["attempts"] + 1,
+                      "phone_receipt": bool(request_id), "saved": saved})
         if on_progress:
             on_progress("history_receipt_saved" if saved else "history_receipt_no_longer_current")
     return True

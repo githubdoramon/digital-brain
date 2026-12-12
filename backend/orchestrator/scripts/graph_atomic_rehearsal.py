@@ -312,6 +312,7 @@ def run(empty, restore, followups=False, wal=False, providers=False):
             "0112_meeting_evidence_revisions.sql",
             "0113_scope_graph_access_and_invalidation.sql",
             "0114_personal_record_ownership.sql",
+            "0116_learning_context_indexes.sql",
         ]:
             raise AssertionError("Unexpected post-cutover migration")
         if db_migrations.run_pending_migrations():

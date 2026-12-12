@@ -541,3 +541,10 @@ controller regression tests. Web typechecking/focused lint and changed-Python
 Ruff checks also pass. The Linux amd64/Python 3.11 release wheel builds and imports in the
 Docker build stage. An isolated network-disabled container also validates the
 real method, argument guards, and SQLite initialization. None of this is evidence of live primary-phone history delivery.
+
+The local `history_attempt` log joins a send result to subsequent chunks for the
+same waiting chat through an opaque per-attempt reference. The reference identifies
+the local attempt active at observation time. A delayed chunk can belong to an older
+request. The response diagnostic includes the sync type, transfer marker, optional
+end flag, message and usable-anchor counts, missing ID/timestamp counts, and cursor
+movement. An empty chunk alone cannot establish that the phone has exhausted history.

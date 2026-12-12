@@ -1354,13 +1354,21 @@ def test_whatsapp_history_reports_why_waiting_cursors_did_not_advance(database, 
 
     account = ingest()
     account_id, generation = account["account_id"], account["generation"]
-    history.claim_request(account_id, generation)
+    request = history.claim_request(account_id, generation)
     stats = Counter()
+    traces = []
     history.capture_history(
         account_id, generation, proto.HistorySync(syncType=5), "15550000000@s.whatsapp.net", outcomes=stats,
     )
     blank = whatsapp_history_proto(proto, [])
-    history.capture_history(account_id, generation, blank, "15550000000@s.whatsapp.net", outcomes=stats)
+    blank.conversations[0].endOfHistoryTransfer = True
+    history.capture_history(account_id, generation, blank, "15550000000@s.whatsapp.net", outcomes=stats, traces=traces)
+    assert traces == [{
+        "kind": "history_attempt", "stage": "matched_chat_chunk", "attempt_ref": history._attempt_ref(request["request_token"]),
+        "attempt": 1, "sync_type": "on_demand", "messages": 0, "anchors": 0, "missing_message_id": 0,
+        "missing_timestamp": 0, "transfer": "missing", "end_flag": True, "advanced": False,
+    }]
+    assert request["request_token"] not in repr(traces) and request["external_chat_id"] not in repr(traces)
     duplicate = whatsapp_history_proto(proto, [("ABC", "2026-01-01T12:00:00+00:00")])
     assert history.capture_history(
         account_id, generation, duplicate, "15550000000@s.whatsapp.net", outcomes=stats,

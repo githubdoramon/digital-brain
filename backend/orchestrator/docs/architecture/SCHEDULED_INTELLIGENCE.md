@@ -387,3 +387,10 @@ calendar decisions from [ProEvent](https://arxiv.org/abs/2607.17701), temporal u
 abstention from [LongMemEval](https://github.com/xiaowu0162/LongMemEval), and the database
 outcome approach of [τ-bench](https://github.com/sierra-research/tau-bench). Its score is
 specific to these local fixtures. Set `WORK_REPLAY_TRACE=1` for per-stage decisions on the synthetic cases.
+
+Proposal context searches native proposal text, graph-projected payload fields and
+current evidence from matching conversations. Migration 0116 indexes the stored
+proposal text vector. References shared by multiple proposals are searched once per
+target and reference kind. Graph visibility and the final text match
+are checked before the 60-result limit. The `proposal_context_loaded` diagnostic
+records result count, input conversation count and elapsed milliseconds.

@@ -24,6 +24,72 @@ def task_assignments(cur, owner, rows):
     ]
 
 
+def related_proposals(cur, owner, query, conversations):
+    # Search native text and the parts that the graph adds to the visible payload.
+    # Candidate keys are internal. Only the authenticated projection can supply
+    # a result, and its visible payload must still match before applying LIMIT.
+    learning_activity.execute(
+        cur, "context_proposals",
+        """WITH owned AS (
+               SELECT p.proposal_id,p.kind,p.status,o.node_id
+               FROM intelligence_proposals p JOIN graph_node_origins o
+                 ON o.relation='intelligence_proposals' AND o.row_key=jsonb_build_array(p.proposal_id)
+               WHERE p.user_email=%(owner)s
+           ), refs AS MATERIALIZED (
+               SELECT p.proposal_id,r.target_id,r.requested_kind FROM owned p CROSS JOIN LATERAL (
+                   SELECT target_id,requested_kind FROM graph_embedded_references WHERE holder_id=p.node_id OFFSET 0
+               ) r
+           ), targets AS MATERIALIZED (
+               SELECT DISTINCT target_id,requested_kind FROM refs
+           ), matching_targets AS MATERIALIZED (
+               SELECT t.* FROM targets t WHERE EXISTS (
+                   SELECT FROM graph_node_origins o WHERE o.node_id=t.target_id
+                   AND to_tsvector('simple',o.row_key::text) @@ to_tsquery('simple',%(query)s))
+                  OR (t.requested_kind='subject' AND (EXISTS (
+                      SELECT FROM graph_nodes n WHERE n.node_id=t.target_id AND
+                          to_tsvector('simple',CASE n.kind WHEN 'principal' THEN 'self' ELSE n.kind END)
+                              @@ to_tsquery('simple',%(query)s))
+                      OR EXISTS (SELECT FROM graph_subject_aliases a JOIN graph_scopes s USING(scope_id)
+                          WHERE a.node_id=t.target_id AND s.owner_email=%(owner)s
+                          AND to_tsvector('simple',a.entity_ref) @@ to_tsquery('simple',%(query)s))))
+           ), matches AS (
+               SELECT proposal_id,false AS linked FROM intelligence_proposals
+               WHERE user_email=%(owner)s AND payload_words @@ to_tsquery('simple',%(query)s)
+               UNION ALL
+               SELECT r.proposal_id,false FROM refs r JOIN matching_targets t USING(target_id,requested_kind)
+               UNION ALL
+               SELECT p.proposal_id,false FROM owned p JOIN graph_proposal_birthday_snapshot b ON b.proposal_id=p.node_id
+               JOIN graph_node_origins contact ON contact.node_id=b.contact_id AND contact.relation='contacts'
+               WHERE to_tsvector('simple',jsonb_build_object(contact.row_key->>0,b.birthday)::text)
+                   @@ to_tsquery('simple',%(query)s)
+               UNION ALL
+               SELECT p.proposal_id,false FROM owned p JOIN graph_proposal_decisions d ON d.proposal_node=p.node_id
+               WHERE d.role='review' AND d.replaced_at IS NULL AND (
+                   to_tsvector('simple','review_evidence') @@ to_tsquery('simple',%(query)s)
+                   OR EXISTS (SELECT FROM graph_record_citations c WHERE c.record_id=d.decision_node
+                       AND to_tsvector('simple',c.passage::text) @@ to_tsquery('simple',%(query)s)))
+               UNION ALL
+               SELECT p.proposal_id,true FROM owned p JOIN graph_proposal_decisions d ON d.proposal_node=p.node_id
+               JOIN graph_record_citations c ON c.record_id=d.decision_node
+               JOIN intelligence_sources s ON s.source_id=(c.passage->>'source_id')::bigint
+               WHERE p.kind IN ('task','project') AND p.status='pending' AND d.role='evidence'
+                   AND d.replaced_at IS NULL AND s.owner_email=%(owner)s
+                   AND s.payload->>'conversation_id'=ANY(%(conversations)s)
+           ), candidates AS (
+               SELECT p.proposal_id,p.created_at,bool_or(m.linked) AS linked FROM matches m
+               JOIN intelligence_proposals p USING(proposal_id)
+               GROUP BY p.proposal_id ORDER BY p.created_at DESC,p.proposal_id OFFSET 0
+           )
+           SELECT visible.* FROM candidates k CROSS JOIN LATERAL (
+               SELECT p.* FROM graph_proposals p WHERE p.proposal_id=k.proposal_id AND
+                   (k.linked OR to_tsvector('simple',p.payload::text) @@ to_tsquery('simple',%(query)s))
+               OFFSET 0
+           ) visible ORDER BY k.created_at DESC,k.proposal_id LIMIT 60""",
+        {"owner": owner, "query": query, "conversations": conversations},
+    )
+    return [dict(row) for row in cur.fetchall()]
+
+
 def project_context(cur, owner, projects, query):
     graph_projects.bind(cur, owner)
     ids = [p["project_id"] for p in projects[:4]]

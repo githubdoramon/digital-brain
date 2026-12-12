@@ -162,7 +162,7 @@ def _supervise():
                         elif event.get("kind") == "clear_password":
                             with _QR_LOCK:
                                 _PASSWORDS.pop(key, None)
-                        elif event.get("kind") in {"capture_failure", "capture_ignored", "capture_health"}:
+                        elif event.get("kind") in {"capture_failure", "capture_ignored", "capture_health", "history_attempt"}:
                             log_capture_event(event)
                         elif event.get("kind") == "error":
                             runtime_state(

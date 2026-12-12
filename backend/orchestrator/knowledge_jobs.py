@@ -96,48 +96,80 @@ def initialize_owner(owner):
             ON CONFLICT DO NOTHING""",
             (owner, owner, intelligence.CHUNK_SIZE, owner, owner),
         )
-        # New context in the same thread/conversation, or a confirmed identity link, permits
-        # reconsidering deferred assertions without inventing an unresolved knowledge record.
-        # Keep each lookup on its native key so an old deferral never scans the shared archive.
-        identities = f"({graph_archive.IDENTITY_LOOKUP})" if graph_archive.ENABLED else graph_archive.IDENTITIES
-        if graph_archive.ENABLED:
-            identity_changes = """
-                SELECT FROM graph_node_origins o
-                JOIN graph_identity_transitions t ON t.identity_node=o.node_id
-                WHERE o.relation='messaging_identities' AND o.row_key=jsonb_build_array(i.identity_id)
-                  AND t.changed_at>j.next_attempt_at
-                  AND graph_can_read_nodes(array_remove(ARRAY[t.transition_id,t.identity_node,t.old_contact,t.new_contact],NULL))
-            """
-        else:
-            identity_changes = """
-                SELECT FROM messaging_identity_links l
-                WHERE l.identity_id=i.identity_id AND l.changed_at>j.next_attempt_at
-            """
-        learning_activity.execute(
-            cur, "revisit_deferred_parts",
-            f"""UPDATE knowledge_learning j SET status='pending',attempts=0,next_attempt_at=NOW()
+        # A timed-out maintenance pass must still let the worker claim ready
+        # parts, including work seeded above. Retry deferred checks on the next pass.
+        try:
+            with conn.transaction():
+                if graph_archive.ENABLED:
+                    cur.execute("SET LOCAL jit=off")
+                    cur.execute("SET LOCAL statement_timeout='10s'")
+                revisit_deferred(cur, owner)
+        except (LockNotAvailable, QueryCanceled) as exc:
+            logger.warning("[learning] deferred_revisit_postponed sqlstate=%s", exc.sqlstate)
+        conn.commit()
+
+
+def revisit_deferred(cur, owner):
+    # The personal graph has an exact owner on every source. This also lets
+    # PostgreSQL probe the owner/thread and owner/conversation expression indexes.
+    if graph_archive.ENABLED:
+        source_owner = "n.owner_email=j.user_email"
+        same_context = "n.kind=s.kind AND n.learning_context_id=s.learning_context_id"
+    else:
+        source_owner = "(n.owner_email IS NULL OR n.owner_email=j.user_email)"
+        same_context = """n.kind=s.kind AND (
+            (n.kind='chat' AND n.payload->>'thread_id'=s.payload->>'thread_id') OR
+            (n.kind='message' AND n.payload->>'conversation_id'=s.payload->>'conversation_id'))"""
+    started = time.monotonic()
+    learning_activity.execute(
+        cur, "revisit_deferred_sources",
+        f"""UPDATE knowledge_learning j SET status='pending',attempts=0,next_attempt_at=NOW()
             FROM intelligence_sources s WHERE j.user_email=%s AND j.source_id=s.source_id AND j.status='deferred'
-            AND s.duplicate_of_source_id IS NULL
-            AND (
+              AND s.duplicate_of_source_id IS NULL AND (
                 EXISTS(SELECT FROM intelligence_sources n
                     WHERE n.kind=s.kind AND n.entity_id=s.entity_id AND n.source_id>s.source_id
-                      AND (n.owner_email IS NULL OR n.owner_email=j.user_email)
-                      AND n.duplicate_of_source_id IS NULL AND n.observed_at>j.next_attempt_at)
-                OR (s.kind='chat' AND EXISTS(SELECT FROM intelligence_sources n
-                    WHERE n.kind='chat' AND n.payload->>'thread_id'=s.payload->>'thread_id'
-                      AND (n.owner_email IS NULL OR n.owner_email=j.user_email)
-                      AND n.source_id>s.source_id AND n.duplicate_of_source_id IS NULL AND n.observed_at>j.next_attempt_at))
-                OR (s.kind='message' AND EXISTS(SELECT FROM intelligence_sources n
-                    WHERE n.kind='message' AND n.payload->>'conversation_id'=s.payload->>'conversation_id'
-                      AND (n.owner_email IS NULL OR n.owner_email=j.user_email)
-                      AND n.source_id>s.source_id AND n.duplicate_of_source_id IS NULL AND n.observed_at>j.next_attempt_at))
-                OR EXISTS(SELECT FROM {identities} i JOIN messaging_accounts a USING(account_id)
-                    WHERE a.user_email=j.user_email AND i.identity_id=s.payload->>'identity_id'
-                      AND i.contact_id IS NOT NULL AND EXISTS({identity_changes})
-                    OFFSET 0))""",
-            (owner,),
-        )
-        conn.commit()
+                      AND {source_owner} AND n.duplicate_of_source_id IS NULL AND n.observed_at>j.next_attempt_at)
+                OR (s.kind IN ('chat','message') AND EXISTS(SELECT FROM intelligence_sources n
+                    WHERE {same_context} AND {source_owner} AND n.source_id>s.source_id
+                      AND n.duplicate_of_source_id IS NULL AND n.observed_at>j.next_attempt_at)))""",
+        (owner,),
+    )
+    source_count = cur.rowcount
+    sources_ms = (time.monotonic()-started)*1000
+    started = time.monotonic()
+    if graph_archive.ENABLED:
+        # First find a newer transition for the exact identity. Only these
+        # candidates need the current graph assignment and visibility checks.
+        transitions = """SELECT o.row_key->>0 AS identity_id,t.changed_at,t.transition_id,t.identity_node,t.old_contact,t.new_contact
+            FROM graph_identity_transitions t JOIN graph_node_origins o ON o.node_id=t.identity_node
+            WHERE o.relation='messaging_identities' AND t.changed_at>(SELECT min(next_attempt_at) FROM deferred)"""
+        readable = """AND graph_can_read_nodes(array_remove(ARRAY[c.transition_id,c.identity_node,c.old_contact,c.new_contact],NULL))
+            AND EXISTS (SELECT FROM graph_readable_binary v JOIN graph_node_origins contact
+                ON contact.node_id=v.object_id AND contact.relation='contacts'
+                WHERE v.subject_id=c.identity_node AND v.predicate='RESOLVES_TO' OFFSET 0)"""
+    else:
+        transitions = """SELECT identity_id,changed_at FROM messaging_identity_links
+            WHERE changed_at>(SELECT min(next_attempt_at) FROM deferred)"""
+        readable = "AND EXISTS (SELECT FROM messaging_identities i WHERE i.identity_id=c.identity_id AND i.contact_id IS NOT NULL)"
+    learning_activity.execute(
+        cur, "revisit_deferred_identities",
+        f"""WITH deferred AS MATERIALIZED (
+            SELECT j.user_email,j.source_id,j.part,j.next_attempt_at,s.payload->>'identity_id' AS identity_id
+            FROM knowledge_learning j JOIN intelligence_sources s USING(source_id)
+            WHERE j.user_email=%s AND j.status='deferred' AND s.duplicate_of_source_id IS NULL
+              AND s.payload->>'identity_id' IS NOT NULL
+        ), transitions AS MATERIALIZED ({transitions}), candidates AS MATERIALIZED (
+            SELECT j.user_email,j.source_id,j.part,t.* FROM deferred j JOIN transitions t USING(identity_id)
+            WHERE t.changed_at>j.next_attempt_at
+        ) UPDATE knowledge_learning j SET status='pending',attempts=0,next_attempt_at=NOW()
+          FROM candidates c WHERE (j.user_email,j.source_id,j.part)=(c.user_email,c.source_id,c.part)
+          AND j.status='deferred' AND c.changed_at>j.next_attempt_at
+          AND EXISTS (SELECT FROM messaging_identities i JOIN messaging_accounts a USING(account_id)
+                      WHERE i.identity_id=c.identity_id AND a.user_email=c.user_email OFFSET 0) {readable}""",
+        (owner,),
+    )
+    logger.info("[learning] deferred_revisit source_parts=%d source_ms=%.0f identity_parts=%d identity_ms=%.0f",
+                source_count, sources_ms, cur.rowcount, (time.monotonic()-started)*1000)
 
 
 @learning_activity.stage("claim")

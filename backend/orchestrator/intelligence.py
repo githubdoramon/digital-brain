@@ -427,31 +427,25 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
                 (owner, owner, query, contact_ids),
             )
             tasks = [dict(r) for r in cur.fetchall()]
-        proposal_matches = """
-            (to_tsvector('simple', p.payload::text) @@ to_tsquery('simple', %s)
-                OR (p.kind IN ('task','project') AND p.status='pending' AND EXISTS (
-                    SELECT 1 FROM jsonb_array_elements(p.evidence) e
-                    JOIN intelligence_sources s ON s.source_id=(e->>'source_id')::bigint
-                    WHERE s.payload->>'conversation_id'=ANY(%s)
-                    AND (s.owner_email IS NULL OR s.owner_email=p.user_email))))
-        """
+        started = perf_counter()
         if graph_tasks.enabled():
-            proposal_query = f"""
-                SELECT p.* FROM (
-                    SELECT proposal_id,created_at FROM intelligence_proposals WHERE user_email=%s
-                    ORDER BY created_at DESC OFFSET 0
-                ) recent CROSS JOIN LATERAL (
-                    SELECT p.* FROM {graph_projects.PROPOSALS} p
-                    WHERE p.proposal_id=recent.proposal_id AND {proposal_matches} OFFSET 0
-                ) p ORDER BY recent.created_at DESC LIMIT 60
-            """
+            proposals = intelligence_graph.related_proposals(cur, owner, query, conversations)
         else:
-            proposal_query = f"""
-                SELECT p.* FROM {graph_projects.PROPOSALS} p WHERE p.user_email=%s AND {proposal_matches}
-                ORDER BY p.created_at DESC LIMIT 60
-            """
-        learning_activity.execute(cur, "context_proposals", proposal_query, (owner, query, conversations))
-        proposals = [dict(r) for r in cur.fetchall()]
+            learning_activity.execute(
+                cur, "context_proposals",
+                f"""SELECT p.* FROM {graph_projects.PROPOSALS} p WHERE p.user_email=%s AND
+                    (to_tsvector('simple', p.payload::text) @@ to_tsquery('simple', %s)
+                     OR (p.kind IN ('task','project') AND p.status='pending' AND EXISTS (
+                        SELECT FROM jsonb_array_elements(p.evidence) e
+                        JOIN intelligence_sources s ON s.source_id=(e->>'source_id')::bigint
+                        WHERE s.payload->>'conversation_id'=ANY(%s)
+                          AND (s.owner_email IS NULL OR s.owner_email=p.user_email))))
+                    ORDER BY p.created_at DESC LIMIT 60""",
+                (owner, query, conversations),
+            )
+            proposals = [dict(r) for r in cur.fetchall()]
+        logger.info("[learning] proposal_context_loaded results=%d conversations=%d elapsed_ms=%.0f",
+                    len(proposals), len(conversations), (perf_counter()-started)*1000)
         proposal_sources = list({e["source_id"] for p in proposals for e in p["evidence"]})
         learning_activity.execute(cur, "context_proposal_sources", "SELECT source_id,payload FROM intelligence_sources WHERE source_id=ANY(%s) AND (owner_email IS NULL OR owner_email=%s)",
                     (proposal_sources, owner))

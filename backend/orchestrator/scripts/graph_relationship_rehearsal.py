@@ -264,6 +264,22 @@ def exercise_learning_context():
     check("scheduled_proposal_checks", not any(
         p["suggested_value"] == "Send the pilot checklist" for p in intelligence.list_proposals(OTHER)
     ))
+    # A proposal can match exclusively through a graph-projected field or its
+    # current conversation evidence. Both paths still require a readable proposal.
+    from psycopg.types.json import Jsonb
+    with db.get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur, reader)
+        proof = [{"source_id": deferred, "quote": "fixtureonlyreview"}]
+        cur.execute("""INSERT INTO graph_proposals(proposal_id,user_email,kind,dedupe_key,payload,evidence,reason)
+                    VALUES('context-search-check',%s,'task','context-search-check',%s,%s,'fixture')""",
+                    (reader, Jsonb({"statement": "fixtureonlybody", "project_id": first, "review_evidence": proof}), Jsonb(proof)))
+        for term, conversations in (("fixtureonlybody", []), ("fixtureonlyreview", []),
+                                    (first.split("-")[0], []), ("unmatched", [latest["conversation_id"]])):
+            found = intelligence_graph.related_proposals(cur, reader, term, conversations)
+            check("proposal_context_checks", any(p["proposal_id"] == "context-search-check" for p in found))
+        graph_projects.bind(cur, OTHER)
+        check("proposal_context_checks", not intelligence_graph.related_proposals(cur, OTHER, "fixtureonlybody", []))
+
 
 
 def exercise_associations():

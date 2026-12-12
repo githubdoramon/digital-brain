@@ -168,12 +168,15 @@ def run(account_id: str, generation: int, session_path: str, pipe, parent_pid: i
                     if proto.ByteSize() > 32 * 1024 * 1024:
                         raise ValueError("history_chunk_too_large")
                     outcomes = Counter()
+                    traces = []
                     advanced = await asyncio.to_thread(
-                        capture_history, account_id, generation, proto, own_jid(client), outcomes=outcomes,
+                        capture_history, account_id, generation, proto, own_jid(client), outcomes=outcomes, traces=traces,
                     )
                     counters["history_chunks_completed"] += 1
                     counters["history_cursors_advanced"] += advanced
                     history_outcomes.update(outcomes)
+                    for trace in traces:
+                        pipe.send(trace)
                 except Exception as exc:
                     counters["history_chunks_failed"] += 1
                     report_failure(pipe, "history_capture", exc)
@@ -199,7 +202,7 @@ def run(account_id: str, generation: int, session_path: str, pipe, parent_pid: i
                         history_progress("history_startup_ready")
                     if connected_event.is_set() and epoch == connection_epoch:
                         stage = "history_request"
-                        await request_once(client, account_id, generation, on_progress=history_progress)
+                        await request_once(client, account_id, generation, on_progress=history_progress, on_trace=pipe.send)
                 except Exception as exc:
                     counters[stage + "_failed"] += 1
                     report_failure(pipe, stage, exc)

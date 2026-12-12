@@ -142,6 +142,9 @@ credentials and cap each entry; `LLM_DIAGNOSTICS_ENABLED=false` disables this de
 Never copy diagnostic content into tests or examples. See
 `backend/orchestrator/docs/architecture/SCHEDULED_INTELLIGENCE.md`.
 
+Learning diagnostics measure proposal-context lookup and deferred source/identity rechecks separately.
+WhatsApp history diagnostics correlate send receipts with waiting-chat observations using a per-attempt reference.
+
 **Messaging archive**: `whatsapp_runtime.py` supervises patched Tryx 1.5.0+digitalbrain.1 and Telethon
 1.45.0 Python children inside the orchestrator container and an independent
 sanitized-inbox worker. Telegram setup uses `TELEGRAM_API_ID`/`TELEGRAM_API_HASH`;

@@ -34,7 +34,7 @@ def run():
             conn.execute("SELECT graph_change_association('EVENT_CONTACT','legacy-event','legacy-contact',true,'{}')")
             conn.commit()
 
-        assert run_pending_migrations() == ["0114_personal_record_ownership.sql"]
+        assert run_pending_migrations() == ["0114_personal_record_ownership.sql", "0116_learning_context_indexes.sql"]
         assert run_pending_migrations() == []
         with db.get_conn() as conn:
             assert conn.execute("SELECT count(*) AS n FROM graph_scopes WHERE owner_email IS NULL").fetchone()["n"] == 0

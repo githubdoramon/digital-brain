@@ -297,6 +297,24 @@ def test_chat_clarification_retries_deferred_source_with_original_evidence(datab
     assert knowledge.list_items(OWNER)[0]["evidence"][0]["source_id"] == first[0]["source_id"]
 
 
+def test_revisit_timeout_preserves_newly_queued_work(database, monkeypatch, caplog):
+    jobs.initialize_owner(OWNER)
+    with database() as conn:
+        conn.execute("""INSERT INTO intelligence_sources(kind,entity_id,owner_email,fingerprint,payload)
+                        VALUES ('chat','fixture-source',%s,'fixture','{"text":"fixture"}')""", (OWNER,))
+
+    def timed_out_revisit(cur, owner):
+        cur.execute("UPDATE knowledge_learning SET status='done' WHERE user_email=%s", (owner,))
+        cur.execute("SET LOCAL statement_timeout='15ms'")
+        cur.execute("SELECT pg_sleep(1)")
+
+    monkeypatch.setattr(jobs, "revisit_deferred", timed_out_revisit)
+    jobs.initialize_owner(OWNER)
+    with database() as conn:
+        assert conn.execute("SELECT status FROM knowledge_learning").fetchall() == [{"status": "pending"}]
+    assert "deferred_revisit_postponed sqlstate=57014" in caplog.text
+
+
 def test_deferred_revisit_requires_new_context_in_same_owner_scope(database):
     jobs.initialize_owner(OWNER)
     with database() as conn:
