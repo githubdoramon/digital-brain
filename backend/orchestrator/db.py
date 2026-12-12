@@ -78,6 +78,8 @@ def get_conn(**connection_options):
             conn.execute("SELECT set_config('brain.graph_viewer',%s,false)", (owner,))
             conn.execute("""SELECT graph_task_actor() WHERE NOT EXISTS(SELECT FROM graph_scopes s
                 JOIN graph_nodes n USING(scope_id) WHERE s.owner_email=%s AND n.kind='principal')""",(owner,))
+            conn.execute("SELECT set_config('brain.request_owner',%s,false)", (owner,))
+            conn.execute("SET ROLE brain_personal")
         # Session configuration must survive a rollback of the first command.
         conn.commit()
         yield conn
@@ -97,6 +99,29 @@ def verify_graph_release() -> None:
                           WHERE singleton AND contract='brain-graph-v1' AND admission='open') AS ready""")
             if not cur.fetchone()["ready"]:
                 raise RuntimeError("Graph release is fenced")
+
+
+def personal_record_key(cur, relation: str, key: str) -> str:
+    if not GRAPH_TASK_SCHEMA:
+        return key
+    cur.execute("SELECT graph_personal_record_key(%s,%s) AS key", (relation, key))
+    return cur.fetchone()["key"]
+
+
+def bind_graph_owner(cur, owner: str) -> None:
+    cur.execute("SELECT set_config('brain.graph_viewer',%s,true), set_config('role','brain_personal',true)", (owner,))
+
+
+def record_job_owner(relation: str, record: str) -> str | None:
+    if not GRAPH_TASK_SCHEMA:
+        return "system"
+    key = {"contacts": "contact_id", "documents": "document_id", "events": "id"}[relation]
+    with get_conn() as conn:
+        row = conn.execute(
+            sql.SQL("SELECT owner_email FROM {} WHERE {}=%s").format(sql.Identifier(relation), sql.Identifier(key)),
+            (record,),
+        ).fetchone()
+    return row["owner_email"] if row else None
 
 
 def resolve_contact_names(

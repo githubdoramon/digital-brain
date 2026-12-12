@@ -6,6 +6,8 @@ from typing import Any
 
 import async_jobs
 import documents as documents_service
+from db import record_job_owner
+from graph_request_context import as_viewer
 from observability.logger import get_runtime_logger
 from scheduled_jobs import DOCUMENT_TAG_ENRICHMENT
 
@@ -29,9 +31,13 @@ def enqueue_document_tag_enrichment(
     if not cleaned_document_id:
         return None
 
+    owner = record_job_owner("documents", cleaned_document_id)
+    if owner is None:
+        return None
+
     job = async_jobs.enqueue_job(
         job_type=JOB_TYPE,
-        user_email="system",
+        user_email=owner,
         dedupe_key=cleaned_document_id,
         payload={
             "document_id": cleaned_document_id,
@@ -100,7 +106,8 @@ def process_due_once() -> bool:
     try:
         if not document_id:
             raise ValueError("document_id is required")
-        result = documents_service.generate_and_persist_document_tags(document_id)
+        with as_viewer(job["user_email"]):
+            result = documents_service.generate_and_persist_document_tags(document_id)
     except Exception as exc:
         logger.exception(
             "[document_tag_jobs] processing failed job_id=%s revision=%s document_id=%s; retrying in %ss",

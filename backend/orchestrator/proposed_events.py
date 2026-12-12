@@ -553,6 +553,7 @@ def accept_proposal(
         selected_media_asset_ids = event_media_suggestions.selected_proposal_asset_ids(proposal_id)
 
     events_service.ingest_event(event)
+    event_id = event.id
 
     media_errors: list[str] = []
     for asset_id in selected_media_asset_ids:
@@ -656,12 +657,9 @@ def _materialize_selected_place(
             return matched_place_id
 
         internal_place_id = f"plc_{_safe_place_slug(typed_place_name)}_{uuid4().hex[:6]}"
-        places_service.ingest_place(
-            PlaceIn(
-                place_id=internal_place_id,
-                name=typed_place_name,
-            )
-        )
+        place = PlaceIn(place_id=internal_place_id, name=typed_place_name)
+        places_service.ingest_place(place)
+        internal_place_id = place.place_id
         logger.info(
             "[proposed_events] Created new place from proposal text proposal_id=%s place_id=%s",
             proposal.get("proposal_id"),
@@ -708,29 +706,29 @@ def _materialize_selected_place(
     canonical_place_id = linked_place_id or existing_place_id
     existing_place = places_service.get_place(canonical_place_id) if canonical_place_id else None
     internal_place_id = canonical_place_id or f"plc_{_safe_place_slug(title)}_{uuid4().hex[:6]}"
-    places_service.ingest_place(
-        PlaceIn(
-            place_id=internal_place_id,
-            name=title,
-            aliases=(existing_place or {}).get("aliases") or [],
-            description=(existing_place or {}).get("description"),
-            address=(
-                str(cached_candidate.get("formatted_address") or "").strip()
-                or (existing_place or {}).get("address")
-            ),
-            city=(
-                str(cached_candidate.get("city") or "").strip()
-                or (existing_place or {}).get("city")
-            ),
-            country=(
-                str(cached_candidate.get("country") or "").strip()
-                or (existing_place or {}).get("country")
-            ),
-            lat=lat,
-            lon=lon,
-            geohash=(existing_place or {}).get("geohash"),
-        )
+    place = PlaceIn(
+        place_id=internal_place_id,
+        name=title,
+        aliases=(existing_place or {}).get("aliases") or [],
+        description=(existing_place or {}).get("description"),
+        address=(
+            str(cached_candidate.get("formatted_address") or "").strip()
+            or (existing_place or {}).get("address")
+        ),
+        city=(
+            str(cached_candidate.get("city") or "").strip()
+            or (existing_place or {}).get("city")
+        ),
+        country=(
+            str(cached_candidate.get("country") or "").strip()
+            or (existing_place or {}).get("country")
+        ),
+        lat=lat,
+        lon=lon,
+        geohash=(existing_place or {}).get("geohash"),
     )
+    places_service.ingest_place(place)
+    internal_place_id = place.place_id
     google_place_cache.link_canonical_place(selected_id, internal_place_id)
     return internal_place_id
 

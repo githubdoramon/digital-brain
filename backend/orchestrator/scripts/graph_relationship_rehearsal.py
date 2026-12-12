@@ -46,6 +46,7 @@ def exercise():
             with conn.cursor() as cur:
                 graph_projects.bind(cur, actor)
                 cur.execute("SELECT graph_task_actor()")
+        graph_projects.bind(conn, OWNER)
         for p in (first, second):
             conn.execute(
                 "INSERT INTO intelligence_projects(project_id,user_email,title,description) VALUES(%s,%s,%s,'synthetic')",
@@ -226,6 +227,15 @@ def exercise_learning_context():
         row = conn.execute("SELECT status,attempts FROM knowledge_learning WHERE user_email=%s AND source_id=%s",
                            (reader, deferred)).fetchone()
         check("deferred_revisit_checks", row == {"status": "pending", "attempts": 0})
+        source = conn.execute("SELECT * FROM intelligence_sources WHERE source_id=%s", (deferred,)).fetchone()
+    mention = "@15555550199"
+    source.update(ref=f"{deferred}:0", text=f"Synthetic follow-up for {mention}")
+    context = intelligence.context_for(reader, [source])
+    check("mention_context_checks", any(
+        p["contact_id"] == "context-messenger-contact" and p["mention_tokens"] == [mention] for p in context["people"]
+    ))
+    outsider = intelligence.context_for(OTHER, [source])
+    check("mention_context_checks", all(mention not in p["mention_tokens"] for p in outsider["people"]))
 
     intelligence.initialize(reader)
     with db.get_conn() as conn, conn.cursor() as cur:
@@ -506,6 +516,7 @@ def exercise_native_records():
 
 def exercise_claims():
     from unittest.mock import patch
+    from uuid import uuid4
 
     from psycopg.errors import CheckViolation
 
@@ -619,6 +630,38 @@ def exercise_claims():
             "entity_records": [],
         }) == "facts_created")
         conn.commit()
+
+        # A summary can still depend on a superseded premise via its rendered pin.
+        graph_projects.bind(cur, OWNER)
+        contact = "contact:release-child"
+        cur.execute("""UPDATE knowledge_summaries SET rendered_version=version,summary='fixture'
+            WHERE user_email=%s AND subject_ref IN (%s,%s)""", (OWNER, concept, contact))
+        cur.execute("""INSERT INTO graph_summary_pins
+            SELECT user_email,subject_node,version,%s,%s FROM knowledge_summaries
+            WHERE user_email=%s AND subject_ref=%s""", (*derived, OWNER, concept))
+        cur.execute("""INSERT INTO graph_summary_pins
+            SELECT q.user_email,q.subject_node,q.version,k.assertion_id,k.graph_version
+            FROM knowledge_summaries q JOIN graph_claim_rows k USING(user_email,subject_ref)
+            WHERE q.user_email=%s AND q.subject_ref=%s AND k.predicate='occupation'""", (OWNER, contact))
+        cur.execute("""INSERT INTO graph_changes(actor_scope,subject_id,change_kind,changed_at)
+            SELECT scope_id,node_id,'access_changed',now() FROM graph_nodes WHERE node_id=%s
+            RETURNING change_id""", (first[0],))
+        delivery = cur.fetchone()["change_id"]
+        token = uuid4()
+        cur.execute("""UPDATE graph_change_deliveries SET lease_token=%s,lease_until=now()+interval '30 seconds'
+            WHERE consumer='summary_invalidation' AND change_id=%s""", (token, delivery))
+        cur.execute("SELECT graph_invalidate_summaries(%s,%s) AS applied", (delivery, uuid4()))
+        check("summary_invalidation_checks", not cur.fetchone()["applied"])
+        cur.execute("SELECT graph_invalidate_summaries(%s,%s) AS applied", (delivery, token))
+        check("summary_invalidation_checks", cur.fetchone()["applied"])
+        cur.execute("""SELECT subject_ref,summary FROM knowledge_summaries
+            WHERE user_email=%s AND subject_ref IN (%s,%s)""", (OWNER, concept, contact))
+        check("summary_invalidation_checks", {row["subject_ref"]: row["summary"] for row in cur} == {
+            concept: None, contact: "fixture",
+        })
+        cur.execute("SELECT graph_invalidate_summaries(%s,%s) AS applied", (delivery, token))
+        check("summary_invalidation_checks", not cur.fetchone()["applied"])
+        conn.rollback()
 
     with patch.object(knowledge, "vector_for", return_value=None):
         lexical = knowledge.list_items(OWNER, query="corrected", subject=concept)
@@ -748,7 +791,7 @@ def exercise_private_challenge():
         cur.execute("SELECT status FROM graph_explain(%s,%s)", base)
         check("scoped_conflict_checks", cur.fetchone()["status"] == "accepted")
         graph_projects.bind(cur, OTHER)
-        check("scoped_conflict_checks", visible())
+        check("scoped_conflict_checks", not visible())
         cur.execute("SELECT status FROM graph_explain(%s,%s)", challenge)
         check("scoped_conflict_checks", cur.fetchone() is None)
         conn.rollback()
@@ -970,13 +1013,10 @@ def exercise_single_owner_contact_erasure():
             check("contact_erasure_permission_checks", True)
         else:
             raise AssertionError("Owner-scoped endpoint accepted the operator-only action")
+        cur.execute("RESET ROLE")
         try:
             with conn.transaction():
-                cur.execute(
-                    "INSERT INTO conversation_threads(id,user_email) VALUES('erasure-other-owner',%s)",
-                    (OTHER,),
-                )
-                cur.execute("SELECT graph_operator_erase_shared_contact(%s,%s)", (node, OWNER))
+                cur.execute("SELECT graph_operator_erase_contact(%s,%s)", (node, OTHER))
         except InsufficientPrivilege:
             check("contact_erasure_permission_checks", True)
         else:
@@ -992,12 +1032,12 @@ def exercise_single_owner_contact_erasure():
                    FROM graph_node_origins o WHERE o.relation='todos' AND o.row_key='["erase-assigned-task"]'""",
                     (node,),
                 )
-                cur.execute("SELECT graph_operator_erase_shared_contact(%s,%s)", (node, OWNER))
+                cur.execute("SELECT graph_operator_erase_contact(%s,%s)", (node, OWNER))
         except ObjectNotInPrerequisiteState:
             check("contact_task_preservation_checks", True)
         else:
             raise AssertionError("Erasure removed a live task assignment")
-        cur.execute("SELECT graph_operator_erase_shared_contact(%s,%s) AS receipt", (node, OWNER))
+        cur.execute("SELECT graph_operator_erase_contact(%s,%s) AS receipt", (node, OWNER))
         check(
             "contact_erasure_checks",
             cur.fetchone()["receipt"]["status"] in ("erased", "held_for_review"),
@@ -1021,7 +1061,7 @@ def exercise_single_owner_contact_erasure():
             "contact_erasure_checks",
             [r["relationship_id"] for r in cur.fetchall()] == ["fixture-family"],
         )
-        cur.execute("SELECT graph_operator_erase_shared_contact(%s,%s) AS receipt", (node, OWNER))
+        cur.execute("SELECT graph_operator_erase_contact(%s,%s) AS receipt", (node, OWNER))
         check("contact_erasure_checks", cur.fetchone()["receipt"]["status"] == "already_erased")
         for native_id, provider_id in (
             ("erase-shared-contact", "different-fixture-provider"),
@@ -1144,7 +1184,6 @@ def exercise_read_role():
     from psycopg.errors import InsufficientPrivilege
 
     import db
-    import graph_projects
 
     role = sql.Identifier("fixture_graph_reader_" + uuid4().hex)
     namespace = sql.Identifier(db.GRAPH_TASK_SCHEMA)
@@ -1165,7 +1204,7 @@ def exercise_read_role():
                 )
             )
         cur.execute(sql.SQL("SET LOCAL ROLE {}").format(role))
-        graph_projects.bind(cur, OWNER)
+        cur.execute("SELECT set_config('brain.graph_viewer',%s,true)", (OWNER,))
         cur.execute("SELECT graph_read_node('project',%s) AS id", (node,))
         check("reader_role_checks", cur.fetchone()["id"] == node)
         cur.execute(
@@ -1173,7 +1212,7 @@ def exercise_read_role():
             (node, node),
         )
         check("reader_role_checks", cur.fetchone()["n"] > 0)
-        graph_projects.bind(cur, OTHER)
+        cur.execute("SELECT set_config('brain.graph_viewer',%s,true)", (OTHER,))
         cur.execute("SELECT graph_read_node('project',%s) AS id", (node,))
         check("reader_role_checks", cur.fetchone()["id"] is None)
         for query in ("SELECT node_id FROM graph_nodes LIMIT 0", "SELECT graph_task_actor()"):

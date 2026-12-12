@@ -4,6 +4,7 @@ import os
 from datetime import datetime, timezone
 from typing import Any
 
+import db
 from db import get_conn
 from geo_utils import haversine_meters
 from observability.logger import get_runtime_logger
@@ -92,6 +93,7 @@ def lookup_search(
 def store_search(*, center_lat: float, center_lon: float, radius_m: float, candidates: list[dict[str, Any]]) -> None:
     fetched_at = datetime.now(timezone.utc)
     provider_ids: list[str] = []
+    conflict_key = "owner_email, provider_place_id" if db.GRAPH_TASK_SCHEMA else "provider_place_id"
     with get_conn() as conn, conn.cursor() as cur:
         for candidate in candidates:
             provider_place_id = str(candidate.get("provider_place_id") or "").strip()
@@ -102,14 +104,14 @@ def store_search(*, center_lat: float, center_lon: float, radius_m: float, candi
                 continue
             provider_ids.append(provider_place_id)
             cur.execute(
-                """
+                f"""
                 INSERT INTO google_place_lookup_cache (
                     provider_place_id, title, lat, lon, primary_type, types,
                     formatted_address, city, country, business_status,
                     fetched_at, last_seen_at
                 )
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW())
-                ON CONFLICT (provider_place_id) DO UPDATE SET
+                ON CONFLICT ({conflict_key}) DO UPDATE SET
                     title = EXCLUDED.title,
                     lat = EXCLUDED.lat,
                     lon = EXCLUDED.lon,
@@ -179,12 +181,13 @@ def get_canonical_place_id(provider_place_id: str) -> str | None:
 
 
 def link_canonical_place(provider_place_id: str, place_id: str) -> None:
+    conflict_key = "owner_email, provider, provider_place_id" if db.GRAPH_TASK_SCHEMA else "provider, provider_place_id"
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """
+            f"""
             INSERT INTO google_place_canonical_links (provider, provider_place_id, place_id)
             VALUES ('google', %s, %s)
-            ON CONFLICT (provider, provider_place_id) DO NOTHING
+            ON CONFLICT ({conflict_key}) DO NOTHING
             """,
             (provider_place_id, place_id),
         )

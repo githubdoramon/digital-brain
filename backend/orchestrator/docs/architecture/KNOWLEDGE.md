@@ -7,7 +7,7 @@ Deployment, live model quality and native visual acceptance are separate checks.
 ## Ownership and representation
 
 Every knowledge item, entity label, summary, learning receipt and backfill belongs
-to its learner. Existing shared contact/place/event/document access is unchanged.
+to its learner. Referenced contacts, places, events and documents belong to that same account.
 Knowledge references canonical contacts, messaging identities, projects, events,
 documents and places. New products, devices, software, games, organizations and
 topics have owner-scoped lightweight entities. A fact can link several subjects;

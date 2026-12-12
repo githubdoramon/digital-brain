@@ -69,6 +69,36 @@ def test_repository_migration_versions_are_unique():
     db_migrations._load_migration_files(db_migrations._MIGRATIONS_DIR)
 
 
+def test_legacy_record_owner_uses_existing_account_settings(monkeypatch):
+    monkeypatch.delenv("DEV_BYPASS_AUTH", raising=False)
+    monkeypatch.setenv("ALLOWED_USERS", "first@example.test,owner@example.test")
+    monkeypatch.setenv("CURRENT_USER_INFO", '{"email":"owner@example.test"}')
+    cur = _FakeCursor()
+
+    db_migrations._bind_legacy_record_owner(cur)
+
+    assert cur.executed[-1][1] == ("owner@example.test",)
+
+
+def test_legacy_record_owner_rejects_an_ambiguous_or_unapproved_account(monkeypatch):
+    monkeypatch.delenv("DEV_BYPASS_AUTH", raising=False)
+    monkeypatch.setenv("ALLOWED_USERS", "first@example.test,second@example.test")
+    monkeypatch.setenv("CURRENT_USER_INFO", '{"email":"unlisted@example.test"}')
+    with pytest.raises(RuntimeError, match=r"CURRENT_USER_INFO\.email"):
+        db_migrations._bind_legacy_record_owner(_FakeCursor())
+
+
+def test_single_account_can_adopt_legacy_records_without_a_profile(monkeypatch):
+    monkeypatch.delenv("DEV_BYPASS_AUTH", raising=False)
+    monkeypatch.delenv("CURRENT_USER_INFO", raising=False)
+    monkeypatch.setenv("ALLOWED_USERS", "owner@example.test")
+    cur = _FakeCursor()
+
+    db_migrations._bind_legacy_record_owner(cur)
+
+    assert cur.executed[-1][1] == ("owner@example.test",)
+
+
 def test_reconciles_workspace_migration_applied_on_branch(monkeypatch, tmp_path):
     workspace = db_migrations._MIGRATIONS_DIR / "0101_thread_workspace.sql"
     (tmp_path / workspace.name).write_bytes(workspace.read_bytes())

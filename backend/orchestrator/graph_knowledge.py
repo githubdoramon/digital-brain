@@ -1,9 +1,14 @@
 """Owner-scoped concept labels share the same identity as graph assertion subjects."""
 
+from psycopg import Error
+
 import db
 from graph_projects import bind
+from observability import learning_activity
+from observability.logger import get_runtime_logger
 
 ENTITIES = "graph_knowledge_entities" if db.GRAPH_TASK_SCHEMA else "knowledge_entities"
+logger = get_runtime_logger(__name__)
 
 
 def label(cur, owner, ref, kind, name, *, rename=False):
@@ -238,16 +243,23 @@ def index_result(cur, row, vector):
 
 def dispatch_invalidation():
     if not db.GRAPH_TASK_SCHEMA:
-        return
+        return False
     from uuid import uuid4
 
     token = uuid4()
-    with db.get_conn() as conn:
-        work = conn.execute(
-            "SELECT change_id FROM graph_claim_deliveries('summary_invalidation',10,%s,120)",
-            (token,),
+    with db.bounded_graph_reads(), db.get_conn() as conn, conn.cursor() as cur:
+        work = learning_activity.execute(
+            cur, "claim_invalidation", "SELECT change_id FROM graph_claim_deliveries('summary_invalidation',10,%s,120)", (token,),
         ).fetchall()
         conn.commit()
         for row in work:
-            conn.execute("SELECT graph_invalidate_summaries(%s,%s)", (row["change_id"], token))
+            try:
+                learning_activity.execute(
+                    cur, "apply_invalidation", "SELECT graph_invalidate_summaries(%s,%s)", (row["change_id"], token),
+                )
+            except Error as exc:
+                conn.rollback()
+                cur.execute("SELECT graph_finish_delivery('summary_invalidation',%s,%s,false)", (row["change_id"], token))
+                logger.warning("[knowledge] summary_invalidation_deferred sqlstate=%s", exc.sqlstate)
             conn.commit()
+        return bool(work)

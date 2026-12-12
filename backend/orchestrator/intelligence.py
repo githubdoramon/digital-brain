@@ -71,6 +71,9 @@ def initialize(owner: str):
         state = dict(cur.fetchone())
         if not state["seeded"]:
             cur.execute("SELECT pg_advisory_xact_lock(732141974)")
+            native_owner = "s.owner_email" if graph_tasks.enabled() else "NULL"
+            native_filter = "WHERE s.owner_email = %s" if graph_tasks.enabled() else "WHERE TRUE"
+            native_params = (owner,) if graph_tasks.enabled() else ()
             for kind, table, ident, function, owner_sql, where, params in (
                 (
                     "message",
@@ -81,15 +84,15 @@ def initialize(owner: str):
                     "JOIN messaging_accounts a USING(account_id) WHERE a.user_email = %s",
                     (owner,),
                 ),
-                ("event", "events", "id", "intelligence_event_payload", "NULL", "WHERE TRUE", ()),
+                ("event", "events", "id", "intelligence_event_payload", native_owner, native_filter, native_params),
                 (
                     "document",
                     "documents",
                     "document_id",
                     "intelligence_document_payload",
-                    "NULL",
-                    "WHERE TRUE",
-                    (),
+                    native_owner,
+                    native_filter,
+                    native_params,
                 ),
             ):
                 # SQL identifiers are static application constants, never model/user input.
@@ -98,7 +101,8 @@ def initialize(owner: str):
                     INSERT INTO intelligence_sources(kind, entity_id, owner_email, fingerprint, payload, historical)
                     SELECT %s, s.{ident}, {owner_sql}, md5({function}(s)::text), {function}(s), TRUE
                     FROM {table} s {where} AND NOT EXISTS (
-                        SELECT 1 FROM intelligence_sources x WHERE x.kind = %s AND x.entity_id = s.{ident})
+                        SELECT 1 FROM intelligence_sources x WHERE x.kind = %s AND x.entity_id = s.{ident}
+                          AND x.owner_email IS NOT DISTINCT FROM {owner_sql})
                 """,
                     (kind, *params, kind),
                 )
@@ -113,7 +117,7 @@ def next_batch(
     owner: str, cutoff: datetime, *, knowledge_only=False, review=False, retry_only=False, after_source=0
 ):
     stage = "select_review_retries" if retry_only else "select_review" if review else "select_batch"
-    with learning_activity.stage(stage), get_conn() as conn, conn.cursor() as cur:
+    with learning_activity.stage(stage), bounded_graph_reads(), get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             """
             SELECT s.*, p.part, st.started_at,
@@ -245,6 +249,7 @@ def whatsapp_mentions(text):
 
 
 @learning_activity.stage("load_context")
+@bounded_graph_reads()
 def context_for(owner, batch, extra_text="", *, work_graph=False):
     """Bound related retrieval, including dismissed proposals and completed tasks."""
     query = _query(extra_text or " ".join(r["text"] for r in batch))
@@ -258,27 +263,41 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
             for token in whatsapp_mentions(r["text"])
             if r["payload"].get("conversation_id")
         ]
-        learning_activity.execute(cur, "context_whatsapp_mentions", f"""SELECT DISTINCT anchor.conversation_id, anchor.token,
-                i.identity_id, i.contact_id, i.display_name, i.is_self
-            FROM jsonb_to_recordset(%s) AS anchor(conversation_id TEXT, token TEXT)
-            JOIN messaging_conversations c ON c.conversation_id=anchor.conversation_id
-            JOIN messaging_accounts a ON a.account_id=c.account_id
-                AND a.user_email=%s AND a.provider='whatsapp'
-            JOIN {graph_archive.IDENTITIES} i ON i.account_id=a.account_id
-                AND i.external_id IN (anchor.token || '@lid', anchor.token || '@s.whatsapp.net')
-            WHERE NOT EXISTS (SELECT 1 FROM messaging_identity_mappings m
-                WHERE m.account_id=i.account_id AND m.conflicted
-                  AND i.external_id IN (m.lid,m.phone))""", (Jsonb(anchors), owner))
+        identities_from = f"({graph_archive.IDENTITY_LOOKUP})" if graph_tasks.enabled() else graph_archive.IDENTITIES
         candidates = {}
-        for candidate in cur.fetchall():
-            candidates.setdefault((candidate['conversation_id'], candidate['token']), []).append(dict(candidate))
+        if anchors:
+            learning_activity.execute(
+                cur, "context_whatsapp_mentions",
+                f"""WITH matches AS MATERIALIZED (
+                    SELECT DISTINCT anchor.conversation_id,anchor.token,i.identity_id
+                    FROM jsonb_to_recordset(%s) AS anchor(conversation_id text,token text)
+                    JOIN messaging_conversations c ON c.conversation_id=anchor.conversation_id
+                    JOIN messaging_accounts a ON a.account_id=c.account_id
+                      AND a.user_email=%s AND a.provider='whatsapp'
+                    CROSS JOIN LATERAL (
+                        SELECT identity_id,external_id FROM messaging_identities
+                        WHERE account_id=a.account_id
+                          AND external_id IN (anchor.token||'@lid',anchor.token||'@s.whatsapp.net')
+                        OFFSET 0
+                    ) i
+                    WHERE NOT EXISTS (SELECT FROM messaging_identity_mappings m
+                        WHERE m.account_id=a.account_id AND m.conflicted AND i.external_id IN (m.lid,m.phone))
+                )
+                SELECT DISTINCT m.conversation_id,m.token,i.identity_id,i.contact_id,i.display_name,i.is_self
+                FROM matches m CROSS JOIN LATERAL (
+                    SELECT identity_id,contact_id,display_name,is_self FROM {identities_from} i
+                    WHERE i.identity_id=m.identity_id OFFSET 0
+                ) i""",
+                (Jsonb(anchors), owner),
+            )
+            for candidate in cur.fetchall():
+                candidates.setdefault((candidate["conversation_id"], candidate["token"]), []).append(dict(candidate))
         mentioned = {}
         for (_, token), matches in candidates.items():
             if len(matches) == 1:
                 person = matches[0]
                 if person['contact_id'] or person['is_self']:
                     mentioned.setdefault(person['identity_id'], set()).add('@' + token)
-        identities_from = f"({graph_archive.IDENTITY_LOOKUP})" if graph_tasks.enabled() else graph_archive.IDENTITIES
         learning_activity.execute(
             cur, "context_conversation_identities",
             f"""WITH wanted AS (
@@ -463,12 +482,15 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
             elif kind == "chat":
                 kind, record_id = "thread", row["payload"].get("thread_id")
             source_records.append({"kind": kind, "record_id": record_id, "ref": row["ref"]})
+        source_links = graph_projects.SCOPED_SOURCE_LINKS if graph_tasks.enabled() else f"""
+            SELECT l.project_id,s.ref FROM {graph_projects.LINKS} l
+            JOIN jsonb_to_recordset(%s) AS s(kind text,record_id text,ref text) USING(kind,record_id)
+        """
         learning_activity.execute(
             cur, "context_projects",
-            f"""WITH linked AS (
-                SELECT l.project_id,array_agg(DISTINCT s.ref ORDER BY s.ref) AS linked_refs FROM {graph_projects.LINKS} l
-                JOIN jsonb_to_recordset(%s) AS s(kind text, record_id text, ref text) USING(kind,record_id)
-                GROUP BY l.project_id
+            f"""WITH linked AS MATERIALIZED (
+                SELECT project_id,array_agg(DISTINCT ref ORDER BY ref) AS linked_refs
+                FROM ({source_links}) matched GROUP BY project_id
             ) SELECT p.project_id,p.title,p.goal,p.description,p.status,p.archived,p.version,linked.linked_refs,linked.project_id IS NOT NULL AS linked_source
             FROM intelligence_projects p LEFT JOIN linked USING(project_id)
             WHERE p.user_email=%s AND (linked.project_id IS NOT NULL OR p.project_id=ANY(%s) OR
@@ -926,8 +948,9 @@ def apply_batch(owner, run, batch, context, findings, *, review=False, advance_r
     return counts
 
 
-def defer_batch(owner, run, batch, code, *, review=False, details=None, split_size=None):
-    """Retain rejected evidence, retry three times, then pause for explicit retry."""
+def defer_batch(owner, run, batch, code, *, review=False, details=None, split_size=None, transient=False):
+    """Retain failed work. Narrowed batches and transient waits preserve their retry budget."""
+    preserve_attempts = bool(split_size or transient)
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             """SELECT 1 FROM intelligence_runs WHERE run_id=%s AND user_email=%s
@@ -951,8 +974,8 @@ def defer_batch(owner, run, batch, code, *, review=False, details=None, split_si
                     next_attempt_at=CASE WHEN NOT %s AND intelligence_failures.attempts >= 2 THEN NULL
                         ELSE EXCLUDED.next_attempt_at END""",
                 (owner, row["source_id"], row["part"], review, run["knowledge_only"], code,
-                 1 if split_size else 300, 0 if split_size else 1,
-                 split_size or BATCH_SIZE, json_value(details or {}), bool(split_size), bool(split_size)),
+                 1 if split_size and not transient else 300, 0 if preserve_attempts else 1,
+                 split_size or BATCH_SIZE, json_value(details or {}), preserve_attempts, preserve_attempts),
             )
         conn.commit()
 

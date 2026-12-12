@@ -6,6 +6,8 @@ Personal memory orchestrator with a **bounded agent architecture**. Backend: Fas
 
 **Core principle**: "The model proposes. The controller validates, executes, and decides."
 
+**Personal ownership**. Each personal record, source revision, graph link and derived artifact belongs to one account. Account reads, writes and background work stay within that account. The same provider record imported by two accounts creates independent copies. Migration 0114 assigns previously unowned records to the installation's original account, preserves explicit owners and removes installation-wide graph grants.
+
 **Natural-language intent**. Interpret requests and follow-ups from their meaning and conversation context. Before introducing or extending any keyword list, phrase match, or regular expression that infers intent, including as a fallback, explain the proposed rule and ask Ramon whether it makes sense. Implement it only after his explicit approval. Include paraphrases and the same wording used with a different intent in evaluations.
 
 **One agent tool per operation**. Before adding an agent-facing tool, check the tool registry and the agent guidance for an existing entry point. Extend that entry point with source, scope, or filter parameters when the operation is the same. Add a separate tool only when it has a distinct contract the model can reliably identify from the request. When consolidating tools, remove the redundant registration and update the guidance, callers, and evaluation cases in the same change.

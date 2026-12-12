@@ -6,6 +6,8 @@ from typing import Any
 
 import async_jobs
 import documents as documents_service
+from db import record_job_owner
+from graph_request_context import as_viewer
 from observability.logger import get_runtime_logger
 from scheduled_jobs import DOCUMENT_ENHANCEMENT
 
@@ -27,9 +29,13 @@ def enqueue_document_enhancement(
     cleaned = str(document_id or "").strip()
     if not cleaned:
         return None
+    owner = record_job_owner("documents", cleaned)
+    if owner is None:
+        return None
+
     job = async_jobs.enqueue_job(
         job_type=JOB_TYPE,
-        user_email="system",
+        user_email=owner,
         dedupe_key=cleaned,
         payload={
             "document_id": cleaned,
@@ -85,24 +91,25 @@ def process_due_once() -> bool:
     document_id = str(payload.get("document_id") or "").strip()
     user_email = str(payload.get("user_email") or "").strip() or None
     try:
-        if not document_id:
-            raise ValueError("document_id is required")
-        documents_service._set_enhancement_status(
-            document_id,
-            documents_service.DocumentEnhancementStatus.PROCESSING,
-        )
-        result = documents_service.enhance_document(document_id, user_email=user_email) or {}
-        ocr = (result.get("raw_metadata") or {}).get("normalization_metadata") or {}
-        status = documents_service.DocumentEnhancementStatus.COMPLETE
-        message = None
-        if ocr.get("ocr_status") in {"failed", "partial", "page_check_failed"}:
-            status = documents_service.DocumentEnhancementStatus.FAILED
-            message = "The file is available. Text couldn’t be read from some pages."
-        documents_service._set_enhancement_status(
-            document_id,
-            status,
-            **({"error": message} if message else {}),
-        )
+        with as_viewer(job["user_email"]):
+            if not document_id:
+                raise ValueError("document_id is required")
+            documents_service._set_enhancement_status(
+                document_id,
+                documents_service.DocumentEnhancementStatus.PROCESSING,
+            )
+            result = documents_service.enhance_document(document_id, user_email=user_email) or {}
+            ocr = (result.get("raw_metadata") or {}).get("normalization_metadata") or {}
+            status = documents_service.DocumentEnhancementStatus.COMPLETE
+            message = None
+            if ocr.get("ocr_status") in {"failed", "partial", "page_check_failed"}:
+                status = documents_service.DocumentEnhancementStatus.FAILED
+                message = "The file is available. Text couldn’t be read from some pages."
+            documents_service._set_enhancement_status(
+                document_id,
+                status,
+                **({"error": message} if message else {}),
+            )
     except (documents_service.DocumentUnavailableError, async_jobs.JobSuperseded):
         async_jobs.mark_succeeded(
             job_id, result={"document_id": document_id}, status_message="No changes", revision=revision,
@@ -117,11 +124,12 @@ def process_due_once() -> bool:
             RETRY_SECONDS,
         )
         try:
-            documents_service._set_enhancement_status(
-                document_id,
-                documents_service.DocumentEnhancementStatus.FAILED,
-                error=str(exc),
-            )
+            with as_viewer(job["user_email"]):
+                documents_service._set_enhancement_status(
+                    document_id,
+                    documents_service.DocumentEnhancementStatus.FAILED,
+                    error=str(exc),
+                )
         except Exception:
             logger.exception("[document_enhancement_jobs] could not persist failure state for %s", document_id)
         async_jobs.mark_failed(

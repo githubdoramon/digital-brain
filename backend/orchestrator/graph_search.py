@@ -39,7 +39,7 @@ class SearchUnavailable(RuntimeError):
 @contextmanager
 def _search_snapshot(owner):
     try:
-        with db.get_conn() as conn, conn.cursor() as cur:
+        with db.bounded_graph_reads(), db.get_conn() as conn, conn.cursor() as cur:
             cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             cur.execute(
                 "SELECT set_config('statement_timeout',%s,true), set_config('lock_timeout',%s,true)",
@@ -138,16 +138,16 @@ def exact_matches(cur, request):
                 "and role=mother or role=father, or return a child with side=object."
             )
         raise ValueError("Unknown relationship predicate")
+    result_side, other_side = ("subject", "object") if request.side == "subject" else ("object", "subject")
     cur.execute(
-        """
+        f"""
         WITH matched AS (
             SELECT e.*,
-                CASE WHEN %(subject)s THEN e.subject_id ELSE e.object_id END AS result_node,
-                CASE WHEN %(subject)s THEN e.object_id ELSE e.subject_id END AS other_node
+                e.{result_side}_id AS result_node,e.{other_side}_id AS other_node
             FROM graph_edges e
             WHERE e.predicate=%(predicate)s
-              AND (%(role)s::text IS NULL OR (CASE WHEN %(subject)s THEN e.subject_role ELSE e.object_role END)=%(role)s)
-              AND (%(other)s::bigint IS NULL OR (CASE WHEN %(subject)s THEN e.object_id ELSE e.subject_id END)=%(other)s)
+              AND (%(role)s::text IS NULL OR e.{result_side}_role=%(role)s)
+              AND (%(other)s::bigint IS NULL OR e.{other_side}_id=%(other)s)
         ), counted AS (
             SELECT m.*, count(*) OVER(PARTITION BY result_node) AS relationship_count
             FROM matched m JOIN graph_nodes n ON n.node_id=m.result_node WHERE n.kind=%(kind)s
@@ -158,7 +158,6 @@ def exact_matches(cur, request):
         ORDER BY result_node,basis_id,basis_version NULLS LAST,other_node,subject_role,object_role
     """,
         {
-            "subject": request.side == "subject",
             "predicate": request.predicate,
             "role": request.role,
             "other": request.connected_to,

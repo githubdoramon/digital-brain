@@ -12,6 +12,7 @@ def enabled():
 
 
 def write(cur, ident, source, target, forward, reverse, proof=()):
+    ident = db.personal_record_key(cur, "contact_relationships", ident)
     cur.execute(
         "SELECT graph_contact_relationship(%s,%s,%s,%s,%s,true,%s)",
         (ident, source, target, forward, reverse, Jsonb(list(proof))),
@@ -19,6 +20,7 @@ def write(cur, ident, source, target, forward, reverse, proof=()):
 
 
 def remove(cur, ident, source):
+    ident = db.personal_record_key(cur, "contact_relationships", ident)
     cur.execute(
         "SELECT graph_contact_relationship(%s,%s,NULL,NULL,NULL,false) AS removed", (ident, source)
     )

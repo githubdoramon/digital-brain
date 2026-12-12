@@ -194,9 +194,10 @@ def _ensure_contact_reference(
         seed.update((update_item or {}).get("merged") or {})
         seed["contact_id"] = contact_id
         seed["display_name"] = display_name
-    contacts_service.ingest_contact(_merge_existing_with_proposal(None, seed))
-    reference_map[normalized] = contact_id
-    return contact_id
+    contact = _merge_existing_with_proposal(None, seed)
+    contacts_service.ingest_contact(contact)
+    reference_map[normalized] = contact.contact_id
+    return contact.contact_id
 
 
 def _ensure_place_reference(
@@ -239,8 +240,8 @@ def _ensure_place_reference(
         geohash=None,
     )
     places_service.ingest_place(place_in)
-    reference_map[normalized] = place_id
-    return place_id
+    reference_map[normalized] = place_in.place_id
+    return place_in.place_id
 
 
 def _upsert_contact_update_if_needed(

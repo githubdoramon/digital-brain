@@ -511,7 +511,7 @@ def exercise():
     check("permission_checks", row("teams", tc, "pending", "p")["body"] == "fresh")
     if db.GRAPH_TASK_SCHEMA == "brain_graph":
         with db.get_conn() as conn:
-            conn.execute("INSERT INTO contacts(contact_id,display_name) VALUES('archive-sender','Fixture sender')")
+            conn.execute("INSERT INTO contacts(contact_id,display_name,owner_email) VALUES('archive-sender','Fixture sender',%s)", (OWNER,))
             conn.commit()
         sender = row("teams", tc, "pending", "p")
         archive.link_identity(OWNER, sender["sender_identity_id"], "archive-sender", Provider.TEAMS)

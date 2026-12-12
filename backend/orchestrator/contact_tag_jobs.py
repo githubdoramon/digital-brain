@@ -6,6 +6,8 @@ from typing import Any
 
 import async_jobs
 import contacts as contacts_service
+from db import record_job_owner
+from graph_request_context import as_viewer
 from observability.logger import get_runtime_logger
 from scheduled_jobs import CONTACT_TAG_ENRICHMENT
 
@@ -29,9 +31,13 @@ def enqueue_contact_tag_enrichment(
     if not cleaned_contact_id:
         return None
 
+    owner = record_job_owner("contacts", cleaned_contact_id)
+    if owner is None:
+        return None
+
     job = async_jobs.enqueue_job(
         job_type=JOB_TYPE,
-        user_email="system",
+        user_email=owner,
         dedupe_key=cleaned_contact_id,
         payload={
             "contact_id": cleaned_contact_id,
@@ -100,7 +106,8 @@ def process_due_once() -> bool:
     try:
         if not contact_id:
             raise ValueError("contact_id is required")
-        result = contacts_service.generate_and_persist_contact_tags(contact_id)
+        with as_viewer(job["user_email"]):
+            result = contacts_service.generate_and_persist_contact_tags(contact_id)
     except Exception as exc:
         logger.exception(
             "[contact_tag_jobs] processing failed job_id=%s revision=%s contact_id=%s; retrying in %ss",

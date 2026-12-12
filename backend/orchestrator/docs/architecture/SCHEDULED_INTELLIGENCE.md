@@ -234,6 +234,13 @@ age of the oldest queued arrival. These read-only probes have separate timeouts
 and report failures alongside any counts that succeeded. They run independently
 of worker leases and the deeper coverage snapshot.
 
+Graph reads resolve candidate keys before traversing permissions and evidence.
+Native access checks use the requested node's origin. Summary invalidation
+follows indexed dependencies back from each changed node and runs on a separate
+worker. Graph read deadlines leave a scheduled or learning batch eligible for
+retry without consuming a model failure attempt. Rehearsals compare native
+access decisions and reverse dependency sets with the original graph views.
+
 Model warmup falls back to the configured `/chat/completions` API with a one-token
 request when the Ollama-native endpoint returns 404/405 (for example, a reverse
 proxy exposing only `/v1`). Provider/auth failures remain errors. A completion

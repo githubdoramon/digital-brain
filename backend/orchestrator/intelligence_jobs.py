@@ -8,6 +8,8 @@ from time import monotonic
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from psycopg.errors import LockNotAvailable, QueryCanceled
+
 import db
 import graph_saved_waits
 import intelligence
@@ -263,6 +265,9 @@ def _process_run(run):
                 ) as exc:
                     _reject_batch(run, review_batch, exc, review=True)
                     break
+                except (QueryCanceled, LockNotAvailable) as exc:
+                    _defer_database_batch(run, review_batch, exc, review=True)
+                    break
                 intelligence.apply_batch(
                     run["user_email"],
                     run,
@@ -302,6 +307,9 @@ def _process_run(run):
         ) as exc:
             _reject_batch(run, batch, exc)
             break
+        except (QueryCanceled, LockNotAvailable) as exc:
+            _defer_database_batch(run, batch, exc)
+            break
         if _STOP.is_set():
             finish_run(run, more=True)
             return True
@@ -333,6 +341,15 @@ def _reject_batch(run, batch, error, *, review=False):
         "split" if size else "rejected", code, len(batch), size or 1,
         [row.get("ref") for row in batch],
     )
+
+
+def _defer_database_batch(run, batch, error, *, review=False):
+    intelligence.defer_batch(
+        run["user_email"], run, batch, "database_wait", review=review, transient=True,
+        split_size=max(1, len(batch) // 2), details={"sqlstate": error.sqlstate},
+    )
+    logger.warning("[intelligence] batch_deferred reason=database_wait review=%s parts=%d sqlstate=%s",
+                   review, len(batch), error.sqlstate)
 
 
 def _owners():

@@ -47,6 +47,7 @@ def test_process_due_once_persists_generated_tags(monkeypatch):
         "claim_due_job",
         lambda job_type: {
             "job_id": "job-1",
+            "user_email": "user@example.test",
             "revision": 4,
             "payload": {"contact_id": "contact:123"},
         },

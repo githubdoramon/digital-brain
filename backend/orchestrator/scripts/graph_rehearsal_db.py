@@ -1,5 +1,6 @@
 """Disposable file-copy databases on the verified local memdb server."""
 
+import json
 import os
 import subprocess
 from contextlib import contextmanager
@@ -67,6 +68,7 @@ def local_rehearsal(prefix, owners, *, empty=False, graph_schema="graph_core_reh
                 GOOGLE_CLIENT_IDS="synthetic-local-client",
                 DEV_BYPASS_AUTH="false",
                 ALLOWED_USERS=",".join(owners),
+                CURRENT_USER_INFO=json.dumps({"email": owners[0]}),
             )
             yield params, target
         finally:

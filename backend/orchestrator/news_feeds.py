@@ -30,7 +30,7 @@ from uuid import uuid4
 import feedparser
 import requests
 
-from db import get_conn
+from db import get_conn, personal_record_key
 from observability.logger import get_runtime_logger
 from search_normalization import normalize_search_text
 
@@ -293,6 +293,7 @@ def upsert_topic(
 ) -> dict[str, Any]:
     """Create or update a news topic."""
     with get_conn() as conn, conn.cursor() as cur:
+        topic_id = personal_record_key(cur, "news_topics", topic_id)
         cur.execute(
             """
             INSERT INTO news_topics (topic_id, label, keywords, enabled, updated_at)
@@ -887,11 +888,16 @@ def _persist_story_mentions(articles: list[NewsArticle]) -> None:
         return
     try:
         with get_conn() as conn, conn.cursor() as cur:
+            scoped_clusters = {}
             for article in articles:
                 cluster_id = str(article.get("cluster_id") or "")
                 fingerprint = str(article.get("story_fingerprint") or "")
                 if not cluster_id or not fingerprint:
                     continue
+                if cluster_id not in scoped_clusters:
+                    scoped_clusters[cluster_id] = personal_record_key(cur, "news_story_clusters", cluster_id)
+                cluster_id = scoped_clusters[cluster_id]
+                article["cluster_id"] = cluster_id
                 source_domain = str(article.get("source_domain") or "")
                 canonical_url = _canonicalize_url(str(article.get("url") or ""))
                 title = str(article.get("title") or "Untitled").strip()

@@ -16,8 +16,9 @@ import event_photos as event_photos_service
 import graph_associations as graph_assoc
 import graph_contacts
 import graph_task_link_reads as task_links
-from db import enrich_people, fetch_events, get_conn
+from db import enrich_people, fetch_events, get_conn, personal_record_key
 from embeddings import embed_text
+from graph_request_context import request_viewer
 from observability.logger import get_runtime_logger
 from schemas import (
     ContactRelationshipIn,
@@ -102,12 +103,14 @@ def _guess_external_event_id(meeting_id: str | None, meeting_link: str | None) -
 
 def _load_current_user_from_env() -> dict | None:
     current_user_info = os.environ.get("CURRENT_USER_INFO")
-    if not current_user_info:
-        return None
+    actor = request_viewer.get()
     try:
-        return json.loads(current_user_info)
-    except Exception:
-        return None
+        configured = json.loads(current_user_info) if current_user_info else None
+    except (TypeError, ValueError):
+        configured = None
+    if actor and (not isinstance(configured, dict) or configured.get("email") != actor):
+        return {"email": actor}
+    return configured
 
 
 def _resolve_attendee_contacts(
@@ -275,7 +278,7 @@ def ingest_external_event(payload: ExternalEventPayload) -> str:
     _create_coworker_relationships(attendee_contacts_by_domain)
 
     ingest_event(event)
-    return normalized_event_id
+    return event.id
 
 
 def ingest_google_calendar_event(calendar_id: str, payload: dict[str, Any]) -> str:
@@ -427,7 +430,7 @@ def ingest_calendar_event(provider: str, calendar_id: str, payload: dict[str, An
     event.people = unique_contacts
     _create_coworker_relationships(attendee_contacts_by_domain)
     ingest_event(event)
-    return normalized_event_id
+    return event.id
 
 
 def _parse_google_event_datetime(value: Any) -> datetime | None:
@@ -651,6 +654,7 @@ def ingest_meeting_transcript(
             )
 
     ingest_event(event)
+    event_id = event.id
     created_todo_ids = _create_current_user_todos_from_action_items(
         action_items,
         event_id=event_id,
@@ -1363,10 +1367,11 @@ def _display_name_from_contact_id(contact_id: str) -> str:
     return name.replace("-", " ").strip().title() or contact_id
 
 
-def _ensure_stub_contacts(contact_ids: list[str]) -> None:
+def _ensure_stub_contacts(contact_ids: list[str]) -> dict[str, str]:
     """Auto-create minimal contact records for IDs that don't exist yet."""
     from schemas import ContactIn
 
+    created = {}
     for cid in contact_ids:
         display_name = _display_name_from_contact_id(cid)
         stub = ContactIn(
@@ -1375,7 +1380,9 @@ def _ensure_stub_contacts(contact_ids: list[str]) -> None:
             tags=["autocreated"],
         )
         contacts_service.ingest_contact(stub)
-        logger.info("[ingest_event] Auto-created stub contact %s (%s)", cid, display_name)
+        created[cid] = stub.contact_id
+        logger.info("[ingest_event] Auto-created stub contact %s (%s)", stub.contact_id, display_name)
+    return created
 
 
 def ingest_event(event: EventIn) -> None:
@@ -1386,6 +1393,7 @@ def ingest_event(event: EventIn) -> None:
     emb = _generate_event_embedding(embedding_payload)
     people_ids = list(dict.fromkeys(event.people or []))
     with get_conn() as conn, conn.cursor() as cur:
+        event.id = personal_record_key(cur, "events", event.id)
         if (event.raw or {}).get("source") == "meeting_transcript_ingest":
             from async_jobs import require_current_job
 
@@ -1452,7 +1460,8 @@ def ingest_event(event: EventIn) -> None:
             existing_ids = {row["contact_id"] for row in cur.fetchall()}
             missing_ids = [cid for cid in people_ids if cid not in existing_ids]
             if missing_ids:
-                _ensure_stub_contacts(missing_ids)
+                created = _ensure_stub_contacts(missing_ids)
+                people_ids = [created.get(cid, cid) for cid in people_ids]
             if not graph_assoc.ENABLED:
                 cur.executemany(
                     "INSERT INTO event_contacts (event_id, contact_id) VALUES (%s, %s)",

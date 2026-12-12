@@ -8,6 +8,9 @@ import time
 from collections import Counter
 from uuid import uuid4
 
+from psycopg.errors import LockNotAvailable, QueryCanceled
+
+import db
 import graph_archive_links as graph_archive
 import intelligence
 import intelligence_model
@@ -31,6 +34,7 @@ _THREAD = None
 _SUMMARY_THREAD = None
 _PROGRESS_THREAD = None
 _SAMPLE_THREAD = None
+_INVALIDATION_THREAD = None
 logger = get_runtime_logger(__name__)
 
 
@@ -61,11 +65,14 @@ def initialize_owner(owner):
                     WHERE s.kind='chat' AND s.entity_id=m.message_id::text)""",
                 (owner,),
             )
-            learning_activity.execute(cur, "seed_contact_notes", """INSERT INTO intelligence_sources(kind,entity_id,fingerprint,payload,historical)
-                SELECT 'contact_note',c.contact_id,md5(COALESCE(c.comments,'')),jsonb_build_object(
+            note_owner = "c.owner_email" if db.GRAPH_TASK_SCHEMA else "NULL"
+            note_scope = "c.owner_email=%s" if db.GRAPH_TASK_SCHEMA else "TRUE"
+            learning_activity.execute(cur, "seed_contact_notes", f"""INSERT INTO intelligence_sources(kind,entity_id,owner_email,fingerprint,payload,historical)
+                SELECT 'contact_note',c.contact_id,{note_owner},md5(COALESCE(c.comments,'')),jsonb_build_object(
                     'text',c.comments,'contact_id',c.contact_id,'title',c.display_name,'sent_at',NULL),TRUE
-                FROM contacts c WHERE COALESCE(c.comments,'')<>'' AND NOT EXISTS(SELECT 1
-                    FROM intelligence_sources s WHERE s.kind='contact_note' AND s.entity_id=c.contact_id)""")
+                FROM contacts c WHERE {note_scope} AND COALESCE(c.comments,'')<>'' AND NOT EXISTS(SELECT 1
+                    FROM intelligence_sources s WHERE s.kind='contact_note' AND s.entity_id=c.contact_id
+                      AND s.owner_email IS NOT DISTINCT FROM {note_owner})""", (owner,) if db.GRAPH_TASK_SCHEMA else ())
             learning_activity.execute(
                 cur, "seed_mark_initialized",
                 "UPDATE knowledge_backfills SET version=1,seeded_at=NOW() WHERE user_email=%s",
@@ -146,6 +153,7 @@ def claim(owners, *, batched=False):
             f"""SELECT b.* FROM knowledge_backfills b WHERE b.user_email=ANY(%s)
             AND EXISTS(SELECT 1 FROM knowledge_learning j JOIN intelligence_sources s USING(source_id)
                 WHERE j.user_email=b.user_email AND s.duplicate_of_source_id IS NULL
+                AND (s.owner_email IS NULL OR s.owner_email=j.user_email)
                 AND {knowledge_batching.eligible_sql()})
             ORDER BY b.last_claimed_at NULLS FIRST,b.user_email FOR UPDATE OF b SKIP LOCKED LIMIT 1""",
             (list(owners),),
@@ -156,6 +164,7 @@ def claim(owners, *, batched=False):
         cur.execute(
             f"""SELECT j.* FROM knowledge_learning j JOIN intelligence_sources s USING(source_id)
             WHERE j.user_email=%s AND s.duplicate_of_source_id IS NULL
+            AND (s.owner_email IS NULL OR s.owner_email=j.user_email)
             AND {knowledge_batching.eligible_sql()}
             ORDER BY (j.historical=%s) DESC,j.on_demand DESC,j.source_id,j.part FOR UPDATE OF j SKIP LOCKED LIMIT 1""",
             (schedule["user_email"], learning_fairness.history_first(schedule["current_streak"])),
@@ -406,6 +415,8 @@ def process_once(owners):
         _split_learning(jobs, exc.size, exc.reason, rejection_details(exc, jobs))
     except llm_admission.BackgroundDeferred as exc:
         _defer_learning(jobs, exc)
+    except (LockNotAvailable, QueryCanceled):
+        _defer_learning(jobs, llm_admission.BackgroundDeferred("database_wait", 30))
     except Exception as exc:
         code = (
             exc.code
@@ -735,13 +746,9 @@ def _loop():
                 initialize_owner(owner)
             if time.monotonic() - last_refresh > 10:
                 last_refresh = time.monotonic()
-            from graph_knowledge import dispatch_invalidation
-            with learning_activity.stage("dispatch_invalidation"):
-                dispatch_invalidation()
             processed = process_once(owners)
             # Graph versions retain the recorded status and evaluate validity at read time.
-            import graph_knowledge
-            if not graph_knowledge.db.GRAPH_TASK_SCHEMA:
+            if not db.GRAPH_TASK_SCHEMA:
                 with get_conn() as conn, conn.cursor() as cur:
                     cur.execute(
                         "UPDATE intelligence_knowledge SET status='historical' WHERE user_email=ANY(%s) AND status='current' AND valid_until<NOW()",
@@ -769,10 +776,24 @@ def _summary_loop():
         _STOP.wait(0.5 if worked else 10)
 
 
+@learning_activity.worker("graph_invalidation")
+def _invalidation_loop():
+    from graph_knowledge import dispatch_invalidation
+
+    while not _STOP.is_set():
+        try:
+            worked = dispatch_invalidation()
+        except Exception as exc:
+            logger.warning("[knowledge] invalidation_worker_failed error=%s sqlstate=%s",
+                           type(exc).__name__, getattr(exc, "sqlstate", None))
+            worked = False
+        _STOP.wait(1 if worked else 10)
+
+
 def start_worker():
     import learning_progress
 
-    global _THREAD, _SUMMARY_THREAD, _PROGRESS_THREAD, _SAMPLE_THREAD
+    global _THREAD, _SUMMARY_THREAD, _PROGRESS_THREAD, _SAMPLE_THREAD, _INVALIDATION_THREAD
     _STOP.clear()
     if not _THREAD or not _THREAD.is_alive():
         _THREAD = threading.Thread(target=_loop, name="knowledge-learning", daemon=True)
@@ -792,11 +813,14 @@ def start_worker():
             target=learning_progress.worker_sample_loop, args=(_STOP,), name="learning-sampler", daemon=True
         )
         _SAMPLE_THREAD.start()
+    if db.GRAPH_TASK_SCHEMA and (not _INVALIDATION_THREAD or not _INVALIDATION_THREAD.is_alive()):
+        _INVALIDATION_THREAD = threading.Thread(target=_invalidation_loop, name="graph-invalidation", daemon=True)
+        _INVALIDATION_THREAD.start()
 
 
 def stop_worker(timeout=5):
     _STOP.set()
-    for thread in (_THREAD, _SUMMARY_THREAD, _PROGRESS_THREAD, _SAMPLE_THREAD):
+    for thread in (_THREAD, _SUMMARY_THREAD, _PROGRESS_THREAD, _SAMPLE_THREAD, _INVALIDATION_THREAD):
         if thread:
             thread.join(timeout=timeout)
 

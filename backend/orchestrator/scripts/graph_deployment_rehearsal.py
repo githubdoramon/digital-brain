@@ -65,6 +65,8 @@ def run(populated, prior_output=None, startup=False):
                         "0110_retry_project_brief_baselines.sql",
                         "0111_project_brief_review_replay.sql",
                         "0112_meeting_evidence_revisions.sql",
+                        "0113_scope_graph_access_and_invalidation.sql",
+                        "0114_personal_record_ownership.sql",
                     ]
                     verify_graph_release()
                     with psycopg.connect(**info) as conn:
@@ -151,6 +153,8 @@ def run(populated, prior_output=None, startup=False):
                 "0110_retry_project_brief_baselines.sql",
                 "0111_project_brief_review_replay.sql",
                 "0112_meeting_evidence_revisions.sql",
+                "0113_scope_graph_access_and_invalidation.sql",
+                "0114_personal_record_ownership.sql",
             ]
             verify_graph_release()
             backups = list(result.glob("before-0102.dump"))

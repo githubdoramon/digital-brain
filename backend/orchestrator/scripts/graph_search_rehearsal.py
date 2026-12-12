@@ -41,7 +41,9 @@ def exercise():
     routes = {route.name: route.endpoint for route in create_todos_router().routes}
 
     def task(key, body, actor=OWNER):
-        routes["ingest_todo"](TodoIn(todo_id=key, description=body), {"email": actor})
+        value = TodoIn(todo_id=key, description=body)
+        routes["ingest_todo"](value, {"email": actor})
+        return value.todo_id
 
     with db.get_conn() as conn, conn.cursor() as cur:
         graph_projects.bind(cur, OWNER)
@@ -148,8 +150,7 @@ def exercise():
     task("task-dog-semantic", "Book a veterinary visit for Luna")
     task("task-dog-linked", "Call the Saturday volunteers")
     task("task-unrelated", "File the plumbing receipt")
-    task("task-dog-private", "Dogs emergency instructions", OTHER)
-    # Even installation-wide tasks don't grant access to their private project.
+    other_task = task("task-dog-private", "Dogs emergency instructions", OTHER)
     with db.get_conn() as conn, conn.cursor() as cur:
         graph_projects.bind(cur, OWNER)
         projects.set_link(cur, OWNER, "graph-dogs-project", "task", "task-dog-linked", add=True)
@@ -159,9 +160,9 @@ def exercise():
         projects.set_link(cur, OWNER, "graph-dogs-project", "contact", "mother", add=True)
         cur.execute("UPDATE todos SET due_date='2099-01-15' WHERE todo_id='task-dog-keyword'")
         graph_projects.bind(cur, OTHER)
-        projects.set_link(cur, OTHER, "graph-private-dog", "task", "task-dog-private", add=True)
+        projects.set_link(cur, OTHER, "graph-private-dog", "task", other_task, add=True)
         cur.execute("""DELETE FROM graph_read_grants WHERE node_id=(
-           SELECT node_id FROM graph_node_origins WHERE relation='todos' AND row_key='["task-dog-private"]')""")
+           SELECT node_id FROM graph_node_origins WHERE relation='todos' AND row_key=jsonb_build_array(%s::text))""", (other_task,))
         conn.commit()
 
     dog_vector = [1.0] + [0.0] * 767
@@ -376,6 +377,7 @@ def exercise():
         for task_id in ("aurora-in-dogs", "aurora-in-other"):
             projects.set_link(cur, OWNER, "graph-aurora", "task", task_id, add=True)
         for ident, owner in (("current-chat", OWNER), ("other-chat", OTHER)):
+            graph_projects.bind(cur, owner)
             cur.execute(
                 "INSERT INTO conversation_threads(id,user_email,title) VALUES(%s,%s,%s)",
                 (ident, owner, ident),
@@ -513,7 +515,8 @@ def run():
               "0106_messaging_media.sql", "0107_messaging_media_evidence.sql",
               "0108_project_brief_trials.sql", "0109_project_brief_startup.sql",
               "0110_retry_project_brief_baselines.sql", "0111_project_brief_review_replay.sql",
-              "0112_meeting_evidence_revisions.sql"])
+              "0112_meeting_evidence_revisions.sql", "0113_scope_graph_access_and_invalidation.sql",
+              "0114_personal_record_ownership.sql"])
         exercise()
         exercise_search_deadlines()
 

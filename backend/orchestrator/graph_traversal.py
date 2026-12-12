@@ -14,7 +14,7 @@ def walk(owner, kind, node, predicates=(), *, depth=2, fanout=8, limit=40):
         raise ValueError("invalid graph traversal budget")
     if len(predicates) > 32:
         raise ValueError("too many predicates")
-    with db.get_conn() as conn, conn.cursor() as cur:
+    with db.bounded_graph_reads(), db.get_conn() as conn, conn.cursor() as cur:
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         bind(cur, owner)
         cur.execute("SELECT graph_read_node(%s,%s) AS node_id", (kind, node))

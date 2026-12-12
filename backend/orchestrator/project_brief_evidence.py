@@ -26,7 +26,7 @@ SOURCE_NODES = """
 RETAINED_SOURCE = """(
     SELECT n.retired_at IS NULL AND n.erased_at IS NULL
       AND EXISTS(SELECT FROM graph_read_grants g JOIN graph_scopes a ON a.scope_id=g.audience_scope
-          WHERE g.node_id=n.node_id AND (a.owner_email IS NULL OR a.owner_email=current_setting('brain.graph_viewer',true)))
+          WHERE g.node_id=n.node_id AND n.scope_id=g.audience_scope AND a.owner_email=graph_session_owner())
       AND EXISTS(SELECT FROM graph_structure WHERE basis_id=n.node_id AND predicate='SOURCE_RECORD')
     FROM graph_nodes n WHERE n.node_id={node}
 )"""

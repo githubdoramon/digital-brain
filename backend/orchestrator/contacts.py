@@ -12,7 +12,7 @@ import graph_associations as graph_assoc
 import graph_contacts
 import graph_task_link_reads as task_links
 from birthdays import birthday_parts, birthday_value
-from db import get_conn
+from db import get_conn, personal_record_key
 from embeddings import embed_text
 from observability.logger import get_runtime_logger
 from schemas import ContactIn, ContactRelationshipIn, ExternalPerson
@@ -166,6 +166,14 @@ def _generate_contact_embedding(contact: Any) -> list[float]:
 def ingest_contact(contact: ContactIn) -> None:
     normalized_tags = _normalize_strings(contact.tags)
     with get_conn() as conn, conn.cursor() as cur:
+        submitted_id = contact.contact_id
+        contact.contact_id = personal_record_key(cur, "contacts", submitted_id)
+        if contact.contact_id != submitted_id:
+            for relationship in contact.relationships or []:
+                if relationship.from_contact_id == submitted_id:
+                    relationship.from_contact_id = contact.contact_id
+                if relationship.to_contact_id == submitted_id:
+                    relationship.to_contact_id = contact.contact_id
         # Serialize saves without blocking relationship foreign-key checks.
         existing = _fetch_contact_row(cur, contact.contact_id, for_update=True)
         effective_comments = contact.comments
@@ -679,22 +687,20 @@ def sync_external_contact(
     if not contact_id:
         raise RuntimeError("Failed to resolve contact_id for external sync")
 
-    ingest_contact(
-        ContactIn(
-            contact_id=contact_id,
-            display_name=final_display_name,
-            aliases=merged_aliases,
-            birthday=final_birthday,
-            emails=merged_emails,
-            phones=merged_phones,
-            links=merged_links,
-            tags=merged_tags,
-            comments=existing_comments,
-            external_id=external_id,
-        )
+    contact = ContactIn(
+        contact_id=contact_id,
+        display_name=final_display_name,
+        aliases=merged_aliases,
+        birthday=final_birthday,
+        emails=merged_emails,
+        phones=merged_phones,
+        links=merged_links,
+        tags=merged_tags,
+        comments=existing_comments,
+        external_id=external_id,
     )
-
-    return get_contact(contact_id)
+    ingest_contact(contact)
+    return get_contact(contact.contact_id)
 
 
 def unlink_external_contact(external_id: str) -> bool:
@@ -1115,12 +1121,12 @@ def ensure_contact_for_email(
         )
         return name_match["contact_id"], False
 
-    base_contact_id = _generate_contact_id(normalized)
-    contact_id = base_contact_id
     counter = 1
     with get_conn() as conn, conn.cursor() as cur:
+        base_contact_id = _generate_contact_id(normalized)
+        contact_id = personal_record_key(cur, "contacts", base_contact_id)
         while _contact_exists(cur, contact_id):
-            contact_id = f"{base_contact_id}-{counter}"
+            contact_id = personal_record_key(cur, "contacts", f"{base_contact_id}-{counter}")
             counter += 1
 
     contact = ContactIn(
@@ -1132,7 +1138,7 @@ def ensure_contact_for_email(
         tags=["autocreated", "meeting-attendee"],
     )
     ingest_contact(contact)
-    return contact_id, True
+    return contact.contact_id, True
 
 
 def _string_list(values: Iterable[Any] | None) -> list[str]:

@@ -10,7 +10,7 @@ import action_logs
 import devices
 import immich_client
 import scheduled_jobs
-from auth import get_current_user, require_service_api_key
+from auth import ALLOWED_USERS, get_current_user, require_service_api_key
 from notifications.channels.push import send_push_notification
 from observability.log_stream import LOG_BUFFER_MAX_ENTRIES, LOG_LEVELS, get_log_buffer
 from schemas import (
@@ -20,6 +20,11 @@ from schemas import (
     UserDeviceListOut,
 )
 from versioning import get_service_versions
+
+
+def _require_single_account_diagnostics() -> None:
+    if len(ALLOWED_USERS) > 1:
+        raise HTTPException(status_code=403, detail="System logs are available through the server on this installation.")
 
 
 def create_system_router() -> APIRouter:
@@ -35,6 +40,7 @@ def create_system_router() -> APIRouter:
         level: str | None = Query(default=None),
         _: dict = Depends(get_current_user),
     ):
+        _require_single_account_diagnostics()
         if level:
             normalized = level.lower()
             if normalized not in LOG_LEVELS:
@@ -82,6 +88,7 @@ def create_system_router() -> APIRouter:
         limit: int = Query(default=LOG_BUFFER_MAX_ENTRIES, ge=1, le=LOG_BUFFER_MAX_ENTRIES),
         _: dict = Depends(get_current_user),
     ):
+        _require_single_account_diagnostics()
         if level:
             normalized = level.lower()
             if normalized not in LOG_LEVELS:

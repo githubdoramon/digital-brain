@@ -6,6 +6,8 @@ from typing import Any
 
 import async_jobs
 import events as events_service
+from db import record_job_owner
+from graph_request_context import as_viewer
 from observability.logger import get_runtime_logger
 from scheduled_jobs import EVENT_TAG_ENRICHMENT
 
@@ -33,9 +35,13 @@ def enqueue_event_tag_enrichment(
     if event is None:
         return None
 
+    owner = record_job_owner("events", cleaned_event_id)
+    if owner is None:
+        return None
+
     job = async_jobs.enqueue_job(
         job_type=JOB_TYPE,
-        user_email="system",
+        user_email=owner,
         dedupe_key=cleaned_event_id,
         payload={
             "event_id": cleaned_event_id,
@@ -108,7 +114,8 @@ def process_due_once() -> bool:
     try:
         if not event_id:
             raise ValueError("event_id is required")
-        result = events_service.generate_and_persist_event_tags(event_id)
+        with as_viewer(job["user_email"]):
+            result = events_service.generate_and_persist_event_tags(event_id)
     except Exception as exc:
         logger.exception(
             "[event_tag_jobs] processing failed job_id=%s revision=%s event_id=%s; retrying in %ss",

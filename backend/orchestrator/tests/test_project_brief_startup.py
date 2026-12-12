@@ -332,6 +332,10 @@ def test_deferral_preserves_rejection_and_retry_receives_it(database, monkeypatc
 
 
 def test_calendar_arrivals_review_only_changed_relevant_occurrences(database, monkeypatch):
+    # This fixture substitutes graph projections without installing the production database roles.
+    monkeypatch.setattr(trials.db, "bind_graph_owner",
+                        lambda cur, owner: cur.execute("SELECT set_config('brain.graph_viewer',%s,true)", (owner,)))
+
     from psycopg.types.json import Jsonb
 
     monkeypatch.setattr(trials.db, "GRAPH_TASK_SCHEMA", "brain_graph")

@@ -26,7 +26,7 @@ def enabled():
 def bind(cur, owner):
     if not owner:
         raise TaskConflict("task_unavailable", 403)
-    cur.execute("SELECT set_config('brain.graph_viewer',%s,true)", (owner,))
+    db.bind_graph_owner(cur, owner)
 
 
 def lock(cur, namespace, key):
@@ -58,20 +58,17 @@ def task_access(cur, owner, todo_id):
         if (
             not task
             or not node
-            or task["analysis_owner"] not in (owner, None)
+            or task["owner_email"] != owner
             or not readable(cur, [node])
         ):
             raise TaskConflict("task_unavailable", 404)
     return task, node
 
 
-def new_task(cur, todo_id, scope, private):
+def new_task(cur, todo_id, scope):
     existing = native_node(cur, "todos", todo_id)
     if existing is not None:
         return existing
-    if not private:
-        cur.execute("SELECT scope_id FROM graph_scopes WHERE owner_email IS NULL")
-        scope = cur.fetchone()["scope_id"]
     cur.execute("SELECT graph_new_node('task',%s) AS node", (scope,))
     node = cur.fetchone()["node"]
     cur.execute(
@@ -180,6 +177,8 @@ def finish(cur, scope, operation, key, digest, node, assignment):
 def manual(cur, owner, todo):
     from todos import _replace_todo_links, normalize_todo_status
 
+    bind(cur, owner)
+    todo.todo_id = db.personal_record_key(cur, "todos", todo.todo_id)
     operation = "manual_task"
     key = todo.operation_id or (todo.todo_id if todo.create_only else str(uuid4()))
     scope, digest, task, node, prior = begin(
@@ -226,7 +225,7 @@ def manual(cur, owner, todo):
             """INSERT INTO todos(todo_id,description,status,due_date) VALUES(%s,%s,%s,%s)""",
             (todo.todo_id, todo.description, status, todo.due_date),
         )
-        node = new_task(cur, todo.todo_id, scope, False)
+        node = new_task(cur, todo.todo_id, scope)
         assignment = assign(cur, node, target, None, "manual_create")
     _replace_todo_links(
         cur,
@@ -404,7 +403,7 @@ def accept_proposal(cur, owner, row, todo_id):
                 owner,
             ),
         )
-        node = new_task(cur, todo_id, scope, True)
+        node = new_task(cur, todo_id, scope)
     else:
         cur.execute(
             """UPDATE todos SET description=%s,due_date=%s,

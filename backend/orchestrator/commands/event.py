@@ -563,6 +563,7 @@ def confirm_event_command(
                         comments=comments,
                     )
                     contacts_service.ingest_contact(contact_in)
+                    contact_id = contact_in.contact_id
                     created_contacts.append(
                         {"contact_id": contact_id, "display_name": display_name}
                     )
@@ -599,6 +600,7 @@ def confirm_event_command(
             )
 
             contacts_service.ingest_contact(contact_in)
+            contact_id = contact_in.contact_id
             created_contacts.append({"contact_id": contact_id, "display_name": display_name})
             contact_id_map[display_name] = contact_id
 
@@ -711,6 +713,7 @@ def confirm_event_command(
             )
 
             places_service.ingest_place(place_in)
+            place_id = place_in.place_id
             created_places.append({"place_id": place_id, "name": place_name})
             place_id_map[place_name] = place_id
 
@@ -809,6 +812,7 @@ def confirm_event_command(
                         geohash=None,
                     )
                     places_service.ingest_place(place_in)
+                    place_id = place_in.place_id
                     created_places.append({"place_id": place_id, "name": where_text})
                     place_id_map[where_text] = place_id
                     logger.info(
@@ -921,6 +925,7 @@ def confirm_event_command(
                 all_contact_ids[:10],  # Log first 10 to avoid huge log lines
             )
             events_service.ingest_event(event_in)
+            event_id = event_in.id
 
         for asset_id in selected_media_asset_ids:
             try:

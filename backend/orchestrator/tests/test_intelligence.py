@@ -783,7 +783,8 @@ def test_worker_continues_past_invalid_batch_without_saving_it(database, monkeyp
     assert "reason=invalid_evidence" in caplog.text
 
 
-def test_http_rejected_batch_does_not_block_later_sources(database, monkeypatch):
+@pytest.mark.parametrize("error_code", ["invalid_request", "database_wait"])
+def test_rejected_batch_does_not_block_later_sources(database, monkeypatch, error_code):
     from llm_policy import LLMRequestRejected
 
     setup_owner(database)
@@ -796,6 +797,8 @@ def test_http_rejected_batch_does_not_block_later_sources(database, monkeypatch)
 
     def analyze(owner, batch, **kwargs):
         if batch[0]["source_id"] == first:
+            if error_code == "database_wait":
+                raise psycopg.errors.QueryCanceled("synthetic read deadline")
             raise LLMRequestRejected("invalid_request")
         return {}, []
 
@@ -808,10 +811,8 @@ def test_http_rejected_batch_does_not_block_later_sources(database, monkeypatch)
         assert jobs.process_once({OWNER})
     with database() as conn:
         assert conn.execute("SELECT COUNT(*) AS n FROM intelligence_processed").fetchone()["n"] == 1
-        assert (
-            conn.execute("SELECT error_code FROM intelligence_failures").fetchone()["error_code"]
-            == "invalid_request"
-        )
+        failure = conn.execute("SELECT error_code,attempts FROM intelligence_failures").fetchone()
+        assert failure == {"error_code": error_code, "attempts": int(error_code != "database_wait")}
         assert (
             conn.execute("SELECT status FROM intelligence_runs").fetchone()["status"] == "succeeded"
         )

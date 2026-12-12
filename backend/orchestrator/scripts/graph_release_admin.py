@@ -77,7 +77,7 @@ def main():
             "status",
             "erasure-holds",
             "review-erasure-hold",
-            "erase-shared-contact",
+            "erase-contact",
         ),
     )
     parser.add_argument("--output", type=int)
@@ -86,7 +86,7 @@ def main():
     parser.add_argument("--contact-node", type=int)
     parser.add_argument("--brain-owner")
     args = parser.parse_args()
-    if args.action == "erase-shared-contact" and not (args.contact_node and args.brain_owner):
+    if args.action == "erase-contact" and not (args.contact_node and args.brain_owner):
         parser.error("Provide the authorized --contact-node and the single --brain-owner")
     if args.action == "review-erasure-hold" and None in (
         args.output,
@@ -115,9 +115,9 @@ def main():
         return
     with get_conn() as conn:
         with conn.cursor() as cur:
-            if args.action == "erase-shared-contact":
+            if args.action == "erase-contact":
                 cur.execute(
-                    "SELECT brain_graph.graph_operator_erase_shared_contact(%s,%s) AS result",
+                    "SELECT brain_graph.graph_operator_erase_contact(%s,%s) AS result",
                     (args.contact_node, args.brain_owner),
                 )
                 result = cur.fetchone()["result"]

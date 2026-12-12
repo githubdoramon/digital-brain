@@ -6,7 +6,7 @@ from typing import Any
 from rapidfuzz import fuzz
 
 import graph_associations as graph_assoc
-from db import get_conn
+from db import get_conn, personal_record_key
 from geo_utils import haversine_meters
 from search_normalization import normalize_search_text
 
@@ -56,6 +56,7 @@ def get_place(place_id: str) -> dict[str, Any] | None:
 def ingest_place(place: Any) -> None:
     aliases = _normalize_aliases(getattr(place, "aliases", None))
     with get_conn() as conn, conn.cursor() as cur:
+        place.place_id = personal_record_key(cur, "places", place.place_id)
         cur.execute(
             """
             INSERT INTO places (place_id, name, aliases, description, address, city, country, lat, lon, geohash)

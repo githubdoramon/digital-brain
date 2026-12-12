@@ -117,7 +117,7 @@ def create_places_router() -> APIRouter:
     @router.post("/mobile/ingest/place")
     def ingest_place(p: PlaceIn, user: dict = Depends(get_current_user)):
         places_service.ingest_place(p)
-        return {"ok": True}
+        return {"ok": True, "place_id": p.place_id}
 
     @router.get("/places/{place_id}")
     @router.get("/mobile/places/{place_id}")

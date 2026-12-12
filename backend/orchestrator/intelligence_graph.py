@@ -307,15 +307,36 @@ def expand(
     )
     anchors.discard(None)
     if anchors:
+        if db.GRAPH_TASK_SCHEMA:
+            contact_records = """
+                WITH linked AS MATERIALIZED (
+                    SELECT DISTINCT e.subject_id,e.predicate FROM unnest(%s::text[]) contact(id)
+                    JOIN graph_node_origins o ON o.relation='contacts' AND o.row_key=jsonb_build_array(contact.id)
+                    CROSS JOIN LATERAL (
+                        SELECT subject_id,predicate FROM graph_readable_binary
+                        WHERE object_id=o.node_id AND predicate IN ('DOCUMENT_CONTACT','EVENT_CONTACT') OFFSET 0
+                    ) e
+                )
+                SELECT 'document' AS kind,d.document_id AS id,d.document_date AS stamp
+                FROM linked l JOIN graph_node_origins o ON o.node_id=l.subject_id AND o.relation='documents'
+                JOIN documents d ON d.document_id=o.row_key->>0 WHERE l.predicate='DOCUMENT_CONTACT'
+                UNION ALL SELECT 'event',e.id,e.start_date
+                FROM linked l JOIN graph_node_origins o ON o.node_id=l.subject_id AND o.relation='events'
+                JOIN events e ON e.id=o.row_key->>0 WHERE l.predicate='EVENT_CONTACT' AND NOT e.is_cancelled
+            """
+            params = (list(anchors),)
+        else:
+            contact_records = f"""
+                SELECT 'document' AS kind,d.document_id AS id,d.document_date AS stamp
+                FROM {graph_assoc.DOCUMENT_CONTACTS} dc JOIN documents d USING(document_id) WHERE dc.contact_id=ANY(%s)
+                UNION SELECT 'event',e.id,e.start_date FROM {graph_assoc.EVENT_CONTACTS} ec JOIN events e ON e.id=ec.event_id
+                WHERE ec.contact_id=ANY(%s) AND NOT e.is_cancelled
+            """
+            params = (list(anchors), list(anchors))
         learning_activity.execute(
             cur, "context_contact_records",
-            f"""SELECT kind,id FROM (
-            SELECT 'document' AS kind,d.document_id AS id,d.document_date AS stamp
-            FROM {graph_assoc.DOCUMENT_CONTACTS} dc JOIN documents d USING(document_id) WHERE dc.contact_id=ANY(%s)
-            UNION SELECT 'event',e.id,e.start_date FROM {graph_assoc.EVENT_CONTACTS} ec JOIN events e ON e.id=ec.event_id
-            WHERE ec.contact_id=ANY(%s) AND NOT e.is_cancelled) matched
-            ORDER BY stamp DESC NULLS LAST,id LIMIT 8""",
-            (list(anchors), list(anchors)),
+            f"""SELECT kind,id FROM ({contact_records}) matched ORDER BY stamp DESC NULLS LAST,id LIMIT 8""",
+            params,
         )
         records.extend(cur.fetchall())
         records.extend({"kind": "contact_note", "id": cid} for cid in sorted(anchors))

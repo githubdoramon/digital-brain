@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 from dataclasses import dataclass
@@ -148,6 +149,8 @@ def run_pending_migrations(
                     continue
 
                 logger.info("[db_migrations] Applying migration %s", migration.filename)
+                if migration.version == "0114":
+                    _bind_legacy_record_owner(cur)
                 cur.execute(sql_text)
                 _record_applied_migration(cur, migration)
                 conn.commit()
@@ -163,6 +166,25 @@ def run_pending_migrations(
     else:
         logger.info("[db_migrations] No pending migrations")
     return applied_now
+
+
+def _bind_legacy_record_owner(cur) -> None:
+    if _env_flag("DEV_BYPASS_AUTH", default=False):
+        configured = {os.getenv("DEV_USER_EMAIL", "").strip()} - {""}
+    else:
+        configured = {item.strip() for item in os.getenv("ALLOWED_USERS", "").split(",") if item.strip()}
+    if len(configured) == 1:
+        owner = next(iter(configured))
+    else:
+        try:
+            profile = json.loads(os.getenv("CURRENT_USER_INFO", "{}"))
+        except ValueError:
+            profile = None
+        email = profile.get("email") if isinstance(profile, dict) else None
+        owner = email.strip() if isinstance(email, str) else ""
+        if owner not in configured:
+            raise RuntimeError("CURRENT_USER_INFO.email must identify the allowed account that owns existing personal records")
+    cur.execute("SELECT set_config('brain.legacy_record_owner',%s,true)", (owner,))
 
 
 def _load_migration_files(directory: Path) -> list[MigrationFile]:

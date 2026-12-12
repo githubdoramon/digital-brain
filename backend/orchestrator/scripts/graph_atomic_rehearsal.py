@@ -138,8 +138,7 @@ def exercise_briefing_tasks():
         for event_id in ("briefing-current", "briefing-related"):
             conn.execute("INSERT INTO events(id,start_date,title) VALUES(%s,now(),'fixture')", (event_id,))
         conn.commit()
-    # Manual tasks are shared by design. Seed private tasks with the same
-    # analysis owner used by the accepted proposal writer.
+    # Exercise both manually created and accepted-proposal task ownership.
     with db.get_conn() as conn, conn.cursor() as cur:
         graph_tasks.bind(cur, OWNER)
         for task, event_id in (
@@ -156,7 +155,7 @@ def exercise_briefing_tasks():
         graph_tasks.bind(cur, OTHER)
         cur.execute("SELECT graph_task_actor()")
         conn.commit()
-    ingest(TodoIn(todo_id="briefing-shared-task", description="fixture"), {"email": OWNER})
+    ingest(TodoIn(todo_id="briefing-manual-task", description="fixture"), {"email": OWNER})
 
     def task_ids(items):
         return {item["todo_id"] for item in items}
@@ -178,7 +177,8 @@ def exercise_briefing_tasks():
     assert "briefing-unlinked-task" not in task_ids(todos.list_unlinked_relevant_todos(
         pending_only=True, user_email=OTHER
     ))
-    assert "briefing-shared-task" in task_ids(todos.list_unlinked_relevant_todos(
+    assert "briefing-manual-task" in unlinked
+    assert "briefing-manual-task" not in task_ids(todos.list_unlinked_relevant_todos(
         pending_only=True, user_email=OTHER
     ))
     with db.get_conn() as conn, conn.cursor() as cur:
@@ -194,7 +194,7 @@ def exercise_briefing_tasks():
     assert set(digest) == {"waits", "knowledge", "completed"}
     assert {"description": "Fixture completed task"} in digest["completed"]
     assert {"description": "Fixture completed task"} not in intelligence.briefing_digest(OTHER)["completed"]
-    counts["briefing_task_scope_checks"] = 10
+    counts["briefing_task_scope_checks"] = 11
 
 
 def exercise_chat_workspace():
@@ -310,6 +310,8 @@ def run(empty, restore, followups=False, wal=False, providers=False):
             "0110_retry_project_brief_baselines.sql",
             "0111_project_brief_review_replay.sql",
             "0112_meeting_evidence_revisions.sql",
+            "0113_scope_graph_access_and_invalidation.sql",
+            "0114_personal_record_ownership.sql",
         ]:
             raise AssertionError("Unexpected post-cutover migration")
         if db_migrations.run_pending_migrations():
@@ -373,6 +375,31 @@ def run(empty, restore, followups=False, wal=False, providers=False):
             if mismatch:
                 raise AssertionError("Scoped graph traversal changed its dependency set")
             counts["dependency_parity_checks"] = 1
+            with db.get_conn() as conn:
+                mismatch = conn.execute("""WITH
+                    prior AS MATERIALIZED (SELECT DISTINCT * FROM graph_direct_inputs),
+                    scoped AS MATERIALIZED (
+                        SELECT DISTINCT d.dependent_id,n.node_id AS input_id
+                        FROM graph_nodes n CROSS JOIN LATERAL graph_dependents_for(n.node_id) d
+                    )
+                    SELECT EXISTS(
+                        (TABLE prior EXCEPT TABLE scoped)
+                        UNION ALL (TABLE scoped EXCEPT TABLE prior)
+                    ) AS mismatch""").fetchone()["mismatch"]
+                if mismatch:
+                    raise AssertionError("Scoped reverse traversal changed its dependency set")
+                for owner in (OWNER, OTHER):
+                    conn.execute("SELECT set_config('brain.graph_viewer',%s,true)", (owner,))
+                    mismatch = conn.execute("""WITH prior AS MATERIALIZED (
+                            SELECT node_id FROM graph_messenger_denials UNION
+                            SELECT node_id FROM graph_wait_denials
+                        )
+                        SELECT EXISTS(SELECT FROM graph_nodes n LEFT JOIN prior p USING(node_id)
+                            WHERE graph_native_denies(n.node_id) IS DISTINCT FROM (p.node_id IS NOT NULL)) AS mismatch""").fetchone()["mismatch"]
+                    if mismatch:
+                        raise AssertionError("Scoped native access changed a graph denial")
+            counts["reverse_dependency_parity_checks"] = 1
+            counts["native_access_parity_checks"] = 2
         if wal:
             from graph_wal_rehearsal import recover
 

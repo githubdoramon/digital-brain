@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import async_jobs
 import llm_admission
 from db import get_conn
+from graph_request_context import as_viewer
 from job_leases import lease_heartbeat
 from notifications import DAILY_BRIEFING_NOTIFICATION_TYPE, send_notification_to_user
 from observability.logger import get_runtime_logger
@@ -293,7 +294,7 @@ def _execute_daily_briefing_job(
 ) -> None:
     from observability.instrumentation import traced_daily_briefing_run
 
-    with traced_daily_briefing_run() as trace:
+    with as_viewer(user_email), traced_daily_briefing_run() as trace:
         _execute_daily_briefing_job_impl(
             job_id=job_id,
             date_value=date_value,

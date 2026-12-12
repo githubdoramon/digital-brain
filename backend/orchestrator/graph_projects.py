@@ -45,6 +45,20 @@ def scoped_members(project_keys):
 
 SCOPED_MEMBERS = scoped_members("unnest(%s::text[])")
 
+SCOPED_SOURCE_LINKS = """
+    SELECT p.row_key->>0 AS project_id,s.ref
+    FROM jsonb_to_recordset(%s) AS s(kind text,record_id text,ref text)
+    JOIN graph_node_origins o ON o.row_key=jsonb_build_array(s.record_id)
+      AND o.relation=CASE s.kind WHEN 'task' THEN 'todos' WHEN 'event' THEN 'events'
+        WHEN 'document' THEN 'documents' WHEN 'contact' THEN 'contacts' WHEN 'thread' THEN 'conversation_threads'
+        WHEN 'conversation' THEN 'messaging_conversations' WHEN 'identity' THEN 'messaging_identities' END
+    CROSS JOIN LATERAL (
+        SELECT object_id FROM graph_readable_binary
+        WHERE subject_id=o.node_id AND predicate IN ('IN_PROJECT','WORKS_ON') OFFSET 0
+    ) member
+    JOIN graph_node_origins p ON p.node_id=member.object_id AND p.relation='intelligence_projects'
+"""
+
 SCOPED_CLAIMS = """
     SELECT c.knowledge_id
     FROM unnest(%s::text[]) p(project_id)
@@ -67,7 +81,7 @@ def enabled():
 
 def bind(cur, owner):
     if db.GRAPH_TASK_SCHEMA:
-        cur.execute("SELECT set_config('brain.graph_viewer',%s,true)", (owner or "",))
+        db.bind_graph_owner(cur, owner or "")
 
 
 def change(

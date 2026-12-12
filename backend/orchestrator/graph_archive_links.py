@@ -24,7 +24,9 @@ IDENTITY_LOOKUP = """
 
 def bind_owner(cur, owner):
     if ENABLED:
-        cur.execute("SELECT set_config('brain.graph_viewer',%s,true)", (owner,))
+        from db import bind_graph_owner
+
+        bind_graph_owner(cur, owner)
 
 
 def bind_account(cur, account):

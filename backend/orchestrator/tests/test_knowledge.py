@@ -236,6 +236,25 @@ def test_eligible_learning_defers_without_spending_attempts_when_llm_busy(databa
         assert row == {"status": "done", "error_code": None, "attempts": 1}
 
 
+def test_database_deadline_releases_knowledge_lease_without_spending_attempt(database, monkeypatch):
+    from psycopg.errors import QueryCanceled
+
+    setup_owner(database)
+    with database() as conn:
+        conn.execute("INSERT INTO conversation_threads VALUES('deadline-thread',%s)", (OWNER,))
+        conn.execute("""INSERT INTO conversation_messages(thread_id,role,content)
+                        VALUES('deadline-thread','user','My device has a quiet fan.')""")
+
+    def timeout(*_args, **_kwargs):
+        raise QueryCanceled("synthetic read deadline")
+
+    monkeypatch.setattr(jobs.intelligence_model, "analyze", timeout)
+    assert jobs.process_once([OWNER])
+    with database() as conn:
+        row = conn.execute("SELECT status,attempts,lease_token,error_code FROM knowledge_learning").fetchone()
+    assert row == {"status": "pending", "attempts": 0, "lease_token": None, "error_code": "database_wait"}
+
+
 def test_chat_clarification_retries_deferred_source_with_original_evidence(database, monkeypatch):
     setup_owner(database)
     with database() as conn:

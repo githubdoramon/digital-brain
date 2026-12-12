@@ -326,6 +326,12 @@ def test_worker_sample_identifies_live_database_wait_without_query_text(database
 
 
 def test_delivery_sample_distinguishes_stored_pending_from_visible(database, monkeypatch, caplog):
+    import db
+
+    # This fixture substitutes graph projections without installing the production database roles.
+    monkeypatch.setattr(db, "bind_graph_owner",
+                        lambda cur, owner: cur.execute("SELECT set_config('brain.graph_viewer',%s,true)", (owner,)))
+
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[1] / "db_migrations"

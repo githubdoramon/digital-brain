@@ -103,6 +103,7 @@ def test_process_due_once_records_document_ocr_outcome(monkeypatch, ocr_status):
         "claim_due_job",
         lambda job_type: {
             "job_id": "job-1",
+            "user_email": "user@example.test",
             "revision": 4,
             "payload": {"document_id": "doc:123", "user_email": "user@example.test"},
         },
@@ -142,7 +143,7 @@ def test_process_due_once_persists_failure_and_retries(monkeypatch):
     monkeypatch.setattr(
         document_enhancement_jobs.async_jobs,
         "claim_due_job",
-        lambda job_type: {"job_id": "job-1", "revision": 4, "payload": {"document_id": "doc:123"}},
+        lambda job_type: {"job_id": "job-1", "user_email": "user@example.test", "revision": 4, "payload": {"document_id": "doc:123"}},
     )
     monkeypatch.setattr(
         document_enhancement_jobs.documents_service,
