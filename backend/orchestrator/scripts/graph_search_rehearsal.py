@@ -518,7 +518,7 @@ def run():
               "0112_meeting_evidence_revisions.sql", "0113_scope_graph_access_and_invalidation.sql",
               "0114_personal_record_ownership.sql",
               "0116_learning_context_indexes.sql", "0117_learning_query_paths.sql",
-              "0118_unaccent_search_triggers.sql", "0119_learning_throughput.sql", "0120_calendar_and_history.sql", "0121_bounded_recovery.sql"])
+              "0118_unaccent_search_triggers.sql", "0119_learning_throughput.sql", "0120_calendar_and_history.sql", "0121_bounded_recovery.sql", "0122_history_and_recovery_turns.sql"])
         exercise()
         exercise_search_deadlines()
 

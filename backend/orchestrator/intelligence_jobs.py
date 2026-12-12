@@ -74,7 +74,7 @@ def claim_run(owners):
         # Lock owner state before choosing a run: backlog and scheduled work for
         # the same owner cannot infer/apply concurrently across server instances.
         cur.execute(
-            """SELECT s.user_email FROM intelligence_state s WHERE s.user_email = ANY(%s)
+            """SELECT s.user_email,s.recovery_turn FROM intelligence_state s WHERE s.user_email = ANY(%s)
             AND EXISTS(SELECT 1 FROM intelligence_runs r WHERE r.user_email = s.user_email
                 AND NOT r.knowledge_only AND r.status <> 'succeeded' AND r.next_attempt_at <= NOW()
                 AND (r.lease_until IS NULL OR r.lease_until <= NOW()))
@@ -86,15 +86,14 @@ def claim_run(owners):
         owner = cur.fetchone()
         if not owner:
             return None
-        # Two committed batches favor the newest covering cutoff. Every
-        # third turn rotates older runs, independent of failed admission polls.
+        # Keep recovery turns on the newest covering cutoff. Rotate older
+        # runs on the other fresh turn, independent of failed admission polls.
         cur.execute(
             """SELECT * FROM intelligence_runs WHERE user_email = %s AND NOT knowledge_only AND status <> 'succeeded'
             AND next_attempt_at <= NOW() AND (lease_until IS NULL OR lease_until <= NOW())
-            ORDER BY CASE WHEN (SELECT mod(coalesce(sum(batches),0),3) FROM intelligence_runs
-                WHERE user_email=%s AND NOT knowledge_only)<2 THEN cutoff END DESC,
+            ORDER BY CASE WHEN %s THEN cutoff END DESC,
                 started_at NULLS FIRST,cutoff,run_id FOR UPDATE LIMIT 1""",
-            (owner["user_email"], owner["user_email"]),
+            (owner["user_email"], owner["recovery_turn"] not in (2, 5)),
         )
         run = dict(cur.fetchone())
         token = uuid4().hex
@@ -113,7 +112,7 @@ def claim_run(owners):
             cur, "intelligence", run["user_email"], run["knowledge_only"]
         )
         conn.commit()
-        return {**run, "lease_token": token}
+        return {**run, "lease_token": token, "recovery_turn": owner["recovery_turn"]}
 
 
 def requeue_deferred(owner):
@@ -153,6 +152,11 @@ def finish_run(run, *, more=False, failed=False):
             ),
         )
         changed = bool(cur.rowcount)
+        if changed and more and not run["knowledge_only"]:
+            cur.execute(
+                "UPDATE intelligence_state SET recovery_turn=mod(recovery_turn+1,6) WHERE user_email=%s",
+                (run["user_email"],),
+            )
         if changed and not more and not failed and not run["knowledge_only"]:
             cur.execute(
                 "UPDATE intelligence_state SET last_success_at=NOW() WHERE user_email=%s",
@@ -224,6 +228,31 @@ def _heartbeat(run):
     return lease_heartbeat(renew)
 
 
+def _select_work(run):
+    """Two fresh turns per recovery turn. Alternate initial and review retries."""
+    owner, cutoff = run["user_email"], run["cutoff"]
+    turn = run.get("recovery_turn", 0)
+    if run["knowledge_only"]:
+        return intelligence.next_batch(owner, cutoff, knowledge_only=True), [], False
+    # Fall through immediately when a lane is empty. A retry never advances
+    # the normal review cursor, even when it runs ahead of initial processing.
+    recovery = ("review_retry", "retry") if turn >= 3 else ("retry", "review_retry")
+    order = (*recovery, "fresh", "review") if turn in (1, 4) else ("fresh", "retry", "review", "review_retry")
+    for lane in order:
+        if lane == "review" and run["reviewed"]:
+            continue
+        review = lane in ("review", "review_retry")
+        retry = lane in recovery
+        rows = intelligence.next_batch(
+            owner, cutoff, review=review, retry_only=retry, fresh_only=not retry,
+            after_source=run.get("review_cursor", 0) if lane == "review" else 0,
+        )
+        if rows:
+            logger.info("[intelligence] selected lane=%s turn=%d parts=%d", lane, turn, len(rows))
+            return ([], rows, retry) if review else (rows, [], False)
+    return [], [], False
+
+
 @traced_intelligence_run()
 def _process_run(run):
     logger.debug(
@@ -238,21 +267,8 @@ def _process_run(run):
         if _STOP.is_set():
             finish_run(run, more=True)
             return True
-        batch = intelligence.next_batch(
-            run["user_email"], run["cutoff"], knowledge_only=run["knowledge_only"]
-        )
+        batch, review_batch, review_retry = _select_work(run)
         if not batch:
-            review_batch = []
-            review_retry = False
-            if not run["knowledge_only"]:
-                review_batch = intelligence.next_batch(
-                    run["user_email"], run["cutoff"], review=True, retry_only=True
-                )
-                review_retry = bool(review_batch)
-                if not review_batch and not run["reviewed"]:
-                    review_batch = intelligence.next_batch(
-                        run["user_email"], run["cutoff"], review=True, after_source=run.get("review_cursor",0)
-                    )
             if review_batch or (not run["knowledge_only"] and not run["reviewed"]):
                 if intelligence_model.eligible_sources(review_batch):
                     llm_admission.background_ready(raise_if_blocked=True)

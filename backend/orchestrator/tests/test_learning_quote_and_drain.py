@@ -126,7 +126,7 @@ def test_skipped_batches_drain_without_registering_for_llm_admission(worker, mon
             [],
         ]
     )
-    monkeypatch.setattr(store, "next_batch", lambda *a, **kw: next(batches))
+    monkeypatch.setattr(store, "next_batch", lambda *a, **kw: next(batches, []))
     analyze = MagicMock(side_effect=AssertionError("Skipped data must not invoke the model"))
     monkeypatch.setattr(model, "analyze", analyze)
     assert jobs.process_once([run["user_email"]])

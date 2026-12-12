@@ -148,6 +148,7 @@ def database(monkeypatch, request):
                         (OWNER,),
                     )
                 conn.execute((root / name).read_text())
+            conn.execute((root / "0122_history_and_recovery_turns.sql").read_text().split(";", 2)[1])
             conn.execute((root / "0106_messaging_media.sql").read_text())
             conn.execute((root / "0107_messaging_media_evidence.sql").read_text())
         import knowledge

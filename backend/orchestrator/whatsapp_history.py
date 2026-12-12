@@ -117,19 +117,55 @@ def _attempt_ref(token):
 
 
 def _waiting_alias(cur, account_id, chat):
-    # A verified identity link is diagnostic evidence only. Distinct threads
-    # can have different history boundaries, even for the same person.
+    # An account-local mapping supplies a candidate, never proof of coverage.
     if not chat.endswith(("@lid", "@s.whatsapp.net")):
         return None
     cur.execute(
-        """SELECT h.request_token FROM messaging_identity_mappings m
+        """SELECT h.* FROM messaging_identity_mappings m
            JOIN whatsapp_history_cursors h ON h.account_id=m.account_id
              AND h.external_chat_id=CASE WHEN m.lid=%s THEN m.phone ELSE m.lid END
            WHERE m.account_id=%s AND NOT m.conflicted AND (m.lid=%s OR m.phone=%s)
-             AND h.state='waiting' AND h.request_token IS NOT NULL""",
+             AND h.state='waiting' AND h.request_token IS NOT NULL FOR UPDATE OF h""",
         (chat, account_id, chat, chat),
     )
     return cur.fetchone()
+
+
+def _advance_alias(cur, account_id, chat, current, alias, anchors, cutoff_ms, terminal):
+    """Only bridge a page that overlaps the waiting thread at a known message."""
+    if not anchors:
+        return "empty"
+    boundary = (alias["oldest_timestamp_ms"], alias["oldest_message_id"], alias["oldest_from_me"])
+    oldest = min(anchors)
+    if oldest[0] >= boundary[0]:
+        return "no_older_message"
+    if any(key == boundary[1] and (stamp, key, outgoing) != boundary for stamp, key, outgoing in anchors):
+        return "boundary_conflict"
+    if boundary in anchors:
+        proof = "page_overlap"
+    else:
+        # A normal page excludes the requested message. For replayed pages
+        # require both ends inside a range the responding cursor already covers,
+        # and the exact boundary stored in that same account and conversation.
+        if not current or current["oldest_timestamp_ms"] > oldest[0]:
+            return "no_overlap"
+        cur.execute(
+            """SELECT 1 FROM messaging_conversations c JOIN messaging_messages m
+                 USING(account_id,conversation_id)
+               WHERE c.account_id=%s AND c.external_id=%s AND m.external_id=%s
+                 AND m.sent_at=to_timestamp(%s / 1000.0) AND m.outgoing=%s
+                 AND NOT m.deleted AND m.revision_priority=0 LIMIT 1""",
+            (account_id, chat, boundary[1], boundary[0], boundary[2]),
+        )
+        if not cur.fetchone():
+            return "no_overlap"
+        proof = "archive_overlap"
+    # Never copy a different thread's access status or a stale terminal flag.
+    stamp, key, outgoing = oldest
+    _observe(cur, account_id, alias["external_chat_id"], key, outgoing, stamp, cutoff_ms,
+             old=alias, on_demand=True,
+             terminal=TransferEnd.EXHAUSTED if proof == "page_overlap" and terminal == TransferEnd.EXHAUSTED else None)
+    return proof
 
 
 def observe_history(account_id: str, generation: int, proto, *, outcomes=None, traces=None):
@@ -188,8 +224,15 @@ def observe_history(account_id: str, generation: int, proto, *, outcomes=None, t
             current = cur.fetchone()
             waiting = bool(current and current["state"] == HistoryState.WAITING.value)
             moved = False
+            alias = _waiting_alias(cur, account_id, chat) if on_demand else None
+            alias_result = None
+            if alias:
+                alias_result = _advance_alias(cur, account_id, chat, current, alias, anchors, cutoff_ms, terminal)
+                counts[f"alias_{alias_result}"] += 1
+                if alias_result in {"page_overlap", "archive_overlap"}:
+                    advanced += 1
+                    counts["alias_cursors_advanced"] += 1
             if on_demand and not waiting:
-                alias = _waiting_alias(cur, account_id, chat)
                 state = current["state"] if current else "new"
                 counts[f"unmatched_{state}_chunks"] += 1
                 counts["unmatched_messages"] += len(conversation.messages)
@@ -201,6 +244,7 @@ def observe_history(account_id: str, generation: int, proto, *, outcomes=None, t
                         "chat_type": chat.split("@")[1], "cursor_state": state,
                         "messages": len(conversation.messages), "anchors": len(anchors),
                         "transfer": marker,
+                        "alias_result": alias_result,
                         "alias_attempt_ref": _attempt_ref(alias["request_token"]) if alias else None,
                     })
             if waiting:
@@ -281,6 +325,8 @@ def observe_history(account_id: str, generation: int, proto, *, outcomes=None, t
                     traces.append({
                         "kind": "history_attempt", "stage": "matched_chat_chunk",
                         "attempt_ref": _attempt_ref(current["request_token"]), "attempt": current["attempts"],
+                        **({"alias_result": alias_result, "alias_attempt_ref": _attempt_ref(alias["request_token"])}
+                           if alias else {}),
                         "sync_type": sync_type, "messages": len(conversation.messages), "anchors": len(anchors),
                         "missing_message_id": sum(not item.message.key.id for item in conversation.messages),
                         "missing_timestamp": sum(not item.message.messageTimestamp for item in conversation.messages),

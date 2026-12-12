@@ -70,7 +70,7 @@ def run(populated, prior_output=None, startup=False):
                         "0116_learning_context_indexes.sql",
                         "0117_learning_query_paths.sql",
                         "0118_unaccent_search_triggers.sql",
-                        "0119_learning_throughput.sql", "0120_calendar_and_history.sql", "0121_bounded_recovery.sql",
+                        "0119_learning_throughput.sql", "0120_calendar_and_history.sql", "0121_bounded_recovery.sql", "0122_history_and_recovery_turns.sql",
                     ]
                     verify_graph_release()
                     with psycopg.connect(**info) as conn:
@@ -162,7 +162,7 @@ def run(populated, prior_output=None, startup=False):
                 "0116_learning_context_indexes.sql",
                 "0117_learning_query_paths.sql",
                 "0118_unaccent_search_triggers.sql",
-                "0119_learning_throughput.sql", "0120_calendar_and_history.sql", "0121_bounded_recovery.sql",
+                "0119_learning_throughput.sql", "0120_calendar_and_history.sql", "0121_bounded_recovery.sql", "0122_history_and_recovery_turns.sql",
             ]
             verify_graph_release()
             backups = list(result.glob("before-0102.dump"))

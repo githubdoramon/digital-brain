@@ -213,3 +213,35 @@ def test_bounded_recovery_preserves_skips_leases_and_completed_history(database)
     rows = states(database)
     assert rows[ids[0]]["status"] == "pending" and rows[ids[0]]["attempts"] == 2
     assert [rows[i]["status"] for i in ids[1:]] == ["deferred", "failed", "done"]
+
+
+def test_alias_and_evidence_recovery_only_reopens_eligible_stalls(database):
+    setup_owner(database)
+    ids = queue(database, 3)
+    path = Path(__file__).parents[1] / "db_migrations/0122_history_and_recovery_turns.sql"
+    with database() as conn:
+        conn.execute("ALTER TABLE intelligence_processed ADD COLUMN skip_reason text")
+        conn.execute("UPDATE knowledge_learning SET status='failed',attempts=3,error_code='invalid_evidence'")
+        conn.execute("UPDATE knowledge_learning SET status='deferred' WHERE source_id=%s", (ids[1],))
+        conn.execute("UPDATE knowledge_learning SET error_code='invalid_request' WHERE source_id=%s", (ids[2],))
+        conn.execute("""INSERT INTO intelligence_failures
+                      (user_email,source_id,part,review,knowledge_only,error_code,attempts,next_attempt_at)
+                      SELECT %s,id,0,true,false,'invalid_evidence',3,NULL FROM unnest(%s::bigint[]) id""", (OWNER, ids[:2]))
+        conn.execute("INSERT INTO intelligence_processed(user_email,source_id,skip_reason) VALUES (%s,%s,'superseded')",
+                     (OWNER, ids[1]))
+        conn.execute("INSERT INTO messaging_accounts(account_id,provider,user_email) VALUES ('w','whatsapp',%s)", (OWNER,))
+        conn.execute("""INSERT INTO messaging_identity_mappings(account_id,lid,phone,conflicted)
+                      VALUES ('w','123@lid','15550000001@s.whatsapp.net',false),
+                             ('w','456@lid','15550000002@s.whatsapp.net',true)""")
+        conn.execute("""INSERT INTO whatsapp_history_cursors
+                      (account_id,external_chat_id,oldest_timestamp_ms,oldest_message_id,oldest_from_me,state,attempts,reason)
+                      VALUES ('w','123@lid',1000,'abc',false,'stalled',3,'empty_response'),
+                             ('w','15550000001@s.whatsapp.net',1000,'abc',false,'stalled',3,'source_unavailable'),
+                             ('w','456@lid',1000,'abc',false,'stalled',3,'response_timeout')""")
+        conn.execute(path.read_text().split(";", 2)[2])
+        assert conn.execute("SELECT external_chat_id FROM whatsapp_history_cursors WHERE state='ready'").fetchall() == [
+            {"external_chat_id": "123@lid"}]
+        assert conn.execute("SELECT source_id FROM intelligence_failures WHERE next_attempt_at<=now()").fetchall() == [
+            {"source_id": ids[0]}]
+    rows = states(database)
+    assert [rows[i]["status"] for i in ids] == ["pending", "deferred", "failed"]

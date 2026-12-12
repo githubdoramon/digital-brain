@@ -333,14 +333,40 @@ KNOWLEDGE_WIRE_DEFAULTS = {
 }
 
 
-def request_schema(knowledge_only):
-    from copy import deepcopy
+def _allowed_spans(sources, knowledge_only):
+    minimum = 8 if knowledge_only else 1
+    return {
+        source["ref"]: [i for i, span in enumerate(source.get("text_spans", []))
+                        if span and len(span.strip()) >= minimum]
+        for source in sources
+    }
 
+
+def request_schema(knowledge_only, sources=()):
     schema = deepcopy(SCHEMA)
     evidence = schema["$defs"]["Evidence"]
     evidence["properties"]["quote"] = {"type": "null"}
     evidence["properties"]["span_index"] = {"type": "integer", "minimum": 0, "maximum": 100}
     evidence["required"] = ["ref", "span_index", "quote"]
+    # Group identical index sets to keep long conversation schemas small.
+    # A span omitted during reconciliation must not become selectable again.
+    groups = {}
+    spans = _allowed_spans(sources, knowledge_only)
+    for ref, indices in spans.items():
+        if indices:
+            groups.setdefault(tuple(indices), []).append(ref)
+    if spans:
+        schema["properties"]["deferred_refs"]["items"]["enum"] = list(spans)
+    if groups:
+        choices = []
+        for indices, allowed in groups.items():
+            choice = deepcopy(evidence)
+            choice["properties"]["ref"]["enum"] = allowed
+            choice["properties"]["span_index"]["enum"] = list(indices)
+            choices.append(choice)
+        schema["$defs"]["Evidence"] = choices[0] if len(choices) == 1 else {"anyOf": choices}
+    elif spans and not any(s.get("exact_quotes") for s in sources):
+        schema["properties"]["findings"]["maxItems"] = 0
     finding = schema["$defs"]["Finding"]
     if knowledge_only:
         finding["properties"]["kind"]["enum"] = ["knowledge", "contact_change"]
@@ -451,8 +477,13 @@ def _ask_validated(payload, *, phase):
     budget, output = request_limits()
     knowledge_only = bool(payload.get("knowledge_only"))
     system = system_prompt(knowledge_only, phase)
+    if "validation_feedback" in payload:
+        payload = {**payload, "validation_feedback": {
+            **payload["validation_feedback"],
+            "allowed_spans": _allowed_spans(payload["sources"], knowledge_only),
+        }}
     response_format = build_json_schema_response_format(
-        name="scheduled_intelligence", schema=request_schema(knowledge_only)
+        name="scheduled_intelligence", schema=request_schema(knowledge_only, payload.get("sources", []))
     )
     context_rejected = False
     for attempt in range(2):
@@ -580,7 +611,7 @@ def expand_citations(result, batch):
                     or not 0 <= index < len(spans)
                 ):
                     details = {
-                        "reason": "invalid_span_index",
+                        "reason": "invalid_span_index" if item["ref"] in refs else "unknown_source",
                         "citation": item,
                         "allowed_refs": list(refs),
                         "span_count": len(spans),
@@ -960,6 +991,26 @@ def _reconcile(owner, batch, payload, candidates, context, *, snapshot=None):
     return result
 
 
+def _log_evidence_failure(details, snapshot, attempt):
+    # System exports include these fields even when private diagnostics are off.
+    reason = details.get("reason")
+    if reason not in {
+        "unknown_source", "invalid_span_index", "missing_quote", "quote_too_short",
+        "quote_too_long", "normalized_quote_length", "non_exact_quote", "invalid_evidence_count",
+        "quote_not_in_selected_span", "app_generated_source", "excluded_source", "unsupplied_source",
+        "unsupplied_span", "quote_not_in_supplied_evidence", "unknown_deferred_ref",
+    }:
+        reason = "unclassified"
+    citation = details.get("citation") or {}
+    logger.info(
+        "[intelligence] evidence_rejected stage=%s attempt=%d reason=%s span_index=%s "
+        "span_count=%s quote_chars=%s minimum_chars=%s",
+        "reconciliation" if snapshot.candidates else "extraction", attempt + 1, reason,
+        citation.get("span_index"), details.get("span_count"), details.get("quote_chars"),
+        details.get("minimum_chars"),
+    )
+
+
 def _analyze_repaired(owner, batch, *, knowledge_only=False, split_evidence=False):
     snapshot = _AnalysisSnapshot(owner, knowledge_only)
     repair_hint = None
@@ -973,11 +1024,9 @@ def _analyze_repaired(owner, batch, *, knowledge_only=False, split_evidence=Fals
             diagnostic("intelligence_repair_requested", feedback=repair_hint)
         try:
             return _analyze(owner, batch, knowledge_only=knowledge_only, repair_hint=repair_hint, snapshot=snapshot)
-        except InvalidModelOutput as exc:
-            if split_evidence and exc.code == "invalid_evidence":
-                raise
-            repair_hint = {"code": exc.code, "details": exc.details}
-        except LearningValidationError as exc:
+        except (InvalidModelOutput, LearningValidationError) as exc:
+            if exc.code == "invalid_evidence":
+                _log_evidence_failure(exc.details, snapshot, attempt)
             if split_evidence and exc.code == "invalid_evidence":
                 raise
             repair_hint = {"code": exc.code, "details": exc.details}
@@ -1274,7 +1323,7 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
         )
         deferred = candidates.get("deferred_refs", [])
         if any(ref not in {r["ref"] for r in eligible} for ref in deferred):
-            raise ValueError("invalid_evidence")
+            raise InvalidModelOutput("invalid_evidence", {"reason": "unknown_deferred_ref"})
         context["deferred_refs"] = list(set(deferred + context.get("deferred_refs", [])))
     except ValueError as exc:
         # The controller has static rejection codes; dates can raise errors containing data.

@@ -116,3 +116,21 @@ def test_recovery_migration_requeues_48_parts_and_preserves_other_failure_classe
     assert rows[ids[49]]["attempts"] == 3
     assert rows[ids[50]]["status"] == "done"
     assert rows[ids[51]]["attempts"] == 3
+
+
+def test_wire_citations_bind_each_ref_to_its_supplied_usable_spans():
+    sources = [{"ref": "a", "text_spans": ["OK", "Confirmed at noon"]},
+               {"ref": "b", "text_spans": ["Second source", None]},
+               {"ref": "c", "text_spans": ["Yep"]}]
+    for knowledge_only in (True, False):
+        schema = model.request_schema(knowledge_only, sources)
+        check = Draft202012Validator(schema["$defs"]["Evidence"])
+
+        def allowed(ref, index, check=check):
+            return check.is_valid({"ref": ref, "span_index": index, "quote": None})
+
+        assert allowed("a", 1) and allowed("b", 0)
+        assert not allowed("b", 1) and not allowed("unknown", 0)
+        assert allowed("c", 0) == allowed("a", 0) == (not knowledge_only)
+    assert model.request_schema(True, sources[-1:])["properties"]["findings"]["maxItems"] == 0
+    assert "enum" not in model.request_schema(True)["$defs"]["Evidence"]["properties"]["ref"]

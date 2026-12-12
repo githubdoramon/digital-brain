@@ -161,3 +161,34 @@ def test_expired_historical_run_is_never_reclaimed_by_intelligence(database):
     assert not claimed["knowledge_only"]
     intelligence_jobs.finish_run(claimed)
     assert intelligence_jobs.claim_run([OWNER]) is None
+
+
+def test_scheduled_fresh_batches_alternate_with_isolated_and_review_retries(database, monkeypatch):
+    setup_owner(database)
+    for i in range(52):
+        ingest(database, ident=f"source-{i}")
+    ids = [row["source_id"] for row in intelligence.next_batch(OWNER, FUTURE)]
+    with database() as conn:
+        conn.execute("UPDATE intelligence_runs SET cutoff=%s,reviewed=true", (FUTURE,))
+        conn.execute("INSERT INTO intelligence_processed(user_email,source_id) VALUES (%s,%s)", (OWNER, ids[1]))
+        conn.execute("""INSERT INTO intelligence_failures
+                     (user_email,source_id,part,review,knowledge_only,error_code,next_attempt_at,batch_limit)
+                     VALUES (%s,%s,0,false,false,'invalid_request',now(),1),
+                            (%s,%s,0,true,false,'invalid_request',now(),1)""", (OWNER, ids[0], OWNER, ids[1]))
+    calls = []
+
+    def analyze(owner, batch, **kwargs):
+        calls.append([row["source_id"] for row in batch])
+        return {}, []
+
+    monkeypatch.setattr(intelligence_model, "analyze", analyze)
+    for _ in range(6):
+        with database() as conn:
+            conn.execute("UPDATE intelligence_runs SET next_attempt_at=now()")
+        assert intelligence_jobs.process_once([OWNER])
+    assert [len(call) for call in calls] == [12, 1, 12, 12, 1, 12]
+    assert calls[1] == [ids[0]] and calls[4] == [ids[1]]
+    assert len({key for call in calls for key in call}) == 50
+    with database() as conn:
+        assert not conn.execute("SELECT FROM intelligence_failures").fetchone()
+        assert conn.execute("SELECT review_cursor FROM intelligence_runs").fetchone()["review_cursor"] == 0

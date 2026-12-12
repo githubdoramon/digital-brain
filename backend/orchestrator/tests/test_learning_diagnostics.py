@@ -193,3 +193,21 @@ def test_sensitive_llm_calls_now_show_local_input_output_and_provider_errors(mon
     assert "Inspect the source about Alex Carter" in caplog.text
     assert "Slate laptop" in caplog.text
     assert "llm_request" in caplog.text and "llm_response" in caplog.text
+
+
+def test_evidence_reason_in_system_log_without_private_diagnostics(monkeypatch, caplog):
+    monkeypatch.setenv("LLM_DIAGNOSTICS_ENABLED", "false")
+    row = {**source(), "text": "Short!"}
+
+    def analyze(*args, **kwargs):
+        intelligence.evidence_for(
+            {"kind": "knowledge", "evidence": [{"ref": row["ref"], "quote": row["text"]}]}, [row]
+        )
+
+    monkeypatch.setattr(model, "_analyze", analyze)
+    with pytest.raises(model.InvalidModelOutput) as error:
+        model._analyze_repaired("learner@example.com", [row], knowledge_only=True)
+    assert error.value.details["reason"] == "quote_too_short"
+    assert "attempt=2 reason=quote_too_short" in caplog.text
+    assert "quote_chars=6 minimum_chars=8" in caplog.text
+    assert row["text"] not in caplog.text and row["ref"] not in caplog.text

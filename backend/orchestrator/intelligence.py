@@ -114,7 +114,7 @@ def initialize(owner: str):
 
 
 def next_batch(
-    owner: str, cutoff: datetime, *, knowledge_only=False, review=False, retry_only=False, after_source=0
+    owner: str, cutoff: datetime, *, knowledge_only=False, review=False, retry_only=False, fresh_only=False, after_source=0
 ):
     stage = "select_review_retries" if retry_only else "select_review" if review else "select_batch"
     with learning_activity.stage(stage), bounded_graph_reads(), get_conn() as conn, conn.cursor() as cur:
@@ -136,6 +136,8 @@ def next_batch(
             stamp = "(p.payload->>'sent_at')"
         joins = ""
         conditions = []
+        if fresh_only:
+            conditions.append("f.source_id IS NULL")
         if retry_only:
             joins = f"""JOIN (SELECT source_id,part FROM intelligence_failures
                 WHERE user_email=%(owner)s AND review=%(review)s AND knowledge_only=%(history)s
@@ -714,19 +716,24 @@ def evidence_for(finding, batch):
         row = refs.get(e.get("ref"))
         quote = e.get("quote", "")
         exact_quote = source_quote(quote, row["text"]) if row else None
-        if (
-            not row
-            or not isinstance(quote, str)
-            or not minimum_quote <= len(quote.strip()) <= 1200
-            or exact_quote is None
-            or not minimum_quote <= len(exact_quote.strip()) <= 1200
-        ):
+        reason = None
+        if not row:
+            reason = "unknown_source"
+        elif not isinstance(quote, str) or not quote.strip():
+            reason = "missing_quote"
+        elif len(quote.strip()) < minimum_quote:
+            reason = "quote_too_short"
+        elif len(quote.strip()) > 1200:
+            reason = "quote_too_long"
+        elif exact_quote is None:
+            reason = "non_exact_quote"
+        elif not minimum_quote <= len(exact_quote.strip()) <= 1200:
+            reason = "normalized_quote_length"
+        if reason:
             reject(
-                "invalid_evidence",
-                "unknown_source_or_non_exact_quote",
-                finding=finding,
-                citation=e,
-                allowed_refs=list(refs),
+                "invalid_evidence", reason, finding=finding, citation=e,
+                quote_chars=len(quote.strip()) if isinstance(quote, str) else 0,
+                minimum_chars=minimum_quote, allowed_refs=list(refs),
                 source_text=row["text"] if row else None,
             )
         if is_app_generated(row):

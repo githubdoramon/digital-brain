@@ -296,16 +296,19 @@ minutes; current changes retain their normal short debounce.
 
 ### Targeted review recovery
 
-Due review failures are selected by their exact owner/source/part/mode key before
-normal lookback review. The retry selector includes retained failures outside the
+Due review failures are selected separately by their exact owner/source/part/mode key. The retry selector includes retained failures outside the
 ordinary two-day lookback; paused and not-yet-due parts remain excluded. Successful
 retry commits remove only those failure receipts. Reopening a completed run preserves
 its successful normal-review flag, so it cannot repeatedly review unrelated first-page
 sources. Automatic recovery wakes at most one latest covering completed run, and
-only when there is no existing unfinished run for that owner. Two out of every three committed batches favor the newest due cutoff.
-The third rotates by earliest claim time, with never-started runs first.
-This is calculated from each owner's scheduled batch counts. A blocked model
-poll does not advance the count or repeatedly claim other runs. A review
+only when there is no existing unfinished run for that owner.
+
+Migration 0122 keeps a six-turn counter on each owner's scheduling row. Each
+group of three turns favors fresh work, then recovery on the newest due cutoff,
+then fresh work on the least recently claimed run. Recovery alternates between
+initial failures and review failures. Empty queues yield immediately. Retry
+limits apply only to the recovery batch. A blocked model poll does not advance
+the counter. The scheduler records the chosen queue, turn and batch size. A review
 clears only its own failure and never writes an extraction receipt. Manual
 retry targets the newest covering run per mode. Historical action restrictions,
 leases, source freshness and manual-override checks are unchanged.
@@ -483,3 +486,15 @@ and calendar skips intact. Review failures have separate receipts and appear in
 `review_errors` alongside first-pass `errors`. Request rejections include the
 stage, input estimate, budgets, HTTP status and recognized provider parameter
 and code when available. Raw provider error bodies stay out of these fields.
+
+
+### Citation recovery in 0122
+
+Each extraction and reconciliation request restricts citations to the supplied
+source references and their corresponding span indexes. Knowledge-only requests
+exclude spans below the eight-character minimum. Short replies remain usable for
+event and completion checks. The controller still verifies the original text
+and reference at both stages. The system log records the reason for rejected
+evidence, stage, attempt and numeric span or quote details. Migration 0122
+requeues paused invalid-evidence failures for one isolated attempt and retains
+deferred work, live leases and successful receipts.

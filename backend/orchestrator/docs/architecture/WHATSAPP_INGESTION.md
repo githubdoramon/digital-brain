@@ -574,7 +574,21 @@ reopens stalls caused by empty, repeated or unanswered pages for these retries.
 
 `history_attempt` records overlap and page size. On-demand chunks outside
 waiting chats report cursor state and an optional opaque attempt reference
-when the account has verified the alternate address. This is diagnostic only.
-It cannot advance the other thread. The capture counters distinguish newly
+when the account has verified the alternate address. The capture counters distinguish newly
 inserted inbox projections from duplicate hashes. An inserted projection may
 still describe an existing archive message.
+
+### Verified alternate history addresses in 0122
+
+An on-demand page may advance a waiting cursor for the same account's verified
+phone/LID pair. It must contain an older message and prove overlap at the
+waiting cursor's exact message ID, direction and timestamp. The proof can
+come from the page itself or from the responding chat's archived original
+when its cursor already reaches the oldest returned message. The two
+conversations and their archive records stay separate. A conflicting mapping,
+empty page, different boundary or later page cannot advance the other cursor.
+Only direct page overlap permits an explicit exhaustion signal to cross addresses.
+
+The heartbeat records `alias_cursors_advanced` and counts each overlap outcome.
+Migration 0122 reopens eligible verified-alias stalls for overlap retries.
+A verified mapping on its own does not establish historical coverage.

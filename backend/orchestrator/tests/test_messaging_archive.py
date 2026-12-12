@@ -1897,3 +1897,47 @@ async def test_history_sparse_chat_uses_smaller_pages_then_stalls(database, prot
     assert not await history.request_once(client, account_id, generation)
     with database() as conn:
         assert history.cursor_progress(conn.cursor(), OWNER) == {"stalled.empty_response": 1}
+
+
+@pytest.mark.parametrize("case", ["page", "archive", "direction", "timestamp", "conflict", "empty", "no_overlap"])
+def test_history_verified_alias_requires_shared_message_before_progress(database, proto, case):
+    from collections import Counter
+
+    import whatsapp_history as history
+
+    lid, phone = "987654@lid", "15550000001@s.whatsapp.net"
+    account = ingest(chat=lid, sender=lid)
+    account_id, generation = account["account_id"], account["generation"]
+    request = history.claim_request(account_id, generation)
+    assert request["external_chat_id"] == lid
+    if case == "archive":
+        ingest(chat=phone)
+    with database() as conn:
+        conn.execute("""INSERT INTO messaging_identity_mappings(account_id,lid,phone,conflicted)
+                        VALUES (%s,%s,%s,%s)""", (account_id, lid, phone, case == "conflict"))
+        conn.execute("""INSERT INTO whatsapp_history_cursors
+                     (account_id,external_chat_id,oldest_timestamp_ms,oldest_message_id,oldest_from_me,state,reason)
+                     VALUES (%s,%s,1700000000000,'past',false,'complete','cutoff_reached')""", (account_id, phone))
+    entries = [] if case == "empty" else [("older", "2025-12-01T00:00:00+00:00")]
+    if case not in {"empty", "archive", "no_overlap"}:
+        entries.append(("ABC", "2026-01-01T12:00:00+00:00"))
+    page = whatsapp_history_proto(proto, entries, chat=phone, terminal=2)
+    if case == "direction":
+        page.conversations[0].messages[-1].message.key.fromMe = True
+    if case == "timestamp":
+        page.conversations[0].messages[-1].message.messageTimestamp += 1
+    stats = Counter()
+    accepted = case in {"page", "archive"}
+    assert history.capture_history(account_id, generation, page, "15550000000@s.whatsapp.net",
+                                   outcomes=stats) == int(accepted)
+    assert stats["alias_cursors_advanced"] == int(accepted)
+    if accepted:
+        assert stats[f"alias_{case}_overlap"] == 1
+        assert history.observe_history(account_id, generation, page) == 0
+        assert not history.finish_send(account_id, generation, request, "late")
+    with database() as conn:
+        cursors = {r["external_chat_id"]: r for r in conn.execute("SELECT * FROM whatsapp_history_cursors")}
+        assert cursors[phone]["state"] == "complete"
+        assert cursors[lid]["oldest_message_id"] == ("older" if accepted else "ABC")
+        assert cursors[lid]["state"] == ("ready" if accepted else "waiting")
+        assert cursors[lid]["attempts"] == (0 if accepted else 1)
