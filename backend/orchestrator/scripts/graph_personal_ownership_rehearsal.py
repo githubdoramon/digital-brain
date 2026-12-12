@@ -98,7 +98,7 @@ def run():
                        ('fixture','b','anchor',false,1700000000000,'stalled',3,'source_unavailable'),
                        ('fixture','c','anchor',false,1700000000000,'complete',1,'source_exhausted')""")
             conn.commit()
-        assert run_pending_migrations() == ["0120_calendar_and_history.sql"]
+        assert run_pending_migrations() == ["0120_calendar_and_history.sql", "0121_bounded_recovery.sql"]
         with as_viewer(OWNER), db.get_conn() as conn:
             import intelligence
 

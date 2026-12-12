@@ -139,9 +139,28 @@ def request_rejection(response):
         code = "unsupported_response_format"
     elif any(s in body for s in ("invalid_json_schema", "invalid schema")):
         code = "invalid_response_schema"
-    return LLMRequestRejected(
+    rejected = LLMRequestRejected(
         code, response=response, limit=limit, input_limit=input_limit, context_limit=context_limit
     )
+    # Do not export arbitrary provider values, even from structured fields.
+    try:
+        envelope = json.loads(body)
+    except (ValueError, RecursionError):
+        envelope = None
+    error = envelope.get("error") if isinstance(envelope, dict) else None
+    if isinstance(error, dict):
+        rejected.provider_fields = {}
+        for key, allowed in (
+            ("param", {"messages", "model", "response_format", "max_tokens", "max_completion_tokens",
+                       "reasoning_effort", "reasoning", "temperature", "stream", "tools"}),
+            ("code", {"invalid_value", "unsupported_value", "unsupported_parameter",
+                      "invalid_request_error", "context_length_exceeded", "invalid_json_schema",
+                      "model_not_found", "string_above_max_length", "content_filter"}),
+        ):
+            value = error.get(key)
+            if isinstance(value, str) and value in allowed:
+                rejected.provider_fields["provider_" + key] = value
+    return rejected
 
 
 def failure_code(error):

@@ -116,6 +116,22 @@ def _attempt_ref(token):
     return hashlib.sha256(token.encode()).hexdigest()[:12] if token else None
 
 
+def _waiting_alias(cur, account_id, chat):
+    # A verified identity link is diagnostic evidence only. Distinct threads
+    # can have different history boundaries, even for the same person.
+    if not chat.endswith(("@lid", "@s.whatsapp.net")):
+        return None
+    cur.execute(
+        """SELECT h.request_token FROM messaging_identity_mappings m
+           JOIN whatsapp_history_cursors h ON h.account_id=m.account_id
+             AND h.external_chat_id=CASE WHEN m.lid=%s THEN m.phone ELSE m.lid END
+           WHERE m.account_id=%s AND NOT m.conflicted AND (m.lid=%s OR m.phone=%s)
+             AND h.state='waiting' AND h.request_token IS NOT NULL""",
+        (chat, account_id, chat, chat),
+    )
+    return cur.fetchone()
+
+
 def observe_history(account_id: str, generation: int, proto, *, outcomes=None, traces=None):
     """Call only after every accepted projection in the chunk has committed."""
     cutoff_ms = int(history_cutoff().timestamp() * 1000)
@@ -172,6 +188,21 @@ def observe_history(account_id: str, generation: int, proto, *, outcomes=None, t
             current = cur.fetchone()
             waiting = bool(current and current["state"] == HistoryState.WAITING.value)
             moved = False
+            if on_demand and not waiting:
+                alias = _waiting_alias(cur, account_id, chat)
+                state = current["state"] if current else "new"
+                counts[f"unmatched_{state}_chunks"] += 1
+                counts["unmatched_messages"] += len(conversation.messages)
+                if alias:
+                    counts["unmatched_verified_alias"] += 1
+                if traces is not None and len(traces) < 12:
+                    traces.append({
+                        "kind": "history_attempt", "stage": "unmatched_chat_chunk",
+                        "chat_type": chat.split("@")[1], "cursor_state": state,
+                        "messages": len(conversation.messages), "anchors": len(anchors),
+                        "transfer": marker,
+                        "alias_attempt_ref": _attempt_ref(alias["request_token"]) if alias else None,
+                    })
             if waiting:
                 counts["waiting_conversations_matched"] += 1
                 if not anchors:
@@ -274,7 +305,7 @@ def capture_history(account_id: str, generation: int, proto, self_jid: str, *, o
     ):
         batch.append((record, message_proto))
         if len(batch) == MAX_BATCH:
-            accepted = stage_records(account_id, generation, [record for record, _ in batch])
+            accepted = stage_records(account_id, generation, [record for record, _ in batch], outcomes=counts)
             accepted_records += accepted
             if accepted:
                 from whatsapp_media import store_seed
@@ -282,7 +313,7 @@ def capture_history(account_id: str, generation: int, proto, self_jid: str, *, o
                     store_seed(account_id, record, source)
             batch = []
     if batch:
-        accepted = stage_records(account_id, generation, [record for record, _ in batch])
+        accepted = stage_records(account_id, generation, [record for record, _ in batch], outcomes=counts)
         accepted_records += accepted
         if accepted:
             from whatsapp_media import store_seed
@@ -295,6 +326,29 @@ def capture_history(account_id: str, generation: int, proto, self_jid: str, *, o
     from whatsapp_media import recover_history_seeds
     recover_history_seeds(account_id, generation, proto, self_jid, connect=get_conn)
     return advanced
+
+
+def _request_anchor(cur, account_id, row):
+    """Retry from a real nearby message without moving the durable boundary."""
+    if not row["attempts"] or row["reason"] == "request_failed":
+        return
+    # A bootstrap anchor may be a control record or no longer on the phone.
+    # Ask for an overlapping page. Never synthesize a timestamp or message key.
+    cur.execute(
+        """SELECT m.external_id, m.outgoing, (extract(epoch FROM m.sent_at)*1000)::bigint AS stamp
+           FROM messaging_conversations c JOIN messaging_messages m USING(account_id,conversation_id)
+           WHERE c.account_id=%s AND c.external_id=%s AND NOT m.deleted
+             AND m.revision_priority=0 AND m.external_id<>%s
+             AND m.sent_at>=to_timestamp(%s / 1000.0)
+           ORDER BY m.sent_at,m.message_id LIMIT 2""",
+        (account_id, row["external_chat_id"], row["oldest_message_id"], row["oldest_timestamp_ms"]),
+    )
+    nearby = cur.fetchall()
+    if nearby:
+        index = min(row["attempts"], len(nearby)) - 1
+        candidate = nearby[index]
+        row.update(oldest_message_id=candidate["external_id"], oldest_from_me=candidate["outgoing"],
+                   oldest_timestamp_ms=candidate["stamp"], overlap=index + 1)
 
 
 def claim_request(account_id: str, generation: int) -> dict | None:
@@ -348,6 +402,7 @@ def claim_request(account_id: str, generation: int) -> dict | None:
         )
         row = cur.fetchone()
         if row:
+            _request_anchor(cur, account_id, row)
             row["request_token"] = uuid4().hex
             cur.execute(
                 """UPDATE whatsapp_history_cursors SET state = 'waiting', attempts = attempts + 1,
@@ -396,6 +451,11 @@ async def request_once(client, account_id: str, generation: int, *, on_progress=
         return False
     request_id = None
     server = "unknown"
+    # Sparse chats may run out of alternative anchors. Try smaller pages
+    # without changing the boundary or inferring that the chat is exhausted.
+    count = REQUEST_COUNT
+    if request["attempts"] > request.get("overlap", 0) and request["reason"] != "request_failed":
+        count = 50 if request["attempts"] == 1 else 25
     try:
         if on_progress:
             on_progress("history_send")
@@ -408,7 +468,7 @@ async def request_once(client, account_id: str, generation: int, *, on_progress=
                 # Tryx forwards this integer unchanged. WhatsApp's on-demand
                 # field is named *Ms but takes Unix seconds (whatsmeow send.go).
                 request["oldest_timestamp_ms"] // 1000,
-                REQUEST_COUNT,
+                count,
             ),
             timeout=30,
         )
@@ -420,6 +480,8 @@ async def request_once(client, account_id: str, generation: int, *, on_progress=
         if on_trace:
             on_trace({"kind": "history_attempt", "stage": "send_result",
                       "attempt_ref": _attempt_ref(request["request_token"]), "attempt": request["attempts"] + 1,
+                      "overlap": request.get("overlap", 0), "page_size": count,
+                      "previous_reason": _reason(request["reason"]),
                       "timestamp_unit": "seconds", "chat_type": server,
                       "anchor_outgoing": request["oldest_from_me"],
                       "send_receipt": bool(request_id), "saved": saved})

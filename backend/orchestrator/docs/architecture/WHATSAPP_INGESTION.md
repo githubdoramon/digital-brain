@@ -562,3 +562,19 @@ the local attempt active at observation time. A delayed chunk can belong to an o
 request. The response diagnostic includes the sync type, transfer marker, optional
 end flag, message and usable-anchor counts, missing ID/timestamp counts, and cursor
 movement. An empty chunk alone cannot establish that the phone has exhausted history.
+
+### Empty-page recovery in 0121
+
+After a page fails to advance, the next two requests can start one and two
+archived originals later in the same chat. Only non-deleted original messages
+qualify. Sparse chats use smaller pages when no further anchor is available.
+The overlap changes only the outgoing request. The stored boundary and
+same-second deduplication still govern progress after staging. Migration 0121
+reopens stalls caused by empty, repeated or unanswered pages for these retries.
+
+`history_attempt` records overlap and page size. On-demand chunks outside
+waiting chats report cursor state and an optional opaque attempt reference
+when the account has verified the alternate address. This is diagnostic only.
+It cannot advance the other thread. The capture counters distinguish newly
+inserted inbox projections from duplicate hashes. An inserted projection may
+still describe an existing archive message.

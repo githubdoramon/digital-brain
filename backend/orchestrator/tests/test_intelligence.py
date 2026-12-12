@@ -655,9 +655,12 @@ def test_subject_repair_receives_rejected_ref_and_commits_supported_result(datab
             {"findings": [invalid]},
             {"findings": [invalid]},
             {"findings": [valid]},
-            {"findings": [valid]},
         ]
     )
+    from unittest.mock import Mock
+
+    lookup = Mock(wraps=store.context_for)
+    monkeypatch.setattr(store, "context_for", lookup)
     calls = []
 
     def ask(prompt, **kwargs):
@@ -666,6 +669,9 @@ def test_subject_repair_receives_rejected_ref_and_commits_supported_result(datab
 
     monkeypatch.setattr(model, "call_llm_json", ask)
     ctx, fs = model.analyze(OWNER, batch, knowledge_only=True)
+    assert lookup.call_count == 2
+    assert len(calls) == 3
+    assert calls[2]["candidates"] == calls[1]["candidates"]
     feedback = calls[2]["validation_feedback"]
     assert feedback["code"] == "invalid_subject"
     assert feedback["details"]["rejected_refs"] == ["contact:missing"]

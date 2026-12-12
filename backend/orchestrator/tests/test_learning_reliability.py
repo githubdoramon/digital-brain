@@ -432,3 +432,20 @@ def test_sync_stream_uses_reasoning_timeout(monkeypatch):
         {"model": "smart-test", "messages": [], "reasoning_effort": "medium"}, timeout=90
     )
     assert post.call_args.kwargs["timeout"] == 300
+
+
+def test_rejected_learning_request_reports_only_safe_provider_fields(monkeypatch, caplog):
+    error = policy.request_rejection(response(400, {
+        "error": {"code": "unsupported_parameter", "param": "reasoning_effort",
+                  "message": "sensitive echoed input"}
+    }))
+    monkeypatch.setattr(model, "call_llm_json", MagicMock(side_effect=error))
+    with pytest.raises(policy.LLMRequestRejected):
+        model._ask_validated({"sources": []}, phase="Extract supported candidates")
+    assert error.details["provider_param"] == "reasoning_effort"
+    assert error.details["provider_code"] == "unsupported_parameter"
+    assert error.details["stage"] == "extraction" and error.details["http_status"] == 400
+    assert "sensitive echoed input" not in caplog.text
+    assert "unsupported_parameter" in caplog.text
+    other = policy.request_rejection(response(422, {"error": {"code": "private", "param": ["private"]}}))
+    assert other.provider_fields == {}

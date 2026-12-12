@@ -1,7 +1,7 @@
 # ruff: noqa: F811
 """Exact retry ownership, bounded history, and demand-driven original evidence."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -156,6 +156,7 @@ def test_six_month_scope_keeps_old_evidence_and_on_demand_retrieval_learns_it(
     report = learning_progress.snapshot(OWNER)
     assert report["history_policy"] == {"automatic_months": 6, "older_on_demand": True}
     assert report["learning"]["history"]["available_on_demand"] == 2
+    assert report["learning"]["history"]["oldest_pending_source_at"] == datetime.fromisoformat(recent)
     assert report["learning"]["history"]["remaining"] == 2
     seen = []
     monkeypatch.setattr(

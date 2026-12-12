@@ -61,7 +61,7 @@ def _merge(rows, *, unit="source_parts"):
         if row["phase"] != "available_on_demand":
             result["total"] += row["count"]
         result[row["phase"]] += row["count"]
-        if row["phase"] != "processed":
+        if row["phase"] not in {"processed", "available_on_demand"}:
             for field in (
                 "oldest_pending_observed_at",
                 "oldest_pending_source_at",
@@ -207,16 +207,18 @@ def _intelligence(cur, owner, cutoff):
         counts = _empty()
         counts.update({key.removesuffix("_parts"): value for key, value in coverage.items()})
         cur.execute(
-            """SELECT f.error_code,COUNT(*) AS count FROM intelligence_failures f
+            """SELECT f.error_code,f.review,COUNT(*) AS count FROM intelligence_failures f
             JOIN intelligence_sources s USING(source_id)
             WHERE f.user_email=%s AND f.knowledge_only=%s AND s.observed_at<=%s
                 AND (s.owner_email IS NULL OR s.owner_email=%s)
                 AND (f.review OR NOT EXISTS(SELECT 1 FROM intelligence_processed p
                     WHERE p.user_email=f.user_email AND p.source_id=f.source_id AND p.part=f.part))
-            GROUP BY f.error_code""",
+            GROUP BY f.error_code,f.review""",
             (owner, historical, cutoff, owner),
         )
-        counts["errors"] = {row["error_code"]: row["count"] for row in cur.fetchall()}
+        failures = cur.fetchall()
+        counts["errors"] = {r["error_code"]: r["count"] for r in failures if not r["review"]}
+        counts["review_errors"] = {r["error_code"]: r["count"] for r in failures if r["review"]}
         lanes[name] = counts
     # Retained as an explicit retired lane for older clients; no work is scheduled here.
     lanes["history"] = {**_empty(), "retired": True, "review_retrying": 0, "review_paused": 0}
@@ -451,6 +453,9 @@ def log_delivery_sample(owner):
                           count(*) FILTER (WHERE h.state='waiting' AND h.request_id IS NOT NULL) AS sent_waiting,
                           count(*) FILTER (WHERE h.state='waiting' AND h.request_id IS NULL) AS send_unconfirmed,
                           count(*) FILTER (WHERE h.state='waiting' AND h.next_attempt_at<=now()) AS overdue,
+                          count(*) FILTER (WHERE h.state IN ('waiting','stalled') AND h.reason='empty_response') AS empty_responses,
+                          count(*) FILTER (WHERE h.state IN ('waiting','stalled') AND h.reason='repeated_page') AS repeated_pages,
+                          count(*) FILTER (WHERE h.state='stalled') AS stalled,
                           count(*) FILTER (WHERE h.state='stalled' AND h.reason='response_timeout') AS response_timeouts,
                           count(*) FILTER (WHERE h.state='stalled' AND h.reason='request_failed') AS send_failures,
                           count(*) FILTER (WHERE h.state='stalled' AND h.reason='send_unconfirmed') AS stalled_unconfirmed,

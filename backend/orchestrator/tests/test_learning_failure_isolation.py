@@ -178,3 +178,38 @@ def test_scheduled_recovery_migration_wakes_covering_run_and_preserves_other_fai
     scheduled.requeue_deferred(OWNER)
     assert scheduled.claim_run({OWNER}) is not None
     assert len(store.next_batch(OWNER, FUTURE)) == 1
+
+
+def test_bounded_recovery_preserves_skips_leases_and_completed_history(database):
+    setup_owner(database)
+    ids = queue(database, 4)
+    migration = Path(__file__).parents[1] / "db_migrations/0121_bounded_recovery.sql"
+    with database() as conn:
+        conn.execute("ALTER TABLE intelligence_processed ADD COLUMN skip_reason text")
+        conn.execute("UPDATE knowledge_learning SET status='failed',attempts=3,error_code='invalid_request'")
+        conn.execute("UPDATE knowledge_learning SET status='deferred' WHERE source_id=%s", (ids[1],))
+        conn.execute("UPDATE knowledge_learning SET lease_until=now()+interval '1 hour' WHERE source_id=%s", (ids[2],))
+        conn.execute("UPDATE knowledge_learning SET status='done' WHERE source_id=%s", (ids[3],))
+        conn.execute("""INSERT INTO intelligence_processed(user_email,source_id,part,skip_reason)
+                        VALUES (%s,%s,0,'superseded'),(%s,%s,0,NULL)""", (OWNER, ids[1], OWNER, ids[2]))
+        conn.execute("""INSERT INTO intelligence_failures
+                     (user_email,source_id,part,review,knowledge_only,attempts,error_code,next_attempt_at)
+                     SELECT %s,id,0,review,false,3,'invalid_evidence',NULL
+                     FROM unnest(%s::bigint[]) id CROSS JOIN (VALUES (true),(false)) AS f(review)""", (OWNER, ids[:3]))
+        conn.execute("INSERT INTO messaging_accounts(account_id,provider,user_email) VALUES ('w','whatsapp',%s)", (OWNER,))
+        conn.execute("""INSERT INTO whatsapp_history_cursors
+                     (account_id,external_chat_id,oldest_message_id,oldest_from_me,oldest_timestamp_ms,state,attempts,reason)
+                     VALUES ('w','a','key',false,1000,'stalled',3,'empty_response'),
+                            ('w','b','key',false,1000,'stalled',3,'source_unavailable'),
+                            ('w','c','key',false,1000,'complete',1,'source_exhausted')""")
+        conn.execute(migration.read_text().split("\n", 1)[1])
+        assert [(r["source_id"], r["review"]) for r in conn.execute(
+            """SELECT * FROM intelligence_failures WHERE attempts=2 AND batch_limit=1
+               AND next_attempt_at<=now() ORDER BY source_id,review"""
+        )] == [(ids[0], False), (ids[0], True), (ids[2], True)]
+        assert [(r["state"], r["attempts"]) for r in conn.execute(
+            "SELECT * FROM whatsapp_history_cursors ORDER BY external_chat_id"
+        )] == [("ready", 1), ("stalled", 3), ("complete", 1)]
+    rows = states(database)
+    assert rows[ids[0]]["status"] == "pending" and rows[ids[0]]["attempts"] == 2
+    assert [rows[i]["status"] for i in ids[1:]] == ["deferred", "failed", "done"]

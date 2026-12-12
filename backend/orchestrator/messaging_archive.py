@@ -218,7 +218,10 @@ def _eligible_arrival(cur, account_id, record, cutoff=None):
     return cur.fetchone() is not None
 
 
-def stage_records(account_id: str, generation: int, records: list[dict], *, selection_version: int | None = None) -> int:
+def stage_records(
+    account_id: str, generation: int, records: list[dict], *,
+    selection_version: int | None = None, outcomes: Counter | None = None,
+) -> int:
     if len(records) > MAX_BATCH:
         raise ValueError("batch_too_large")
     with get_conn() as conn, conn.cursor() as cur:
@@ -286,6 +289,7 @@ def stage_records(account_id: str, generation: int, records: list[dict], *, sele
             or size["bytes"] + sum(len(json.dumps(r).encode()) for r in records) > 128 * 1024 * 1024
         ):
             raise ValueError("queue_full")
+        inserted = 0
         for record in records:
             digest = stable_id(json.dumps(record, sort_keys=True))
             cur.execute(
@@ -293,12 +297,16 @@ def stage_records(account_id: str, generation: int, records: list[dict], *, sele
                 VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING""",
                 (account_id, generation, digest, Jsonb(record)),
             )
+            inserted += cur.rowcount
         if records:
             cur.execute(
                 "UPDATE messaging_accounts SET last_capture_at = NOW() WHERE account_id = %s",
                 (account_id,),
             )
         conn.commit()
+    if outcomes is not None:
+        outcomes["inserted_inbox_projections"] += inserted
+        outcomes["duplicate_inbox_projections"] += len(records) - inserted
     return len(records)
 
 

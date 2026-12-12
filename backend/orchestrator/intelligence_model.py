@@ -6,6 +6,9 @@ import json
 import time
 import traceback
 import uuid
+from copy import deepcopy
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -537,6 +540,14 @@ def _ask_validated(payload, *, phase):
                 "do not omit facts merely to shorten the response."
             )
         except LLMRequestRejected as exc:
+            exc.details = {
+                "stage": stage, "attempt": attempt + 1, "source_parts": len(fitted["sources"]),
+                "input_estimate": input_estimate(fitted, system, response_format),
+                "input_budget": budget, "output_budget": output,
+                "http_status": getattr(exc.response, "status_code", None),
+                **getattr(exc, "provider_fields", {}),
+            }
+            logger.warning("[intelligence] request_rejected reason=%s details=%s", exc.code, exc.details)
             if exc.code != "context_length_exceeded" or attempt:
                 raise
             # This is a changed request, never a blind retry of the rejected input.
@@ -824,14 +835,33 @@ def _restore_speaker_binding(candidates, reconciled, batch, context):
                 break
 
 
-def _reconcile(owner, batch, payload, candidates, context):
+@dataclass
+class _AnalysisSnapshot:
+    """Private to one batch and its single repair. Never reused across claims."""
+
+    owner: str
+    knowledge_only: bool
+    contexts: dict = dataclass_field(default_factory=dict)
+    candidates: dict | None = None
+    completions: dict = dataclass_field(default_factory=dict)
+
+    def context(self, rows, query=""):
+        key = (tuple(row["ref"] for row in rows), query)
+        if key not in self.contexts:
+            self.contexts[key] = intelligence.context_for(
+                self.owner, rows, query, work_graph=not self.knowledge_only,
+                knowledge_only=self.knowledge_only,
+            )
+        # Reconciliation merges bindings and validation mutates the working copy.
+        return deepcopy(self.contexts[key])
+
+
+def _reconcile(owner, batch, payload, candidates, context, *, snapshot=None):
     refs = {e["ref"] for finding in candidates for e in finding["evidence"]}
     cited_batch = [row for row in batch if row["ref"] in refs]
-    related = intelligence.context_for(
-        owner,
-        cited_batch,
-        " ".join(f["statement"] + " " + (f.get("project_goal") or "") for f in candidates),
-        work_graph=not payload.get("knowledge_only"), knowledge_only=bool(payload.get("knowledge_only")),
+    snapshot = snapshot or _AnalysisSnapshot(owner, bool(payload.get("knowledge_only")))
+    related = snapshot.context(
+        cited_batch, " ".join(f["statement"] + " " + (f.get("project_goal") or "") for f in candidates)
     )
     # References already resolved during extraction must remain visible in phase 2.
     anchors = {
@@ -893,8 +923,8 @@ def _reconcile(owner, batch, payload, candidates, context):
             "[intelligence] reconciliation_split reason=%s candidates=%d", exc.code, len(candidates)
         )
         middle = len(candidates) // 2
-        left = _reconcile(owner, batch, payload, candidates[:middle], context)
-        right = _reconcile(owner, batch, payload, candidates[middle:], context)
+        left = _reconcile(owner, batch, payload, candidates[:middle], context, snapshot=snapshot)
+        right = _reconcile(owner, batch, payload, candidates[middle:], context, snapshot=snapshot)
         return {
             "findings": left["findings"] + right["findings"],
             "deferred_refs": list(
@@ -931,13 +961,18 @@ def _reconcile(owner, batch, payload, candidates, context):
 
 
 def _analyze_repaired(owner, batch, *, knowledge_only=False, split_evidence=False):
+    snapshot = _AnalysisSnapshot(owner, knowledge_only)
     repair_hint = None
     for attempt in range(2):
         if attempt:
-            logger.info("[intelligence] repair_requested reason=%s attempt=1", repair_hint["code"])
+            logger.info(
+                "[intelligence] repair_requested reason=%s attempt=1 stage=%s cached_contexts=%d",
+                repair_hint["code"], "reconciliation" if snapshot.candidates else "extraction",
+                len(snapshot.contexts),
+            )
             diagnostic("intelligence_repair_requested", feedback=repair_hint)
         try:
-            return _analyze(owner, batch, knowledge_only=knowledge_only, repair_hint=repair_hint)
+            return _analyze(owner, batch, knowledge_only=knowledge_only, repair_hint=repair_hint, snapshot=snapshot)
         except InvalidModelOutput as exc:
             if split_evidence and exc.code == "invalid_evidence":
                 raise
@@ -1081,7 +1116,37 @@ status update about a different item, ambiguous reply, or partial delivery leave
     return findings
 
 
-def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None):
+def _extract_candidates(payload, context, eligible):
+    candidates = _ask(
+        payload,
+        phase="Extract supported candidates from primary_refs. Every finding must cite a primary source; other sources only clarify it. Check supplied project goals first. For records directly about an existing project use kind=project_link with its project_id, existing_id=null and confidence=high. Empty findings is valid.",
+    )
+    if (
+        len(candidates["findings"]) >= intelligence.MAX_FINDINGS
+        and len(payload["primary_refs"]) > 1
+    ):
+        # A full response may have omitted further supported facts. Split the
+        # evidence before receipts advance, rather than accepting a saturated batch.
+        raise LLMRequestRejected("finding_capacity")
+    candidates["findings"] = [
+        normalize_finding(finding, context) for finding in candidates["findings"]
+    ]
+    if not set(candidates.get("deferred_refs", [])).issubset({r["ref"] for r in eligible}):
+        raise InvalidModelOutput("invalid_evidence", {"reason": "unknown_deferred_ref"})
+    # Resolve selected source spans before spending a reconciliation call.
+    try:
+        for finding in expand_citations(candidates, eligible)["findings"]:
+            intelligence.evidence_for(finding, eligible)
+    except InvalidModelOutput:
+        raise
+    except LearningValidationError as exc:
+        raise InvalidModelOutput(exc.code, exc.details) from None
+    except ValueError:
+        raise InvalidModelOutput("invalid_evidence") from None
+    return candidates
+
+
+def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=None):
     eligible = eligible_sources(batch)
     diagnostic(
         "intelligence_sources_selected",
@@ -1101,7 +1166,8 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None):
     )
     if not eligible:
         return {}, []
-    context = intelligence.context_for(owner, eligible, work_graph=not knowledge_only, knowledge_only=knowledge_only)
+    snapshot = snapshot or _AnalysisSnapshot(owner, knowledge_only)
+    context = snapshot.context(eligible)
     primary_refs = [r["ref"] for r in eligible if not r.get("supporting")]
     supplied = {r["ref"] for r in eligible}
     eligible = eligible + [r for r in context.get("graph_sources", []) if r["ref"] not in supplied][:8]
@@ -1165,30 +1231,12 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None):
             "instruction": "Regenerate findings. Cite only supplied span indices with quote=null. "
             "Omit unsupported findings; never invent evidence or IDs to repair a rejection.",
         }
-    candidates = _ask(
-        payload,
-        phase="Extract supported candidates from primary_refs. Every finding must cite a primary source; other sources only clarify it. Check supplied project goals first. For records directly about an existing project use kind=project_link with its project_id, existing_id=null and confidence=high. Empty findings is valid.",
-    )
-    if (
-        len(candidates["findings"]) >= intelligence.MAX_FINDINGS
-        and len(payload["primary_refs"]) > 1
-    ):
-        # A full response may have omitted further supported facts. Split the
-        # evidence before receipts advance, rather than accepting a saturated batch.
-        raise LLMRequestRejected("finding_capacity")
-    candidates["findings"] = [
-        normalize_finding(finding, context) for finding in candidates["findings"]
-    ]
-    # Resolve selected source spans before spending a reconciliation call.
-    try:
-        for finding in expand_citations(candidates, eligible)["findings"]:
-            intelligence.evidence_for(finding, eligible)
-    except InvalidModelOutput:
-        raise
-    except LearningValidationError as exc:
-        raise InvalidModelOutput(exc.code, exc.details) from None
-    except ValueError:
-        raise InvalidModelOutput("invalid_evidence") from None
+    if snapshot.candidates is None:
+        candidates = _extract_candidates(payload, context, eligible)
+        if candidates["findings"]:
+            snapshot.candidates = deepcopy(candidates)
+    else:
+        candidates = deepcopy(snapshot.candidates)
     # A second retrieval based on candidate descriptions finds paraphrased existing
     # work that shares few words with the raw conversation.
     if candidates["findings"]:
@@ -1202,6 +1250,7 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None):
                 payload,
                 candidates["findings"][offset : offset + intelligence.MAX_FINDINGS],
                 context,
+                snapshot=snapshot,
             )
             reconciled["findings"].extend(result["findings"])
             reconciled["deferred_refs"].extend(result.get("deferred_refs", []))
@@ -1212,7 +1261,12 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None):
     existing = {f.get("existing_id") for f in candidates["findings"] if f["kind"] == "complete"}
     targets = _completion_targets(actionable, context, existing) if actionable and not knowledge_only else []
     if targets:
-        checked = _select_completions(actionable, targets, context)
+        # Targets can change after reconciliation. Reuse an independent check
+        # only for the same ordered set within this immutable source snapshot.
+        target_ids = tuple(t["todo_id"] for t in targets)
+        if target_ids not in snapshot.completions:
+            snapshot.completions[target_ids] = _select_completions(actionable, targets, context)
+        checked = deepcopy(snapshot.completions[target_ids])
         candidates["findings"].extend(checked[:intelligence.MAX_FINDINGS-len(candidates["findings"])])
     try:
         findings = intelligence.validate_findings(

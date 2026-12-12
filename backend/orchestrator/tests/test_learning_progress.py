@@ -415,3 +415,16 @@ def test_query_costs_include_repeated_short_queries(monkeypatch):
     assert row["count"] == 501 and row["total_ms"] == 102000
     assert row["p95_upper_ms"] == 256 and row["max_ms"] == 2000
     assert not activity.drain_queries()
+
+
+def test_scheduled_errors_separate_later_review_from_initial_work(database):
+    setup_owner(database)
+    part = source(database, "item", historical=False, kind="message", sent="2026-01-03T00:00:00+00:00")
+    with database() as conn:
+        conn.execute("""INSERT INTO intelligence_failures
+                     (user_email,source_id,part,review,knowledge_only,error_code,attempts,next_attempt_at)
+                     VALUES (%s,%s,0,false,false,'invalid_request',3,NULL),
+                            (%s,%s,0,true,false,'invalid_evidence',3,NULL)""", (OWNER, part, OWNER, part))
+    lane = progress.snapshot(OWNER)["intelligence"]["scheduled"]
+    assert lane["errors"] == {"invalid_request": 1}
+    assert lane["review_errors"] == {"invalid_evidence": 1}

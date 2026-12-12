@@ -467,3 +467,19 @@ minute between maintenance passes. Queued learning and summary workers
 check admission in memory between database polls. A project brief enters
 its model session only after a successful database claim, so empty polls
 during a retry delay cannot withdraw the waiting request.
+
+### Validation repair and replay in 0121
+
+Each analysis keeps its context lookups private to one owner and batch. After
+extraction passes schema, deferred-reference and citation checks, a rejected
+reconciliation gets one repair using the original candidates. A failure during
+extraction still repairs extraction. Reconciliation, controller validation and
+commit-time currentness checks remain mandatory. The snapshot expires on return,
+including when work splits or leaves the worker.
+
+Migration 0121 gives paused model and validation failures one additional
+single-part attempt. It keeps existing receipts, live leases, deferred evidence
+and calendar skips intact. Review failures have separate receipts and appear in
+`review_errors` alongside first-pass `errors`. Request rejections include the
+stage, input estimate, budgets, HTTP status and recognized provider parameter
+and code when available. Raw provider error bodies stay out of these fields.

@@ -1281,7 +1281,7 @@ def test_whatsapp_history_advances_only_after_capture_and_deduplicates_pages(
     chunk = whatsapp_history_proto(proto, [("older", "2025-12-01T00:00:00+00:00")])
     original_stage = archive.stage_records
 
-    def fail(*_args):
+    def fail(*_args, **_kwargs):
         raise RuntimeError("database_unavailable")
 
     monkeypatch.setattr(archive, "stage_records", fail)
@@ -1810,3 +1810,90 @@ def test_chat_discovers_exchange_without_keywords_and_retains_exact_message_look
     assert [row["body"] for row in exchange["messages"]] == ["Shall we move the demo to Thursday?", "Yes, the new date works."]
     single = handle_get_message({**detail, "view": "single"}, user_email=OWNER)["conversation"]
     assert [row["message_id"] for row in single["messages"]] == [hit["message_id"]]
+
+
+@pytest.mark.asyncio
+async def test_history_overlaps_after_empty_without_advancing_on_recent_messages(database, proto):
+    from unittest.mock import AsyncMock
+
+    import whatsapp_history as history
+
+    account = ingest()
+    ingest(id="B", time="2026-01-01T12:01:00+00:00")
+    ingest(id="C", time="2026-01-01T12:02:00+00:00")
+    account_id, generation = account["account_id"], account["generation"]
+    method = AsyncMock(return_value="receipt")
+    client = SimpleNamespace(advanced=SimpleNamespace(fetch_message_history=method))
+    traces = []
+    for attempt, (key, page, expected) in enumerate((
+        ("ABC", [], 0),
+        ("B", [("ABC", "2026-01-01T12:00:00+00:00")], 0),
+        ("C", [("older", "2025-12-01T00:00:00+00:00")], 1),
+    )):
+        history_due(database, account_id)
+        assert await history.request_once(client, account_id, generation, on_trace=traces.append)
+        assert method.call_args.args[1:] == (key, False, 1767268800 + attempt * 60, 100)
+        assert traces[-1]["overlap"] == attempt
+        with database() as conn:
+            assert conn.execute("SELECT oldest_message_id FROM whatsapp_history_cursors").fetchone()["oldest_message_id"] == "ABC"
+        assert history.observe_history(account_id, generation, whatsapp_history_proto(proto, page, terminal=2)) == expected
+    with database() as conn:
+        row = conn.execute("SELECT * FROM whatsapp_history_cursors").fetchone()
+        assert row["oldest_message_id"] == "older" and row["attempts"] == 0
+
+
+@pytest.mark.parametrize("conflicted", [False, True])
+def test_unmatched_history_correlates_verified_alias_without_merging_cursors(database, proto, conflicted):
+    import whatsapp_history as history
+
+    account = ingest()
+    account_id, generation = account["account_id"], account["generation"]
+    request = history.claim_request(account_id, generation)
+    with database() as conn:
+        conn.execute("""INSERT INTO messaging_identity_mappings(account_id,lid,phone,conflicted)
+                        VALUES (%s,'987654@lid',%s,%s)""", (account_id, request["external_chat_id"], conflicted))
+    page = whatsapp_history_proto(proto, [("older", "2025-12-01T00:00:00+00:00")], chat="987654@lid")
+    traces = []
+    history.observe_history(account_id, generation, page, traces=traces)
+    assert traces[0]["alias_attempt_ref"] == (None if conflicted else history._attempt_ref(request["request_token"]))
+    assert traces[0]["messages"] == 1 and traces[0]["cursor_state"] == "new"
+    assert "987654" not in repr(traces) and request["external_chat_id"] not in repr(traces)
+    with database() as conn:
+        assert conn.execute("SELECT oldest_message_id FROM whatsapp_history_cursors WHERE state='waiting'").fetchone()["oldest_message_id"] == "ABC"
+
+
+def test_history_counts_replayed_inbox_projections_separately(database, proto):
+    from collections import Counter
+
+    import whatsapp_history as history
+
+    account = ingest()
+    page = whatsapp_history_proto(proto, [("old", "2025-12-01T12:00:00+00:00")])
+    stats = Counter()
+    for _ in range(2):
+        history.capture_history(account["account_id"], account["generation"], page,
+                                "15550000000@s.whatsapp.net", outcomes=stats)
+        archive.drain_once()
+    assert stats["accepted_inbox_projections"] == 2
+    assert stats["inserted_inbox_projections"] == stats["duplicate_inbox_projections"] == 1
+
+
+@pytest.mark.asyncio
+async def test_history_sparse_chat_uses_smaller_pages_then_stalls(database, proto):
+    from unittest.mock import AsyncMock
+
+    import whatsapp_history as history
+
+    account = ingest()
+    account_id, generation = account["account_id"], account["generation"]
+    method = AsyncMock(return_value="receipt")
+    client = SimpleNamespace(advanced=SimpleNamespace(fetch_message_history=method))
+    for count in (100, 50, 25):
+        history_due(database, account_id)
+        assert await history.request_once(client, account_id, generation)
+        assert method.call_args.args[1:] == ("ABC", False, 1767268800, count)
+        history.observe_history(account_id, generation, whatsapp_history_proto(proto, [], terminal=2))
+    history_due(database, account_id)
+    assert not await history.request_once(client, account_id, generation)
+    with database() as conn:
+        assert history.cursor_progress(conn.cursor(), OWNER) == {"stalled.empty_response": 1}
