@@ -1973,7 +1973,7 @@ def test_history_shared_content_requires_unique_verified_original(database, case
     assert (request is None) == (case == "match")
     if case == "match":
         assert traces == [{"kind": "history_attempt", "stage": "alias_coverage",
-                           "proof": "content_overlap", "covered": True}]
+                           "proof": "content_overlap", "boundary": "content_overlap", "covered": True}]
     assert lid not in repr(traces) and phone not in repr(traces) and "sample quote" not in repr(traces)
     with database() as conn:
         row = conn.execute("SELECT * FROM whatsapp_history_cursors WHERE external_chat_id=%s", (lid,)).fetchone()
@@ -1985,3 +1985,56 @@ def test_history_shared_content_requires_unique_verified_original(database, case
             messaging_identity.retain_mapping(conn.cursor(), account_id, {"lid": lid, "phone": "15550000002@s.whatsapp.net"})
             assert conn.execute("SELECT state FROM whatsapp_history_cursors WHERE external_chat_id=%s",
                                 (lid,)).fetchone()["state"] == "ready"
+
+
+@pytest.mark.parametrize("case", ["overlap", "repeated", "uneven", "far", "short", "forwarded", "incomplete"])
+def test_alias_coverage_requires_a_unique_timed_sequence(database, case):
+    import whatsapp_history as history
+
+    lid, phone = "987654@lid", "15550000001@s.whatsapp.net"
+    account = ingest(chat=lid, sender=lid)
+    account_id = account["account_id"]
+    for i in range(1, 5):
+        body = "Same reply" if case == "repeated" else f"Shared original {i}"
+        ingest(chat=lid, sender=lid, id=f"left-{i}", time=f"2026-01-01T12:00:{10*i}+00:00", body=body)
+        if i == 2 or (case == "short" and i == 4):
+            continue
+        skew = 5 if case == "far" else 2 if case == "uneven" and i == 3 else 1
+        ingest(id=f"right-{i}", time=f"2026-01-01T12:00:{10*i+skew}+00:00", body=body)
+    with database() as conn:
+        conn.execute("UPDATE messaging_messages SET forwarded=false")
+        if case == "forwarded":
+            conn.execute("UPDATE messaging_messages SET forwarded=true WHERE external_id='right-1'")
+        conn.execute("INSERT INTO messaging_identity_mappings(account_id,lid,phone) VALUES (%s,%s,%s)",
+                     (account_id, lid, phone))
+        conn.execute("""INSERT INTO whatsapp_history_cursors
+                     (account_id,external_chat_id,oldest_timestamp_ms,oldest_message_id,oldest_from_me,state,reason)
+                     VALUES (%s,%s,1700000000000,'past',false,'complete',%s)""",
+                     (account_id, phone, "source_exhausted" if case == "incomplete" else "cutoff_reached"))
+    traces = []
+    request = history.claim_request(account_id, account["generation"], traces=traces)
+    assert (request is None) == (case == "overlap")
+    if case == "overlap":
+        assert traces[0]["proof"] == "sequence_overlap" and traces[0]["covered"]
+    assert "Shared original" not in repr(traces) and lid not in repr(traces)
+
+
+def test_late_waiting_cursor_does_not_block_active_alias_grace(database, proto):
+    import whatsapp_history as history
+
+    lid, phone = "987654@lid", "15550000001@s.whatsapp.net"
+    account = ingest(chat=lid, sender=lid)
+    account_id, generation = account["account_id"], account["generation"]
+    request = history.claim_request(account_id, generation)
+    with database() as conn:
+        conn.execute("INSERT INTO messaging_identity_mappings(account_id,lid,phone) VALUES (%s,%s,%s)",
+                     (account_id, lid, phone))
+        conn.execute("""INSERT INTO whatsapp_history_cursors(account_id,external_chat_id,oldest_timestamp_ms,
+                     oldest_message_id,oldest_from_me,state,request_token,next_attempt_at)
+                     VALUES (%s,%s,1700000000000,'older',false,'waiting','expired',now()-interval '1 minute')""",
+                     (account_id, phone))
+    history.observe_history(account_id, generation, whatsapp_history_proto(proto, [], chat=phone))
+    with database() as conn:
+        assert conn.execute("""SELECT count(*) n FROM whatsapp_history_cursors
+            WHERE next_attempt_at>now() AND next_attempt_at<now()+interval '15 seconds'
+              AND request_token=%s AND attempts=1""", (request["request_token"],)).fetchone()["n"] == 1

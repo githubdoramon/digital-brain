@@ -207,12 +207,11 @@ def _intelligence(cur, owner, cutoff):
         counts = _empty()
         counts.update({key.removesuffix("_parts"): value for key, value in coverage.items()})
         cur.execute(
-            """SELECT f.error_code,f.review,COUNT(*) AS count FROM intelligence_failures f
+            f"""SELECT f.error_code,f.review,COUNT(*) AS count FROM intelligence_failures f
             JOIN intelligence_sources s USING(source_id)
             WHERE f.user_email=%s AND f.knowledge_only=%s AND s.observed_at<=%s
                 AND (s.owner_email IS NULL OR s.owner_email=%s)
-                AND (f.review OR NOT EXISTS(SELECT 1 FROM intelligence_processed p
-                    WHERE p.user_email=f.user_email AND p.source_id=f.source_id AND p.part=f.part))
+                AND {intelligence.outstanding_failure_sql()}
             GROUP BY f.error_code,f.review""",
             (owner, historical, cutoff, owner),
         )

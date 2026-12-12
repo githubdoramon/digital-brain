@@ -610,3 +610,23 @@ coverage. Unproductive alternate-address responses use the same ten-second
 grace as direct responses. The attempt trace reports coverage proof or
 mismatch without message content. Migration 0123 gives eligible stalled
 pairs with a cutoff-complete counterpart one more attempt.
+
+### Sequence comparison in 0124
+
+When an exact boundary is missing, a verified phone/LID pair can share
+coverage if one cursor has already reached the import cutoff. The worker
+compares up to 16 eligible originals near the other cursor with the
+corresponding time window in the completed chat. Three distinct bodies
+must each occur once on both sides at three distinct times with matching
+directions, verified senders and a consistent clock offset of at most two
+seconds. Gaps are allowed. A disputed boundary, oversized comparison
+window, ambiguous timing or insufficient evidence cannot prove coverage.
+The same-account and reversible coverage rules in 0123 still apply.
+
+The `alias_coverage` trace records the boundary result and final proof,
+including `sequence_overlap`, `disjoint_windows` and `insufficient_overlap`.
+It carries no message bodies. An overdue waiting cursor on the responding
+address cannot block the active request's grace period. Migration 0124
+rechecks exhausted pairs with a cutoff-complete counterpart and permits
+one final request if the evidence is insufficient. It preserves live
+attempts, access refusals and completed cursors.

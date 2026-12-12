@@ -98,7 +98,7 @@ def run():
                        ('fixture','b','anchor',false,1700000000000,'stalled',3,'source_unavailable'),
                        ('fixture','c','anchor',false,1700000000000,'complete',1,'source_exhausted')""")
             conn.commit()
-        assert run_pending_migrations() == ["0120_calendar_and_history.sql", "0121_bounded_recovery.sql", "0122_history_and_recovery_turns.sql", "0123_review_and_alias_coverage.sql"]
+        assert run_pending_migrations() == ["0120_calendar_and_history.sql", "0121_bounded_recovery.sql", "0122_history_and_recovery_turns.sql", "0123_review_and_alias_coverage.sql", "0124_learning_recovery.sql"]
         with as_viewer(OWNER), db.get_conn() as conn:
             import intelligence
 
@@ -117,6 +117,11 @@ def run():
                 report = intelligence.progress_with_cursor(cur, OWNER, now)
                 assert report["calendar_skips"] == {"superseded": 3, "cancelled": 1}, report
                 assert report["remaining_by_kind"]["event"] == 1
+                cur.execute("""INSERT INTO intelligence_failures
+                    (user_email,source_id,part,review,knowledge_only,error_code,next_attempt_at)
+                    SELECT user_email,source_id,part,true,false,'invalid_request',now()
+                    FROM intelligence_processed WHERE skip_reason IS NOT NULL""")
+                assert intelligence.progress_with_cursor(cur, OWNER, now)["review_retrying"] == 0
             conn.commit()
         # Exercise the mobile reader under the real personal role, including
         # the identity name projection and the alternate account boundary.

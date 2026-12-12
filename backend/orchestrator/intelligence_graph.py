@@ -63,8 +63,13 @@ def related_proposals(cur, owner, query, conversations):
                WHERE to_tsvector('simple',jsonb_build_object(contact.row_key->>0,b.birthday)::text)
                    @@ to_tsquery('simple',%(query)s)
                UNION ALL
-               SELECT p.proposal_id,false FROM owned p JOIN graph_proposal_decisions d ON d.proposal_node=p.node_id
-               WHERE d.role='review' AND d.replaced_at IS NULL AND (
+               -- Anchor the decision before testing its citations. Otherwise
+               -- PostgreSQL can run the passage search once per proposal pair.
+               SELECT p.proposal_id,false FROM owned p CROSS JOIN LATERAL (
+                   SELECT decision_node FROM graph_proposal_decisions
+                   WHERE proposal_node=p.node_id AND role='review' AND replaced_at IS NULL OFFSET 0
+               ) d
+               WHERE (
                    to_tsvector('simple','review_evidence') @@ to_tsquery('simple',%(query)s)
                    OR EXISTS (SELECT FROM graph_record_citations c WHERE c.record_id=d.decision_node
                        AND to_tsvector('simple',c.passage::text) @@ to_tsquery('simple',%(query)s)))
@@ -102,14 +107,21 @@ def project_context(cur, owner, projects, query):
             JOIN todos t ON t.todo_id=linked.record_id
         """
         task_fields = TASK_FIELDS
+        # Sort cheap keys first, then consume the first twelve readable
+        # projections. Hidden or superseded claims never use a result slot.
         facts_from = f"""
-            (SELECT DISTINCT knowledge_id FROM ({graph_projects.SCOPED_CLAIMS}) claims) linked
+            (SELECT r.knowledge_id,r.updated_at
+             FROM (SELECT DISTINCT knowledge_id FROM ({graph_projects.SCOPED_CLAIMS}) claims) linked
+             JOIN graph_claim_rows r USING(knowledge_id)
+             WHERE r.user_email=%s AND r.deleted_at IS NULL
+             ORDER BY r.updated_at DESC,r.knowledge_id OFFSET 0) ranked
             CROSS JOIN LATERAL (
-                SELECT * FROM {graph_knowledge.ITEMS} WHERE knowledge_id=linked.knowledge_id OFFSET 0
+                SELECT * FROM {graph_knowledge.ITEMS} WHERE knowledge_id=ranked.knowledge_id OFFSET 0
             ) k
         """
         facts_filter = ""
-        facts_args = (ids, owner)
+        facts_order = "ranked.updated_at DESC,ranked.knowledge_id"
+        facts_args = (ids, owner, owner)
         # Memberships resolve the readable graph endpoints first. Look up
         # metadata by those native keys before ranking the project records.
         record_scope = f"""WITH scoped_members AS MATERIALIZED (
@@ -146,6 +158,7 @@ def project_context(cur, owner, projects, query):
         facts_from = f"{graph_knowledge.ITEMS} k"
         facts_filter = f"""AND EXISTS (SELECT FROM {graph_knowledge.SUBJECTS} s
             WHERE s.knowledge_id=k.knowledge_id AND s.subject_ref=ANY(%s))"""
+        facts_order = "k.updated_at DESC,k.knowledge_id"
         facts_args = (owner, ["project:" + p for p in ids])
         record_scope = ""
         records_from = f"""({members}) m JOIN {graph_projects.RECORDS} r USING(kind,record_id)
@@ -164,7 +177,7 @@ def project_context(cur, owner, projects, query):
         cur, "context_linked_project_claims",
         f"""SELECT k.*,TRUE AS graph_link FROM {facts_from}
         WHERE k.user_email=%s AND k.deleted_at IS NULL {facts_filter}
-        ORDER BY updated_at DESC,knowledge_id LIMIT 12""",
+        ORDER BY {facts_order} LIMIT 12""",
         facts_args,
     )
     facts = cur.fetchall()

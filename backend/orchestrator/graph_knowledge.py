@@ -262,14 +262,22 @@ def dispatch_invalidation():
             cur, "claim_invalidation", "SELECT change_id FROM graph_claim_deliveries('summary_invalidation',10,%s,120)", (token,),
         ).fetchall()
         conn.commit()
+        applied = invalidated = 0
         for row in work:
             try:
-                learning_activity.execute(
-                    cur, "apply_invalidation", "SELECT graph_invalidate_summaries(%s,%s)", (row["change_id"], token),
-                )
+                result = learning_activity.execute(
+                    cur, "apply_invalidation", "SELECT graph_apply_summary_change(%s,%s) AS affected",
+                    (row["change_id"], token),
+                ).fetchone()
+                if result["affected"] is not None:
+                    applied += 1
+                    invalidated += result["affected"]
             except Error as exc:
                 conn.rollback()
                 cur.execute("SELECT graph_finish_delivery('summary_invalidation',%s,%s,false)", (row["change_id"], token))
                 logger.warning("[knowledge] summary_invalidation_deferred sqlstate=%s", exc.sqlstate)
             conn.commit()
+        if work:
+            logger.info("[knowledge] summary_invalidation claimed=%d applied=%d summaries_dirtied=%d",
+                        len(work), applied, invalidated)
         return bool(work)

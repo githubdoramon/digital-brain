@@ -192,3 +192,15 @@ def test_scheduled_fresh_batches_alternate_with_isolated_and_review_retries(data
     with database() as conn:
         assert not conn.execute("SELECT FROM intelligence_failures").fetchone()
         assert conn.execute("SELECT review_cursor FROM intelligence_runs").fetchone()["review_cursor"] == 0
+
+
+def test_unused_fresh_turns_share_both_retry_queues(monkeypatch):
+    def select(owner, cutoff, *, review, retry_only, **kwargs):
+        return [{"review": review}] if retry_only else []
+
+    monkeypatch.setattr(intelligence, "next_batch", select)
+    run = {"user_email": OWNER, "cutoff": FUTURE, "knowledge_only": False, "reviewed": False}
+    first, review, retry = intelligence_jobs._select_work({**run, "recovery_turn": 2})
+    assert first and not review and not retry
+    first, review, retry = intelligence_jobs._select_work({**run, "recovery_turn": 5})
+    assert not first and review and retry

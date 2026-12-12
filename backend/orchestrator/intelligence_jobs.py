@@ -120,7 +120,7 @@ def requeue_deferred(owner):
         # A pending covering run already owns retry work. Wake at most the latest
         # completed covering run; never reset a successful normal review.
         cur.execute(
-            """UPDATE intelligence_runs SET status='pending',next_attempt_at=NOW()
+            f"""UPDATE intelligence_runs SET status='pending',next_attempt_at=NOW()
             WHERE run_id=(SELECT r.run_id FROM intelligence_runs r
                 WHERE r.user_email=%s AND NOT r.knowledge_only AND r.status='succeeded'
                 AND NOT EXISTS(SELECT 1 FROM intelligence_runs active WHERE active.user_email=r.user_email
@@ -128,8 +128,7 @@ def requeue_deferred(owner):
                 AND EXISTS(SELECT 1 FROM intelligence_failures f JOIN intelligence_sources s USING(source_id)
                     WHERE f.user_email=r.user_email AND f.knowledge_only=r.knowledge_only
                     AND s.observed_at<=r.cutoff AND f.next_attempt_at<=NOW()
-                    AND (f.review OR NOT EXISTS (SELECT FROM intelligence_processed done
-                        WHERE (done.user_email,done.source_id,done.part)=(f.user_email,f.source_id,f.part))))
+                    AND {intelligence.outstanding_failure_sql()})
                 ORDER BY r.cutoff DESC,r.run_id LIMIT 1)""",
             (owner,),
         )
@@ -237,7 +236,9 @@ def _select_work(run):
     # Fall through immediately when a lane is empty. A retry never advances
     # the normal review cursor, even when it runs ahead of initial processing.
     recovery = ("review_retry", "retry") if turn >= 3 else ("retry", "review_retry")
-    order = (*recovery, "fresh", "review") if turn in (1, 4) else ("fresh", "retry", "review", "review_retry")
+    # When older cutoffs have no fresh work, share their unused turns
+    # between both recovery queues instead of always draining extraction first.
+    order = (*recovery, "fresh", "review") if turn in (1, 4) else ("fresh", *recovery, "review")
     for lane in order:
         if lane == "review" and run["reviewed"]:
             continue

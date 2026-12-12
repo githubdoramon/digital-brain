@@ -512,3 +512,19 @@ resolves only the selected assignee names. Event drafts use one grouped
 media lookup. The server records list duration, row count or error type
 and SQLSTATE for each section. The mobile screen displays each successful
 response immediately and offers retry after a failed or timed-out read.
+
+### Recovery and graph context in 0124
+
+The one-time migration groups due provider failures from the previous
+replay into batches of up to eight for both extraction and review. A failed
+group still splits durably before any individual retry budget is spent.
+When an older run has no fresh work, spare turns alternate between both
+retry queues. A skipped calendar part cannot keep waking a completed run.
+Review receipts and extraction receipts stay independent.
+
+Find candidate proposal decisions by proposal key before searching their
+citations. Shortlist matching entity names and linked contact identities
+before resolving graph labels. Rank linked claim keys before reading the
+first twelve visible claims. Final results still come through the viewer's
+graph access and currentness checks. Scheduled assignee choices use the
+opaque IDs in the fitted model context.

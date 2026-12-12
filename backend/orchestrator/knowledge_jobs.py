@@ -534,7 +534,7 @@ def summarize_once(owners):
         return False
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """SELECT * FROM knowledge_summaries WHERE user_email=ANY(%s)
+            """SELECT *,pg_current_snapshot()::text AS read_snapshot FROM knowledge_summaries WHERE user_email=ANY(%s)
             AND version<>rendered_version
             AND ((NOT history_dirty AND next_attempt_at<=NOW()) OR
                 (history_dirty AND dirty_since<=NOW()-INTERVAL '15 minutes'
@@ -621,11 +621,13 @@ def summarize_once(owners):
             summary = knowledge_prose.clean_rows(
                 cur, row["user_email"], [{"summary": summary}], field="summary"
             )[0]["summary"]
+            basis = ",basis_snapshot=%s::pg_snapshot" if db.GRAPH_TASK_SCHEMA else ""
             cur.execute(
-                """UPDATE knowledge_summaries SET summary=%s,rendered_version=version,error_code=NULL,last_success_at=NOW()
+                f"""UPDATE knowledge_summaries SET summary=%s,rendered_version=version,error_code=NULL,last_success_at=NOW(){basis}
                 WHERE user_email=%s AND subject_ref=%s AND version=%s AND lease_token=%s AND lease_until>NOW()""",
                 (
                     summary,
+                    *((row["read_snapshot"],) if db.GRAPH_TASK_SCHEMA else ()),
                     row["user_email"],
                     row["subject_ref"],
                     row["version"],

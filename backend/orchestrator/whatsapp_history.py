@@ -174,6 +174,63 @@ def _shared_boundary(cur, account_id, chat, alias):
     return "content_overlap"
 
 
+def _sequence_overlap(cur, account_id, chat, row):
+    """Look near the boundary for a shared sequence in a cutoff-complete alias.
+
+    Keep both archives. Only original, unambiguous messages in a verified
+    direct pair can prove coverage. Gaps are allowed on either side.
+    """
+    guard = """AND NOT (m.revision_conflict OR m.head_conflict OR m.provisional_sender)
+               AND m.thread_parent=''""" if db.GRAPH_TASK_SCHEMA else ""
+    other = row["external_chat_id"]
+
+    def window(address, start, end, size):
+        cur.execute(
+            f"""SELECT m.body, m.outgoing, (extract(epoch FROM m.sent_at)*1000)::bigint AS stamp
+                FROM messaging_conversations c JOIN messaging_messages m USING(account_id,conversation_id)
+                JOIN messaging_identities i ON i.account_id=m.account_id AND i.identity_id=m.sender_identity_id
+                WHERE c.account_id=%s AND c.external_id=%s AND c.kind='direct'
+                  AND m.sent_at>=to_timestamp(%s / 1000.0)
+                  AND m.sent_at<=coalesce(to_timestamp(%s / 1000.0),'infinity')
+                  AND NOT m.deleted AND m.revision_priority=0 AND NOT m.forwarded
+                  AND m.reply_id IS NULL AND m.attachments='[]' AND btrim(m.body)<>''
+                  AND i.is_self=m.outgoing AND (m.outgoing OR i.external_id IN (%s,%s))
+                  {guard}
+                ORDER BY m.sent_at,m.message_id LIMIT %s""",
+            (account_id, address, start, end, chat, other, size),
+        )
+        return cur.fetchall()
+
+    left = window(other, row["oldest_timestamp_ms"], None, 17)
+    if len(left) < 3:
+        return "sparse_sequence"
+    # Never infer uniqueness from an incomplete timestamp at the sample edge.
+    if len(left) == 17:
+        left = [r for r in left if r["stamp"] < left[-1]["stamp"]]
+    if len(left) < 3:
+        return "sparse_sequence"
+    right = window(chat, left[0]["stamp"] - 2000, left[-1]["stamp"] + 2000, 129)
+    if len(right) > 128:
+        return "ambiguous_sequence"
+    if not right:
+        return "disjoint_windows"
+
+    def unique(rows):
+        counts = Counter(r["body"] for r in rows)
+        return {(r["body"], r["outgoing"]): r["stamp"] for r in rows if counts[r["body"]] == 1}
+
+    origin, alternate = unique(left), unique(right)
+    # Three distinct bodies at three distinct times with a single bounded
+    # clock offset. Repeated acknowledgements never supply multiple votes.
+    pairs = [(stamp, alternate[key]) for key, stamp in origin.items() if key in alternate]
+    if len({stamp for stamp, _ in pairs}) < 3:
+        return "insufficient_overlap"
+    offsets = {b - a for a, b in pairs}
+    if len(offsets) != 1 or abs(next(iter(offsets))) > 2000:
+        return "inconsistent_timing"
+    return "sequence_overlap"
+
+
 def _already_covered(cur, account_id, row, cutoff_ms, traces):
     # The second identity may already have the entire requested range.
     # Preserve the original anchor so a disputed mapping can be undone.
@@ -189,10 +246,14 @@ def _already_covered(cur, account_id, row, cutoff_ms, traces):
     if not other:
         return False
     proof = _shared_boundary(cur, account_id, other["external_chat_id"], row)
+    boundary = proof
+    if proof in {"missing_boundary", "no_timestamp_match", "no_content_match", "unsupported_content"}:
+        proof = _sequence_overlap(cur, account_id, other["external_chat_id"], row)
+    covered = proof in {"archive_overlap", "content_overlap", "sequence_overlap"}
     if traces is not None:
         traces.append({"kind": "history_attempt", "stage": "alias_coverage", "proof": proof,
-                       "covered": proof in {"archive_overlap", "content_overlap"}})
-    if proof not in {"archive_overlap", "content_overlap"}:
+                       "boundary": boundary, "covered": covered})
+    if not covered:
         return False
     cur.execute("""UPDATE whatsapp_history_cursors SET state='complete',reason='alias_covered',
                    request_token=NULL,request_id=NULL WHERE account_id=%s AND external_chat_id=%s""",
@@ -305,7 +366,9 @@ def observe_history(account_id: str, generation: int, proto, *, outcomes=None, t
                 if alias_result in {"page_overlap", "archive_overlap", "content_overlap"}:
                     advanced += 1
                     counts["alias_cursors_advanced"] += 1
-                elif not waiting:
+                else:
+                    # A second cursor can still say waiting long after its
+                    # deadline. Only the live token can shorten its own wait.
                     counts["alias_grace"] += _response_grace(
                         cur, account_id, alias["external_chat_id"], alias["request_token"], anchors
                     )

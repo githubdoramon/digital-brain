@@ -585,3 +585,18 @@ For identity changes it checks the transition timestamp before resolving the cur
 assignment. The local `deferred_revisit` entry measures each query and counts parts
 reopened. A database timeout rolls back reconsideration and leaves already queued work
 available to the same worker tick.
+
+### Summary invalidation in 0124
+
+Claim writes immediately mark their participants for refresh. The delivery
+worker follows the changed assertion to dependent claims, so another fact
+about the same subject need not invalidate an unrelated summary. Access
+and source changes still follow dependencies from the affected node.
+
+A publication stores the PostgreSQL snapshot taken before reading facts.
+Delayed deliveries already visible in that snapshot cannot invalidate the
+new publication. Concurrent transactions remain eligible, as do summaries
+without a snapshot. Publication still checks the lease, version and graph
+manifest, and reads still validate the pinned evidence. The worker logs
+the delivery count and the actual number of summaries marked for refresh
+separately in `summary_invalidation`.

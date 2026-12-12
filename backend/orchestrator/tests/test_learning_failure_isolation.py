@@ -264,3 +264,23 @@ def test_review_replay_groups_provider_failures_without_swallowing_singletons(da
     assert [r["source_id"] for r in rows] == [r["source_id"] for r in batch[:3]]
     rows = store.next_batch(OWNER, FUTURE, review=True, retry_only=True, after_source=rows[-1]["source_id"])
     assert [r["source_id"] for r in rows] == [batch[3]["source_id"]]
+
+
+@pytest.mark.parametrize("review", [False, True])
+def test_provider_backlog_groups_both_lanes_without_resetting_failures(database, review):
+    setup_owner(database)
+    for i in range(10):
+        ingest(database, ident=str(i), body=f"Sample recovery source {i}")
+    batch = store.next_batch(OWNER, FUTURE)
+    migration = Path(__file__).parents[1] / "db_migrations/0124_learning_recovery.sql"
+    with database() as conn:
+        for i, row in enumerate(batch):
+            conn.execute("""INSERT INTO intelligence_failures
+                (user_email,source_id,part,review,knowledge_only,attempts,batch_limit,error_code,next_attempt_at)
+                VALUES (%s,%s,0,%s,false,2,%s,%s,now())""",
+                (OWNER, row["source_id"], review, 4 if review else 1,
+                 "invalid_subject" if i == 9 else "output_exhausted"))
+        conn.execute("UPDATE intelligence_failures" + migration.read_text().split("UPDATE intelligence_failures")[1])
+        assert conn.execute("SELECT count(*) n FROM intelligence_failures WHERE attempts=2 AND batch_limit=8").fetchone()["n"] == 9
+    rows = store.next_batch(OWNER, FUTURE, review=review, retry_only=True)
+    assert [r["source_id"] for r in rows] == [r["source_id"] for r in batch[:8]]

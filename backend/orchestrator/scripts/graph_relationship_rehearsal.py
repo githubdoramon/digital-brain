@@ -667,6 +667,38 @@ def exercise_claims():
             SELECT q.user_email,q.subject_node,q.version,k.assertion_id,k.graph_version
             FROM knowledge_summaries q JOIN graph_claim_rows k USING(user_email,subject_ref)
             WHERE q.user_email=%s AND q.subject_ref=%s AND k.predicate='occupation'""", (OWNER, contact))
+        # Replaying a committed delivery after a fresh read must not dirty
+        # that publication. A claim about the same entity is also insufficient
+        # if the pinned claim does not depend on it.
+        cur.execute("SAVEPOINT replay_checks")
+        cur.execute("""UPDATE knowledge_summaries SET basis_snapshot=pg_current_snapshot()
+                       WHERE user_email=%s AND subject_ref=%s""", (OWNER, concept))
+        for claim in (first[0], derived[0]):
+            if claim == derived[0]:
+                cur.execute("""UPDATE graph_summary_pins p SET assertion_id=%s,version=%s
+                               WHERE assertion_id=%s AND user_email=%s""", (current_id, current_version, derived[0], OWNER))
+                cur.execute("""UPDATE knowledge_summaries SET basis_snapshot=NULL
+                               WHERE user_email=%s AND subject_ref=%s""", (OWNER, concept))
+            replay_token = uuid4()
+            cur.execute("""UPDATE graph_change_deliveries SET lease_token=%s,lease_until=now()+interval '30 seconds'
+                           WHERE consumer='summary_invalidation' AND change_id=(
+                             SELECT max(change_id) FROM graph_changes WHERE assertion_id=%s AND change_kind='claim_changed')
+                           RETURNING change_id""", (replay_token, claim))
+            replay = cur.fetchone()["change_id"]
+            cur.execute("SELECT graph_apply_summary_change(%s,%s) AS affected", (replay, replay_token))
+            check("summary_invalidation_checks", cur.fetchone()["affected"] == 0)
+        cur.execute("ROLLBACK TO SAVEPOINT replay_checks")
+        # A newer correction must still invalidate a dependent's summary.
+        cur.execute("SAVEPOINT correction_check")
+        token = uuid4()
+        cur.execute("""UPDATE graph_change_deliveries SET lease_token=%s,lease_until=now()+interval '30 seconds'
+                       WHERE consumer='summary_invalidation' AND change_id=(
+                         SELECT max(change_id) FROM graph_changes WHERE assertion_id=%s AND change_kind='claim_changed')
+                       RETURNING change_id""", (token, first[0]))
+        delivery = cur.fetchone()["change_id"]
+        cur.execute("SELECT graph_apply_summary_change(%s,%s) AS affected", (delivery, token))
+        check("summary_invalidation_checks", cur.fetchone()["affected"] == 1)
+        cur.execute("ROLLBACK TO SAVEPOINT correction_check")
         cur.execute("""INSERT INTO graph_changes(actor_scope,subject_id,change_kind,changed_at)
             SELECT scope_id,node_id,'access_changed',now() FROM graph_nodes WHERE node_id=%s
             RETURNING change_id""", (first[0],))

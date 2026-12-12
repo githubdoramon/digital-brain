@@ -115,10 +115,20 @@ def initialize(owner: str):
     return state
 
 
+def outstanding_failure_sql():
+    """An extraction receipt allows a later review, a calendar skip closes both."""
+    skip = " OR done.skip_reason IS NOT NULL" if graph_tasks.enabled() else ""
+    return f"""NOT EXISTS (SELECT FROM intelligence_processed done
+        WHERE (done.user_email,done.source_id,done.part)=(f.user_email,f.source_id,f.part)
+          AND (NOT f.review{skip}))"""
+
+
 def next_batch(
     owner: str, cutoff: datetime, *, knowledge_only=False, review=False, retry_only=False, fresh_only=False, after_source=0
 ):
-    stage = "select_review_retries" if retry_only else "select_review" if review else "select_batch"
+    stage = "select_review" if review else "select_batch"
+    if retry_only:
+        stage += "_retries"
     with learning_activity.stage(stage), bounded_graph_reads(), get_conn() as conn, conn.cursor() as cur:
         params = {
             "owner": owner, "cutoff": cutoff, "after": after_source, "history": knowledge_only,
@@ -136,20 +146,21 @@ def next_batch(
             scope = "(p.owner_email IS NULL OR p.owner_email=%(owner)s)"
             part = "chunks.part"
             stamp = "(p.payload->>'sent_at')"
-        joins = ""
+        join_type = "JOIN" if retry_only else "LEFT JOIN"
         conditions = []
         if fresh_only:
             conditions.append("f.source_id IS NULL")
         if retry_only:
-            joins = f"""JOIN (SELECT source_id,part FROM intelligence_failures
-                WHERE user_email=%(owner)s AND review=%(review)s AND knowledge_only=%(history)s
-                AND next_attempt_at<=NOW() OFFSET 0) due ON due.source_id=p.source_id AND due.part={part}"""
-        elif review:
+            conditions.append("f.knowledge_only=%(history)s AND f.next_attempt_at<=NOW()")
+        else:
+            conditions.append("(f.source_id IS NULL OR f.next_attempt_at<=NOW())")
+        if review:
             if indexed:
                 conditions.append("""NOT EXISTS (SELECT FROM intelligence_processed skip
                     WHERE skip.user_email=p.owner_email AND skip.source_id=p.source_id
                       AND skip.part=p.part AND skip.skip_reason IS NOT NULL)""")
-            conditions.append(f"NOT p.historical AND {part}=0 AND p.observed_at >= %(cutoff)s::timestamptz-INTERVAL '2 days'")
+            if not retry_only:
+                conditions.append(f"NOT p.historical AND {part}=0 AND p.observed_at >= %(cutoff)s::timestamptz-INTERVAL '2 days'")
         if not review:
             conditions.append("p.processed_at IS NULL" if indexed else f"""NOT EXISTS (
                 SELECT FROM intelligence_processed done WHERE done.user_email=%(owner)s
@@ -159,14 +170,13 @@ def next_batch(
             f"""WITH page AS MATERIALIZED (
                 SELECT p.source_id,p.historical,{part} AS part,st.started_at,
                        coalesce(f.batch_limit,%(size)s) AS batch_limit
-                FROM {parts} {joins} CROSS JOIN intelligence_state st
-                LEFT JOIN intelligence_failures f ON f.user_email=%(owner)s AND f.review=%(review)s
+                FROM {parts} CROSS JOIN intelligence_state st
+                {join_type} intelligence_failures f ON f.user_email=%(owner)s AND f.review=%(review)s
                     AND f.source_id=p.source_id AND f.part={part}
                 WHERE st.user_email=%(owner)s AND {scope}
                     AND p.kind IN ('message','event','document') AND p.observed_at<=%(cutoff)s
                     AND p.source_id>%(after)s AND %(history)s=(p.historical OR p.observed_at<st.started_at
                         OR coalesce({stamp}::timestamptz<st.started_at,FALSE))
-                    AND (f.source_id IS NULL OR f.next_attempt_at<=NOW())
                     {"".join(" AND " + cond for cond in conditions)}
                 ORDER BY p.historical,p.source_id,{part} LIMIT %(size)s
             ) SELECT s.*,p.part,p.started_at,p.batch_limit,
@@ -277,10 +287,11 @@ def progress_with_cursor(cur, owner, cutoff, *, knowledge_only=False):
         counts["calendar_backlog"] = [dict(row) for row in cur.fetchall()]
     counts["remaining_by_kind"] = {kind: row["remaining_parts"] for kind, row in grouped.items()}
     cur.execute(
-        """SELECT COUNT(*) FILTER (WHERE f.next_attempt_at IS NOT NULL) AS review_retrying,
+        f"""SELECT COUNT(*) FILTER (WHERE f.next_attempt_at IS NOT NULL) AS review_retrying,
             COUNT(*) FILTER (WHERE f.next_attempt_at IS NULL) AS review_paused
             FROM intelligence_failures f JOIN intelligence_sources s USING(source_id)
-            WHERE f.user_email=%s AND f.knowledge_only=%s AND f.review AND s.observed_at <= %s""",
+            WHERE f.user_email=%s AND f.knowledge_only=%s AND f.review AND s.observed_at <= %s
+              AND {outstanding_failure_sql()}""",
         (owner, knowledge_only, cutoff),
     )
     return {**counts, **dict(cur.fetchone())}

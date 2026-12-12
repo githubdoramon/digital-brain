@@ -387,14 +387,28 @@ def entities_for(owner, query=None, limit=100):
               AND s.subject_ref IS NOT NULL""" if graph else f"""
             SELECT s.subject_ref FROM {graph_knowledge.SUBJECTS} s JOIN {graph_knowledge.ITEMS} k USING(knowledge_id)
             WHERE k.user_email=%(owner)s AND k.deleted_at IS NULL AND s.subject_ref IS NOT NULL"""
-        candidate_labels = """WHERE %(query)s::text IS NULL
-            OR subject_ref LIKE 'contact:%%' OR subject_ref LIKE 'identity:%%'
-            OR to_tsvector('simple','Me') @@ to_tsquery('simple',%(words)s)
-            OR subject_ref IN (
-                SELECT a.entity_ref FROM graph_subject_aliases a JOIN graph_scopes scope USING(scope_id)
-                WHERE scope.owner_email=%(owner)s
-                  AND to_tsvector('simple',a.label) @@ to_tsquery('simple',%(words)s)
-            )""" if graph else ""
+        # Shortlist native names before resolving identities. A matching linked
+        # contact must also nominate its identities. Only the authenticated
+        # projection below can supply the actual label and admit the claim.
+        candidate_labels = """names(subject_ref) AS MATERIALIZED (
+            WITH contacts_named AS MATERIALIZED (
+                SELECT contact_id FROM contacts
+                WHERE owner_email=%(owner)s AND to_tsvector('simple',display_name) @@ to_tsquery('simple',%(words)s)
+            )
+            SELECT 'contact:'||contact_id FROM contacts_named
+            UNION ALL
+            SELECT 'identity:'||i.identity_id FROM messaging_identities i JOIN messaging_accounts a USING(account_id)
+            WHERE a.user_email=%(owner)s AND to_tsvector('simple',i.display_name) @@ to_tsquery('simple',%(words)s)
+            UNION ALL
+            SELECT 'identity:'||(src.row_key->>0) FROM contacts_named c
+            JOIN graph_node_origins dest ON dest.relation='contacts' AND dest.row_key=jsonb_build_array(c.contact_id)
+            JOIN graph_binary_heads h ON h.predicate='RESOLVES_TO' AND h.object_id=dest.node_id
+            JOIN graph_node_origins src ON src.node_id=h.subject_id AND src.relation='messaging_identities'
+            UNION ALL
+            SELECT a.entity_ref FROM graph_subject_aliases a JOIN graph_scopes scope USING(scope_id)
+            WHERE scope.owner_email=%(owner)s AND to_tsvector('simple',a.label) @@ to_tsquery('simple',%(words)s)
+        ),"""
+        shortlist = graph and query is not None
         readable = """
             WHERE EXISTS (
                 SELECT FROM (SELECT assertion_id,graph_version FROM owned
@@ -408,8 +422,9 @@ def entities_for(owner, query=None, limit=100):
             cur, "context_entity_labels",
             f"""WITH owned AS MATERIALIZED (
                 {owned}
-            ), refs AS MATERIALIZED (
-                SELECT DISTINCT subject_ref FROM owned {candidate_labels}
+            ), {candidate_labels if shortlist else ""}
+            refs AS MATERIALIZED (
+                SELECT DISTINCT subject_ref FROM owned {"JOIN names USING(subject_ref)" if shortlist else ""}
             ), labels AS MATERIALIZED (
                 SELECT s.subject_ref,
                     CASE WHEN i.contact_id IS NOT NULL THEN 'contact:'||i.contact_id ELSE s.subject_ref END AS entity_ref,

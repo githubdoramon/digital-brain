@@ -357,7 +357,7 @@ def _span_choices(evidence, spans):
     return choices[0] if len(choices) == 1 else {"anyOf": choices}
 
 
-def request_schema(knowledge_only, sources=()):
+def request_schema(knowledge_only, sources=(), context=None):
     schema = deepcopy(SCHEMA)
     evidence = schema["$defs"]["Evidence"]
     evidence["properties"]["quote"] = {"type": "null"}
@@ -378,6 +378,17 @@ def request_schema(knowledge_only, sources=()):
         finding["required"] = [f for f in finding["required"] if f not in KNOWLEDGE_WIRE_DEFAULTS]
     else:
         finding["required"].extend(["confidence", "project_goal", "project_status"])
+        if context is not None:
+            # Assignee references are opaque IDs, not typed subject references.
+            # The controller still checks kind, owner and resolved identity.
+            ids = sorted({row[key] for section, key in (("people", "identity_id"), ("contacts", "contact_id"))
+                          for row in context.get(section, []) if row.get(key)})
+            fields = finding["properties"]
+            if ids:
+                fields["assignee_ref"] = {"anyOf": [{"type": "string", "enum": ids}, {"type": "null"}]}
+            else:
+                fields["assignee_ref"] = {"type": "null"}
+                fields["assignee_kind"]["enum"] = ["user", "unknown"]
         # Match evidence_for at generation time, including reconciliation.
         # Only duplicate the finding grammar when short replies are present.
         long_spans = _allowed_spans(sources, True)
@@ -498,12 +509,19 @@ def _ask_validated(payload, *, phase):
             **payload["validation_feedback"],
             "allowed_spans": _allowed_spans(payload["sources"], knowledge_only),
         }}
-    response_format = build_json_schema_response_format(
-        name="scheduled_intelligence", schema=request_schema(knowledge_only, payload.get("sources", []))
-    )
+
+    def format_for(request):
+        return build_json_schema_response_format(
+            name="scheduled_intelligence",
+            schema=request_schema(knowledge_only, request.get("sources", []), request.get("context")),
+        )
+
+    full_format = format_for(payload)
     context_rejected = False
     for attempt in range(2):
-        fitted = _fit_payload(payload, budget, system, response_format)
+        fitted = _fit_payload(payload, budget, system, full_format)
+        # Trimming optional identities must remove their IDs from the grammar too.
+        response_format = format_for(fitted) if fitted.get("context") != payload.get("context") else full_format
         logger.debug(
             "[intelligence] request_prepared stage=%s source_parts=%d input_estimate=%d input_budget=%d output_budget=%d",
             "extraction" if phase.startswith("Extract") else "reconciliation",
