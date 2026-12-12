@@ -127,6 +127,16 @@ def source_packet(row, query=""):
         passages = [body[:2000]]
     if row["kind"] == "event" and p.get("deleted"):
         passages = [f"Cancelled event: {p.get('title') or 'Untitled event'}", *passages]
+    if meeting := p.get("meeting"):
+        schedule = [p.get("sent_at"), meeting.get("end_at")]
+        passages.append("Meeting time: " + " to ".join(t for t in schedule if t))
+        if meeting.get("all_day"):
+            passages.append("All day: " + " to ".join(filter(None, (meeting.get("start_day"), meeting.get("end_day")))))
+        if meeting.get("location"):
+            passages.append("Location: " + meeting["location"])
+        if meeting.get("attendees"):
+            passages.append(("Attendees: " + ", ".join(meeting["attendees"]))[:2000])
+        passages.append("Meeting status: " + meeting["status"])
     return {
         "ref": f"source:{row['source_id']}",
         "source_id": row["source_id"],
@@ -136,6 +146,7 @@ def source_packet(row, query=""):
         "container": p.get("conversation_id") or p.get("thread_id"),
         "title": (p.get("title") or "")[:200],
         "occurred_at": str(p.get("effective_at") or p.get("sent_at") or ""),
+        **({"start_day": meeting["start_day"]} if meeting and meeting.get("all_day") and meeting.get("start_day") else {}),
         "observed_at": row["observed_at"].isoformat(),
         "outgoing": p.get("outgoing"),
         "forwarded": p.get("forwarded"),
@@ -353,7 +364,48 @@ def baseline(cur, project):
     }
 
 
-def arrival_context(cur, source_id, arrived_at, trial_started_at):
+def meeting_context(cur, row, packet, arrived_at, owner):
+    # Inspect the immediately preceding version of this occurrence only.
+    # Apply readability after choosing it, so a hidden version is never
+    # silently replaced by a different comparison point.
+    cur.execute(
+        f"""{SOURCE_NODES} WHERE s.source_id=(
+            SELECT source_id FROM intelligence_sources
+            WHERE kind='event' AND entity_id=%s AND owner_email IS NOT DISTINCT FROM %s::text
+              AND source_id<%s AND observed_at<=%s ORDER BY source_id DESC LIMIT 1
+        ) AND {READABLE.format(node="o.node_id")}""",
+        (row["entity_id"], row["owner_email"], row["source_id"], arrived_at),
+    )
+    previous = cur.fetchone()
+    context = []
+    if previous and usable(previous):
+        if previous["payload"] == row["payload"]:
+            packet["unchanged_meeting"] = True
+            return packet, []
+        context.append(source_packet(previous))
+    # Only the meeting text supplies lexical routing hints. Participant
+    # lists, timestamps and venue metadata are evidence for the review.
+    packet["routing_text"] = row["payload"].get("text") or packet["title"]
+    if context:
+        context[0]["routing_text"] = previous["payload"].get("text") or context[0]["title"]
+        # Long agendas may share the entire opening excerpt. Include the
+        # edited section so the reviewer can cite what actually changed.
+        before, after = context[0]["routing_text"], packet["routing_text"]
+        if before != after:
+            first = next((i for i, (a, b) in enumerate(zip(before, after)) if a != b), min(len(before), len(after)))
+            if first + 200 > 2000:
+                for part, text in ((context[0], before), (packet, after)):
+                    excerpt = text[max(0, first - 200):first + 1200].strip()
+                    if excerpt and not any(excerpt in passage for passage in part["passages"]):
+                        part["passages"].append(excerpt)
+    memberships = graph_projects.memberships(
+        cur, owner, [row["entity_id"]], relation="events",
+    )
+    packet["linked_projects"] = [p["project_id"] for p in memberships.get(row["entity_id"], [])]
+    return packet, context
+
+
+def arrival_context(cur, source_id, arrived_at, trial_started_at, owner):
     cur.execute(
         f"""{SOURCE_NODES} WHERE s.source_id=%s
         AND (s.owner_email IS NULL OR s.owner_email=current_setting('brain.graph_viewer',true))
@@ -364,6 +416,8 @@ def arrival_context(cur, source_id, arrived_at, trial_started_at):
     if not row or not usable(row):
         return None, []
     packet = source_packet(row)
+    if row["kind"] == "event":
+        return meeting_context(cur, row, packet, arrived_at, owner)
     if row["kind"] in {"message", "chat"} and packet["occurred_at"]:
         try:
             occurred = datetime.fromisoformat(packet["occurred_at"].replace("Z", "+00:00"))
@@ -420,6 +474,8 @@ def arrival_context(cur, source_id, arrived_at, trial_started_at):
 
 
 def candidates(projects, arrival, context):
+    if arrival["kind"] == "event":
+        return calendar_candidates(projects, arrival, context)
     incoming = words(" ".join([arrival["title"], *arrival["passages"]]))
     surrounding = words(" ".join(p for s in context for p in s["passages"]))
     result = {}
@@ -450,7 +506,7 @@ def candidates(projects, arrival, context):
         # Structured records and direct user turns are sparse enough to review
         # without a lexical hit. Ordinary message traffic uses cheap hints.
         if (
-            arrival["kind"] in {"event", "document", "chat"}
+            arrival["kind"] in {"document", "chat"}
             or linked
             or known_source
             or overlap
@@ -462,4 +518,29 @@ def candidates(projects, arrival, context):
                 "known_source": known_source,
                 "terms": sorted(overlap | work_overlap)[:12],
             }
+    return result
+
+
+def calendar_candidates(projects, arrival, context):
+    meeting_terms = words(" ".join(p["routing_text"] for p in [arrival, *context]))
+    result = {}
+    for ident, project in projects.items():
+        linked = ident in arrival["linked_projects"]
+        work_items = [
+            item for item in project["items"].values()
+            if item.get("edited") or item.get("pinned") or any(pin["kind"] != "event" for pin in item["evidence"])
+        ]
+        known = any(
+            pin["kind"] == "event" and pin.get("entity_id") == arrival["entity_id"]
+            for item in work_items for pin in item["evidence"]
+        )
+        work_text = " ".join([
+            *(p.get("title", "") for p in project["baseline"] if p["kind"] in {"task", "document"}),
+            *(item["text"] for item in work_items if item["state"] == "open"),
+        ])
+        title_overlap = meeting_terms & words(project["title"])
+        project_overlap = meeting_terms.intersection(project["routing"])
+        work_overlap = meeting_terms & words(work_text)
+        if linked or known or title_overlap or len(project_overlap | work_overlap) >= 2:
+            result[ident] = {"linked": linked, "known_source": known, "terms": sorted(project_overlap | work_overlap)[:12]}
     return result

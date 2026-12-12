@@ -237,7 +237,8 @@ def claim_request(account_id: str, generation: int) -> dict | None:
         )
         cur.execute(
             """UPDATE whatsapp_history_cursors SET state = 'stalled',
-            reason = CASE WHEN reason = 'request_failed' THEN reason ELSE 'response_timeout' END,
+            reason = CASE WHEN reason = 'request_failed' THEN reason
+                          WHEN request_id IS NULL THEN 'send_unconfirmed' ELSE 'response_timeout' END,
             request_token = NULL WHERE account_id = %s AND state IN ('ready', 'waiting')
             AND attempts >= %s AND next_attempt_at <= NOW()""",
             (account_id, MAX_ATTEMPTS),
@@ -273,7 +274,7 @@ def claim_request(account_id: str, generation: int) -> dict | None:
 def finish_send(account_id: str, generation: int, request: dict, request_id: str | None):
     with get_conn() as conn, conn.cursor() as cur:
         if not _eligible(cur, account_id, generation):
-            return
+            return False
         if request_id:
             cur.execute(
                 """UPDATE whatsapp_history_cursors SET request_id = %s
@@ -287,19 +288,27 @@ def finish_send(account_id: str, generation: int, request: dict, request_id: str
                 WHERE account_id = %s AND external_chat_id = %s AND request_token = %s AND state = 'waiting'""",
                 (account_id, request["external_chat_id"], request["request_token"]),
             )
+        saved = cur.rowcount > 0
         conn.commit()
+        return saved
 
 
-async def request_once(client, account_id: str, generation: int) -> bool:
+async def request_once(client, account_id: str, generation: int, *, on_progress=None) -> bool:
     import asyncio
 
     from tryx.types import JID
 
+    if on_progress:
+        on_progress("history_claim")
     request = await asyncio.to_thread(claim_request, account_id, generation)
     if not request:
+        if on_progress:
+            on_progress("history_no_request_due")
         return False
     request_id = None
     try:
+        if on_progress:
+            on_progress("history_send")
         user, server = jid(request["external_chat_id"]).split("@")
         request_id = await asyncio.wait_for(
             client.advanced.fetch_message_history(
@@ -312,13 +321,18 @@ async def request_once(client, account_id: str, generation: int) -> bool:
             timeout=30,
         )
     finally:
-        await asyncio.to_thread(finish_send, account_id, generation, request, request_id)
+        if on_progress:
+            on_progress("history_sent" if request_id else "history_no_send_receipt")
+            on_progress("history_save_receipt")
+        saved = await asyncio.to_thread(finish_send, account_id, generation, request, request_id)
+        if on_progress:
+            on_progress("history_receipt_saved" if saved else "history_receipt_no_longer_current")
     return True
 
 
 def _reason(value):
     return value if value in {
-        "response_timeout", "source_unavailable", "request_failed", "source_exhausted", "cutoff_reached"
+        "response_timeout", "send_unconfirmed", "source_unavailable", "request_failed", "source_exhausted", "cutoff_reached"
     } else "unspecified"
 
 

@@ -5,8 +5,10 @@ import json
 import logging
 import threading
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from psycopg.errors import DivisionByZero
 
 import intelligence
 import knowledge_jobs as jobs
@@ -292,10 +294,11 @@ def test_worker_sample_identifies_live_database_wait_without_query_text(database
     started = threading.Event()
 
     def blocked_selection():
-        with activity.worker("intelligence"), activity.stage("select_batch"):
-            with db.get_conn() as conn:
-                started.set()
-                conn.execute("SELECT pg_advisory_xact_lock(%s) /* private probe */", (lock_key,))
+        with activity.worker("intelligence"), db.get_conn() as conn, conn.cursor() as cur:
+            started.set()
+            activity.execute(
+                cur, "context_proposals", "SELECT pg_advisory_xact_lock(%s) /* private probe */", (lock_key,),
+            )
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         with database() as blocker:
@@ -307,9 +310,73 @@ def test_worker_sample_identifies_live_database_wait_without_query_text(database
                 while '"wait_type": "Lock"' not in caplog.text and monotonic() < deadline:
                     progress.log_worker_sample()
                     sleep(0.01)
-            assert '"stage": "select_batch"' in caplog.text
+            assert '"stage": "context_proposals"' in caplog.text
+            assert '"operation": "context_proposals"' in caplog.text
             assert '"wait_event": "advisory"' in caplog.text
             assert '"blockers": 1' in caplog.text
+            assert f'"blocking_pids": [{blocker.info.backend_pid}]' in caplog.text
             assert "private probe" not in caplog.text
         blocked.result(timeout=3)
     assert not activity.sample()
+    with activity.worker("intelligence"), db.get_conn() as conn, conn.cursor() as cur:
+        with pytest.raises(DivisionByZero):
+            activity.execute(cur, "context_proposals", "SELECT 1 / 0 /* private probe */")
+    assert "operation=context_proposals error=DivisionByZero sqlstate=22012" in caplog.text
+    assert "private probe" not in caplog.text
+
+
+def test_delivery_sample_distinguishes_stored_pending_from_visible(database, monkeypatch, caplog):
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1] / "db_migrations"
+    with database() as conn:
+        for name in ("0108_project_brief_trials.sql", "0109_project_brief_startup.sql",
+                     "0111_project_brief_review_replay.sql"):
+            conn.execute((root / name).read_text().split("\n", 1)[1])
+        conn.execute("""CREATE VIEW graph_proposals AS SELECT * FROM intelligence_proposals
+                       WHERE proposal_id='visible' AND user_email=current_setting('brain.graph_viewer',true)""")
+        conn.execute("""INSERT INTO intelligence_proposals(proposal_id,user_email,kind,dedupe_key,payload,evidence,reason)
+                        SELECT id,owner,'task',id,'{}','[]','private description'
+                        FROM (VALUES ('visible',%s),('hidden',%s),('other',%s)) v(id,owner)""",
+                     (OWNER, OWNER, OTHER))
+        conn.execute("""INSERT INTO project_brief_trials(trial_id,owner_email,state)
+                     VALUES ('00000000-0000-4000-8000-000000000001',%s,'{}')""", (OWNER,))
+        conn.execute("""INSERT INTO messaging_accounts(account_id,provider,user_email)
+                        VALUES ('wa-owner','whatsapp',%s),('wa-other','whatsapp',%s)""", (OWNER, OTHER))
+        conn.execute("""INSERT INTO whatsapp_history_cursors
+                          (account_id,external_chat_id,oldest_message_id,oldest_from_me,oldest_timestamp_ms,state,request_id)
+                        VALUES ('wa-owner','private-chat','private-message',false,1,'waiting','private-receipt'),
+                               ('wa-other','other-chat','other-message',false,1,'waiting','other-receipt')""")
+        conn.execute("""INSERT INTO messaging_inbox(account_id,generation,record_hash,payload,attempts)
+                        VALUES ('wa-owner',1,'private-hash','{}',5),('wa-other',1,'other-hash','{}',5)""")
+        conn.commit()
+    ids = [source(database, ident) for ident in ("pending", "failed", "reviewed")]
+    with database() as conn:
+        conn.execute("""INSERT INTO project_brief_arrivals(trial_id,source_id,outcome,replay)
+                     SELECT '00000000-0000-4000-8000-000000000001', id, outcome, replay
+                     FROM unnest(%s::bigint[],%s::text[],%s::bool[]) a(id,outcome,replay)""",
+                     (ids, [None, "failed", "reviewed"], [True, False, False]))
+        conn.commit()
+    monkeypatch.setattr(progress, "get_conn", lambda **_: database())
+    monkeypatch.setattr(progress.graph_projects.db, "GRAPH_TASK_SCHEMA", "brain_graph")
+    monkeypatch.setattr(progress.graph_projects, "PROPOSALS", "graph_proposals")
+    caplog.set_level(logging.INFO)
+    progress.log_delivery_sample(OWNER)
+    assert '"pending": 2, "created_24h": 2' in caplog.text
+    assert '"proposal_visibility": {"pending": 1}' in caplog.text
+    assert '"failed": 1, "replay_pending": 1, "reviewed": 1' in caplog.text
+    assert '"awaiting_dispatch": 3' in caplog.text
+    assert '"sent_waiting": 1, "send_unconfirmed": 0' in caplog.text
+    assert '"capture_failures": 0, "ready": 0, "retry_delayed": 0, "failed": 1' in caplog.text
+    assert OWNER not in caplog.text and OTHER not in caplog.text
+    for private_value in ("private description", "private-chat", "private-message", "private-receipt", "private-hash"):
+        assert private_value not in caplog.text
+
+    with database() as conn:
+        conn.execute("DROP VIEW graph_proposals")
+        conn.commit()
+    caplog.clear()
+    progress.log_delivery_sample(OWNER)
+    assert '"proposal_visibility": {"error": "UndefinedTable", "sqlstate": "42P01"}' in caplog.text
+    assert '"pending": 2, "created_24h": 2' in caplog.text
+    assert '"awaiting_dispatch": 3' in caplog.text

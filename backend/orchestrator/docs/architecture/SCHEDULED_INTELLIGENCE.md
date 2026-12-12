@@ -23,6 +23,18 @@ evidence, not logs. Existing contacts, tasks, projects, knowledge, and related
 events/documents supply bounded context. Two days of neighboring messages supply
 conversation context. Attachment files remain in their original apps.
 
+Migration 0112 compares each meeting occurrence with its previous content before
+queuing a revision. Title, agenda, start/end, all-day dates, calendar venue,
+status and attendee membership can change the evidence. A sync watermark,
+attendee reordering or a repeated cancellation contributes no new evidence.
+Separate occurrences retain their own histories, including genuine restorations.
+
+The project brief trial checks the meeting's current project links, previous
+agenda and independently supported project work before requesting a review.
+Unmatched meetings and identical arrivals bypass model review and stay out of
+the activity list. A reviewed meeting shows its scheduled date in the list and
+its arrival time in the details.
+
 On the first worker tick each authorized owner gets a durable activation boundary.
 Existing messages/events/documents are seeded once. Since migration 0086 their
 historical knowledge pass is owned solely by `knowledge_jobs`, which starts
@@ -199,19 +211,28 @@ logs include owner and source/run references; source bodies remain in the explic
 enabled local diagnostics, never telemetry.
 
 Every minute, `[learning] worker_sample` reports the current stage and elapsed
-seconds for active scheduled and knowledge workers. The scheduled sample includes
-the cutoff and batch count at claim. Compare it with `batch_committed` for that
-cutoff and with the 15-minute coverage totals to see whether work is advancing.
+seconds for scheduled intelligence, knowledge and project briefs. During context
+loading or historical seeding it names the database operation. The scheduled sample
+includes the cutoff, batch count at claim and whether it is extracting or reviewing.
+Compare it with `batch_committed` and the coverage totals to see whether work is advancing.
 Admission lists the background worker holding the slot, the live waiting order,
 and cumulative denials by worker and reason since process startup. A denial
 counts an admission check and can recur for the same batch.
 
-When a sampled worker is active, `database_sample` reports its PostgreSQL
-session state, wait event, active query age and PostgreSQL query ID when available.
-A `Lock` wait includes a count of the blocking sessions. An active query with
-no recorded wait requires further database investigation. Samples are taken
-independently of lease renewal and coverage queries. Stages lasting at least ten
-seconds also emit `slow_stage` on exit, including stages between samples.
+When a sampled worker is active, `database_sample` reports the backend PID, named
+operation when available, wait event, query age and PostgreSQL query ID. Lock
+waits include the blocking backend PIDs. `database_operation_failed` records the
+operation and SQLSTATE. Stages lasting at least ten seconds also emit `slow_stage`
+on exit, including stages between samples. These diagnostics omit SQL text and
+parameters.
+
+On startup and every five minutes, `[learning] delivery_sample` reports how many
+intelligence proposals were created in the past 24 hours, how many are pending
+in storage and how many the authenticated proposal view can read. The same
+sample reports project brief dispatch, review, failure and replay counts, plus the
+age of the oldest queued arrival. These read-only probes have separate timeouts
+and report failures alongside any counts that succeeded. They run independently
+of worker leases and the deeper coverage snapshot.
 
 Model warmup falls back to the configured `/chat/completions` API with a one-token
 request when the Ollama-native endpoint returns 404/405 (for example, a reverse

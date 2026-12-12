@@ -69,7 +69,7 @@ type Arrival = {
   arrived_at: string;
   outcome: "reviewed" | "quiet" | "failed" | "superseded";
   review: {
-    source: { ref: string; kind: string; title: string; passages: string[]; occurred_at: string; historical_import: boolean };
+    source: { ref: string; kind: string; title: string; passages: string[]; occurred_at: string; start_day?: string; historical_import: boolean };
     projects: Record<string, {
       relevant: boolean;
       project_evidence?: Citation[];
@@ -147,14 +147,18 @@ function ActivityEntry({ event, names }: { event: Arrival; names: Record<string,
     <details className={styles.activity}>
       <summary>
         <span className={styles.activityTitle}>{source?.title || (source ? sourceLabels[source.kind] : "Review failed")}</span>
-        <span className={styles.meta}>{dateLabel(event.arrived_at)}</span>
+        <span className={styles.meta}>{source?.kind === "event" && source.occurred_at
+          ? `Meeting · ${source.start_day || dateLabel(source.occurred_at)}`
+          : dateLabel(event.arrived_at)}</span>
         <span className={styles.activityCount}>{event.outcome === "failed" ? "Failed" : changes ? `${changes} proposed` : "No changes"}</span>
       </summary>
       <div className={styles.activityBody}>
         {source && (
           <details className={styles.evidence}>
             <summary>{sourceLabels[source.kind]} · revision {source.ref.slice(7)}</summary>
-            {source.occurred_at && <p className={styles.meta}>{source.historical_import ? "Imported later · " : ""}Source date {dateLabel(source.occurred_at)}</p>}
+            {source.kind === "event"
+              ? <p className={styles.meta}>Received {dateLabel(event.arrived_at)}</p>
+              : source.occurred_at && <p className={styles.meta}>{source.historical_import ? "Imported later · " : ""}Source date {dateLabel(source.occurred_at)}</p>}
             {source.passages.map((passage, index) => <blockquote key={index}><p>{passage}</p></blockquote>)}
           </details>
         )}

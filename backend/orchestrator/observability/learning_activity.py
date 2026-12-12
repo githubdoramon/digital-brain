@@ -63,11 +63,27 @@ def sample():
         }
 
 
+def execute(cur, operation, statement, params=None):
+    """Track static operation names without exporting SQL or its parameters."""
+    lane = _worker.get()
+    if lane is None:
+        return cur.execute(statement, params)
+    with stage(operation, database_pid=cur.connection.info.backend_pid):
+        try:
+            return cur.execute(statement, params)
+        except Exception as exc:
+            logger.warning(
+                "[learning] database_operation_failed worker=%s operation=%s error=%s sqlstate=%s",
+                lane, operation, type(exc).__name__, getattr(exc, "sqlstate", None),
+            )
+            raise
+
+
 def database_waits(cur, lanes):
     applications = {f"brain-{_instance}-{lane}": lane for lane in lanes}
     cur.execute(
-        """SELECT application_name, state, wait_event_type, wait_event, query_id::text AS query_id,
-            CASE WHEN wait_event_type='Lock' THEN cardinality(pg_blocking_pids(pid)) END AS blockers,
+        """SELECT application_name, pid, state, wait_event_type, wait_event, query_id::text AS query_id,
+            CASE WHEN wait_event_type='Lock' THEN pg_blocking_pids(pid) END AS blocking_pids,
             extract(epoch FROM clock_timestamp()-query_start)::bigint AS query_age_s
         FROM pg_stat_activity WHERE datname=current_database() AND application_name=ANY(%s)""",
         (list(applications),),
@@ -75,10 +91,16 @@ def database_waits(cur, lanes):
     return [
         {
             "worker": applications[row["application_name"]],
+            "pid": row["pid"],
+            "operation": (
+                lanes[applications[row["application_name"]]]["stage"]
+                if lanes[applications[row["application_name"]]].get("database_pid") == row["pid"] else None
+            ),
             "state": row["state"],
             "wait_type": row["wait_event_type"],
             "wait_event": row["wait_event"],
-            "blockers": row["blockers"],
+            "blockers": len(row["blocking_pids"]) if row["blocking_pids"] is not None else None,
+            "blocking_pids": row["blocking_pids"],
             "query_id": row["query_id"] if row["state"] == "active" else None,
             "query_age_s": row["query_age_s"] if row["state"] == "active" else None,
         }

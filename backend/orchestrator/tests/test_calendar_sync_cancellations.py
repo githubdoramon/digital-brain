@@ -1,3 +1,6 @@
+import json
+from unittest.mock import MagicMock
+
 import pytest
 
 import events
@@ -11,6 +14,7 @@ def test_calendar_poll_preserves_cancelled_state_and_can_restore(provider, monke
         "summary": "Pilot",
         "start": {"dateTime": "2026-12-01T10:00:00Z"},
         "status": "cancelled",
+        "attendees": [{"email": "one@example.test"}, {"email": "two@example.test"}],
     }
     states = []
     stored = {}
@@ -22,6 +26,9 @@ def test_calendar_poll_preserves_cancelled_state_and_can_restore(provider, monke
             raw=event.raw,
             is_cancelled=event.is_cancelled,
             start_date=event.start_date,
+            end_date=event.end_date,
+            summary=event.summary,
+            title=event.title,
             types=[],
             tags=[],
             people=[],
@@ -35,3 +42,25 @@ def test_calendar_poll_preserves_cancelled_state_and_can_restore(provider, monke
     for status in ("cancelled", "cancelled", "confirmed", "cancelled"):
         events.ingest_calendar_event(provider, "calendar", {**payload, "status": status})
     assert states == [True, False, True]
+    events.ingest_calendar_event(provider, "calendar", {**payload, "description": "Agenda amended"})
+    assert len(states) == 4 and "Agenda amended" in stored["summary"]
+
+    # A provider watermark and attendee order can change while the actual
+    # meeting is identical. Locally enriched titles/notes survive the poll.
+    stored.update(title="Pilot debrief", summary="Notes from the pilot")
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
+    cursor.rowcount = 1
+    monkeypatch.setattr(events, "get_conn", lambda: connection)
+    connection.__enter__.return_value = connection
+    poll = {**payload, "description": "Agenda amended", "updated": "v2",
+            "attendees": list(reversed(payload["attendees"]))}
+    events.ingest_calendar_event(provider, "calendar", poll)
+    cursor.execute.assert_called_once()
+    stored["raw"] = json.loads(cursor.execute.call_args.args[1][0])
+    assert stored["raw"]["calendarUpdatedAt"] == "v2"
+    events.ingest_calendar_event(provider, "calendar", poll)
+    cursor.execute.assert_called_once()
+    assert len(states) == 4 and stored["title"] == "Pilot debrief" and stored["summary"] == "Notes from the pilot"
+    events.ingest_calendar_event(provider, "calendar", {**poll, "start": {"dateTime": "2026-12-01T11:00:00Z"}})
+    assert len(states) == 5 and stored["start_date"].hour == 11 and stored["title"] == "Pilot debrief"

@@ -15,6 +15,7 @@ import llm_admission
 import project_brief_evidence as evidence
 import project_brief_model as model
 from auth import ALLOWED_USERS, DEV_BYPASS_AUTH, DEV_USER_EMAIL
+from observability import learning_activity
 from observability.logger import get_runtime_logger
 
 logger = get_runtime_logger(__name__)
@@ -84,6 +85,7 @@ def log_failure(stage, exc, arrival=None):
     return detail
 
 
+@learning_activity.stage("brief_load_baseline")
 def capture_baseline(job):
     state = job["state"]
     owner = job["owner_email"]
@@ -103,6 +105,7 @@ def capture_baseline(job):
     return inputs, snapshot
 
 
+@learning_activity.stage("brief_dispatch_arrivals")
 def dispatch_arrivals():
     # A source committed before a trial becomes visible here will already be
     # available to that trial's later baseline snapshot. Sources committed
@@ -265,6 +268,7 @@ def edit(owner, trial_id, project_id, kind, ident, version, *, text, pinned):
         conn.commit()
 
 
+@learning_activity.stage("brief_claim")
 def claim():
     owners = [DEV_USER_EMAIL] if DEV_BYPASS_AUTH else sorted(ALLOWED_USERS)
     token = uuid4()
@@ -289,6 +293,7 @@ def claim():
     return job
 
 
+@learning_activity.stage("brief_select_arrival")
 def next_arrival(job, *, generating):
     with db.bounded_graph_reads(), db.get_conn() as conn, conn.cursor() as cur:
         graph_projects.bind(cur, job["owner_email"])
@@ -306,7 +311,7 @@ def next_arrival(job, *, generating):
                            AND newer.entity_id=original.entity_id AND newer.source_id>original.source_id
                            AND newer.owner_email IS NOT DISTINCT FROM original.owner_email
                         JOIN project_brief_arrivals later ON later.source_id=newer.source_id
-                           AND later.trial_id=a.trial_id AND later.outcome IN ('reviewed','quiet')
+                           AND later.trial_id=a.trial_id AND later.outcome IN ('reviewed','quiet','unrelated')
                         WHERE original.source_id=a.source_id
                     ) ELSE false END AS superseded
                 FROM project_brief_arrivals a JOIN project_brief_trials t USING(trial_id)
@@ -316,14 +321,16 @@ def next_arrival(job, *, generating):
         return True, cur.fetchone()
 
 
+@learning_activity.stage("brief_load_arrival")
 def arrival_inputs(job, arrival):
     with db.bounded_graph_reads(), db.get_conn() as conn, conn.cursor() as cur:
         graph_projects.bind(cur, job["owner_email"])
         return evidence.arrival_context(
-            cur, arrival["source_id"], arrival["arrived_at"], job["started_at"]
+            cur, arrival["source_id"], arrival["arrived_at"], job["started_at"], job["owner_email"]
         )
 
 
+@learning_activity.stage("brief_save")
 def finish(
     job,
     *,
@@ -461,7 +468,8 @@ def process_once():
             finish(job, blocked=True)
             return True
         if generating:
-            projects[generating["id"]] = model.generate(generating)
+            with learning_activity.stage("brief_generate"):
+                projects[generating["id"]] = model.generate(generating)
             if finish(job, state=state):
                 logger.info("[project_brief_trial] brief generated")
             return True
@@ -474,6 +482,9 @@ def process_once():
             finish(job, arrival=arrival, outcome=outcome)
             return True
         stage = "arrival_route"
+        if packet.get("unchanged_meeting"):
+            finish(job, arrival=arrival, outcome="unchanged")
+            return True
         if arrival["superseded"]:
             finish(
                 job,
@@ -484,6 +495,9 @@ def process_once():
             )
             return True
         hints = evidence.candidates(projects, packet, context)
+        if not hints and packet.get("kind") == "event":
+            finish(job, arrival=arrival, outcome="unrelated")
+            return True
         revised = {}
         reviews = {}
         candidates = list(hints)
@@ -496,14 +510,15 @@ def process_once():
                 ident: hints[ident]
                 for ident in candidates[offset : offset + model.REVIEW_BATCH_SIZE]
             }
-            batch_projects, batch_reviews = model.review(
-                projects,
-                batch,
-                packet,
-                context,
-                previous_failure=arrival["failure_reason"],
-                replay=arrival["replay"],
-            )
+            with learning_activity.stage("brief_review", candidates=len(batch), replay=arrival["replay"]):
+                batch_projects, batch_reviews = model.review(
+                    projects,
+                    batch,
+                    packet,
+                    context,
+                    previous_failure=arrival["failure_reason"],
+                    replay=arrival["replay"],
+                )
             revised.update(batch_projects)
             reviews.update(batch_reviews)
         stage = "arrival_save"
@@ -526,6 +541,7 @@ def process_once():
     return True
 
 
+@learning_activity.worker("project_briefs")
 def _loop():
     while not _STOP.is_set():
         try:

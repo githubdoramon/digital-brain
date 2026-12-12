@@ -329,3 +329,53 @@ def test_deferral_preserves_rejection_and_retry_receives_it(database, monkeypatc
     trials.control(OWNER, trial_id, "replay")
     assert trials.process_once()
     assert seen[-1] == "Brief item is too long"
+
+
+def test_calendar_arrivals_review_only_changed_relevant_occurrences(database, monkeypatch):
+    from psycopg.types.json import Jsonb
+
+    monkeypatch.setattr(trials.db, "GRAPH_TASK_SCHEMA", "brain_graph")
+    trial_id = trials.start(OWNER, ["map"])
+    with database() as conn:
+        conn.execute("""
+            ALTER TABLE intelligence_sources ADD COLUMN observed_at timestamptz DEFAULT clock_timestamp(),
+                ADD COLUMN historical boolean DEFAULT false;
+            CREATE VIEW graph_node_origins AS
+                SELECT 'intelligence_sources'::text AS relation,jsonb_build_array(source_id::text) AS row_key,
+                       source_id AS node_id FROM intelligence_sources
+                UNION ALL VALUES ('events','["linked"]'::jsonb,-1),('intelligence_projects','["map"]'::jsonb,-2);
+            CREATE VIEW graph_readable_binary AS SELECT -1 AS subject_id,-2 AS object_id,'IN_PROJECT'::text AS predicate;
+        """)
+        project = {"generated": True, "title": "Atlas", "routing": ["atlas"], "baseline": [], "items": {}}
+        conn.execute("UPDATE project_brief_trials SET state=%s WHERE trial_id=%s",
+                     (Jsonb({"projects": {"map": project}, "order": ["map"]}), trial_id))
+        common = "Calendar agenda. " * 150
+        for occurrence, agenda in (("linked", "Initial"), ("other", "Initial"), ("linked", "Initial"),
+                                   ("linked", common + "Tester onboarding"), ("linked", common + "Release review")):
+            conn.execute("""INSERT INTO intelligence_sources(kind,entity_id,owner_email,payload)
+                            VALUES ('event',%s,%s,%s)""",
+                         (occurrence, OWNER, Jsonb({"title": "Meeting", "text": agenda})))
+        conn.commit()
+    monkeypatch.setattr(trials.evidence, "READABLE", "true")
+    seen = []
+
+    def review(projects, hints, packet, context, **kwargs):
+        assert hints["map"]["linked"]
+        seen.append((packet, context))
+        return {}, {}
+
+    monkeypatch.setattr(trials.model, "review", review)
+    assert trials.dispatch_arrivals() == 5
+    for _ in range(5):
+        assert trials.process_once()
+    assert not trials.process_once()
+    with database() as conn:
+        outcomes = conn.execute("SELECT outcome FROM project_brief_arrivals ORDER BY source_id").fetchall()
+    assert [r["outcome"] for r in outcomes] == ["reviewed", "unrelated", "unchanged", "reviewed", "reviewed"]
+    assert len(seen) == 3
+    packet, (previous,) = seen[-1]
+    assert previous["entity_id"] == packet["entity_id"] == "linked"
+    assert previous["passages"][-1].endswith("Tester onboarding")
+    assert packet["passages"][-1].endswith("Release review")
+    activity = trials.get(OWNER, trial_id)["activity"]
+    assert [a["review"]["source"]["ref"] for a in activity] == ["source:5", "source:4", "source:1"]

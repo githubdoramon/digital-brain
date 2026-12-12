@@ -97,9 +97,14 @@ def test_health_logs_separate_transport_readiness_from_live_staging(caplog):
     from whatsapp_diagnostics import health_event
     from whatsapp_runtime import log_capture_event
 
-    event = health_event({"live_received": 5, "live_excluded": 2, "live_stage_accepted": 3}, True, 100, 125)
+    event = health_event(
+        {"live_received": 5, "live_excluded": 2, "live_stage_accepted": 3, "history_sent": 1},
+        True, 100, 125, history_request=("history_save_receipt", 120), history_capture_at=110,
+    )
     assert event["last_live_staged_age_s"] == 25
     with caplog.at_level("INFO"):
         log_capture_event(event)
     assert "capture_health" in caplog.text and '"live_stage_accepted": 3' in caplog.text
+    assert '"history_request_stage": "history_save_receipt"' in caplog.text
+    assert '"history_request_stage_age_s": 5' in caplog.text and '"history_capture_age_s": 15' in caplog.text
     assert health_event({}, True, None, 100)["last_live_staged_age_s"] is None

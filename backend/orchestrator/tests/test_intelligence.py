@@ -1691,3 +1691,46 @@ def test_closed_project_visible_to_learning_and_excluded_from_new_work(database,
     ctx = store.context_for(OWNER, batch)
     assert ctx["projects"][0]["status"] == closed_status
     assert not store.validate_findings({"findings": proposals}, batch, ctx, knowledge_only=False)
+
+
+def test_meeting_revisions_compare_occurrence_content_before_enqueue(database):
+    """Upgrade an active archive and exercise the real source and dispatch triggers."""
+    from project_brief_evidence import source_packet
+
+    root = Path(__file__).resolve().parents[1] / "db_migrations"
+    with database() as conn, conn.cursor() as cur:
+        cur.execute("ALTER TABLE events ADD COLUMN raw jsonb DEFAULT '{}', ADD COLUMN end_date timestamptz")
+        for filename in ("0108_project_brief_trials.sql", "0109_project_brief_startup.sql"):
+            cur.execute((root / filename).read_text().split("\n", 1)[1])
+        cur.execute("""INSERT INTO events(id,title,summary,start_date,raw)
+            VALUES('a','Agenda','Pilot onboarding','2026-04-04T10:00:00Z',
+            '{"attendees":["A@example.test","b@example.test"]}')""")
+        legacy = conn.execute("SELECT * FROM intelligence_sources WHERE kind='event'").fetchone()
+        cur.execute((root / "0112_meeting_evidence_revisions.sql").read_text().split("\n", 1)[1])
+        cur.execute("SET LOCAL TIME ZONE 'America/New_York'")
+        cur.execute("""UPDATE events SET raw=raw || '{"calendarUpdatedAt":"v2",
+            "attendees":[" B@example.test ","a@example.test","a@example.test"]}'::jsonb""")
+        assert store._current(cur, legacy, OWNER)
+        assert conn.execute("SELECT count(*) AS n FROM project_brief_source_queue").fetchone()["n"] == 1
+
+        cur.execute("UPDATE events SET end_date=start_date + interval '30 minutes'")
+        latest = conn.execute("SELECT * FROM intelligence_sources ORDER BY source_id DESC LIMIT 1").fetchone()
+        assert store._current(cur, latest, OWNER) and not store._current(cur, legacy, OWNER)
+        for edit in (
+            "raw=raw || '{\"calendarLocation\":\"Studio\"}'::jsonb",
+            "summary='Review the pilot agenda'",
+            "start_date=start_date+interval '1 hour', end_date=end_date+interval '1 hour'",
+            "is_cancelled=true", "is_cancelled=false",
+            "raw=raw || '{\"attendees\":[\"b@example.test\"]}'::jsonb",
+        ):
+            cur.execute("UPDATE events SET " + edit)
+        cur.execute("UPDATE events SET summary=summary || E'\\r\\n', raw=raw || '{\"sync\":1}'::jsonb")
+        cur.execute("""INSERT INTO events(id,title,summary,start_date,raw,end_date)
+            SELECT 'b',title,summary,start_date,raw,end_date FROM events WHERE id='a'""")
+        rows = conn.execute("SELECT * FROM intelligence_sources ORDER BY source_id").fetchall()
+        assert len(rows) == 9
+        assert conn.execute("SELECT count(*) AS n FROM project_brief_source_queue").fetchone()["n"] == 9
+        assert [r["payload"]["deleted"] for r in rows[5:7]] == [True, False]
+        assert rows[-1]["entity_id"] != rows[-2]["entity_id"] and rows[-1]["payload"] == rows[-2]["payload"]
+        passages = source_packet({**rows[-1], "node_id": 1})["passages"]
+        assert "Location: Studio" in passages and "Attendees: b@example.test" in passages

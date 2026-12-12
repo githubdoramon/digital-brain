@@ -36,7 +36,8 @@ def project_identity(value, field):
 
 STAGES = frozenset({
     "bind_account", "live_normalize", "live_stage", "history_capture",
-    "history_startup", "history_request", "identity_refresh", "session_run",
+    "history_startup", "history_request", "history_claim", "history_send", "history_save_receipt",
+    "archive_apply", "archive_drain", "identity_refresh", "session_run",
 })
 REASONS = frozenset({
     "missing_timezone", "missing_timestamp", "unsupported_identity",
@@ -58,6 +59,8 @@ def failure_event(stage: str, error: Exception) -> dict:
         if isinstance(error, kind):
             category = kind.__name__
             break
+    if category == "other" and stage in {"history_startup", "history_request"} and isinstance(error, RuntimeError):
+        category = "RuntimeError"
     reason = "unspecified"
     if isinstance(error, ValueError) and len(error.args) == 1:
         value = error.args[0]
@@ -84,7 +87,13 @@ def report_failure(pipe, stage: str, error: Exception):
         pipe.send(failure_event(stage, error))
 
 
-def health_event(counters, connected, last_staged, now):
-    return {"kind": "capture_health", "connected": bool(connected),
-            "counts": dict(counters),
-            "last_live_staged_age_s": None if last_staged is None else max(0, int(now - last_staged))}
+def health_event(counters, connected, last_staged, now, *, history_request=None, history_capture_at=None):
+    return {
+        "kind": "capture_health",
+        "connected": bool(connected),
+        "counts": dict(counters),
+        "last_live_staged_age_s": None if last_staged is None else max(0, int(now - last_staged)),
+        "history_request_stage": history_request[0] if history_request else None,
+        "history_request_stage_age_s": int(now - history_request[1]) if history_request else None,
+        "history_capture_age_s": int(now - history_capture_at) if history_capture_at is not None else None,
+    }

@@ -66,8 +66,20 @@ def run(account_id: str, generation: int, session_path: str, pipe, parent_pid: i
             "live_received", "live_stage_accepted", "live_stage_rejected",
             "live_empty_or_control", "live_excluded", "live_failed",
             "history_chunks_received", "history_chunks_completed", "history_chunks_failed", "history_cursors_advanced",
+            "history_startup_ready", "history_startup_failed", "history_request_failed",
+            "history_no_request_due", "history_send", "history_sent", "history_no_send_receipt",
+            "history_receipt_saved", "history_receipt_no_longer_current",
         ), 0))
         last_staged = None
+        history_request_stage = None
+        history_capture_at = None
+
+        def history_progress(event):
+            nonlocal history_request_stage
+            if event in {"history_startup", "history_claim", "history_send", "history_save_receipt"}:
+                history_request_stage = (event, time.monotonic())
+            if event in counters:
+                counters[event] += 1
 
         def own_jid(client):
             return project_identity(client.advanced.get_pn(), "self")
@@ -144,10 +156,12 @@ def run(account_id: str, generation: int, session_path: str, pipe, parent_pid: i
 
         @app.on(EvHistorySync)
         async def history(client, event):
+            nonlocal history_capture_at
             # Normalize in a blocking worker, never serialize the raw chunk.
             # Live callbacks have their own lane and need not await full history.
+            counters["history_chunks_received"] += 1
             async with history_lane:
-                counters["history_chunks_received"] += 1
+                history_capture_at = time.monotonic()
                 try:
                     proto = event.proto
                     if proto.ByteSize() > 32 * 1024 * 1024:
@@ -161,8 +175,11 @@ def run(account_id: str, generation: int, session_path: str, pipe, parent_pid: i
                     counters["history_chunks_failed"] += 1
                     report_failure(pipe, "history_capture", exc)
                     await state(ConnectionState.ATTENTION, "history_incomplete")
+                finally:
+                    history_capture_at = None
 
         async def request_history():
+            nonlocal history_request_stage
             synced_epoch = -1
             while True:
                 await connected_event.wait()
@@ -171,17 +188,21 @@ def run(account_id: str, generation: int, session_path: str, pipe, parent_pid: i
                 stage = "history_startup"
                 try:
                     if synced_epoch != epoch:
+                        history_progress("history_startup")
                         await asyncio.wait_for(
                             client.advanced.wait_for_startup_sync(90), timeout=95
                         )
                         synced_epoch = epoch
+                        history_progress("history_startup_ready")
                     if connected_event.is_set() and epoch == connection_epoch:
                         stage = "history_request"
-                        await request_once(client, account_id, generation)
+                        await request_once(client, account_id, generation, on_progress=history_progress)
                 except Exception as exc:
                     counters[stage + "_failed"] += 1
                     report_failure(pipe, stage, exc)
                     await state(ConnectionState.ATTENTION, "history_incomplete")
+                finally:
+                    history_request_stage = None
                 await asyncio.sleep(10)
 
         async def refresh_identities():
@@ -208,7 +229,10 @@ def run(account_id: str, generation: int, session_path: str, pipe, parent_pid: i
             while True:
                 await asyncio.sleep(60)
                 with suppress(BrokenPipeError, EOFError, OSError):
-                    pipe.send(health_event(counters, connected_event.is_set(), last_staged, time.monotonic()))
+                    pipe.send(health_event(
+                        counters, connected_event.is_set(), last_staged, time.monotonic(),
+                        history_request=history_request_stage, history_capture_at=history_capture_at,
+                    ))
 
         requester = asyncio.create_task(request_history())
         identities = asyncio.create_task(refresh_identities())

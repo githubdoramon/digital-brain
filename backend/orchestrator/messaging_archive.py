@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from datetime import datetime
 from enum import Enum
 from time import monotonic
@@ -26,6 +27,11 @@ from messaging_normalization import (
     jid,
     stable_id,
 )
+from observability import learning_activity
+from observability.logger import get_runtime_logger
+from whatsapp_diagnostics import failure_event
+
+logger = get_runtime_logger(__name__)
 
 
 class Context(str, Enum):
@@ -450,16 +456,19 @@ def _apply(cur, account_id: str, record: dict):
     )
 
 
+@learning_activity.stage("archive_drain")
 def drain_once(account_id: str | None = None) -> int:
     """A committed record is its checkpoint; SKIP LOCKED allows safe worker overlap."""
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute("""SELECT * FROM messaging_inbox WHERE processed_at IS NULL
+        learning_activity.execute(cur, "archive_claim", """SELECT * FROM messaging_inbox WHERE processed_at IS NULL
             AND attempts < 5 AND next_attempt_at <= NOW() AND (%s::text IS NULL OR account_id=%s)
             ORDER BY (payload->>'origin' = 'live') DESC, inbox_id
             LIMIT 50 FOR UPDATE SKIP LOCKED""",(account_id,account_id))
         rows = cur.fetchall()
+        failures = Counter()
         for row in rows:
             # A savepoint permits one malformed item to fail without losing peers.
+            account_row = None
             try:
                 with conn.transaction():
                     cur.execute("SELECT provider, enabled, generation FROM messaging_accounts WHERE account_id=%s FOR UPDATE", (row["account_id"],))
@@ -479,13 +488,22 @@ def drain_once(account_id: str | None = None) -> int:
                         payload = '{}'::jsonb WHERE inbox_id = %s""",
                         (row["inbox_id"],),
                     )
-            except Exception:
+            except Exception as exc:
+                provider = account_row["provider"] if account_row else "unknown"
+                if provider in ("whatsapp", "unknown"):
+                    detail = failure_event("archive_apply", exc)
+                    failures[provider, detail["category"], detail["reason"], detail.get("sqlstate")] += 1
                 cur.execute(
                     """UPDATE messaging_inbox SET attempts = attempts + 1,
                     next_attempt_at = NOW() + INTERVAL '1 minute' WHERE inbox_id = %s""",
                     (row["inbox_id"],),
                 )
         conn.commit()
+        for (provider, category, reason, sqlstate), count in failures.items():
+            logger.warning(
+                "[messaging] archive_apply_failed provider=%s count=%d category=%s reason=%s sqlstate=%s",
+                provider, count, category, reason, sqlstate,
+            )
         return len(rows)
 
 

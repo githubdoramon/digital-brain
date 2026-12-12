@@ -258,7 +258,7 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
             for token in whatsapp_mentions(r["text"])
             if r["payload"].get("conversation_id")
         ]
-        cur.execute(f"""SELECT DISTINCT anchor.conversation_id, anchor.token,
+        learning_activity.execute(cur, "context_whatsapp_mentions", f"""SELECT DISTINCT anchor.conversation_id, anchor.token,
                 i.identity_id, i.contact_id, i.display_name, i.is_self
             FROM jsonb_to_recordset(%s) AS anchor(conversation_id TEXT, token TEXT)
             JOIN messaging_conversations c ON c.conversation_id=anchor.conversation_id
@@ -279,7 +279,8 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
                 if person['contact_id'] or person['is_self']:
                     mentioned.setdefault(person['identity_id'], set()).add('@' + token)
         identities_from = f"({graph_archive.IDENTITY_LOOKUP})" if graph_tasks.enabled() else graph_archive.IDENTITIES
-        cur.execute(
+        learning_activity.execute(
+            cur, "context_conversation_identities",
             f"""WITH wanted AS (
                 SELECT unnest(%s::text[]) AS id
                 UNION SELECT sender_identity_id FROM messaging_messages WHERE conversation_id=ANY(%s)
@@ -313,14 +314,16 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
         )
         # The installation's events/documents/tasks/contacts have shared access,
         # just as their existing authenticated APIs do. Private derivations do not.
-        cur.execute(
+        learning_activity.execute(
+            cur, "context_contacts",
             """SELECT contact_id, display_name, aliases, birthday, birthday_month, birthday_day, tags, comments FROM contacts
             WHERE contact_id = ANY(%s) OR to_tsvector('simple', display_name) @@ to_tsquery('simple', %s)
             LIMIT 40""",
             (contact_ids, query),
         )
         contacts = [dict(r) for r in cur.fetchall()]
-        cur.execute(
+        learning_activity.execute(
+            cur, "context_contact_relationships",
             f"""SELECT relationship_id,from_contact_id,to_contact_id,relationship_type,reciprocal_type
             FROM {graph_contacts.RELATIONSHIPS} WHERE from_contact_id=ANY(%s) OR to_contact_id=ANY(%s)
             ORDER BY relationship_id LIMIT 100""",
@@ -331,7 +334,8 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
             {r[k] for r in contact_relationships for k in ("from_contact_id", "to_contact_id")}
         )
         if related_contact_ids:
-            cur.execute(
+            learning_activity.execute(
+                cur, "context_relationship_contacts",
                 """SELECT contact_id,display_name,aliases,birthday,birthday_month,birthday_day,tags,comments
                 FROM contacts WHERE contact_id=ANY(%s) ORDER BY contact_id LIMIT 100""",
                 (related_contact_ids,),
@@ -341,7 +345,8 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
             )
         subjects = ["identity:" + i for i in identities] + [contact_ref(c) for c in contact_ids] + ["self"]
         if graph_tasks.enabled():
-            cur.execute(
+            learning_activity.execute(
+                cur, "context_graph_knowledge",
                 """WITH matched AS MATERIALIZED (
                     SELECT knowledge_id,assertion_id,graph_version,updated_at FROM graph_claim_rows
                     WHERE user_email=%s AND (subject_ref=ANY(%s) OR search_text @@ to_tsquery('simple',%s))
@@ -357,7 +362,8 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
                 (owner, subjects, query),
             )
         else:
-            cur.execute(
+            learning_activity.execute(
+                cur, "context_knowledge",
                 f"""SELECT k.* FROM {graph_knowledge.ITEMS} k
                 WHERE user_email=%s AND (subject_ref=ANY(%s)
                     OR to_tsvector('simple',statement) @@ to_tsquery('simple',%s))
@@ -366,7 +372,8 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
             )
         knowledge = [dict(r) for r in cur.fetchall()]
         if graph_tasks.enabled():
-            cur.execute(
+            learning_activity.execute(
+                cur, "context_graph_tasks",
                 f"""WITH linked AS MATERIALIZED (
                     SELECT e.subject_id FROM unnest(%s::text[]) contact(id)
                     JOIN graph_node_origins o ON o.relation='contacts' AND o.row_key=jsonb_build_array(contact.id)
@@ -389,7 +396,8 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
             )
             tasks = intelligence_graph.task_assignments(cur, owner, cur.fetchall())
         else:
-            cur.execute(
+            learning_activity.execute(
+                cur, "context_tasks",
                 f"""SELECT t.* FROM {graph_projects.TASKS} t WHERE (analysis_owner IS NULL OR analysis_owner=%s)
                 AND EXISTS (SELECT FROM {graph_projects.RECORDS} r
                     WHERE r.kind='task' AND r.record_id=t.todo_id AND (r.owner_email IS NULL OR r.owner_email=%s))
@@ -423,10 +431,10 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
                 SELECT p.* FROM {graph_projects.PROPOSALS} p WHERE p.user_email=%s AND {proposal_matches}
                 ORDER BY p.created_at DESC LIMIT 60
             """
-        cur.execute(proposal_query, (owner, query, conversations))
+        learning_activity.execute(cur, "context_proposals", proposal_query, (owner, query, conversations))
         proposals = [dict(r) for r in cur.fetchall()]
         proposal_sources = list({e["source_id"] for p in proposals for e in p["evidence"]})
-        cur.execute("SELECT source_id,payload FROM intelligence_sources WHERE source_id=ANY(%s) AND (owner_email IS NULL OR owner_email=%s)",
+        learning_activity.execute(cur, "context_proposal_sources", "SELECT source_id,payload FROM intelligence_sources WHERE source_id=ANY(%s) AND (owner_email IS NULL OR owner_email=%s)",
                     (proposal_sources, owner))
         request_sources = cur.fetchall()
         for p in proposals:
@@ -455,7 +463,8 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
             elif kind == "chat":
                 kind, record_id = "thread", row["payload"].get("thread_id")
             source_records.append({"kind": kind, "record_id": record_id, "ref": row["ref"]})
-        cur.execute(
+        learning_activity.execute(
+            cur, "context_projects",
             f"""WITH linked AS (
                 SELECT l.project_id,array_agg(DISTINCT s.ref ORDER BY s.ref) AS linked_refs FROM {graph_projects.LINKS} l
                 JOIN jsonb_to_recordset(%s) AS s(kind text, record_id text, ref text) USING(kind,record_id)
@@ -469,14 +478,16 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
         )
         projects = [dict(r) for r in cur.fetchall()]
         lookback = surrounding_messages(cur, owner, batch, utcnow())
-        cur.execute(
+        learning_activity.execute(
+            cur, "context_events",
             """SELECT 'event' AS kind, id AS id, title, start_date AS record_date, left(summary, 1200) AS text FROM events
             WHERE NOT is_cancelled AND to_tsvector('simple', coalesce(title,'') || ' ' || coalesce(summary,''))
                 @@ to_tsquery('simple', %s) LIMIT 8""",
             (query,),
         )
         related = [dict(r) for r in cur.fetchall()]
-        cur.execute(
+        learning_activity.execute(
+            cur, "context_documents",
             """SELECT 'document' AS kind, document_id AS id, title, left(content, 2000) AS text FROM documents
             WHERE to_tsvector('simple', title || ' ' || coalesce(content,''))
                 @@ to_tsquery('simple', %s) LIMIT 8""",
@@ -507,7 +518,8 @@ def context_for(owner, batch, extra_text="", *, work_graph=False):
         for p in projects
     ]
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute(
+        learning_activity.execute(
+            cur, "context_places",
             "SELECT place_id,name FROM places WHERE to_tsvector('simple',COALESCE(name,'')) @@ to_tsquery('simple',%s) LIMIT 20",
             (query,),
         )
@@ -556,6 +568,25 @@ def _current(cur, row, owner, *, lock=True):
             WHERE m.message_id = %s AND a.user_email = %s""" + (" FOR SHARE OF m, c" if lock else ""),
             (row["entity_id"], owner),
         )
+    elif row["kind"] == "event" and "meeting" not in row["payload"]:
+        # A legacy snapshot can still be current until the first material edit.
+        # Compare the four original fields, including the instant across timezones.
+        payload = row["payload"]
+        title = payload.get("title") or ""
+        summary = (payload.get("text") or "").removeprefix(title + "\n")
+        cur.execute(
+            r"""SELECT 1 FROM events s WHERE s.id=%s
+            AND btrim(coalesce(s.title,''), E' \t\r\n') = %s
+            AND btrim(replace(coalesce(s.summary,''), E'\r\n', E'\n'), E' \t\r\n') = %s
+            AND s.start_date IS NOT DISTINCT FROM %s::timestamptz
+            AND s.is_cancelled IS NOT DISTINCT FROM %s
+            AND NOT EXISTS (SELECT FROM intelligence_sources newer WHERE newer.kind='event'
+                AND newer.entity_id=s.id AND newer.source_id>%s AND newer.payload ? 'meeting')"""
+            + (" FOR SHARE OF s" if lock else ""),
+            (row["entity_id"], title.strip(" \t\r\n"), summary.replace("\r\n", "\n").strip(" \t\r\n"),
+             payload.get("sent_at"), payload.get("deleted"), row["source_id"]),
+        )
+        return cur.fetchone() is not None
     else:
         table, ident, function = {
             "event": ("events", "id", "intelligence_event_payload"),
@@ -1159,7 +1190,8 @@ def _save_proposal(cur, owner, f):
             f["record_id"],
             sorted({e["source_id"] for e in f["evidence"]}),
         )
-        cur.execute(
+        learning_activity.execute(
+            cur, "proposal_check_existing_link",
             f"""SELECT proposal_id, payload, evidence FROM {graph_projects.PROPOSALS}
             WHERE user_email=%s AND kind='project_link' AND status='pending'
             AND payload->>'project_id'=%s AND payload->>'record_kind'=%s AND payload->>'record_id'=%s
@@ -1187,7 +1219,8 @@ def _save_proposal(cur, owner, f):
                 f"UPDATE {graph_projects.PROPOSALS} SET status='expired',resolved_at=NOW() WHERE proposal_id=%s",
                 (pending["proposal_id"],),
             )
-    cur.execute(
+    learning_activity.execute(
+        cur, "proposal_insert",
         f"""INSERT INTO {graph_projects.PROPOSALS}(proposal_id, user_email, kind, dedupe_key,
         payload, evidence, reason,work_reviewed_at) VALUES (%s,%s,%s,%s,%s,%s,%s,CASE WHEN %s THEN NOW() END)
         ON CONFLICT DO NOTHING""",

@@ -10,6 +10,7 @@ import graph_tasks
 import messenger_reads
 from db import CHAT_MESSAGES
 from evidence_provenance import is_app_generated
+from observability import learning_activity
 
 TASK_FIELDS = """t.todo_id,t.description,t.status,t.due_date,t.created_at,
     t.updated_at,t.analysis_owner,t.intelligence_manual_at"""
@@ -65,7 +66,8 @@ def project_context(cur, owner, projects, query):
         facts_args = (owner, ["project:" + p for p in ids])
         records_from = f"""({members}) m JOIN {graph_projects.RECORDS} r USING(kind,record_id)
             WHERE (r.owner_email IS NULL OR r.owner_email=%s)"""
-    cur.execute(
+    learning_activity.execute(
+        cur, "context_linked_project_tasks",
         f"""SELECT {task_fields}, TRUE AS graph_link FROM {tasks_from}
         WHERE (analysis_owner IS NULL OR analysis_owner=%s)
         ORDER BY (status='pending') DESC,updated_at DESC,todo_id LIMIT 20""",
@@ -74,14 +76,16 @@ def project_context(cur, owner, projects, query):
     tasks = cur.fetchall()
     if graph_projects.enabled():
         tasks = task_assignments(cur, owner, tasks)
-    cur.execute(
+    learning_activity.execute(
+        cur, "context_linked_project_claims",
         f"""SELECT k.*,TRUE AS graph_link FROM {facts_from}
         WHERE k.user_email=%s AND k.deleted_at IS NULL {facts_filter}
         ORDER BY updated_at DESC,knowledge_id LIMIT 12""",
         facts_args,
     )
     facts = cur.fetchall()
-    cur.execute(
+    learning_activity.execute(
+        cur, "context_linked_project_records",
         messenger_reads.query(cur,owner,f"""WITH members AS (
             SELECT m.kind,m.record_id,m.project_id,r.record_date
             FROM {records_from}
@@ -124,7 +128,8 @@ def document_excerpt_offset(body, query):
 def original_sources(cur, owner, records, current, *, query, chunk_size, limit=20):
     if not records:
         return []
-    cur.execute(
+    learning_activity.execute(
+        cur, "context_original_sources",
         """SELECT s.*,r.project_id FROM ROWS FROM (
             jsonb_to_recordset(%s) AS (kind text,id text,project_id text)
         ) WITH ORDINALITY AS r(kind,id,project_id,rank)
@@ -192,7 +197,8 @@ def expand(
     # Recover accepted tasks via their original conversation, including terse replies.
     if conversations:
         if db.GRAPH_TASK_SCHEMA:
-            cur.execute(
+            learning_activity.execute(
+                cur, "context_graph_accepted_tasks",
                 f"""WITH picked AS MATERIALIZED (
                     SELECT DISTINCT ON (t.todo_id) {TASK_FIELDS},a.action_id,TRUE AS graph_link
                     FROM graph_task_actions a JOIN graph_nodes action ON action.node_id=a.action_id
@@ -223,7 +229,8 @@ def expand(
             )
             accepted = task_assignments(cur, owner, cur.fetchall())
         else:
-            cur.execute(
+            learning_activity.execute(
+                cur, "context_accepted_tasks",
                 f"""SELECT DISTINCT ON (t.todo_id) t.*, TRUE AS graph_link, e.evidence AS request_evidence
                 FROM {graph_projects.TASK_EVIDENCE} e JOIN {graph_projects.TASKS} t USING(todo_id)
                 WHERE e.user_email=%s AND t.status='pending' AND (t.analysis_owner IS NULL OR t.analysis_owner=%s)
@@ -243,7 +250,7 @@ def expand(
             resolved_parent AS thread_parent_id,conversation_id FROM graph_context_messages """
     else:
         links_query = "SELECT message_id,external_id,reply_id,conversation_id FROM messaging_messages "
-    cur.execute(links_query + "WHERE message_id=ANY(%s) AND account_id IN (SELECT account_id FROM messaging_accounts WHERE user_email=%s)",
+    learning_activity.execute(cur, "context_message_links", links_query + "WHERE message_id=ANY(%s) AND account_id IN (SELECT account_id FROM messaging_accounts WHERE user_email=%s)",
         ([r["entity_id"] for r in batch if r["kind"] == "message"], owner))
     message_links = cur.fetchall()
     # Follow confirmed people from the actual source, never every member of a group.
@@ -254,7 +261,8 @@ def expand(
     )
     anchors.discard(None)
     if anchors:
-        cur.execute(
+        learning_activity.execute(
+            cur, "context_contact_records",
             f"""SELECT kind,id FROM (
             SELECT 'document' AS kind,d.document_id AS id,d.document_date AS stamp
             FROM {graph_assoc.DOCUMENT_CONTACTS} dc JOIN documents d USING(document_id) WHERE dc.contact_id=ANY(%s)

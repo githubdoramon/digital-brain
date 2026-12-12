@@ -512,7 +512,8 @@ def run():
               "0104_graph_read_dependencies.sql", "0105_graph_packet_manifest_reads.sql",
               "0106_messaging_media.sql", "0107_messaging_media_evidence.sql",
               "0108_project_brief_trials.sql", "0109_project_brief_startup.sql",
-              "0110_retry_project_brief_baselines.sql"])
+              "0110_retry_project_brief_baselines.sql", "0111_project_brief_review_replay.sql",
+              "0112_meeting_evidence_revisions.sql"])
         exercise()
         exercise_search_deadlines()
 

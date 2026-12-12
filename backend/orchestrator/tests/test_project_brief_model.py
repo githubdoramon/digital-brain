@@ -234,3 +234,31 @@ def test_wire_schema_requires_an_assessment_for_every_candidate(monkeypatch):
     monkeypatch.setattr(model, "input_estimate", lambda *_: 100)
     monkeypatch.setattr(model, "call_llm_json", capture)
     model.review({"map": {**PROJECT, "title": "Map"}}, {"map": {}}, ARRIVAL, [])
+
+
+def test_calendar_routing_uses_occurrence_links_and_independent_project_work():
+    from project_brief_evidence import candidates
+
+    projects = {
+        ident: {
+            "title": ident, "routing": [ident], "links": [], "items": {},
+            "baseline": [{"kind": "task", "title": task}],
+        }
+        for ident, task in (("aurora", "Prepare tester onboarding"), ("atlas", "Approve invoices"))
+    }
+    event = {"kind": "event", "entity_id": "occurrence", "title": "Booking",
+             "passages": ["Booking", "Attendees: aurora@example.test"], "routing_text": "Booking",
+             "linked_projects": []}
+    # A previous calendar-only guess must not keep pulling unrelated events into a project.
+    projects["atlas"]["items"]["noise"] = {
+        "text": "Booking cancelled", "state": "open",
+        "evidence": [{"kind": "event", "entity_id": "occurrence", "source_id": 5}],
+    }
+    assert not candidates(projects, event, [])
+    event["routing_text"] = "Discuss tester onboarding"
+    assert set(candidates(projects, event, [])) == {"aurora"}
+    event["linked_projects"] = ["atlas"]
+    assert set(candidates(projects, event, [])) == {"aurora", "atlas"}
+    previous = {**event}
+    event["routing_text"] = "Cancelled"
+    assert set(candidates(projects, event, [previous])) == {"aurora", "atlas"}

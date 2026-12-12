@@ -14,7 +14,9 @@ from typing import Any
 from db import get_conn
 from messaging_archive import drain_once, runtime_state
 from messaging_normalization import ConnectionState, Provider
+from observability import learning_activity
 from observability.logger import get_runtime_logger
+from whatsapp_diagnostics import failure_event
 
 logger = get_runtime_logger(__name__)
 _STOP = threading.Event()
@@ -201,13 +203,16 @@ def _supervise():
             clear_qr(key)
 
 
+@learning_activity.worker("messaging_archive")
 def _history_worker():
     while not _STOP.is_set():
         try:
             processed = drain_once()
-        except Exception:
+        except Exception as exc:
             processed = 0
-            logger.warning("[messaging] archive_worker_unavailable")
+            detail = failure_event("archive_drain", exc)
+            logger.warning("[messaging] archive_worker_unavailable category=%s reason=%s sqlstate=%s",
+                           detail["category"], detail["reason"], detail.get("sqlstate"))
         _STOP.wait(0.1 if processed else 2)
 
 

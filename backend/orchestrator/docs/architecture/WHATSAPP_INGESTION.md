@@ -10,14 +10,26 @@ commits to the inbox; transport readiness alone is not capture proof. Counters
 reset with the child process, and stage acceptance includes deduplicated input,
 not necessarily a newly archived unique message.
 
+The heartbeat also shows the current history stage and its elapsed time. It
+counts startup sync completion, idle polls, send attempts, receipts from Tryx,
+and receipts saved or superseded before saving. A send receipt means Tryx
+submitted the request. The chunk counters show whether history arrived and
+whether it advanced an archive cursor.
+
 `history_cursors_advanced` counts existing conversation anchors moved by
 successfully handled history chunks, including a new anchor at the same timestamp.
 Duplicate pages do not increment it. The 15-minute learning progress log groups
 the owner's durable WhatsApp cursors by state and reason. A stalled cursor can
-show a failed send (`request_failed`), expiry after a request
-(`response_timeout`), or an explicit provider response (`source_unavailable`).
-Older timeout records can include send failures whose reason was overwritten.
+show a failed send (`request_failed`), an expired request with a recorded send
+(`response_timeout`), an expired request with no recorded send
+(`send_unconfirmed`), or an explicit provider response (`source_unavailable`).
+Older timeout records can include attempts with no recorded send.
 Retry import logs the number of cursors requeued and their previous reasons.
+
+The five-minute `[learning] delivery_sample` shows sent requests waiting for a
+chunk, overdue requests, and inbox records ready, delayed, or out of retries.
+`archive_apply_failed` reports a bounded failure category and database SQLSTATE
+for an inbox batch after its retry state is saved.
 
 Known status/broadcast/newsletter chat sources are outside the archive contract
 and produce `capture_ignored` at INFO without setting attention or incrementing

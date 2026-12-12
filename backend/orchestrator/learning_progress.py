@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import json
+from time import monotonic
+
+from psycopg import Error
 
 import graph_knowledge
+import graph_projects
 import intelligence
 import learning_fairness
 import learning_ownership
@@ -15,6 +19,7 @@ from observability import learning_activity
 from observability.logger import get_runtime_logger
 
 LOG_INTERVAL_SECONDS = 15 * 60
+DELIVERY_LOG_INTERVAL_SECONDS = 5 * 60
 logger = get_runtime_logger(__name__)
 _PHASES = (
     "processed",
@@ -372,12 +377,108 @@ def log_worker_sample():
         logger.info("[learning] database_sample sessions=%s", json.dumps(waits))
 
 
+def log_delivery_sample(owner):
+    """Report durable proposals and brief receipts even if a worker is stalled."""
+    with (
+        get_conn(connect_timeout=3, options="-c statement_timeout=3000 -c lock_timeout=1000") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        graph_projects.bind(cur, owner)
+        probes = {
+            "proposal_storage": (
+                """SELECT count(*) FILTER (WHERE status='pending') AS pending,
+                          count(*) FILTER (WHERE created_at>=now()-interval '24 hours') AS created_24h,
+                          max(created_at) AS latest_created_at
+                   FROM intelligence_proposals WHERE user_email=%s""",
+                (owner,),
+            ),
+            "proposal_visibility": (
+                f"""SELECT count(*) AS pending FROM {graph_projects.PROPOSALS}
+                    WHERE user_email=%s AND status='pending'""",
+                (owner,),
+            ),
+            "whatsapp_history": (
+                """SELECT count(*) FILTER (WHERE h.state='ready' AND h.next_attempt_at<=now()) AS ready,
+                          count(*) FILTER (WHERE h.state='ready' AND h.next_attempt_at>now()) AS retry_delayed,
+                          count(*) FILTER (WHERE h.state='waiting' AND h.request_id IS NOT NULL) AS sent_waiting,
+                          count(*) FILTER (WHERE h.state='waiting' AND h.request_id IS NULL) AS send_unconfirmed,
+                          count(*) FILTER (WHERE h.state='waiting' AND h.next_attempt_at<=now()) AS overdue,
+                          count(*) FILTER (WHERE h.state='stalled' AND h.reason='response_timeout') AS response_timeouts,
+                          count(*) FILTER (WHERE h.state='stalled' AND h.reason='request_failed') AS send_failures,
+                          count(*) FILTER (WHERE h.state='stalled' AND h.reason='send_unconfirmed') AS stalled_unconfirmed,
+                          count(*) FILTER (WHERE h.state='stalled' AND h.reason='source_unavailable') AS source_unavailable,
+                          count(*) FILTER (WHERE h.state='complete') AS complete,
+                          min(h.next_attempt_at) FILTER (WHERE h.state IN ('ready','waiting')) AS next_check_at
+                   FROM whatsapp_history_cursors h JOIN messaging_accounts a USING(account_id)
+                   WHERE a.user_email=%s AND a.provider='whatsapp'""",
+                (owner,),
+            ),
+            "whatsapp_inbox": (
+                """SELECT a.state,a.enabled,a.last_capture_at AS last_staged_at,a.capture_failures,
+                          count(*) FILTER (WHERE i.attempts<5 AND i.next_attempt_at<=now()) AS ready,
+                          count(*) FILTER (WHERE i.attempts<5 AND i.next_attempt_at>now()) AS retry_delayed,
+                          count(*) FILTER (WHERE i.attempts>=5) AS failed,
+                          min(i.created_at) AS oldest_unprocessed_at
+                   FROM messaging_accounts a LEFT JOIN messaging_inbox i
+                        ON i.account_id=a.account_id AND i.processed_at IS NULL
+                   WHERE a.user_email=%s AND a.provider='whatsapp' GROUP BY a.account_id""",
+                (owner,),
+            ),
+            "brief_delivery": (
+                """SELECT t.started_at,t.retry_at,t.failures AS trial_failures,
+                          coalesce(t.lease_until>now(),false) AS leased,
+                          coalesce((t.state->>'baseline_pending')::boolean,false) AS baseline_pending,
+                          (SELECT count(*) FROM jsonb_each(t.state->'projects') p WHERE p.value->>'generated'='true')
+                            AS generated_projects,
+                          count(*) FILTER (WHERE a.outcome IS NULL AND a.arrival_id IS NOT NULL AND NOT coalesce(
+                            pg_visible_in_snapshot(a.source_transaction,t.baseline_snapshot),false)) AS pending,
+                          min(a.arrived_at) FILTER (WHERE a.outcome IS NULL AND NOT coalesce(
+                            pg_visible_in_snapshot(a.source_transaction,t.baseline_snapshot),false)) AS oldest_pending_at,
+                          count(*) FILTER (WHERE a.outcome='failed') AS failed,
+                          count(*) FILTER (WHERE a.outcome IS NULL AND a.replay) AS replay_pending,
+                          count(*) FILTER (WHERE a.outcome='reviewed') AS reviewed,
+                          count(*) FILTER (WHERE a.outcome IN ('quiet','unchanged','unrelated','superseded')) AS skipped,
+                          max(a.arrived_at) FILTER (WHERE a.outcome='reviewed') AS latest_reviewed_arrival_at,
+                          max(a.arrived_at) FILTER (WHERE a.outcome IS NOT NULL) AS latest_settled_arrival_at,
+                          (SELECT count(*) FROM project_brief_source_queue q
+                            WHERE q.owner_email IS NULL OR q.owner_email=t.owner_email) AS awaiting_dispatch
+                   FROM project_brief_trials t LEFT JOIN project_brief_arrivals a USING(trial_id)
+                   WHERE t.owner_email=%s AND t.stopped_at IS NULL
+                   GROUP BY t.trial_id""",
+                (owner,),
+            ),
+        }
+        counts = {}
+        for name, (query, params) in probes.items():
+            try:
+                # Preserve the storage count if graph visibility is slow or unavailable.
+                with conn.transaction():
+                    cur.execute(query, params)
+                    counts[name] = cur.fetchone()
+            except Error as exc:
+                counts[name] = {"error": type(exc).__name__, "sqlstate": exc.sqlstate}
+        counts["graph_enabled"] = graph_projects.enabled()
+        logger.info("[learning] delivery_sample %s", json.dumps(counts, default=str))
+
+
 def worker_sample_loop(stop):
+    from intelligence_jobs import _owners
+
+    next_delivery_log = 0.0
     while not stop.is_set():
         try:
             log_worker_sample()
         except Exception as exc:
             logger.warning("[learning] worker_sample_failed error=%s", type(exc).__name__)
+        if monotonic() >= next_delivery_log:
+            for owner in sorted(_owners()):
+                try:
+                    log_delivery_sample(owner)
+                except Exception as exc:
+                    logger.warning("[learning] delivery_sample_failed error=%s sqlstate=%s",
+                                   type(exc).__name__, getattr(exc, "sqlstate", None))
+            next_delivery_log = monotonic() + DELIVERY_LOG_INTERVAL_SECONDS
         stop.wait(60)
 
 

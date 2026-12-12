@@ -247,11 +247,14 @@ def _process_run(run):
                 if intelligence_model.eligible_sources(review_batch):
                     llm_admission.background_ready(raise_if_blocked=True)
                 try:
-                    context, findings = (
-                        intelligence_model.analyze(run["user_email"], review_batch, durable_splits=True)
-                        if review_batch
-                        else ({}, [])
-                    )
+                    with learning_activity.stage(
+                        "review_batch", source_parts=len(review_batch), review_retry=review_retry,
+                    ):
+                        context, findings = (
+                            intelligence_model.analyze(run["user_email"], review_batch, durable_splits=True)
+                            if review_batch
+                            else ({}, [])
+                        )
                 except (
                     intelligence_model.InvalidModelOutput,
                     intelligence_model.LLMOutputExhaustedError,
@@ -285,9 +288,10 @@ def _process_run(run):
             if needs_model:
                 llm_admission.background_ready(raise_if_blocked=True)
                 model_batches += 1
-                context, findings = intelligence_model.analyze(
-                    run["user_email"], batch, knowledge_only=run["knowledge_only"], durable_splits=True
-                )
+                with learning_activity.stage("extract_batch", source_parts=len(batch)):
+                    context, findings = intelligence_model.analyze(
+                        run["user_email"], batch, knowledge_only=run["knowledge_only"], durable_splits=True
+                    )
             else:
                 context, findings = {}, []
         except (

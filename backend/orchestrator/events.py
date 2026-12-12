@@ -307,37 +307,18 @@ def ingest_calendar_event(provider: str, calendar_id: str, payload: dict[str, An
         "calendarEndDay": end_value.get("date") or payload.get("end_day"),
         "all_day": bool(start_value.get("date") or payload.get("all_day")),
     }
-    if (
-        existing_event
-        and bool(existing_event.get("is_cancelled")) == cancelled
-        and payload.get("updated")
-        and (existing_event.get("raw") or {}).get("calendarUpdatedAt", (existing_event.get("raw") or {}).get("googleUpdatedAt")) == payload.get("updated")
-    ):
-        if "calendarStartDay" not in (existing_event.get("raw") or {}):
-            # Older syncs discarded date-only metadata. Enrich just this field on
-            # the next unchanged poll, without rerunning ingestion and its jobs.
-            with get_conn() as conn, conn.cursor() as cur:
-                cur.execute(
-                    """UPDATE events SET raw=coalesce(raw,'{}'::jsonb) || %s::jsonb
-                       WHERE id=%s AND NOT (coalesce(raw,'{}'::jsonb) ? 'calendarStartDay')
-                       AND coalesce(raw->>'calendarUpdatedAt',raw->>'googleUpdatedAt')=%s""",
-                    (json.dumps(calendar_days), normalized_event_id, payload["updated"]),
-                )
-                conn.commit()
-        return normalized_event_id
-
     start_date = _parse_google_event_datetime(start_value)
     if start_date is None:
         return ""
     description = str(payload.get("description") or "").strip()
     existing_raw = (existing_event or {}).get("raw") or {}
     previous_description = str(existing_raw.get("calendarDescription") or existing_raw.get("googleCalendarDescription") or "")
-    summary = _append_google_calendar_description(
-        str((existing_event or {}).get("summary") or ""),
-        previous_description,
-        description,
-        provider_name="Google Calendar" if normalized_provider == "google" else "Microsoft Calendar",
-    )
+    summary = str((existing_event or {}).get("summary") or "")
+    if description != previous_description:
+        summary = _append_google_calendar_description(
+            summary, previous_description, description,
+            provider_name="Google Calendar" if normalized_provider == "google" else "Microsoft Calendar",
+        )
     raw = {
         "source": existing_raw.get("source") or f"{normalized_provider}_calendar_sync",
         "calendarProvider": normalized_provider,
@@ -370,12 +351,58 @@ def ingest_calendar_event(provider: str, calendar_id: str, payload: dict[str, An
         for attendee in attendees
         if isinstance(attendee, dict) and attendee.get("email")
     ]
+    previous_attendees = existing_raw.get("attendees")
+    if isinstance(previous_attendees, list) and all(isinstance(email, str) for email in previous_attendees):
+        if {s.strip().casefold() for s in previous_attendees} == {s.casefold() for s in attendee_emails}:
+            attendee_emails = previous_attendees
     raw["attendees"] = attendee_emails
+    end_date = _parse_google_event_datetime(end_value)
+    title = str(payload.get("summary") or (existing_event or {}).get("title") or "")
+    # Other evidence may have refined the title or times since this calendar
+    # was read. Only replace those fields when the provider itself changes them.
+    schedule = {
+        "title": title,
+        "start": start_date.astimezone(timezone.utc).isoformat(),
+        "end": end_date.astimezone(timezone.utc).isoformat() if end_date else None,
+    }
+    previous_schedule = existing_raw.get("calendarSchedule")
+    if existing_event and previous_schedule is None and payload.get("updated") and (
+        payload["updated"] == existing_raw.get("calendarUpdatedAt", existing_raw.get("googleUpdatedAt"))
+    ):
+        previous_schedule = schedule
+    raw["calendarSchedule"] = schedule
+    if existing_event and isinstance(previous_schedule, dict):
+        if previous_schedule.get("title") == schedule["title"]:
+            title = existing_event.get("title") or title
+        if (previous_schedule.get("start"), previous_schedule.get("end")) == (schedule["start"], schedule["end"]):
+            start_date = existing_event.get("start_date") or start_date
+            end_date = existing_event.get("end_date")
+    if (
+        existing_event
+        and existing_event.get("title") == title
+        and existing_event.get("summary") == summary
+        and existing_event.get("start_date") == start_date
+        and existing_event.get("end_date") == end_date
+        and bool(existing_event.get("is_cancelled")) == cancelled
+        and existing_raw.get("attendees") == attendee_emails
+    ):
+        # A watermark-only poll still advances provider metadata. Let the event
+        # evidence trigger check venue/status/day changes in that same write.
+        if raw != existing_raw:
+            with get_conn() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE events SET raw=%s::jsonb WHERE id=%s AND coalesce(raw,'{}'::jsonb)=%s::jsonb",
+                    (json.dumps(raw), normalized_event_id, json.dumps(existing_raw)),
+                )
+                if cur.rowcount != 1:
+                    raise RuntimeError("Calendar event changed during sync")
+                conn.commit()
+        return normalized_event_id
     event = EventIn(
         id=normalized_event_id,
         startDate=start_date,
-        endDate=_parse_google_event_datetime(end_value),
-        title=str(payload.get("summary") or ""),
+        endDate=end_date,
+        title=title,
         summary=summary,
         attendeesEmails=attendee_emails,
         types=["meeting"],

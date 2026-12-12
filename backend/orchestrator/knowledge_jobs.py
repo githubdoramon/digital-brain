@@ -36,19 +36,23 @@ logger = get_runtime_logger(__name__)
 
 @learning_activity.stage("seed_and_revisit")
 def initialize_owner(owner):
-    intelligence.initialize(owner)
+    with learning_activity.stage("seed_intelligence_state"):
+        intelligence.initialize(owner)
     with get_conn() as conn, conn.cursor() as cur:
         graph_archive.bind_owner(cur,owner)
-        cur.execute(
+        learning_activity.execute(
+            cur, "seed_backfill_record",
             "INSERT INTO knowledge_backfills(user_email) VALUES(%s) ON CONFLICT DO NOTHING",
             (owner,),
         )
-        cur.execute(
+        learning_activity.execute(
+            cur, "seed_backfill_status",
             "SELECT version FROM knowledge_backfills WHERE user_email=%s FOR UPDATE", (owner,)
         )
         fresh = cur.fetchone()["version"] < 1
         if fresh:
-            cur.execute(
+            learning_activity.execute(
+                cur, "seed_chat_sources",
                 f"""INSERT INTO intelligence_sources(kind,entity_id,owner_email,fingerprint,payload,historical)
                 SELECT 'chat',m.message_id::text,t.user_email,md5(m.content),jsonb_build_object(
                     'text',m.content,'thread_id',m.thread_id,'sent_at',m.created_at,'outgoing',TRUE,'learning_owner',m.metadata->>'learning_owner'),TRUE
@@ -57,16 +61,18 @@ def initialize_owner(owner):
                     WHERE s.kind='chat' AND s.entity_id=m.message_id::text)""",
                 (owner,),
             )
-            cur.execute("""INSERT INTO intelligence_sources(kind,entity_id,fingerprint,payload,historical)
+            learning_activity.execute(cur, "seed_contact_notes", """INSERT INTO intelligence_sources(kind,entity_id,fingerprint,payload,historical)
                 SELECT 'contact_note',c.contact_id,md5(COALESCE(c.comments,'')),jsonb_build_object(
                     'text',c.comments,'contact_id',c.contact_id,'title',c.display_name,'sent_at',NULL),TRUE
                 FROM contacts c WHERE COALESCE(c.comments,'')<>'' AND NOT EXISTS(SELECT 1
                     FROM intelligence_sources s WHERE s.kind='contact_note' AND s.entity_id=c.contact_id)""")
-            cur.execute(
+            learning_activity.execute(
+                cur, "seed_mark_initialized",
                 "UPDATE knowledge_backfills SET version=1,seeded_at=NOW() WHERE user_email=%s",
                 (owner,),
             )
-        cur.execute(
+        learning_activity.execute(
+            cur, "seed_unqueued_parts",
             f"""INSERT INTO knowledge_learning(user_email,source_id,part,historical)
             SELECT %s,s.source_id,p.part, s.historical OR s.kind NOT IN ('chat','contact_note')
             FROM intelligence_sources s
@@ -85,7 +91,8 @@ def initialize_owner(owner):
         )
         # New context in the same thread/conversation, or a confirmed identity link, permits
         # reconsidering deferred assertions without inventing an unresolved knowledge record.
-        cur.execute(
+        learning_activity.execute(
+            cur, "revisit_deferred_parts",
             f"""UPDATE knowledge_learning j SET status='pending',attempts=0,next_attempt_at=NOW()
             FROM intelligence_sources s WHERE j.user_email=%s AND j.source_id=s.source_id AND j.status='deferred'
             AND s.duplicate_of_source_id IS NULL

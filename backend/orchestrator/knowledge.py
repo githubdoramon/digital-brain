@@ -12,6 +12,7 @@ import graph_knowledge
 from db import CHAT_MESSAGES, get_conn
 from knowledge_references import contact_ref, normalize_finding
 from learning_validation import reject
+from observability import learning_activity
 from observability.chat_timing import chat_stage
 
 KINDS = {
@@ -386,7 +387,8 @@ def entities_for(owner, query=None, limit=100):
                 OFFSET 0
             )
         """ if graph else ""
-        cur.execute(
+        learning_activity.execute(
+            cur, "context_entity_labels",
             f"""WITH owned AS MATERIALIZED (
                 SELECT s.subject_ref{version} FROM {subjects} s JOIN {items} k USING(knowledge_id)
                 WHERE k.user_email=%(owner)s AND k.deleted_at IS NULL AND s.subject_ref IS NOT NULL

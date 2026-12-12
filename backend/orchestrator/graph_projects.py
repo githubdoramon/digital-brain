@@ -91,23 +91,23 @@ def change(
         raise
 
 
-def memberships(cur, owner, tasks):
+def memberships(cur, owner, record_ids, *, relation="todos"):
     bind(cur, owner)
     cur.execute(
         """SELECT requested.record_id,p.project_id,p.title
         FROM (SELECT DISTINCT unnest(%s::text[]) AS record_id) requested
-        JOIN graph_node_origins task
-          ON task.relation='todos' AND task.row_key=jsonb_build_array(requested.record_id)
+        JOIN graph_node_origins record
+          ON record.relation=%s AND record.row_key=jsonb_build_array(requested.record_id)
         CROSS JOIN LATERAL (
             SELECT e.object_id FROM graph_readable_binary e
-            WHERE e.subject_id=task.node_id AND e.predicate='IN_PROJECT'
+            WHERE e.subject_id=record.node_id AND e.predicate='IN_PROJECT'
             OFFSET 0
         ) member
         JOIN graph_node_origins project
           ON project.node_id=member.object_id AND project.relation='intelligence_projects'
         JOIN intelligence_projects p ON p.project_id=project.row_key->>0
         ORDER BY lower(p.title),p.project_id""",
-        (tasks,),
+        (record_ids, relation),
     )
     result = {}
     for row in cur.fetchall():

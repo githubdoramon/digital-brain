@@ -1236,6 +1236,8 @@ def test_whatsapp_history_claim_seeds_existing_archive_and_bounds_retries(databa
     history_due(database, account["account_id"])
     assert history.claim_request(account["account_id"], account["generation"]) is None
     assert history.counts(OWNER) == {"history_pending": 0, "history_stalled": 1}
+    with database() as conn, conn.cursor() as cur:
+        assert history.cursor_progress(cur, OWNER) == {"stalled.send_unconfirmed": 1}
     assert history.counts(OTHER) == {"history_pending": 0, "history_stalled": 0}
     history.retry(OTHER)
     assert history.counts(OWNER)["history_stalled"] == 1
@@ -1394,19 +1396,44 @@ async def test_whatsapp_requester_invokes_bound_method_with_cursor_and_safe_fail
     account = ingest()
     method = AsyncMock(return_value="request-id")
     client = SimpleNamespace(advanced=SimpleNamespace(fetch_message_history=method))
-    assert await history.request_once(client, account["account_id"], account["generation"])
+    stages = []
+    assert await history.request_once(client, account["account_id"], account["generation"], on_progress=stages.append)
+    assert stages == ["history_claim", "history_send", "history_sent", "history_save_receipt", "history_receipt_saved"]
     args = method.call_args.args
     assert str(args[0].user) == "15550000001" and str(args[0].server) == "s.whatsapp.net"
     assert args[1:] == ("ABC", False, 1767268800000, 100)
     history_due(database, account["account_id"])
     method.side_effect = RuntimeError("private protocol error")
+    stages.clear()
     with pytest.raises(RuntimeError):
-        await history.request_once(client, account["account_id"], account["generation"])
+        await history.request_once(client, account["account_id"], account["generation"], on_progress=stages.append)
+    assert stages == [
+        "history_claim", "history_send", "history_no_send_receipt", "history_save_receipt", "history_receipt_saved",
+    ]
     with database() as conn:
         row = conn.execute("SELECT * FROM whatsapp_history_cursors").fetchone()
         assert row["state"] == "ready" and row["reason"] == "request_failed"
         assert "private" not in json.dumps(row, default=str)
     assert history.claim_request(account["account_id"], account["generation"]) is None
+
+
+def test_whatsapp_archive_logs_safe_apply_reason_without_dropping_inbox_row(database, monkeypatch, caplog):
+    from psycopg.errors import UndefinedColumn
+
+    account = archive.set_connection(OWNER, True)
+    assert archive.stage_records(account["account_id"], account["generation"], [record()]) == 1
+
+    def reject(*_args):
+        raise UndefinedColumn("private query and message")
+
+    monkeypatch.setattr(archive, "_apply", reject)
+    assert archive.drain_once() == 1
+    with database() as conn:
+        row = conn.execute("SELECT attempts,processed_at FROM messaging_inbox WHERE account_id=%s",
+                           (account["account_id"],)).fetchone()
+    assert row == {"attempts": 1, "processed_at": None}
+    assert "archive_apply_failed provider=whatsapp count=1 category=ProgrammingError" in caplog.text
+    assert "sqlstate=42703" in caplog.text and "private query" not in caplog.text
 
 
 @pytest.mark.parametrize('provider', ['whatsapp', 'telegram'])

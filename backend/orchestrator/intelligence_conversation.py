@@ -8,6 +8,7 @@ import db
 import graph_archive_links as graph_archive
 import messenger_reads
 from evidence_quotes import source_quote
+from observability import learning_activity
 
 
 def surrounding_messages(cur, owner, batch, now):
@@ -52,7 +53,8 @@ def surrounding_messages(cur, owner, batch, now):
         table, key, reply, cross_peer = "messaging_messages", "external_id", "reply_id", ""
         origin_column = origin_join = candidates = ""
         pool = table
-    cur.execute(
+    learning_activity.execute(
+        cur, "context_surrounding_messages",
         f"""WITH anchors AS MATERIALIZED (
         SELECT m.*,x.ref{origin_column} FROM jsonb_to_recordset(%(anchors)s) x(message_id TEXT,ref TEXT)
         CROSS JOIN LATERAL (SELECT * FROM {table} r WHERE r.message_id=x.message_id OFFSET 0) m

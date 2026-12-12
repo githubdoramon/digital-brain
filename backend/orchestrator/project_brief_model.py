@@ -178,6 +178,8 @@ CALENDAR_UPDATE = (
     UPDATE
     + """
 Determine whether the event concerns a concrete project outcome, dependency, meeting deliverable or ready work.
+When preceding_context contains an earlier revision of this meeting, compare it with the arrival.
+Use the arrival for its current schedule and agenda. The earlier revision can explain a change or removal.
 Classify shared participants, bookings, times, series patterns and cancellation status alone as scheduling_only.
 Earlier brief text repeating a calendar association is not independent evidence. For an unlinked event about project work,
 put ONE exact citation from project_definition, records, or evidence on an existing item in project_evidence.
@@ -194,7 +196,7 @@ def projection(packet):
     return {
         k: v
         for k, v in packet.items()
-        if k not in {"node_id", "source_id", "entity_id", "container"}
+        if k not in {"node_id", "source_id", "entity_id", "container", "routing_text", "linked_projects", "unchanged_meeting"}
     }
 
 
