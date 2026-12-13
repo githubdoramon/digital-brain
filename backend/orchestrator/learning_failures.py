@@ -5,6 +5,16 @@ import json
 from observability.diagnostics import redacted_json
 
 
+def subject_failure_reason(reason):
+    # Only controller-defined categories may enter the progress report.
+    if isinstance(reason, str) and reason in {
+        "entity_binding_changed", "invalid_entity_definition", "entity_label_not_in_cited_evidence",
+        "duplicate_entity_ref", "unknown_subject_ref",
+    }:
+        return reason
+    return "unclassified"
+
+
 def rejection_details(error, batch=()):
     original = error.__cause__ or error
     data = {
@@ -21,5 +31,8 @@ def rejection_details(error, batch=()):
                 data[key] = value
     encoded = redacted_json(data)
     if len(encoded) > 12000:
-        return {"truncated": True, "preview": encoded[:11000], "original_chars": len(encoded)}
+        result = {"truncated": True, "preview": encoded[:11000], "original_chars": len(encoded)}
+        if getattr(original, "code", None) == "invalid_subject":
+            result["details"] = {"reason": subject_failure_reason(data["details"].get("reason"))}
+        return result
     return json.loads(encoded)

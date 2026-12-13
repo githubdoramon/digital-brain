@@ -152,7 +152,7 @@ def test_start_and_baseline_do_not_wait_for_ingestion(database, monkeypatch):
     ]
 
 
-def test_baseline_failure_logs_stage_and_retries_without_stopping(database, monkeypatch, caplog):
+def test_baseline_timeout_logs_stage_and_retries_without_spending_attempts(database, monkeypatch, caplog):
     trial_id = trials.start(OWNER, ["map"])
 
     def timeout(*_args):
@@ -162,10 +162,10 @@ def test_baseline_failure_logs_stage_and_retries_without_stopping(database, monk
     assert trials.process_once()
     with database() as conn:
         row = conn.execute(
-            "SELECT failures,stopped_at,state FROM project_brief_trials WHERE trial_id=%s",
+            "SELECT failures,stopped_at,state,retry_at>now() AS delayed FROM project_brief_trials WHERE trial_id=%s",
             (trial_id,),
         ).fetchone()
-    assert row["failures"] == 1
+    assert row["failures"] == 0 and row["delayed"]
     assert row["stopped_at"] is None
     assert row["state"]["baseline_pending"]
     assert "stage=baseline reason=QueryCanceled sqlstate=57014" in caplog.text
@@ -309,10 +309,12 @@ def test_deferral_preserves_rejection_and_retry_receives_it(database, monkeypatc
         seen.append(previous_failure)
         if len(seen) == 2:
             raise trials.llm_admission.BackgroundDeferred("background_turn")
+        if len(seen) == 3:
+            raise psycopg.errors.QueryCanceled("private source content")
         raise trials.model.BriefRejection("Brief item is too long")
 
     monkeypatch.setattr(trials.model, "review", review)
-    for expected in [1, 1, 2, 3]:
+    for expected in [1, 1, 1, 2, 3]:
         with database() as conn:
             conn.execute("UPDATE project_brief_trials SET retry_at=now()")
             conn.commit()
@@ -324,7 +326,7 @@ def test_deferral_preserves_rejection_and_retry_receives_it(database, monkeypatc
             assert row["review_attempts"] == expected
             assert row["outcome"] == ("failed" if expected == 3 else None)
             assert row["failure_reason"] == "Brief item is too long"
-    assert seen == [None] + ["Brief item is too long"] * 3
+    assert seen == [None] + ["Brief item is too long"] * 4
     assert "detail=Brief item is too long" in caplog.text
     trials.control(OWNER, trial_id, "replay")
     assert trials.process_once()

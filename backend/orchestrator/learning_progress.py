@@ -16,6 +16,7 @@ import learning_ownership
 import llm_admission
 import whatsapp_history
 from db import get_conn
+from learning_failures import subject_failure_reason
 from observability import learning_activity
 from observability.logger import get_runtime_logger
 
@@ -207,17 +208,27 @@ def _intelligence(cur, owner, cutoff):
         counts = _empty()
         counts.update({key.removesuffix("_parts"): value for key, value in coverage.items()})
         cur.execute(
-            f"""SELECT f.error_code,f.review,COUNT(*) AS count FROM intelligence_failures f
+            f"""SELECT f.error_code,f.review,COUNT(*) AS count,
+                CASE WHEN f.error_code='invalid_subject' THEN f.error_details#>>'{{details,reason}}' END AS reason
+            FROM intelligence_failures f
             JOIN intelligence_sources s USING(source_id)
             WHERE f.user_email=%s AND f.knowledge_only=%s AND s.observed_at<=%s
                 AND (s.owner_email IS NULL OR s.owner_email=%s)
                 AND {intelligence.outstanding_failure_sql()}
-            GROUP BY f.error_code,f.review""",
+            GROUP BY f.error_code,f.review,4""",
             (owner, historical, cutoff, owner),
         )
         failures = cur.fetchall()
-        counts["errors"] = {r["error_code"]: r["count"] for r in failures if not r["review"]}
-        counts["review_errors"] = {r["error_code"]: r["count"] for r in failures if r["review"]}
+        counts.update(errors={}, review_errors={})
+        for failure in failures:
+            prefix = "review_" if failure["review"] else ""
+            errors = counts[prefix + "errors"]
+            code = failure["error_code"]
+            errors[code] = errors.get(code, 0) + failure["count"]
+            if code == "invalid_subject":
+                reasons = counts.setdefault(prefix + "subject_errors", {})
+                reason = subject_failure_reason(failure["reason"])
+                reasons[reason] = reasons.get(reason, 0) + failure["count"]
         lanes[name] = counts
     # Retained as an explicit retired lane for older clients; no work is scheduled here.
     lanes["history"] = {**_empty(), "retired": True, "review_retrying": 0, "review_paused": 0}
@@ -545,13 +556,34 @@ def log_delivery_sample(owner):
         logger.info("[learning] delivery_sample %s", json.dumps(counts, default=str))
 
 
+def sample_slow_queries(previous):
+    # A minute between regular samples misses even a full ten-second timeout.
+    # Only open an observer connection when a new statement crosses one second.
+    current = learning_activity.slow_queries()
+    pending = {lane: info for lane, (start, info) in current.items() if previous.get(lane) != start}
+    if pending:
+        with get_conn(connect_timeout=2, options="-c statement_timeout=1500") as conn, conn.cursor() as cur:
+            waits = learning_activity.database_waits(cur, pending)
+        # A connection may already have moved to another statement.
+        active = learning_activity.slow_queries()
+        matches = [w for w in waits if w["operation"] and w["state"] == "active"
+                   and active.get(w["worker"]) == current[w["worker"]]]
+        if matches:
+            logger.info("[learning] slow_database_sample sessions=%s", json.dumps(matches))
+    return {lane: start for lane, (start, _) in current.items()}
+
+
 def worker_sample_loop(stop):
     from intelligence_jobs import _owners
 
-    next_delivery_log = 0.0
+    next_delivery_log = next_worker_log = 0.0
+    sampled = {}
     while not stop.is_set():
         try:
-            log_worker_sample()
+            if monotonic() >= next_worker_log:
+                next_worker_log = monotonic() + 60
+                log_worker_sample()
+            sampled = sample_slow_queries(sampled)
         except Exception as exc:
             logger.warning("[learning] worker_sample_failed error=%s", type(exc).__name__)
         if monotonic() >= next_delivery_log:
@@ -566,7 +598,7 @@ def worker_sample_loop(stop):
                     logger.warning("[learning] delivery_sample_failed error=%s sqlstate=%s",
                                    type(exc).__name__, getattr(exc, "sqlstate", None))
             next_delivery_log = monotonic() + DELIVERY_LOG_INTERVAL_SECONDS
-        stop.wait(60)
+        stop.wait(1)
 
 
 def log_loop(stop):

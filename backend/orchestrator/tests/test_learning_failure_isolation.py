@@ -108,6 +108,9 @@ def test_failure_details_redact_credentials_and_bound_size(monkeypatch):
     error.details = {"text": "x" * 20000}
     details = rejection_details(error)
     assert details["truncated"] and len(details["preview"]) <= 11000
+    error = model.InvalidModelOutput("invalid_subject", {"reason": "unknown_subject_ref", "text": "x" * 20000})
+    details = rejection_details(error)
+    assert details["truncated"] and details["details"] == {"reason": "unknown_subject_ref"}
 
 
 def test_failure_export_is_read_only_owner_scoped_and_includes_details(database, monkeypatch):

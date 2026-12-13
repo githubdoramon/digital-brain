@@ -316,7 +316,17 @@ def test_worker_sample_identifies_live_database_wait_without_query_text(database
             assert '"blockers": 1' in caplog.text
             assert f'"blocking_pids": [{blocker.info.backend_pid}]' in caplog.text
             assert "private probe" not in caplog.text
+            with caplog.at_level(logging.INFO):
+                sampled = {}
+                deadline = monotonic() + 3
+                while not sampled and monotonic() < deadline:
+                    sampled = progress.sample_slow_queries(sampled)
+                    sleep(0.01)
+                assert progress.sample_slow_queries(sampled) == sampled
+            assert caplog.text.count("slow_database_sample sessions=") == 1
+            assert "private probe" not in caplog.text
         blocked.result(timeout=3)
+    assert progress.sample_slow_queries(sampled) == {}
     assert not activity.sample()
     with activity.worker("intelligence"), db.get_conn() as conn, conn.cursor() as cur:
         with pytest.raises(DivisionByZero):
@@ -451,3 +461,18 @@ def test_scheduled_warning_requires_due_covering_run(database, monkeypatch):
     assert due["eligible"] == 1
     assert not progress.coverage_delta(OWNER, "intelligence_scheduled", now+2*step, due)["ready_without_progress"]
     assert progress.coverage_delta(OWNER, "intelligence_scheduled", now+3*step, due)["ready_without_progress"]
+
+
+def test_subject_errors_expose_categories_only(database):
+    setup_owner(database)
+    for i, reason in enumerate(("unknown_subject_ref", "private text", "unknown_subject_ref")):
+        part = source(database, f"subject-{i}", historical=False, kind="message", sent="2026-01-03T00:00:00+00:00")
+        with database() as conn:
+            conn.execute("""INSERT INTO intelligence_failures
+                (user_email,source_id,part,review,knowledge_only,error_code,attempts,next_attempt_at,error_details)
+                VALUES (%s,%s,0,true,false,'invalid_subject',1,now(),
+                jsonb_build_object('details',jsonb_build_object('reason',%s::text)))""", (OWNER, part, reason))
+    lane = progress.snapshot(OWNER)["intelligence"]["scheduled"]
+    assert lane["review_errors"] == {"invalid_subject": 3}
+    assert lane["review_subject_errors"] == {"unknown_subject_ref": 2, "unclassified": 1}
+    assert "private text" not in str(lane)

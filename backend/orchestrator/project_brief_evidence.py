@@ -11,6 +11,7 @@ import graph_projects
 from db import CHAT_MESSAGES
 from evidence_provenance import is_app_generated
 from intelligence_graph import document_excerpt_offset
+from observability import learning_activity
 from observability.logger import get_runtime_logger
 from todos import normalize_todo_status
 
@@ -44,7 +45,8 @@ ASSISTANT_CONTEXT_READABLE = """EXISTS(
 
 
 def inputs_readable(cur, trial_id):
-    cur.execute(
+    learning_activity.execute(
+        cur, "brief_validate_inputs",
         f"""WITH pinned AS MATERIALIZED (
             SELECT node_id,source_id,context_only FROM project_brief_inputs WHERE trial_id=%s
         ), dependencies AS (

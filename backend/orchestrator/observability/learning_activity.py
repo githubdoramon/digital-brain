@@ -93,6 +93,17 @@ def sample():
         }
 
 
+def slow_queries():
+    """Identify active statements across samples without retaining SQL or parameters."""
+    with _lock:
+        now = monotonic()
+        return {
+            lane: (started, {"stage": name, "database_pid": details["database_pid"]})
+            for lane, (name, started, details) in _active.items()
+            if "database_pid" in details and now - started >= 1
+        }
+
+
 def execute(cur, operation, statement, params=None):
     """Track static operation names without exporting SQL or its parameters."""
     lane = _worker.get()

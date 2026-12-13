@@ -301,8 +301,14 @@ def next_arrival(job, *, generating):
             return False, None
         if generating:
             return True, None
-        cur.execute(
-            """SELECT a.arrival_id,a.source_id,a.arrived_at,a.review_attempts,a.failure_reason,a.replay,coalesce(
+        learning_activity.execute(
+            cur, "brief_next_arrival",
+            """WITH pending AS MATERIALIZED (
+                    SELECT trial_id,arrival_id,source_id,arrived_at,review_attempts,failure_reason,replay,source_transaction
+                    FROM project_brief_arrivals WHERE trial_id=%s AND outcome IS NULL
+                    ORDER BY arrival_id LIMIT 1
+                )
+                SELECT a.arrival_id,a.source_id,a.arrived_at,a.review_attempts,a.failure_reason,a.replay,coalesce(
                     pg_visible_in_snapshot(a.source_transaction,t.baseline_snapshot), false
                 ) AS in_baseline,
                     CASE WHEN a.replay THEN EXISTS(
@@ -314,8 +320,7 @@ def next_arrival(job, *, generating):
                            AND later.trial_id=a.trial_id AND later.outcome IN ('reviewed','quiet','unrelated')
                         WHERE original.source_id=a.source_id
                     ) ELSE false END AS superseded
-                FROM project_brief_arrivals a JOIN project_brief_trials t USING(trial_id)
-                WHERE trial_id=%s AND a.outcome IS NULL ORDER BY a.arrival_id LIMIT 1""",
+                FROM pending a JOIN project_brief_trials t USING(trial_id)""",
             (job["trial_id"],),
         )
         return True, cur.fetchone()
@@ -540,6 +545,11 @@ def _process_job(job):
         )
     except llm_admission.BackgroundDeferred as exc:
         finish(job, defer_seconds=exc.delay)
+    except (errors.QueryCanceled, errors.LockNotAvailable, errors.SerializationFailure) as exc:
+        # A transient database wait says nothing about the evidence or model
+        # response. Keep the pending arrival and its validation retry budget.
+        log_failure(stage, exc, arrival)
+        finish(job, defer_seconds=60)
     except Exception as exc:
         detail = log_failure(stage, exc, arrival)
         finish(job, arrival=arrival, failed=True, failure_reason=detail)

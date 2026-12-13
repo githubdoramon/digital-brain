@@ -244,9 +244,24 @@ counts an admission check and can recur for the same batch.
 When a sampled worker is active, `database_sample` reports the backend PID, named
 operation when available, wait event, query age and PostgreSQL query ID. Lock
 waits include the blocking backend PIDs. `database_operation_failed` records the
-operation and SQLSTATE. Stages lasting at least ten seconds also emit `slow_stage`
-on exit, including stages between samples. These diagnostics omit SQL text and
-parameters.
+operation and SQLSTATE. The observer also checks in-memory stage timers once
+per second. When a named statement has run for at least one second, it samples
+PostgreSQL once for that execution and emits `slow_database_sample` if the same
+statement is still active. This helps identify short lock and I/O waits between
+minute samples. The observer opens no extra connection for idle workers.
+Named database operations lasting at least one second and other stages lasting
+at least ten seconds emit `slow_stage` on exit. These diagnostics omit SQL text
+and parameters.
+
+For project briefs, `brief_validate_inputs` checks retained evidence and
+`brief_next_arrival` selects the oldest pending revision. Database timeouts,
+lock contention and serialization failures defer the trial for a minute and
+preserve the existing validation attempts. The next worker rechecks evidence.
+
+Scheduled progress breaks down invalid subjects in `subject_errors` and
+`review_subject_errors` using controller-defined reasons. Unknown or absent
+reasons are counted as `unclassified`. No entity names or rejected text enter
+these counts.
 
 On startup and every five minutes, `[learning] delivery_sample` reports how many
 intelligence proposals were created in the past 24 hours, how many are pending
