@@ -378,17 +378,6 @@ def request_schema(knowledge_only, sources=(), context=None):
         finding["required"] = [f for f in finding["required"] if f not in KNOWLEDGE_WIRE_DEFAULTS]
     else:
         finding["required"].extend(["confidence", "project_goal", "project_status"])
-        if context is not None:
-            # Assignee references are opaque IDs, not typed subject references.
-            # The controller still checks kind, owner and resolved identity.
-            ids = sorted({row[key] for section, key in (("people", "identity_id"), ("contacts", "contact_id"))
-                          for row in context.get(section, []) if row.get(key)})
-            fields = finding["properties"]
-            if ids:
-                fields["assignee_ref"] = {"anyOf": [{"type": "string", "enum": ids}, {"type": "null"}]}
-            else:
-                fields["assignee_ref"] = {"type": "null"}
-                fields["assignee_kind"]["enum"] = ["user", "unknown"]
         # Match evidence_for at generation time, including reconciliation.
         # Only duplicate the finding grammar when short replies are present.
         long_spans = _allowed_spans(sources, True)
@@ -402,6 +391,23 @@ def request_schema(knowledge_only, sources=(), context=None):
                 other["properties"]["evidence"]["items"] = {"$ref": "#/$defs/LongEvidence"}
                 schema["$defs"]["LongEvidence"] = _span_choices(evidence, long_spans)
                 schema["$defs"]["Finding"] = {"anyOf": [finding, other]}
+        if context is not None:
+            # Constrain the pair together, including the short-citation variants.
+            variants = schema["$defs"]["Finding"].get("anyOf", [finding])
+            choices = []
+            for variant in variants:
+                fields = variant["properties"]
+                fields["assignee_kind"]["enum"] = ["user", "unknown"]
+                fields["assignee_ref"] = {"type": "null"}
+                choices.append(variant)
+                for kind, section, key in (("contact", "contacts", "contact_id"), ("identity", "people", "identity_id")):
+                    ids = sorted({row[key] for row in context.get(section, []) if row.get(key)})
+                    if ids:
+                        bound = deepcopy(variant)
+                        bound["properties"]["assignee_kind"]["enum"] = [kind]
+                        bound["properties"]["assignee_ref"] = {"type": "string", "enum": ids}
+                        choices.append(bound)
+            schema["$defs"]["Finding"] = choices[0] if len(choices) == 1 else {"anyOf": choices}
     return schema
 
 

@@ -105,6 +105,7 @@ def _observe(
             oldest_message_id = EXCLUDED.oldest_message_id, oldest_from_me = EXCLUDED.oldest_from_me,
             oldest_timestamp_ms = EXCLUDED.oldest_timestamp_ms, seen_anchor_ids = EXCLUDED.seen_anchor_ids,
             state = EXCLUDED.state, reason = EXCLUDED.reason, attempts = 0, recovery_proof = NULL,
+            alternate_attempted = FALSE,
             request_token = NULL, next_attempt_at = NOW() + INTERVAL '10 seconds'""",
         (account_id, chat, message_id, outgoing, stamp, seen, state.value, reason),
     )
@@ -383,6 +384,31 @@ def _advance_alias(cur, account_id, chat, current, alias, anchors, cutoff_ms, te
     return proof
 
 
+def _history_mappings(cur, account_id, proto, counts):
+    """Use only explicit provider pairs while holding the active account lock."""
+    from messaging_identity import retain_mapping, verified_pair
+
+    pairs = set()
+    for entry in getattr(proto, "phoneNumberToLidMappings", ()):
+        pair = verified_pair(entry.pnJid, entry.lidJid)
+        if pair:
+            pairs.add((pair["lid"], pair["phone"]))
+    for chat in proto.conversations:
+        # A group can mention a participant. Only pair the direct thread itself.
+        for other in (getattr(chat, "pnJid", ""), getattr(chat, "lidJid", "")):
+            if other and (pair := verified_pair(chat.id, other)):
+                pairs.add((pair["lid"], pair["phone"]))
+    if not pairs:
+        return
+    cur.execute("""SELECT lid,phone FROM messaging_identity_mappings
+                   WHERE account_id=%s AND lid=ANY(%s)""", (account_id, list({lid for lid, _ in pairs})))
+    known = {(row["lid"], row["phone"]) for row in cur.fetchall()}
+    counts["history_pairs_seen"] += len(pairs)
+    for lid, phone in sorted(pairs - known):
+        retain_mapping(cur, account_id, {"lid": lid, "phone": phone})
+        counts["history_pairs_new"] += 1
+
+
 def observe_history(account_id: str, generation: int, proto, *, outcomes=None, traces=None):
     """Call only after every accepted projection in the chunk has committed."""
     cutoff_ms = int(history_cutoff().timestamp() * 1000)
@@ -397,6 +423,7 @@ def observe_history(account_id: str, generation: int, proto, *, outcomes=None, t
         if not _eligible(cur, account_id, generation):
             counts["chunks_inactive_session"] += 1
             return 0
+        _history_mappings(cur, account_id, proto, counts)
         for conversation in proto.conversations:
             try:
                 chat = jid(conversation.id)
@@ -613,6 +640,31 @@ def _request_anchor(cur, account_id, row, *, recovery=False):
                    oldest_timestamp_ms=candidate["stamp"], overlap=index + 1)
 
 
+def _alternate_request(cur, account_id):
+    # A phone can index a direct chat by its other verified address. Only
+    # probe an address with no cursor of its own. Never move or rename the
+    # original cursor merely because the phone accepted the request.
+    cur.execute(
+        """SELECT h.*, peer.address AS request_chat
+           FROM whatsapp_history_cursors h JOIN messaging_identity_mappings m
+             ON h.account_id=m.account_id AND NOT m.conflicted AND h.external_chat_id IN (m.lid,m.phone)
+           CROSS JOIN LATERAL (SELECT CASE WHEN h.external_chat_id=m.lid THEN m.phone ELSE m.lid END AS address) peer
+           WHERE h.account_id=%s AND h.state='stalled' AND NOT h.alternate_attempted
+             AND h.recovery_proof='peer_not_covered'
+             AND h.reason IN ('empty_response','repeated_page','response_timeout')
+             AND NOT EXISTS (SELECT FROM whatsapp_history_cursors other
+                             WHERE other.account_id=h.account_id AND other.external_chat_id=peer.address)
+           ORDER BY h.external_chat_id LIMIT 1 FOR UPDATE OF h""",
+        (account_id,),
+    )
+    row = cur.fetchone()
+    if row:
+        # A nearby later anchor gives the phone room to return the exact
+        # original boundary. _advance_alias still requires overlap.
+        _request_anchor(cur, account_id, row)
+    return row
+
+
 def _recover_stalled(cur, account_id, cutoff_ms, traces):
     # Revisit one exhausted boundary per idle poll. A fourth request is
     # justified only when a different real anchor can span the old boundary.
@@ -623,7 +675,7 @@ def _recover_stalled(cur, account_id, cutoff_ms, traces):
     )
     row = cur.fetchone()
     if not row:
-        return None
+        return _alternate_request(cur, account_id)
     if _already_covered(cur, account_id, row, cutoff_ms, traces) or row["attempts"] > MAX_ATTEMPTS:
         return None
     _request_anchor(cur, account_id, row, recovery=True)
@@ -658,7 +710,7 @@ def claim_request(account_id: str, generation: int, *, traces=None) -> dict | No
         cur.execute(
             """UPDATE whatsapp_history_cursors SET state = 'complete',
             reason = 'cutoff_reached', request_token = NULL WHERE account_id = %s
-            AND oldest_timestamp_ms < %s AND state IN ('ready', 'waiting')""",
+            AND oldest_timestamp_ms < %s AND state IN ('ready', 'waiting', 'stalled')""",
             (account_id, cutoff_ms),
         )
         cur.execute(
@@ -696,10 +748,11 @@ def claim_request(account_id: str, generation: int, *, traces=None) -> dict | No
             cur.execute(
                 """UPDATE whatsapp_history_cursors SET state = 'waiting', attempts = attempts + 1,
                 request_token = %s, request_id = NULL, reason = NULL,
+                alternate_attempted = alternate_attempted OR %s,
                 recovery_proof = NULL,
                 next_attempt_at = NOW() + INTERVAL '2 minutes'
                 WHERE account_id = %s AND external_chat_id = %s""",
-                (row["request_token"], account_id, row["external_chat_id"]),
+                (row["request_token"], "request_chat" in row, account_id, row["external_chat_id"]),
             )
         conn.commit()
         return row
@@ -754,7 +807,7 @@ async def request_once(client, account_id: str, generation: int, *, on_progress=
     try:
         if on_progress:
             on_progress("history_send")
-        user, server = jid(request["external_chat_id"]).split("@")
+        user, server = jid(request.get("request_chat", request["external_chat_id"])).split("@")
         request_id = await asyncio.wait_for(
             client.advanced.fetch_message_history(
                 JID(user, server),
@@ -777,7 +830,7 @@ async def request_once(client, account_id: str, generation: int, *, on_progress=
                       "attempt_ref": _attempt_ref(request["request_token"]), "attempt": request["attempts"] + 1,
                       "overlap": request.get("overlap", 0), "page_size": count,
                       "previous_reason": _reason(request["reason"]),
-                      "timestamp_unit": "seconds", "chat_type": server,
+                      "timestamp_unit": "seconds", "chat_type": server, "alternate_address": "request_chat" in request,
                       "anchor_outgoing": request["oldest_from_me"],
                       "send_receipt": bool(request_id), "saved": saved})
         if on_progress:
@@ -816,7 +869,7 @@ def retry(owner: str):
                 JOIN messaging_accounts a USING(account_id)
                 WHERE a.user_email=%s AND a.provider='whatsapp' AND h.state='stalled' FOR UPDATE OF h
             ), retried AS (
-                UPDATE whatsapp_history_cursors h SET state='ready',attempts=0,recovery_proof=NULL,
+                UPDATE whatsapp_history_cursors h SET state='ready',attempts=0,recovery_proof=NULL,alternate_attempted=false,
                     request_token=NULL,next_attempt_at=NOW(),reason=NULL
                 FROM stalled s WHERE h.account_id=s.account_id AND h.external_chat_id=s.external_chat_id
                 RETURNING s.reason

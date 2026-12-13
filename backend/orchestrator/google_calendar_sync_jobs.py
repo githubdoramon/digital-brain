@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -65,6 +66,7 @@ def sync_once(*, now_utc: datetime | None = None) -> dict[str, int]:
     reconciliation_end = now + timedelta(days=14)
     synced_count = 0
     reconciled_count = 0
+    outcomes = Counter()
     errors: list[str] = []
     connections = google_calendar.list_connections()
 
@@ -99,10 +101,11 @@ def sync_once(*, now_utc: datetime | None = None) -> dict[str, int]:
                         if not provider_id:
                             continue
                         seen_ids.add(provider_id)
-                        event_id = events_service.ingest_google_calendar_event(calendar_id, provider_event)
+                        event_id = events_service.ingest_google_calendar_event(calendar_id, provider_event, outcomes=outcomes)
                         if provider_event.get("status") == "cancelled":
                             if not event_id:  # Provider tombstones can omit the start time.
-                                events_service.mark_google_calendar_event_cancelled(calendar_id, provider_id)
+                                if events_service.mark_google_calendar_event_cancelled(calendar_id, provider_id):
+                                    outcomes["cancelled_by_id"] += 1
                         elif event_id:
                             synced_count += 1
 
@@ -117,9 +120,10 @@ def sync_once(*, now_utc: datetime | None = None) -> dict[str, int]:
                                 continue
                             current = google_calendar.get_event(email, calendar_id, local_id)
                             if not current or current.get("status") == "cancelled":
-                                events_service.mark_google_calendar_event_cancelled(calendar_id, local_id)
+                                if events_service.mark_google_calendar_event_cancelled(calendar_id, local_id):
+                                    outcomes["cancelled_by_id"] += 1
                             else:
-                                events_service.ingest_google_calendar_event(calendar_id, current)
+                                events_service.ingest_google_calendar_event(calendar_id, current, outcomes=outcomes)
                             reconciled_count += 1
                 account_reconciled = reconcile
                 google_calendar.record_sync_result(email, reconciled=account_reconciled)
@@ -141,12 +145,12 @@ def sync_once(*, now_utc: datetime | None = None) -> dict[str, int]:
         _LAST_ERROR = "; ".join(errors)[:1000] if errors else None
 
     logger.info(
-        "[google_calendar.sync] completed accounts=%d occurrences_seen=%d reconciled=%d weekly=%s errors=%d",
+        "[google_calendar.sync] completed accounts=%d occurrences_seen=%d reconciled=%d weekly=%s errors=%d outcomes=%s",
         len(connections),
         synced_count,
         reconciled_count,
         reconcile,
-        len(errors),
+        len(errors), dict(outcomes),
     )
     return {"events_synced": synced_count, "events_reconciled": reconciled_count}
 

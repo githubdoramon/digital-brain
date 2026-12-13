@@ -247,6 +247,7 @@ def database(monkeypatch):
         conn.execute(migration.with_name("0074_telegram_archive.sql").read_text())
         conn.execute(migration.with_name("0075_whatsapp_history_requests.sql").read_text())
         conn.execute(migration.with_name("0125_history_reconciliation.sql").read_text())
+        conn.execute(migration.with_name("0127_whatsapp_alternate_address.sql").read_text())
         conn.execute(migration.with_name("0078_messaging_source_links.sql").read_text())
         conn.execute(migration.with_name("0092_messenger_identity_profiles.sql").read_text())
         # This fixture intentionally models only archive tables. Full migration
@@ -2112,3 +2113,84 @@ def test_archive_rechecks_new_mapping_without_repeating_exhausted_requests(datab
     with database() as conn:
         row = conn.execute("SELECT * FROM whatsapp_history_cursors WHERE external_chat_id=%s", (lid,)).fetchone()
         assert row["reason"] == "alias_covered" and row["attempts"] == 4
+
+
+def test_history_provider_pairs_are_account_locked_and_idempotent(database, proto):
+    from collections import Counter
+
+    import whatsapp_history as history
+
+    account = ingest()
+    args = account["account_id"], account["generation"]
+    chunk = proto.HistorySync(syncType=6)
+    chunk.phoneNumberToLidMappings.add(pnJid="15550000001@s.whatsapp.net", lidJid="123@lid")
+    chunk.conversations.add(id="123@lid", pnJid="15550000001@s.whatsapp.net")
+    chunk.conversations.add(id="15550000002@s.whatsapp.net", lidJid="456@lid")
+    chunk.conversations.add(id="999@g.us", lidJid="789@lid", pnJid="15550000003@s.whatsapp.net")
+    counts = Counter()
+    history.observe_history(args[0], args[1]+1, chunk, outcomes=counts)
+    history.observe_history(*args, chunk, outcomes=counts)
+    history.observe_history(*args, chunk, outcomes=counts)
+    assert counts["history_pairs_new"] == 2
+    assert counts["history_pairs_seen"] == 4
+    with database() as conn:
+        assert conn.execute("SELECT count(*) AS n FROM messaging_identity_mappings WHERE account_id=%s AND NOT conflicted",
+                            (args[0],)).fetchone()["n"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["timeout", "overlap", "disjoint", "conflict", "refused"])
+async def test_stalled_history_probes_only_unused_verified_address_once(database, proto, reply):
+    from unittest.mock import AsyncMock
+
+    import whatsapp_history as history
+
+    lid, phone = "987654@lid", "15550000001@s.whatsapp.net"
+    account = ingest(chat=lid, sender=lid)
+    ingest(chat=lid, sender=lid, id="B", time="2026-01-01T12:01:00+00:00")
+    account_id, generation = account["account_id"], account["generation"]
+    with database() as conn:
+        conn.execute("INSERT INTO messaging_identity_mappings(account_id,lid,phone,conflicted) VALUES (%s,%s,%s,%s)",
+                     (account_id, lid, phone, reply == "conflict"))
+        conn.execute("""INSERT INTO whatsapp_history_cursors
+                     (account_id,external_chat_id,oldest_timestamp_ms,oldest_message_id,oldest_from_me,state,reason,attempts,recovery_proof)
+                     VALUES (%s,%s,1767268800000,'ABC',false,'stalled',%s,3,'peer_not_covered')""",
+                     (account_id, lid, "source_unavailable" if reply == "refused" else "empty_response"))
+    method = AsyncMock(return_value="receipt")
+    client = SimpleNamespace(advanced=SimpleNamespace(fetch_message_history=method))
+    traces = []
+    sent = await history.request_once(client, account_id, generation, on_trace=traces.append)
+    if reply in ("conflict", "refused"):
+        assert not sent
+        method.assert_not_called()
+        return
+    assert sent and traces[-1]["alternate_address"]
+    assert str(method.call_args.args[0].user) == phone.split("@")[0]
+    assert method.call_args.args[1] == "B"
+    assert not history.claim_request(account_id, generation)
+    if reply != "timeout":
+        page = [("older", "2025-12-01T00:00:00+00:00")]
+        if reply == "overlap":
+            page.append(("ABC", "2026-01-01T12:00:00+00:00"))
+        history.observe_history(account_id, generation, whatsapp_history_proto(proto, page, chat=phone, terminal=1))
+    history_due(database, account_id)
+    assert history.claim_request(account_id, generation) is None
+    assert history.claim_request(account_id, generation) is None
+    with database() as conn:
+        row = conn.execute("SELECT * FROM whatsapp_history_cursors WHERE external_chat_id=%s", (lid,)).fetchone()
+        assert row["oldest_message_id"] == ("older" if reply == "overlap" else "ABC")
+        assert row["state"] == ("complete" if reply == "overlap" else "stalled")
+
+
+def test_stalled_boundary_ages_out_of_history_window(database):
+    import whatsapp_history as history
+
+    account = ingest()
+    with database() as conn:
+        conn.execute("""INSERT INTO whatsapp_history_cursors
+                     (account_id,external_chat_id,oldest_timestamp_ms,oldest_message_id,oldest_from_me,state,reason,attempts)
+                     VALUES (%s,'15550000001@s.whatsapp.net',1700000000000,'past',false,'stalled','response_timeout',4)""",
+                     (account["account_id"],))
+    assert history.claim_request(account["account_id"], account["generation"]) is None
+    with database() as conn:
+        assert history.cursor_progress(conn.cursor(), OWNER) == {"complete.cutoff_reached": 1}

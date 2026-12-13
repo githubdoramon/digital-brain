@@ -70,6 +70,7 @@ def database(monkeypatch, request):
                 "0074_telegram_archive.sql",
                 "0075_whatsapp_history_requests.sql",
                 "0125_history_reconciliation.sql",
+                "0127_whatsapp_alternate_address.sql",
                 "0076_scheduled_intelligence.sql",
                 "0077_intelligence_failures.sql",
                 "0078_messaging_source_links.sql",

@@ -372,6 +372,7 @@ def test_delivery_sample_distinguishes_stored_pending_from_visible(database, mon
     assert '"proposal_visibility": {"pending": 1}' in caplog.text
     assert '"failed": 1, "replay_pending": 1, "reviewed": 1' in caplog.text
     assert '"awaiting_dispatch": 3' in caplog.text
+    assert '"whatsapp_stalled_archive": {"groups": 0, "alternate_tried": 0, "without_archived_messages": 0, "without_peer_cursor": 0}' in caplog.text
     assert '"sent_waiting": 1, "send_unconfirmed": 0' in caplog.text
     assert '"capture_failures": 0, "ready": 0, "retry_delayed": 0, "failed": 1' in caplog.text
     assert OWNER not in caplog.text and OTHER not in caplog.text

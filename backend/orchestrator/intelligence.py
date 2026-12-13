@@ -161,6 +161,14 @@ def next_batch(
                       AND skip.part=p.part AND skip.skip_reason IS NOT NULL)""")
             if not retry_only:
                 conditions.append(f"NOT p.historical AND {part}=0 AND p.observed_at >= %(cutoff)s::timestamptz-INTERVAL '2 days'")
+                # A finished newer pass covers the intersection of its two-day
+                # window with this run. Keep the older prefix and all explicit retries.
+                conditions.append("""(f.source_id IS NOT NULL OR p.observed_at < coalesce((
+                    SELECT min(r.cutoff) - interval '2 days' FROM intelligence_runs r
+                    WHERE r.user_email=%(owner)s AND NOT r.knowledge_only AND r.reviewed
+                      AND r.status='succeeded' AND r.cutoff>%(cutoff)s
+                      AND r.cutoff<=%(cutoff)s::timestamptz+interval '2 days'
+                ), 'infinity'::timestamptz))""")
         if not review:
             conditions.append("p.processed_at IS NULL" if indexed else f"""NOT EXISTS (
                 SELECT FROM intelligence_processed done WHERE done.user_email=%(owner)s

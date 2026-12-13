@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -60,6 +61,7 @@ def sync_once(*, now_utc: datetime | None = None) -> dict[str, int]:
     reconciliation_end = now + timedelta(days=14)
     synced_count = 0
     reconciled_count = 0
+    outcomes = Counter()
     errors: list[str] = []
     connections = microsoft_calendar.list_connections()
 
@@ -90,10 +92,11 @@ def sync_once(*, now_utc: datetime | None = None) -> dict[str, int]:
                         if not event_id:
                             continue
                         seen_ids.add(event_id)
-                        saved = events_service.ingest_calendar_event("microsoft", calendar_id, provider_event)
+                        saved = events_service.ingest_calendar_event("microsoft", calendar_id, provider_event, outcomes=outcomes)
                         if provider_event.get("status") == "cancelled":
                             if not saved:
-                                events_service.mark_calendar_event_cancelled("microsoft", calendar_id, event_id)
+                                if events_service.mark_calendar_event_cancelled("microsoft", calendar_id, event_id):
+                                    outcomes["cancelled_by_id"] += 1
                         elif saved:
                             synced_count += 1
 
@@ -108,9 +111,10 @@ def sync_once(*, now_utc: datetime | None = None) -> dict[str, int]:
                                 continue
                             current = microsoft_calendar.get_event(owner, calendar_id, local_id)
                             if not current or current.get("status") == "cancelled":
-                                events_service.mark_calendar_event_cancelled("microsoft", calendar_id, local_id)
+                                if events_service.mark_calendar_event_cancelled("microsoft", calendar_id, local_id):
+                                    outcomes["cancelled_by_id"] += 1
                             else:
-                                events_service.ingest_calendar_event("microsoft", calendar_id, current)
+                                events_service.ingest_calendar_event("microsoft", calendar_id, current, outcomes=outcomes)
                             reconciled_count += 1
                 account_reconciled = reconcile
                 microsoft_calendar.record_sync_result(owner, reconciled=account_reconciled)
@@ -131,8 +135,8 @@ def sync_once(*, now_utc: datetime | None = None) -> dict[str, int]:
             _LAST_RECONCILIATION_WEEK = (week.year, week.week)
         _LAST_ERROR = "; ".join(errors)[:1000] if errors else None
     logger.info(
-        "[microsoft_calendar.sync] completed accounts=%d occurrences_seen=%d reconciled=%d weekly=%s errors=%d",
-        len(connections), synced_count, reconciled_count, reconcile, len(errors),
+        "[microsoft_calendar.sync] completed accounts=%d occurrences_seen=%d reconciled=%d weekly=%s errors=%d outcomes=%s",
+        len(connections), synced_count, reconciled_count, reconcile, len(errors), dict(outcomes),
     )
     return {"events_synced": synced_count, "events_reconciled": reconciled_count}
 

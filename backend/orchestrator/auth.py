@@ -114,15 +114,16 @@ def verify_google_token(token: str) -> dict:
         raise last_error or ValueError("No Google OAuth client IDs configured")
     except ValueError as e:
         payload = _decode_unverified_jwt_payload(token)
-        logger.warning(
-            "Invalid authentication token",
-            extra={
-                "error": str(e),
-                "token_aud": payload.get("aud"),
-                "token_email": payload.get("email"),
-                "configured_google_client_ids": len(GOOGLE_CLIENT_IDS),
-            },
-        )
+        # Unverified claims are diagnostic hints only. Never log token contents.
+        exp = payload.get("exp")
+        hint = "verification_failed"
+        if not payload:
+            hint = "unreadable_payload"
+        elif isinstance(exp, (int, float)) and exp <= time.time():
+            hint = "expired"
+        elif payload.get("aud") not in GOOGLE_CLIENT_IDS:
+            hint = "unexpected_audience"
+        logger.warning("Invalid authentication token hint=%s", hint)
         # Invalid token
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

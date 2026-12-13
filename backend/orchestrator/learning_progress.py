@@ -469,6 +469,25 @@ def log_delivery_sample(owner):
                    WHERE a.user_email=%s AND a.provider='whatsapp'""",
                 (owner,),
             ),
+            "whatsapp_stalled_archive": (
+                """SELECT count(*) FILTER (WHERE h.external_chat_id LIKE '%%@g.us') AS groups,
+                          count(*) FILTER (WHERE h.alternate_attempted) AS alternate_tried,
+                          count(*) FILTER (WHERE NOT EXISTS (
+                            SELECT FROM messaging_conversations c JOIN messaging_messages m
+                              USING(account_id,conversation_id)
+                            WHERE c.account_id=h.account_id AND c.external_id=h.external_chat_id
+                          )) AS without_archived_messages,
+                          count(*) FILTER (WHERE h.recovery_proof='peer_not_covered' AND NOT EXISTS (
+                            SELECT FROM messaging_identity_mappings x JOIN whatsapp_history_cursors p
+                              ON p.account_id=x.account_id AND p.external_chat_id=
+                                CASE WHEN h.external_chat_id=x.lid THEN x.phone ELSE x.lid END
+                            WHERE x.account_id=h.account_id AND NOT x.conflicted
+                              AND h.external_chat_id IN (x.lid,x.phone)
+                          )) AS without_peer_cursor
+                   FROM whatsapp_history_cursors h JOIN messaging_accounts a USING(account_id)
+                   WHERE a.user_email=%s AND a.provider='whatsapp' AND h.state='stalled'""",
+                (owner,),
+            ),
             "whatsapp_recovery": (
                 """SELECT coalesce(jsonb_object_agg(proof,n),'{}') AS stalled_by_proof FROM (
                        SELECT h.recovery_proof AS proof,count(*) AS n

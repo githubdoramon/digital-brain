@@ -204,3 +204,23 @@ def test_unused_fresh_turns_share_both_retry_queues(monkeypatch):
     assert first and not review and not retry
     first, review, retry = intelligence_jobs._select_work({**run, "recovery_turn": 5})
     assert not first and review and retry
+
+
+def test_completed_newer_review_only_skips_covered_window(database):
+    from datetime import timedelta
+
+    setup_owner(database)
+    ingest(database, ident="earlier")
+    ingest(database, ident="later")
+    cutoff = intelligence.utcnow() + timedelta(minutes=1)
+    with database() as conn:
+        conn.execute("UPDATE intelligence_sources SET observed_at=%s WHERE source_id=(SELECT min(source_id) FROM intelligence_sources)",
+                     (cutoff - timedelta(hours=36),))
+        conn.execute("UPDATE intelligence_runs SET cutoff=%s,reviewed=true,status='pending' WHERE user_email=%s",
+                     (cutoff + timedelta(days=1), OWNER))
+    before = intelligence.next_batch(OWNER, cutoff, review=True)
+    assert len(before) == 2
+    with database() as conn:
+        conn.execute("UPDATE intelligence_runs SET status='succeeded' WHERE user_email=%s", (OWNER,))
+    assert intelligence.next_batch(OWNER, cutoff, review=True) == before[:1]
+    assert len(intelligence.next_batch(OWNER, cutoff)) == 2

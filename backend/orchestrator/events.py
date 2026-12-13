@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+from collections import Counter
 from collections.abc import Sequence
 from datetime import date, datetime, time, timezone
 from enum import Enum
@@ -302,13 +303,15 @@ def calendar_occurrences(rows):
     return latest.values()
 
 
-def ingest_google_calendar_event(calendar_id: str, payload: dict[str, Any]) -> str:
+def ingest_google_calendar_event(calendar_id: str, payload: dict[str, Any], *, outcomes=None) -> str:
     """Upsert one expanded Google Calendar occurrence using calendar-scoped identity."""
-    return ingest_calendar_event("google", calendar_id, payload)
+    return ingest_calendar_event("google", calendar_id, payload, outcomes=outcomes)
 
 
-def ingest_calendar_event(provider: str, calendar_id: str, payload: dict[str, Any]) -> str:
+def ingest_calendar_event(provider: str, calendar_id: str, payload: dict[str, Any], *, outcomes=None) -> str:
     """Upsert one expanded occurrence using provider and calendar scoped identity."""
+    if outcomes is None:
+        outcomes = Counter()
     normalized_provider = str(provider or "").strip().lower()
     if normalized_provider not in {"google", "microsoft"}:
         raise ValueError("Unsupported calendar provider")
@@ -323,6 +326,7 @@ def ingest_calendar_event(provider: str, calendar_id: str, payload: dict[str, An
         existing_id = _get_event_id_by_external_id(f"google:{provider_event_id}")
     existing_event = _get_event_by_id(existing_id) if existing_id else None
     if existing_id and not existing_event:
+        outcomes["unavailable"] += 1
         logger.warning("[calendar] existing occurrence unavailable for comparison provider=%s", normalized_provider)
         return existing_id
     existing_raw = (existing_event or {}).get("raw") or {}
@@ -335,6 +339,7 @@ def ingest_calendar_event(provider: str, calendar_id: str, payload: dict[str, An
     incoming = payload.get("updated")
     previous = existing_raw.get("calendarUpdatedAt") or existing_raw.get("googleUpdatedAt")
     if existing_id and _older_calendar_version(incoming, previous):
+        outcomes["stale"] += 1
         return existing_id
     cancelled = payload.get("status") == "cancelled"
     start_value = payload.get("start") or {}
@@ -441,6 +446,9 @@ def ingest_calendar_event(provider: str, calendar_id: str, payload: dict[str, An
                 if cur.rowcount != 1:
                     raise RuntimeError("Calendar event changed during sync")
                 conn.commit()
+            outcomes["raw_updates"] += 1
+        else:
+            outcomes["unchanged"] += 1
         return normalized_event_id
     event = EventIn(
         id=normalized_event_id,
@@ -471,6 +479,7 @@ def ingest_calendar_event(provider: str, calendar_id: str, payload: dict[str, An
     event.people = unique_contacts
     _create_coworker_relationships(attendee_contacts_by_domain)
     ingest_event(event)
+    outcomes["created" if not existing_event else "updated"] += 1
     return event.id
 
 

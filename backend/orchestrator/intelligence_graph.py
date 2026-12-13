@@ -52,6 +52,20 @@ def related_proposals(cur, owner, query, conversations):
                       OR EXISTS (SELECT FROM graph_subject_aliases a JOIN graph_scopes s USING(scope_id)
                           WHERE a.node_id=t.target_id AND s.owner_email=%(owner)s
                           AND to_tsvector('simple',a.entity_ref) @@ to_tsquery('simple',%(query)s))))
+           ), pending_sources AS MATERIALIZED (
+               -- Resolve the small pending set to exact source keys before
+               -- reading any message JSON. Many proposals share a citation.
+               SELECT DISTINCT p.proposal_id,(c.passage->>'source_id')::bigint AS source_id
+               FROM owned p CROSS JOIN LATERAL (
+                  SELECT decision_node FROM graph_proposal_decisions
+                  WHERE proposal_node=p.node_id AND role='evidence' AND replaced_at IS NULL OFFSET 0
+               ) d JOIN graph_record_citations c ON c.record_id=d.decision_node
+               WHERE p.kind IN ('task','project') AND p.status='pending'
+           ), linked_sources AS MATERIALIZED (
+               SELECT k.source_id FROM (SELECT DISTINCT source_id FROM pending_sources) k
+               CROSS JOIN LATERAL (
+                   SELECT owner_email,payload FROM intelligence_sources WHERE source_id=k.source_id OFFSET 0
+               ) s WHERE s.owner_email=%(owner)s AND s.payload->>'conversation_id'=ANY(%(conversations)s)
            ), matches AS (
                SELECT proposal_id,false AS linked FROM intelligence_proposals
                WHERE user_email=%(owner)s AND payload_words @@ to_tsquery('simple',%(query)s)
@@ -74,12 +88,7 @@ def related_proposals(cur, owner, query, conversations):
                    OR EXISTS (SELECT FROM graph_record_citations c WHERE c.record_id=d.decision_node
                        AND to_tsvector('simple',c.passage::text) @@ to_tsquery('simple',%(query)s)))
                UNION ALL
-               SELECT p.proposal_id,true FROM owned p JOIN graph_proposal_decisions d ON d.proposal_node=p.node_id
-               JOIN graph_record_citations c ON c.record_id=d.decision_node
-               JOIN intelligence_sources s ON s.source_id=(c.passage->>'source_id')::bigint
-               WHERE p.kind IN ('task','project') AND p.status='pending' AND d.role='evidence'
-                   AND d.replaced_at IS NULL AND s.owner_email=%(owner)s
-                   AND s.payload->>'conversation_id'=ANY(%(conversations)s)
+               SELECT p.proposal_id,true FROM pending_sources p JOIN linked_sources USING(source_id)
            ), candidates AS (
                SELECT p.proposal_id,p.created_at,bool_or(m.linked) AS linked FROM matches m
                JOIN intelligence_proposals p USING(proposal_id)

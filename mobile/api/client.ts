@@ -1,3 +1,5 @@
+import { isExpiredToken, sameTokenAccount } from '../auth/tokenDiagnostics';
+
 const API_BASE_URL = process.env.EXPO_PUBLIC_BACKEND_URL ?? 'http://localhost:8000';
 
 type FetchOptions = RequestInit & {
@@ -63,9 +65,19 @@ export async function apiFetch(path: string, options: FetchOptions = {}) {
   const apiFetchStartedAt = Date.now();
   const { token, headers, onAuthExpired, onTiming, retryOnAuthExpired = true, ...rest } = options;
   const isFormDataBody = typeof FormData !== 'undefined' && rest.body instanceof FormData;
-  const resolvedToken =
+  let resolvedToken =
     token === undefined && authTokenProvider ? await authTokenProvider() : token;
   const resolvedOnAuthExpired = onAuthExpired ?? authRefreshHandler ?? undefined;
+  const refreshBeforeSend = Boolean(
+    resolvedToken && retryOnAuthExpired && resolvedOnAuthExpired && isExpiredToken(resolvedToken),
+  );
+  if (refreshBeforeSend && resolvedToken && resolvedOnAuthExpired) {
+    const refreshed = await resolvedOnAuthExpired();
+    if (!refreshed || !sameTokenAccount(resolvedToken, refreshed) || isExpiredToken(refreshed)) {
+      throw Object.assign(new Error('Please sign in again.'), { status: 401, authExpired: true });
+    }
+    resolvedToken = refreshed;
+  }
   const authDiagnostics = authDiagnosticsProvider ? await authDiagnosticsProvider() : {};
   const startTime = Date.now();
   const requestUrl = `${API_BASE_URL}${path}`;
@@ -117,14 +129,14 @@ export async function apiFetch(path: string, options: FetchOptions = {}) {
     const message = await response.text();
     onTiming?.('error_body_read', Date.now() - errorBodyStartedAt);
     const isExpired = response.status === 401;
-    if (isExpired && resolvedOnAuthExpired && retryOnAuthExpired) {
+    if (isExpired && resolvedOnAuthExpired && retryOnAuthExpired && !refreshBeforeSend) {
       console.warn('[apiFetch] auth expired, attempting refresh', {
         path,
         status: response.status,
         retryOnAuthExpired,
       });
       const refreshedToken = await resolvedOnAuthExpired();
-      if (refreshedToken) {
+      if (refreshedToken && (!resolvedToken || sameTokenAccount(resolvedToken, refreshedToken))) {
         console.warn('[apiFetch] retrying with refreshed token', { path });
         return apiFetch(path, {
           ...options,
@@ -132,7 +144,7 @@ export async function apiFetch(path: string, options: FetchOptions = {}) {
           retryOnAuthExpired: false,
         });
       }
-      console.warn('[apiFetch] refresh handler returned no token', { path });
+      console.warn('[apiFetch] refresh returned no usable token for this account', { path });
     }
     let displayMessage = message;
     if (contentType.includes('application/json')) {
@@ -178,7 +190,7 @@ export async function apiFetch(path: string, options: FetchOptions = {}) {
       contentType,
     });
     const refreshedToken = await resolvedOnAuthExpired();
-    if (refreshedToken) {
+    if (refreshedToken && (!resolvedToken || sameTokenAccount(resolvedToken, refreshedToken))) {
       return apiFetch(path, {
         ...options,
         token: refreshedToken,

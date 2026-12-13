@@ -16,6 +16,9 @@ def test_calendar_poll_preserves_cancelled_state_and_can_restore(provider, monke
         "status": "cancelled",
         "attendees": [{"email": "one@example.test"}, {"email": "two@example.test"}],
     }
+    from collections import Counter
+
+    outcomes = Counter()
     states = []
     stored = {}
 
@@ -40,8 +43,9 @@ def test_calendar_poll_preserves_cancelled_state_and_can_restore(provider, monke
     monkeypatch.setattr(events, "_create_coworker_relationships", lambda *_: None)
     monkeypatch.setattr(events, "ingest_event", save)
     for status in ("cancelled", "cancelled", "confirmed", "cancelled"):
-        events.ingest_calendar_event(provider, "calendar", {**payload, "status": status})
+        events.ingest_calendar_event(provider, "calendar", {**payload, "status": status}, outcomes=outcomes)
     assert states == [True, False, True]
+    assert outcomes == {"created": 1, "unchanged": 1, "updated": 2}
     events.ingest_calendar_event(provider, "calendar", {**payload, "description": "Agenda amended"})
     assert len(states) == 4 and "Agenda amended" in stored["summary"]
 
@@ -55,12 +59,13 @@ def test_calendar_poll_preserves_cancelled_state_and_can_restore(provider, monke
     connection.__enter__.return_value = connection
     poll = {**payload, "description": "Agenda amended", "updated": "v2",
             "attendees": list(reversed(payload["attendees"]))}
-    events.ingest_calendar_event(provider, "calendar", poll)
+    events.ingest_calendar_event(provider, "calendar", poll, outcomes=outcomes)
     cursor.execute.assert_called_once()
     stored["raw"] = json.loads(cursor.execute.call_args.args[1][0])
     assert stored["raw"]["calendarUpdatedAt"] == "v2"
-    events.ingest_calendar_event(provider, "calendar", poll)
+    events.ingest_calendar_event(provider, "calendar", poll, outcomes=outcomes)
     cursor.execute.assert_called_once()
+    assert outcomes["raw_updates"] == 1 and outcomes["unchanged"] == 2
     assert len(states) == 4 and stored["title"] == "Pilot debrief" and stored["summary"] == "Notes from the pilot"
     events.ingest_calendar_event(provider, "calendar", {**poll, "start": {"dateTime": "2026-12-01T11:00:00Z"}})
     assert len(states) == 5 and stored["start_date"].hour == 11 and stored["title"] == "Pilot debrief"

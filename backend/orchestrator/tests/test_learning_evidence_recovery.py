@@ -154,10 +154,14 @@ def test_scheduled_citations_allow_short_replies_only_for_completion_and_attenda
 
 def test_scheduled_assignees_use_only_supplied_opaque_ids():
     context = {"people": [{"identity_id": "id-1"}], "contacts": [{"contact_id": "contact:known"}]}
-    fields = model.request_schema(False, context=context)["$defs"]["Finding"]["properties"]
-    allowed = Draft202012Validator(fields["assignee_ref"]).is_valid
-    assert allowed(None) and allowed("id-1") and allowed("contact:known")
-    assert not allowed("unknown") and not allowed("identity:id-1")
+    variants = model.request_schema(False, context=context)["$defs"]["Finding"]["anyOf"]
+    def allowed(kind, ref):
+        return any(kind in item["properties"]["assignee_kind"]["enum"]
+                   and Draft202012Validator(item["properties"]["assignee_ref"]).is_valid(ref)
+                   for item in variants)
+    assert allowed("user", None) and allowed("identity", "id-1") and allowed("contact", "contact:known")
+    assert not allowed("contact", "id-1") and not allowed("identity", None)
+    assert not allowed("user", "id-1") and not allowed("identity", "identity:id-1")
     empty = model.request_schema(False, context={})["$defs"]["Finding"]["properties"]
     assert empty["assignee_kind"]["enum"] == ["user", "unknown"]
     assert empty["assignee_ref"] == {"type": "null"}

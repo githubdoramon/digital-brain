@@ -650,6 +650,21 @@ uses at most the 25th following message. A stalled fourth request triggers a fin
 The cursor moves only on real progress. New verified mappings and peers reaching the cutoff can reopen a
 local check without renewing a spent fourth attempt.
 
+Migration 0127 records a separate alternate-address attempt. The worker
+retains explicit phone/LID pairs from history under the active account lock.
+After local checks, a verified direct pair with no cursor at the other address
+can receive one request there per stalled boundary. A nearby later anchor
+allows the response to include the original message. The receipt belongs to
+the requesting cursor. A reply under the other address can only advance the
+original through the existing overlap checks. Timeouts, empty pages and
+disjoint replies cannot establish coverage. An explicit import retry or a new
+boundary resets the attempt. Stalled boundaries that age past the six-month
+import cutoff leave the queue with reason `cutoff_reached`.
+
+The send trace marks `alternate_address`. Delivery samples count stalled groups,
+cursors without archived messages, missing peer cursors and alternate attempts.
+These counts can overlap.
+
 The attempt trace reports comparisons, counts and approximate range gaps in
 days. No text, addresses or message keys enter these diagnostics. Every
 delivery sample includes `archive_checks_due`, `checked_stalled`,

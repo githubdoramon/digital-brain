@@ -69,3 +69,15 @@ export function getTokenDiagnostics(token: string | null | undefined): Record<st
     token_subject_suffix: subject ? subject.slice(-6) : 'none',
   };
 }
+
+// These claims only guide refresh timing and prevent account switches during
+// a retry. The server verifies every token independently.
+export function isExpiredToken(token: string): boolean {
+  const expiry = parseJwtPayload(token)?.exp;
+  return typeof expiry === 'number' && expiry * 1000 <= Date.now();
+}
+
+export function sameTokenAccount(previous: string, next: string): boolean {
+  const subject = parseJwtPayload(previous)?.sub;
+  return typeof subject === 'string' && subject.length > 0 && parseJwtPayload(next)?.sub === subject;
+}
