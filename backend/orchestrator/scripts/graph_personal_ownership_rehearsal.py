@@ -168,7 +168,7 @@ def run():
                        ('fixture','b','anchor',false,1700000000000,'stalled',3,'source_unavailable'),
                        ('fixture','c','anchor',false,1700000000000,'complete',1,'source_exhausted')""")
             conn.commit()
-        assert run_pending_migrations() == ["0120_calendar_and_history.sql", "0121_bounded_recovery.sql", "0122_history_and_recovery_turns.sql", "0123_review_and_alias_coverage.sql", "0124_learning_recovery.sql", "0125_history_reconciliation.sql", "0126_proposal_reads.sql", "0127_whatsapp_alternate_address.sql", "0128_brief_span_replay.sql", "0129_whatsapp_history_probe.sql", "0130_document_enhancement_recovery.sql", "0131_graph_context_reads.sql", "0132_review_context.sql", "0133_learning_candidates.sql", "0134_knowledge_waits.sql"]
+        assert run_pending_migrations() == ["0120_calendar_and_history.sql", "0121_bounded_recovery.sql", "0122_history_and_recovery_turns.sql", "0123_review_and_alias_coverage.sql", "0124_learning_recovery.sql", "0125_history_reconciliation.sql", "0126_proposal_reads.sql", "0127_whatsapp_alternate_address.sql", "0128_brief_span_replay.sql", "0129_whatsapp_history_probe.sql", "0130_document_enhancement_recovery.sql", "0131_graph_context_reads.sql", "0132_review_context.sql", "0133_learning_candidates.sql", "0134_knowledge_waits.sql", "0135_claim_summary_inputs.sql"]
         with as_viewer(OWNER), db.get_conn() as conn:
             import intelligence
 
@@ -196,6 +196,18 @@ def run():
             assert conn.execute("SELECT wake FROM knowledge_waits").fetchone()["wake"] == {
                 f"{followup}:0": "contact_evidence"
             }
+            # A linked author must dirty both subjects after the participant lookup change.
+            with conn.transaction(force_rollback=True):
+                conn.execute("DELETE FROM knowledge_summaries WHERE user_email=%s", (OWNER,))
+                event = conn.execute("""SELECT source_id FROM intelligence_sources
+                    WHERE kind='event' AND entity_id='legacy-event' ORDER BY source_id DESC LIMIT 1""").fetchone()
+                intelligence._save_knowledge(conn.cursor(), OWNER, {
+                    "subject_ref": "identity:wait-author", "predicate": "fixture",
+                    "status": "current", "statement": "Changed agenda",
+                    "evidence": [{"source_id": event["source_id"], "part": 0, "quote": "Changed agenda"}],
+                })
+                subjects = conn.execute("SELECT subject_ref FROM knowledge_summaries WHERE user_email=%s", (OWNER,))
+                assert {r["subject_ref"] for r in subjects} == {"identity:wait-author","contact:legacy-contact"}
             conn.execute("DELETE FROM intelligence_sources WHERE source_id IN (%s,%s)", (replay,followup))
             assert not conn.execute("SELECT 1 FROM knowledge_waits").fetchall()
             cursor = conn.execute("""SELECT state,attempts,oldest_timestamp_ms FROM whatsapp_history_cursors

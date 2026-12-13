@@ -6,6 +6,7 @@ from psycopg.types.json import Jsonb
 
 import graph_archive_links as archive
 import intelligence
+from observability import learning_activity
 from observability.diagnostics import diagnostic
 from observability.logger import get_runtime_logger
 
@@ -51,8 +52,8 @@ def signal(cur, owner, contacts, evidence):
     if identities:
         # Match the indexed native identity first. Read only current graph assignments.
         table = f"({archive.IDENTITY_LOOKUP})" if archive.ENABLED else archive.IDENTITIES
-        cur.execute(
-            f"""SELECT i.contact_id FROM {table} i JOIN messaging_accounts a USING(account_id)
+        learning_activity.execute(
+            cur, "claim_signal_identity", f"""SELECT i.contact_id FROM {table} i JOIN messaging_accounts a USING(account_id)
                      WHERE i.identity_id=ANY(%s) AND a.user_email=%s AND i.contact_id IS NOT NULL""",
             (identities, owner),
         )
@@ -61,8 +62,8 @@ def signal(cur, owner, contacts, evidence):
         return
     for e in evidence:
         ref = f"{e['source_id']}:{e.get('part', 0)}"
-        cur.execute(
-            """UPDATE knowledge_waits SET wake=coalesce(wake,'{}') || jsonb_build_object(%s::text,'contact_evidence')
+        learning_activity.execute(
+            cur, "claim_signal_matches", """UPDATE knowledge_waits SET wake=coalesce(wake,'{}') || jsonb_build_object(%s::text,'contact_evidence')
             WHERE user_email=%s AND contacts && %s::text[] AND source_id<>%s
               AND NOT (%s=ANY(seen)) AND NOT coalesce(wake ? %s,false)""",
             (ref, owner, sorted(refs), e["source_id"], ref, ref),
@@ -118,9 +119,10 @@ def revisit(cur, owner):
             {replies}
           ) n
           WHERE w.user_email=%s AND s.owner_email=w.user_email AND s.duplicate_of_source_id IS NULL
-            AND NOT (n.ref=ANY(w.seen)) AND NOT coalesce(w.wake ? n.ref,false)
+            AND NOT (n.ref=ANY(w.seen))
+            AND (w.wake->>n.ref IS NULL OR w.wake->>n.ref IN ('contact_evidence','screened','unrelated'))
         ), grouped AS (
-          SELECT source_id,part,claim_key,jsonb_object_agg(ref,reason) AS signals
+          SELECT source_id,part,claim_key,jsonb_object_agg(ref,reason ORDER BY reason<>'conversation') AS signals
           FROM matches GROUP BY 1,2,3
         ) UPDATE knowledge_waits w SET wake=coalesce(wake,'{{}}') || g.signals
           FROM grouped g WHERE w.user_email=%s AND (w.source_id,w.part,w.claim_key)=(g.source_id,g.part,g.claim_key)""",

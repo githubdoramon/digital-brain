@@ -14,7 +14,7 @@ logger = get_runtime_logger(__name__)
 def label(cur, owner, ref, kind, name, *, rename=False):
     if db.GRAPH_TASK_SCHEMA:
         bind(cur, owner)
-        cur.execute("SELECT graph_subject_label(%s,%s,%s,%s)", (ref, kind, name, rename))
+        learning_activity.execute(cur, "claim_subject_label", "SELECT graph_subject_label(%s,%s,%s,%s)", (ref, kind, name, rename))
     elif rename:
         cur.execute(
             "UPDATE knowledge_entities SET label=%s WHERE user_email=%s AND entity_ref=%s",
@@ -34,8 +34,8 @@ SUBJECTS = "graph_knowledge_subjects" if db.GRAPH_TASK_SCHEMA else "knowledge_su
 def _write(cur, ident, version, fields, related, evidence, *, archive=False):
     from intelligence import json_value
 
-    cur.execute(
-        "SELECT graph_store_claim(%s,%s,%s,%s,%s,%s) AS version",
+    learning_activity.execute(
+        cur, "store_claim", "SELECT graph_store_claim(%s,%s,%s,%s,%s,%s) AS version",
         (ident, version, json_value(fields), related, json_value(evidence), archive),
     )
     return cur.fetchone()["version"]

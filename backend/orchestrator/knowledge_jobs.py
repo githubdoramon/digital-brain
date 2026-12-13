@@ -17,6 +17,7 @@ import intelligence_model
 import knowledge
 import knowledge_batching
 import knowledge_prose
+import knowledge_screen
 import knowledge_waits
 import learning_fairness
 import learning_ownership
@@ -360,18 +361,30 @@ def process_once(owners):
             batch = knowledge_batching.sources(jobs, source_batch)
             eligible = intelligence_model.eligible_sources(batch)
             primary_current = any(not r.get("supporting") for r in eligible)
-            if wait := job.get("wait"):
-                # Deleted or excluded triggers supply no new information. A
-                # missing primary may never promote supporting text to evidence.
-                has_trigger = "contact" in wait["wake"] or any(
-                    r["ref"] in knowledge_waits.selected_refs(wait) for r in eligible
-                )
-                if not primary_current or not has_trigger:
-                    batch = [{**r, "skip": True} for r in batch]
-                    eligible = []
-            needs_model = primary_current and bool(eligible)
+            wait = job.get("wait")
+            decisions = []
+            needs_model = primary_current
+            if wait:
+                signals = knowledge_waits.selected_refs(wait)
+                needs_model = primary_current and ("contact" in wait["wake"] or any(
+                    r["ref"] in signals and wait["wake"][r["ref"]] != "unrelated" for r in eligible
+                ))
             if needs_model and not llm_admission.background_ready():
                 raise llm_admission.BackgroundDeferred("background_wait", 1)
+            if wait and needs_model:
+                decisions = knowledge_screen.assess(job, eligible, get_conn)
+                # A contact match is only a nomination. Keep the question open
+                # when the new source does not address it, without re-extracting.
+                ignored = {ref for ref in signals if wait["wake"][ref] == "unrelated"}
+                if ignored:
+                    for row in batch:
+                        if row["ref"] in ignored:
+                            row["skip"] = True
+                    eligible = intelligence_model.eligible_sources(batch)
+                    needs_model = "contact" in wait["wake"] or any(r["ref"] in signals for r in eligible)
+            if wait and not needs_model:
+                batch = [{**r, "skip": True} for r in batch]
+                eligible = []
             logger.info(
                 "[knowledge] learning_started owner=%s source_ref=%s:%s historical=%s attempt=%d parts=%d recovered=%d batch_limit=%d supporting_parts=%d source_chars=%d",
                 job["user_email"], job["source_id"], job["part"], job["historical"],
@@ -386,6 +399,7 @@ def process_once(owners):
                 job["user_email"], batch, knowledge_only=True, durable_splits=True
             )
             llm_admission.release_after_inference()
+            commit_started = time.monotonic()
             with learning_activity.stage("commit_batch"), get_conn() as conn, conn.cursor() as cur:
                 for item in jobs:
                     cur.execute(
@@ -407,7 +421,9 @@ def process_once(owners):
                     for r in batch
                     if intelligence._current(cur, r, job["user_email"])
                 }
-                for r in batch:
+                checked = time.monotonic()
+                knowledge_screen.cache(cur, job["user_email"], decisions, current)
+                for r in eligible:
                     if r.get("supporting") or r["source_id"] not in current:
                         continue
                     linked = set(r["payload"].get("confirmed_contact_ids", []))
@@ -429,6 +445,7 @@ def process_once(owners):
                             contacts_changed |= outcome == "contact_changes_applied"
                     else:
                         effects["stale_source_skipped"] += 1
+                applied = time.monotonic()
                 claims = context.get("deferred_claims", [])
                 deferred = {c["ref"] for c in claims}
                 seen = [r["ref"] for r in eligible if r["source_id"] in current]
@@ -436,7 +453,7 @@ def process_once(owners):
                 for item in jobs:
                     ref = f"{item['source_id']}:{item['part']}"
                     if item.get("wait"):
-                        outcome = context.get("wait_outcome", "waiting")
+                        outcome = context.get("wait_outcome", "waiting" if needs_model else "skipped")
                         if item["source_id"] not in current or not primary_current:
                             outcome = "stale"
                         elif outcome == "resolved" and not any(effects[k] for k in (
@@ -465,7 +482,16 @@ def process_once(owners):
                         ),
                     )
                     statuses.append(status)
+                receipted = time.monotonic()
                 conn.commit()
+                end = time.monotonic()
+                if end - commit_started >= 1:
+                    logger.info(
+                        "[learning] slow_commit parts=%d findings=%d check_ms=%.0f apply_ms=%.0f "
+                        "receipt_ms=%.0f commit_ms=%.0f effects=%s",
+                        len(jobs), len(findings), (checked - commit_started) * 1000, (applied - checked) * 1000,
+                        (receipted - applied) * 1000, (end - receipted) * 1000, dict(effects),
+                    )
         if not needs_model:
             logger.info("[knowledge] skipped_sources_drained source_parts=%d", len(jobs))
         diagnostic(

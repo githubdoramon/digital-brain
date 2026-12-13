@@ -8,6 +8,7 @@ import pytest
 import intelligence_model
 import knowledge
 import knowledge_jobs as jobs
+import knowledge_screen
 import knowledge_waits
 import learning_progress
 from tests.test_intelligence import (  # noqa: F401
@@ -75,6 +76,7 @@ def test_cross_thread_claim_resolution_preserves_sibling_and_requires_real_citat
             result["wait_outcome"] = "resolved"
         return result
 
+    monkeypatch.setattr(knowledge_screen, "call_llm_json", lambda *a, **k: {"0": "review"})
     monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
     assert jobs.process_once([OWNER])
     assert learning_progress.snapshot(OWNER)["knowledge_waits"]["ambiguous_person"]["total"] == 2
@@ -119,6 +121,7 @@ def test_waiting_again_deduplicates_signal_and_unrelated_distant_chat(database, 
             return {"findings": [], "deferred_claims": [], "wait_outcome": "waiting"}
         return {"findings": [], "deferred_claims": [claim]}
 
+    monkeypatch.setattr(knowledge_screen, "call_llm_json", lambda *a, **k: {"0": "review"})
     monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
     assert jobs.process_once([OWNER])
     with database() as conn:
@@ -185,7 +188,12 @@ def test_replay_discards_only_explicitly_unsupported_claim(database, monkeypatch
     monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
     assert jobs.process_once([OWNER])
     with database() as conn:
-        chat(conn, "one", "That was a hypothetical example.")
+        answer = chat(conn, "one", "That was a hypothetical example.")
+        # A nearby turn takes precedence over an earlier weak contact match.
+        conn.execute(
+            "UPDATE knowledge_waits SET wake=jsonb_build_object(%s::text,'unrelated')",
+            (f"{answer}:0",),
+        )
     jobs.initialize_owner(OWNER)
     assert jobs.process_once([OWNER])
     with database() as conn:
@@ -197,3 +205,95 @@ def test_replay_discards_only_explicitly_unsupported_claim(database, monkeypatch
             == "done"
         )
     assert knowledge.list_items(OWNER) == []
+
+
+def test_one_contact_screen_seven_waits_only_possible_match_gets_extraction(database, monkeypatch):
+    setup_owner(database)
+    with database() as conn:
+        ids = [chat(conn, f"thread{i}", f"Alex likes hobby {i}.") for i in range(7)]
+        for idx, source in enumerate(ids):
+            claim = deferred(f"{source}:0")["deferred_claims"][0]
+            claim.update(statement=f"Alex likes hobby {idx}.", candidate_refs=["contact:alex"])
+            conn.execute(
+                "UPDATE knowledge_learning SET status='deferred' WHERE source_id=%s", (source,)
+            )
+            knowledge_waits.register(
+                conn.cursor(), {"user_email": OWNER, "source_id": source, "part": 0}, [claim], []
+            )
+        update = chat(conn, "different", "Alex Carter is the fan of hobby 3.")
+        conn.execute("UPDATE knowledge_learning SET status='done' WHERE source_id=%s", (update,))
+        knowledge_waits.signal(
+            conn.cursor(), OWNER, ["contact:alex"], [{"source_id": update, "part": 0}]
+        )
+        assert knowledge_waits.revisit(conn.cursor(), OWNER) == 7
+    screens = []
+    extractions = []
+
+    def screen(body, **kwargs):
+        request = json.loads(body)
+        screens.append(request)
+        assert kwargs["reasoning_effort"] == "none"
+        assert kwargs["sensitive_payload"]
+        assert list(request["sources"]) == [f"{update}:0"]
+        return {
+            key: ("review" if q["statement"] == "Alex likes hobby 3." else "unrelated")
+            for key, q in request["questions"].items()
+        }
+
+    def extract(body, **kwargs):
+        extractions.append(json.loads(body)["primary_refs"])
+        return {"findings": [], "deferred_claims": [], "wait_outcome": "waiting"}
+
+    monkeypatch.setattr(knowledge_screen, "call_llm_json", screen)
+    monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
+    for _ in ids:
+        assert jobs.process_once([OWNER])
+    assert len(screens) == 1 and len(screens[0]["questions"]) == 7
+    assert extractions == [[f"{ids[3]}:0"]]
+    with database() as conn:
+        assert (
+            conn.execute("SELECT count(*) AS n FROM knowledge_waits WHERE wake IS NULL").fetchone()[
+                "n"
+            ]
+            == 7
+        )
+        knowledge_waits.signal(
+            conn.cursor(), OWNER, ["contact:alex"], [{"source_id": update, "part": 0}]
+        )
+        assert knowledge_waits.revisit(conn.cursor(), OWNER) == 0
+
+
+@pytest.mark.parametrize("bad", [{}, {"0": "unrelated", "1": "review"}, {"0": "unknown"}])
+def test_bad_screen_cannot_suppress_review(database, monkeypatch, bad):
+    claim = deferred("1:0")["deferred_claims"][0]
+    wait = {"claim_key": "test", "claim": claim, "wake": {"2:0": "contact_evidence"}}
+    job = {"source_id": 1, "part": 0, "user_email": OWNER, "wait": wait}
+    monkeypatch.setattr(knowledge_screen, "call_llm_json", lambda *args, **kw: bad)
+    assert not knowledge_screen.assess(job, [{"ref": "2:0", "text": "Evidence."}], database)
+    assert wait["wake"] == {"2:0": "contact_evidence"}
+
+
+def test_knowledge_exhaustion_retry_reduces_reasoning_and_logs_counts(monkeypatch, caplog):
+    efforts = []
+
+    def ask(prompt, **kw):
+        efforts.append(kw["reasoning_effort"])
+        if len(efforts) == 1:
+            raise intelligence_model.LLMOutputExhaustedError(
+                details={"visible_chars": 12, "reasoning_tokens": 973}
+            )
+        return {"findings": [], "deferred_claims": []}
+
+    monkeypatch.setattr(intelligence_model, "call_llm_json", ask)
+    with caplog.at_level("INFO"):
+        intelligence_model._ask_validated(
+            {
+                "primary_refs": ["1:0"],
+                "sources": [{"ref": "1:0", "text_spans": ["Synthetic statement"]}],
+                "context": {},
+                "knowledge_only": True,
+            },
+            phase="Extract",
+        )
+    assert efforts == ["low", "none"]
+    assert "visible_chars=12" in caplog.text and "reasoning_tokens=973" in caplog.text

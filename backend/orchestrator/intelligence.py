@@ -1216,7 +1216,7 @@ def _save_knowledge(cur, owner, f):
     import knowledge
 
     # Serialize writes from scheduled analysis, chat learning and manual corrections.
-    cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("knowledge:" + owner,))
+    learning_activity.execute(cur, "knowledge_lock", "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("knowledge:" + owner,))
     if graph_tasks.enabled():
         import graph_knowledge
         outcome = graph_knowledge.save(cur, owner, f)

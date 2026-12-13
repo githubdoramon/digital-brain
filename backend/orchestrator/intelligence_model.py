@@ -576,6 +576,9 @@ def _ask_validated(payload, *, phase):
         started = time.monotonic()
         try:
             stage = "extraction" if phase.startswith("Extract") else "reconciliation"
+            effort = "low" if knowledge_only or stage == "reconciliation" else "medium"
+            if knowledge_only and (attempt or payload.get("pending_claim")):
+                effort = "none"
             with learning_activity.stage(stage), diagnostic_scope(stage=stage):
                 diagnostic(
                     "intelligence_request",
@@ -589,7 +592,7 @@ def _ask_validated(payload, *, phase):
                     use_fast_model=False,
                     temperature=0.1,
                     stream=True,
-                    reasoning_effort="low" if stage == "reconciliation" else "medium",
+                    reasoning_effort=effort,
                     timeout=300,
                     max_tokens=output,
                     sensitive_payload=True,
@@ -643,9 +646,13 @@ def _ask_validated(payload, *, phase):
             # _reconcile / _analyze_batch. Never repeat the entire large call.
             width = len(fitted.get("candidates" if stage == "reconciliation" else "primary_refs", []))
             logger.info(
-                "[intelligence] output_limit stage=%s width=%d attempt=%d elapsed_s=%.1f next=%s",
+                "[intelligence] output_limit stage=%s width=%d attempt=%d elapsed_s=%.1f next=%s "
+                "code=%s effort=%s output_budget=%d visible_chars=%s reasoning_chars=%s "
+                "prompt_tokens=%s completion_tokens=%s reasoning_tokens=%s",
                 stage, width, attempt + 1, time.monotonic() - started,
                 "split" if width > 1 else "fail" if attempt else "compact_retry",
+                exc.code, effort, output, exc.details.get("visible_chars"), exc.details.get("reasoning_chars"),
+                exc.details.get("prompt_tokens"), exc.details.get("completion_tokens"), exc.details.get("reasoning_tokens"),
             )
             if attempt or width > 1:
                 raise

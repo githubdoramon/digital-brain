@@ -268,6 +268,14 @@ or sources. Contact notes, confirmed contact IDs and identity changes also promp
 review. Without a known link, the worker cannot connect arbitrary mentions across
 sources. It never uses a shared contact alone as proof.
 
+When a shared contact is the only signal, one short relevance check compares
+up to four source parts with up to 16 open questions for the same owner.
+The worker reuses answers only for unchanged questions and matching source
+parts. An unrelated answer consumes that signal and leaves the question open.
+Uncertainty, malformed output and output exhaustion fall back to full review.
+Replies, nearby turns, revisions and identity changes bypass this check.
+The screen cannot resolve a question or write a fact.
+
 One review handles one claim. It includes up to four triggering source parts,
 retains additional signals and rechecks ownership and current evidence. A new
 source clarification must be cited alongside the original assertion. A resolved
@@ -624,3 +632,18 @@ without a snapshot. Publication still checks the lease, version and graph
 manifest, and reads still validate the pinned evidence. The worker logs
 the delivery count and the actual number of summaries marked for refresh
 separately in `summary_invalidation`.
+
+
+### Knowledge write costs and model limits in 0135
+
+Migration 0135 gathers the previous and current claim participants and their
+subject references before resolving visibility. An identity also refreshes its
+linked contact. The worker reports checks, application, receipt writes and
+database commit separately in `slow_commit` for batches taking at least a second.
+Look for `store_claim` and `claim_subject_label` when application dominates.
+
+Knowledge extraction requests low reasoning on the first attempt and disables
+reasoning for targeted claim reviews and retries. Scheduled work extraction
+keeps medium reasoning. The `output_limit` entry includes the requested budget,
+effort, visible and reasoning lengths and provider token counts when available.
+Partial output remains unusable.
