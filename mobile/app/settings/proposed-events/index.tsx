@@ -120,6 +120,7 @@ type ProposedEnrichment = {
     project_goal?: string | null;
     due_date?: string | null;
     assignee_kind?: string;
+    assignee_ref?: string | null;
     assignee_name?: string | null;
     requested_status?: string;
     target_status?: string;
@@ -237,6 +238,11 @@ function ProposalList() {
   const [contactResolutions, setContactResolutions] = React.useState<
     Record<string, Record<string, string>>
   >({});
+  const [taskAssignees, setTaskAssignees] = React.useState<
+    Record<string, { kind: string; ref: string | null; name: string }>
+  >({});
+  const [editingAssignee, setEditingAssignee] = React.useState<string | null>(null);
+  const [assigneeQuery, setAssigneeQuery] = React.useState('');
 
   const [contactQuestion, setContactQuestion] = React.useState<{
     proposalId: string;
@@ -557,15 +563,34 @@ function ProposalList() {
         showError('Answer the questions before applying this suggestion.');
         return;
       }
+      const task = proposal.kind === 'task' || proposal.kind === 'task_change';
+      const assignee =
+        taskAssignees[proposal.proposal_id] ||
+        (proposal.payload?.assignee_kind
+          ? { kind: proposal.payload.assignee_kind, ref: proposal.payload.assignee_ref ?? null }
+          : null);
+      if (
+        action === 'accept' &&
+        task &&
+        (!assignee || (assignee.kind !== 'user' && !assignee.ref))
+      ) {
+        setEditingAssignee(proposal.proposal_id);
+        showError('Choose who is responsible for this task.');
+        return;
+      }
       setSavingId(proposal.proposal_id);
       try {
         await apiFetch(`/mobile/proposals/${encodeURIComponent(proposal.proposal_id)}/${action}`, {
           method: 'POST',
           token,
-          ...(action === 'accept' && proposal.kind === 'contact_change'
+          ...(action === 'accept' && (proposal.kind === 'contact_change' || task)
             ? {
                 body: JSON.stringify({
-                  contact_resolutions: contactResolutions[proposal.proposal_id] || {},
+                  ...(task
+                    ? { task_assignee: { kind: assignee?.kind, ref: assignee?.ref } }
+                    : {
+                        contact_resolutions: contactResolutions[proposal.proposal_id] || {},
+                      }),
                 }),
               }
             : {}),
@@ -580,7 +605,7 @@ function ProposalList() {
         setSavingId(null);
       }
     },
-    [showError, showSuccess, token, contactResolutions],
+    [showError, showSuccess, token, contactResolutions, taskAssignees],
   );
 
   const attendanceDraft = React.useMemo(() => {
@@ -1151,13 +1176,69 @@ function ProposalList() {
                         ) : isWork &&
                           (proposal.kind === 'task' || proposal.kind === 'task_change') ? (
                           <Text style={styles.proposalMeta}>
-                            {proposal.payload?.assignee_kind === 'user'
-                              ? 'Assigned to you'
-                              : proposal.payload?.assignee_name || 'Assignee not yet confirmed'}
+                            {taskAssignees[proposal.proposal_id]?.name ||
+                              (proposal.payload?.assignee_kind === 'user'
+                                ? 'Assigned to you'
+                                : proposal.payload?.assignee_name || 'Choose an assignee')}
                           </Text>
                         ) : null}
                       </View>
                     </View>
+                    {proposal.kind === 'task' || proposal.kind === 'task_change' ? (
+                      <View style={styles.contactAnswers}>
+                        <Button
+                          label="Change assignee"
+                          variant="secondary"
+                          disabled={isSaving}
+                          onPress={() => {
+                            setAssigneeQuery('');
+                            setEditingAssignee(
+                              editingAssignee === proposal.proposal_id
+                                ? null
+                                : proposal.proposal_id,
+                            );
+                          }}
+                        />
+                        {editingAssignee === proposal.proposal_id ? (
+                          <View style={{ gap: 10 }}>
+                            <Button
+                              label="Assign to me"
+                              variant="secondary"
+                              onPress={() => {
+                                setTaskAssignees((current) => ({
+                                  ...current,
+                                  [proposal.proposal_id]: {
+                                    kind: 'user',
+                                    ref: null,
+                                    name: 'Assigned to you',
+                                  },
+                                }));
+                                setEditingAssignee(null);
+                              }}
+                            />
+                            <ContactPicker
+                              query={assigneeQuery}
+                              onQueryChange={setAssigneeQuery}
+                              contacts={availableContacts}
+                              inputStyle={styles.input}
+                              placeholder="Search people"
+                              onSelectContact={(contact) => {
+                                setTaskAssignees((current) => ({
+                                  ...current,
+                                  [proposal.proposal_id]: {
+                                    kind: 'contact',
+                                    ref: contact.contact_id,
+                                    name: contact.display_name,
+                                  },
+                                }));
+                                setEditingAssignee(null);
+                                setAssigneeQuery('');
+                              }}
+                            />
+                          </View>
+                        ) : null}
+                      </View>
+                    ) : null}
                     {isContactChange && graph ? (
                       <View style={{ gap: 8 }}>
                         {graph.people.map((person) => (

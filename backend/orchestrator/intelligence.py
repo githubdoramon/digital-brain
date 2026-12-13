@@ -1489,7 +1489,7 @@ def list_proposals(owner):
         ]
 
 
-def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None, event_edits=None):
+def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None, event_edits=None, task_assignee=None):
     with get_conn() as conn, conn.cursor() as cur:
         graph_projects.bind(cur,owner)
         # Serialize the workflow on its owner-scoped record. The graph view also
@@ -1542,6 +1542,17 @@ def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None, ev
                     return {"accepted": False, "reason": "source_changed"}
                 sources.append(source)
             f = row["payload"]
+            if task_assignee is not None:
+                kind, ref = task_assignee.get("kind"), task_assignee.get("ref")
+                if row["kind"] not in {"task", "task_change"} or not (
+                    (kind == "user" and ref is None)
+                    or (kind in {"contact", "identity"} and isinstance(ref, str) and ref)
+                ):
+                    return {"accepted": False, "reason": "assignee_unavailable"}
+                # The explicit choice is scoped to this acceptance; do not rewrite the
+                # model's proposal or its evidence to claim it reviewed the choice.
+                f = {**f, "assignee_kind": kind, "assignee_ref": ref}
+                row = {**row, "payload": f}
             if row["kind"] == "contact_change":
                 import contact_learning
 
@@ -1594,7 +1605,7 @@ def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None, ev
                 if row["kind"] == "task_change":
                     ident = f["existing_id"]
                 try:
-                    graph_tasks.accept_proposal(cur, owner, row, ident)
+                    graph_tasks.accept_proposal(cur, owner, row, ident, assignee_confirmed=task_assignee is not None)
                 except graph_tasks.TaskConflict as exc:
                     conn.rollback()
                     return {"accepted": False, "reason": exc.reason}

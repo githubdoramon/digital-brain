@@ -28,8 +28,7 @@ export function setAgendaChangeListener(listener: (() => void) | null) {
 let authTokenProvider: (() => string | null | Promise<string | null>) | null = null;
 let authRefreshHandler: (() => Promise<string | null>) | null = null;
 let authDiagnosticsProvider:
-  | (() => Record<string, unknown> | Promise<Record<string, unknown>>)
-  | null = null;
+  (() => Record<string, unknown> | Promise<Record<string, unknown>>) | null = null;
 
 export function setAuthTokenProvider(
   provider: (() => string | null | Promise<string | null>) | null,
@@ -135,7 +134,18 @@ export async function apiFetch(path: string, options: FetchOptions = {}) {
       }
       console.warn('[apiFetch] refresh handler returned no token', { path });
     }
-    const error = new Error(message || `Request failed with ${response.status}`) as ApiFetchError;
+    let displayMessage = message;
+    if (contentType.includes('application/json')) {
+      try {
+        const body = JSON.parse(message);
+        if (typeof body?.detail === 'string') displayMessage = body.detail;
+      } catch {
+        // Keep the original response when it is not valid JSON.
+      }
+    }
+    const error = new Error(
+      displayMessage || `Request failed with ${response.status}`,
+    ) as ApiFetchError;
     error.status = response.status;
     error.contentType = contentType;
     error.bodyPreview = message.slice(0, 200);
@@ -177,8 +187,12 @@ export async function apiFetch(path: string, options: FetchOptions = {}) {
     }
   }
 
-  if (!['GET', 'HEAD'].includes(requestMethod.toUpperCase()) &&
-      /^\/mobile\/(?:ingest\/(?:todo|event)|todos|events|proposals|proposed-events|intelligence\/projects)(?:[/?]|$)/.test(path)) {
+  if (
+    !['GET', 'HEAD'].includes(requestMethod.toUpperCase()) &&
+    /^\/mobile\/(?:ingest\/(?:todo|event)|todos|events|proposals|proposed-events|intelligence\/projects)(?:[/?]|$)/.test(
+      path,
+    )
+  ) {
     onAgendaChanged?.();
   }
   if (response.status === 204) {

@@ -350,7 +350,7 @@ def detail_evidence(cur, owner, todo_id):
     return [dict(row) for row in cur.fetchall() if evidence_visible(cur, owner, row["evidence"])]
 
 
-def accept_proposal(cur, owner, row, todo_id):
+def accept_proposal(cur, owner, row, todo_id, *, assignee_confirmed=False):
     """Called under the proposal lock after the controller's current-source checks."""
     f = row["payload"]
     create = row["kind"] == "task"
@@ -387,7 +387,7 @@ def accept_proposal(cur, owner, row, todo_id):
         if not current:
             raise TaskConflict("assignee_unavailable")
         expected = (current["basis_id"], current["basis_version"])
-    if create or current["object_id"] != target:
+    if (create or current["object_id"] != target) and not assignee_confirmed:
         basis = "owner_task" if kind == "user" else "tracked_dependency"
         reviewed = f.get("review_evidence")
         if (

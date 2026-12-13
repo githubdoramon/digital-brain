@@ -15,6 +15,7 @@ from routes.proposal_reads import read_proposals
 class ContactProposalAcceptance(BaseModel):
     event: EventEdits | None = None
     contact_resolutions: dict[str, str] = Field(default_factory=dict, max_length=10)
+    task_assignee: dict[str, str | None] | None = None
 
 
 def _user_email(user: dict[str, Any]) -> str:
@@ -49,6 +50,7 @@ def create_proposals_router() -> APIRouter:
                 accept=True,
                 contact_resolutions=body.contact_resolutions if body else None,
                 event_edits=body.event if body else None,
+                task_assignee=body.task_assignee if body else None,
             )
             if proposal_id.startswith("intel_")
             else contact_enrichment_proposals.accept_proposal(_user_email(user), proposal_id)
