@@ -9,9 +9,12 @@ def test_native_history_binding_rejects_invalid_request_before_network(tmp_path)
     pytest.importorskip("tryx")
     from tryx.backend import SqliteStore
     from tryx.client import AdvancedClient, Tryx
+    from tryx.events import EvHistorySync
     from tryx.types import JID
 
-    assert version("tryx") == "1.5.0+digitalbrain.1"
+    assert version("tryx") == "1.5.0+digitalbrain.2"
+    for field in ("peer_data_request_session_id", "original_message_id", "complete_access_granted"):
+        assert hasattr(EvHistorySync, field)
     assert callable(AdvancedClient.fetch_message_history)
     app = Tryx(SqliteStore(str(tmp_path / "offline-session.db")))
     client = app.get_client()

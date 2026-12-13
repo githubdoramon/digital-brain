@@ -1,20 +1,20 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 95bbe94..27a7a8b 100644
+index 95bbe94..4d7ba3c 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -2856,3 +2856,3 @@ dependencies = [
  name = "tryx"
 -version = "1.3.1"
-+version = "1.5.0+digitalbrain.1"
++version = "1.5.0+digitalbrain.2"
  dependencies = [
 diff --git a/Cargo.toml b/Cargo.toml
-index 34e74f9..dee29e4 100644
+index 34e74f9..0daf33b 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -2,3 +2,3 @@
  name = "tryx"
 -version = "1.5.0"
-+version = "1.5.0+digitalbrain.1"
++version = "1.5.0+digitalbrain.2"
  edition = "2024"
 diff --git a/python/tryx/client.pyi b/python/tryx/client.pyi
 index 103c462..6460d5d 100644
@@ -25,7 +25,8 @@ index 103c462..6460d5d 100644
 +    async def download_media_bounded(self, message: DownloadableMedia, max_bytes: int) -> bytes: ...
      async def download_media(self, message: DownloadableMedia) -> bytes:
 @@ -873,2 +874,9 @@ class AdvancedClient:
- 
+-
++
 +    async def fetch_message_history(
 +        self, chat: JID, oldest_msg_id: str, oldest_msg_from_me: bool,
 +        oldest_msg_timestamp_ms: int, count: int,
@@ -34,6 +35,21 @@ index 103c462..6460d5d 100644
 +        ...
 +
      def is_logged_in(self) -> bool:
+diff --git a/python/tryx/events.pyi b/python/tryx/events.pyi
+index a55ac7e..e24e148 100644
+--- a/python/tryx/events.pyi
++++ b/python/tryx/events.pyi
+@@ -572,2 +572,9 @@ class EvHistorySync:
+-
++
++    @property
++    def peer_data_request_session_id(self) -> str | None: ...
++    @property
++    def original_message_id(self) -> str | None: ...
++    @property
++    def complete_access_granted(self) -> bool | None: ...
++
+     @property
 diff --git a/src/clients/advanced.rs b/src/clients/advanced.rs
 index 008fbd2..da98eff 100644
 --- a/src/clients/advanced.rs
@@ -67,6 +83,19 @@ index 008fbd2..da98eff 100644
 +    }
 +
      fn is_logged_in(&self) -> PyResult<bool> {
+diff --git a/src/clients/tryx.rs b/src/clients/tryx.rs
+index 07f38ec..d380ae1 100644
+--- a/src/clients/tryx.rs
++++ b/src/clients/tryx.rs
+@@ -624,3 +624,7 @@ impl Tryx {
+                                 if let Some(decoded) = history_sync.get() {
+-                                    Py::new(py, EvHistorySync::from(decoded.clone())).map(|event| event.into_any())
++                                    let mut event = EvHistorySync::from(decoded.clone());
++                                    event.original_message_id = history_sync.original_message_id.clone();
++                                    event.complete_access_granted = history_sync.complete_access_granted;
++                                    event.peer_data_request_session_id = history_sync.peer_data_request_session_id().map(str::to_owned);
++                                    Py::new(py, event).map(|event| event.into_any())
+                                 } else {
 diff --git a/src/clients/tryx_client.rs b/src/clients/tryx_client.rs
 index 60f250f..b93b529 100644
 --- a/src/clients/tryx_client.rs
@@ -155,3 +184,21 @@ index 60f250f..b93b529 100644
 +        assert_eq!(writer.inner.get_ref(), b"xy");
 +    }
 +}
+diff --git a/src/events/types/profile_sync.rs b/src/events/types/profile_sync.rs
+index 0cd1ae7..e21d1f1 100644
+--- a/src/events/types/profile_sync.rs
++++ b/src/events/types/profile_sync.rs
+@@ -270,2 +270,8 @@ impl EvMarkChatAsReadUpdate {
+ pub struct EvHistorySync{
++    #[pyo3(get)]
++    pub peer_data_request_session_id: Option<String>,
++    #[pyo3(get)]
++    pub original_message_id: Option<String>,
++    #[pyo3(get)]
++    pub complete_access_granted: Option<bool>,
+     inner: Box<waproto::whatsapp::HistorySync>,
+@@ -275,3 +281,3 @@ impl EvHistorySync {
+     pub fn new(inner: waproto::whatsapp::HistorySync) -> Self {
+-        Self { inner: Box::new(inner), proto_cached: OnceLock::new() }
++        Self { original_message_id: None, complete_access_granted: None, peer_data_request_session_id: None, inner: Box::new(inner), proto_cached: OnceLock::new() }
+     }

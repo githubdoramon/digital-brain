@@ -293,3 +293,55 @@ def test_deferred_brief_keeps_turn_across_empty_retry_poll(monkeypatch):
     assert worker.process_once()
     assert saved[-1]["state"]["projects"]["map"]["generated"]
     assert gate.status()[0]["waiting_order"] == ["summaries"]
+
+
+def test_model_selects_spans_and_controller_restores_exact_evidence(monkeypatch):
+    import json
+
+    from jsonschema import Draft202012Validator
+
+    import project_brief_model as model
+
+    original = "A" * 410 + " —  spaced   punctuation!"
+    packet = {**ARRIVAL, "passages": [original]}
+    prior = deepcopy(packet)
+
+    def answer(prompt, *, response_format, **kwargs):
+        wire = json.loads(prompt)
+        spans = wire["arrival"]["spans"]
+        assert len(spans) == 2 and "spans" not in wire["preceding_context"][0]
+        validator = Draft202012Validator(response_format["json_schema"]["schema"])
+        result = {"projects": [impact(change("ask")).model_dump()]}
+        item = result["projects"][0]["changes"][0]
+        assert not validator.is_valid(result)
+        item["evidence"] = [spans[1]["span_id"]]
+        assert validator.is_valid(result)
+        return result
+
+    monkeypatch.setattr(model, "request_limits", lambda: (100000, 6000))
+    monkeypatch.setattr(model, "get_smart_model", lambda: "test")
+    monkeypatch.setattr(model, "call_llm_json", answer)
+    _, reviews = model.review({"map": {**PROJECT, "title": "Map"}}, {"map": {}}, packet,
+                              [{**TASK, "context_only": True, "ref": "private"}])
+    pin = reviews["map"]["changes"][0]["evidence"][0]
+    assert pin["quote"] == original[400:] and pin["ref"] == packet["ref"]
+    assert packet == prior
+
+
+@pytest.mark.parametrize("index", [-1, True, 1, "0", {"ref": "made-up"}])
+def test_span_selection_fails_closed(index):
+    import project_brief_model as model
+
+    with pytest.raises(model.BriefRejection, match="unknown span"):
+        model._expand_brief_spans({"items": [{"evidence": [index]}]}, [{"ref": "source:7", "quote": "ok"}])
+
+
+def test_generation_and_calendar_expand_selected_pins():
+    import project_brief_model as model
+
+    wire, citations = model._brief_spans({"evidence": [TASK]})
+    assert wire["evidence"][0]["spans"][0]["text"] == TASK["passages"][0]
+    assert model._expand_brief_spans({"items": [{"evidence": [0]}]}, citations)["items"][0]["evidence"] == citations
+    wire, citations = model._brief_spans({"projects": [{"items": [{"evidence": citations}]}]})
+    expanded = model._expand_brief_spans({"projects": [{"project_evidence": 0, "changes": []}]}, citations)
+    assert expanded["projects"][0]["project_evidence"] == {"ref": TASK["ref"], "quote": TASK["passages"][0]}

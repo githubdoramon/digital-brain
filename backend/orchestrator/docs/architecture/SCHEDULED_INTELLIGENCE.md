@@ -35,6 +35,12 @@ Unmatched meetings and identical arrivals bypass model review and stay out of
 the activity list. A reviewed meeting shows its scheduled date in the list and
 its arrival time in the details.
 
+Brief generation and reviews assign request-local integers to citable source
+spans of up to 400 characters. Only the controller expands IDs into exact
+quotes and original references. It still checks project scope, arrival support
+and calendar corroboration before applying any trial change. Migration 0128
+replays only active trials' failed quote mismatch reviews once.
+
 On the first worker tick each authorized owner gets a durable activation boundary.
 Existing messages/events/documents are seeded once. Since migration 0086 their
 historical knowledge pass is owned solely by `knowledge_jobs`, which starts
@@ -547,3 +553,9 @@ walk. Embedded references retain their own visibility checks. Only assertion
 heads require version and participant traversal. Task context checks ordered
 candidate pages until 80 visible records are available or the candidates run
 out. Assignment lookup time appears separately as `context_task_assignments`.
+
+
+For scheduled extraction, ready parts include arrivals waiting for the next
+slot. The eligible count includes only ready parts covered by an unfinished
+run that is due. The stalled-work warning requires eligible parts in both
+samples with no processing progress between them.

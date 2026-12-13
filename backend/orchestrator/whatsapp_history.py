@@ -69,7 +69,8 @@ def _observe(
     progress = (
         not old
         or stamp < old["oldest_timestamp_ms"]
-        or (stamp == old["oldest_timestamp_ms"] and on_demand and message_id not in seen)
+        or (stamp == old["oldest_timestamp_ms"] and on_demand
+            and message_id != old["oldest_message_id"] and message_id not in seen)
     )
     if old and not progress:
         if terminal is None and stamp >= cutoff_ms:
@@ -105,7 +106,7 @@ def _observe(
             oldest_message_id = EXCLUDED.oldest_message_id, oldest_from_me = EXCLUDED.oldest_from_me,
             oldest_timestamp_ms = EXCLUDED.oldest_timestamp_ms, seen_anchor_ids = EXCLUDED.seen_anchor_ids,
             state = EXCLUDED.state, reason = EXCLUDED.reason, attempts = 0, recovery_proof = NULL,
-            alternate_attempted = FALSE,
+            alternate_attempted = FALSE, protocol_probe = FALSE,
             request_token = NULL, next_attempt_at = NOW() + INTERVAL '10 seconds'""",
         (account_id, chat, message_id, outgoing, stamp, seen, state.value, reason),
     )
@@ -409,7 +410,46 @@ def _history_mappings(cur, account_id, proto, counts):
         counts["history_pairs_new"] += 1
 
 
-def observe_history(account_id: str, generation: int, proto, *, outcomes=None, traces=None):
+def _session_match(row, session_id, original_id):
+    if not session_id and not original_id:
+        return "absent"
+    if not row:
+        return "unmatched_chat"
+    if not row["request_id"]:
+        return "receipt_pending"
+    if row["request_id"] == session_id:
+        return "matched"
+    if row["request_id"] == original_id:
+        return "original_matched"
+    return "different_session"
+
+
+def _gap_response(cur, account_id, chat, anchors, session_id, original_id, complete_access, marker, traces, counts):
+    cur.execute("""SELECT request_token,request_id,gap_start,gap_end FROM whatsapp_history_gap_checks
+                   WHERE account_id=%s AND external_chat_id=%s AND state='waiting' FOR UPDATE""", (account_id, chat))
+    check = cur.fetchone()
+    if not check:
+        return False
+    correlation = _session_match(check, session_id, original_id)
+    start, end = (int(check[k].timestamp()*1000) for k in ("gap_start", "gap_end"))
+    inside = sum(start < stamp < end for stamp, _, _ in anchors)
+    earlier = sum(stamp <= start for stamp, _, _ in anchors)
+    result = "inside" if inside else "crossed" if earlier else "recent_only" if anchors else "empty"
+    if correlation != "different_session":
+        cur.execute("""UPDATE whatsapp_history_gap_checks SET state=%s,request_token=NULL,request_id=NULL
+                       WHERE account_id=%s AND external_chat_id=%s""", (result, account_id, chat))
+        counts[f"gap_{result}"] += 1
+    if traces is not None and len(traces) < 12:
+        traces.append({"kind": "history_attempt", "stage": "gap_response", "session": correlation,
+                       "attempt_ref": _attempt_ref(check["request_token"]), "transfer": marker,
+                       "complete_access_granted": complete_access, "inside": inside, "before": earlier,
+                       "after": len(anchors)-inside-earlier})
+    # Capture already staged the page. A middle page cannot set the oldest
+    # cursor's terminal flag, even if the primary device sends an end marker.
+    return True
+
+
+def observe_history(account_id: str, generation: int, proto, *, outcomes=None, traces=None, session_id=None, original_id=None, complete_access=None):
     """Call only after every accepted projection in the chunk has committed."""
     cutoff_ms = int(history_cutoff().timestamp() * 1000)
     advanced = 0
@@ -454,12 +494,16 @@ def observe_history(account_id: str, generation: int, proto, *, outcomes=None, t
                     if transfer in (TransferEnd.EXHAUSTED, TransferEnd.UNAVAILABLE):
                         terminal = transfer
                         counts[f"transfer_{marker}"] += 1
+            if on_demand and _gap_response(
+                cur, account_id, chat, anchors, session_id, original_id, complete_access, marker, traces, counts
+            ):
+                continue
             if not anchors:
                 counts["conversations_without_anchors"] += 1
                 if not on_demand and terminal is None:
                     continue
             cur.execute(
-                """SELECT oldest_timestamp_ms,oldest_message_id,oldest_from_me,seen_anchor_ids,state,request_token,attempts
+                """SELECT oldest_timestamp_ms,oldest_message_id,oldest_from_me,seen_anchor_ids,state,request_token,attempts,request_id,protocol_probe
                    FROM whatsapp_history_cursors WHERE account_id = %s AND external_chat_id = %s""",
                 (account_id, chat),
             )
@@ -467,14 +511,44 @@ def observe_history(account_id: str, generation: int, proto, *, outcomes=None, t
             waiting = bool(current and current["state"] == HistoryState.WAITING.value)
             moved = False
             alias = _waiting_alias(cur, account_id, chat) if on_demand else None
+            # A delayed response must not consume another request's wait or
+            # terminal status. Real older messages are still archive evidence.
+            match = {}
+            alias_session = _session_match(alias, session_id, original_id)
+            if on_demand:
+                target = current if waiting else alias
+                correlation = _session_match(target, session_id, original_id)
+                counts[f"session_{correlation}"] += 1
+                match["session"] = correlation
+                if complete_access is not None:
+                    match["complete_access_granted"] = complete_access
+                    counts["access_complete" if complete_access else "access_limited"] += 1
+                else:
+                    counts["access_unspecified"] += 1
+                if alias:
+                    match["alias_session"] = alias_session
+                if correlation == "different_session":
+                    terminal = None
+                if target and target["protocol_probe"]:
+                    original = chat if waiting else alias["external_chat_id"]
+                    control = _probe_anchors(cur, account_id, original, target)
+                    returned = set(anchors)
+                    boundary = (target["oldest_timestamp_ms"], target["oldest_message_id"], target["oldest_from_me"])
+                    match.update(protocol_probe=True, controls_expected=len(control[:-1]),
+                                 controls_returned=len(returned.intersection(control[:-1])),
+                                 boundary_returned=boundary in returned,
+                                 request_anchor_returned=bool(control and control[-1] in returned))
             alias_result = None
             if alias:
-                alias_result = _advance_alias(cur, account_id, chat, current, alias, anchors, cutoff_ms, terminal)
+                alias_result = _advance_alias(
+                    cur, account_id, chat, current, alias, anchors, cutoff_ms,
+                    None if alias_session == "different_session" else terminal,
+                )
                 counts[f"alias_{alias_result}"] += 1
                 if alias_result in {"page_overlap", "archive_overlap", "content_overlap"}:
                     advanced += 1
                     counts["alias_cursors_advanced"] += 1
-                else:
+                elif alias_session != "different_session":
                     # A second cursor can still say waiting long after its
                     # deadline. Only the live token can shorten its own wait.
                     counts["alias_grace"] += _response_grace(
@@ -488,7 +562,7 @@ def observe_history(account_id: str, generation: int, proto, *, outcomes=None, t
                     counts["unmatched_verified_alias"] += 1
                 if traces is not None and len(traces) < 12:
                     traces.append({
-                        "kind": "history_attempt", "stage": "unmatched_chat_chunk",
+                        "kind": "history_attempt", "stage": "unmatched_chat_chunk", **match,
                         "chat_type": chat.split("@")[1], "cursor_state": state,
                         "messages": len(conversation.messages), "anchors": len(anchors),
                         "transfer": marker,
@@ -509,6 +583,7 @@ def observe_history(account_id: str, generation: int, proto, *, outcomes=None, t
                         or (
                             on_demand
                             and item[0] == current["oldest_timestamp_ms"]
+                            and item[1] != current["oldest_message_id"]
                             and item[1] not in current["seen_anchor_ids"]
                         )
                     )
@@ -557,13 +632,13 @@ def observe_history(account_id: str, generation: int, proto, *, outcomes=None, t
                 boundary = current["oldest_timestamp_ms"]
                 relation = "older" if oldest < boundary else "same" if oldest == boundary else "newer"
                 counts[f"waiting_page_{relation}"] += 1
-            if waiting and on_demand and terminal is None and not moved:
+            if waiting and on_demand and terminal is None and not moved and correlation != "different_session":
                 _response_grace(cur, account_id, chat, current["request_token"], anchors)
             if waiting:
                 counts[f"waiting_transfer_{marker}"] += 1
                 if traces is not None and len(traces) < 12:
                     traces.append({
-                        "kind": "history_attempt", "stage": "matched_chat_chunk",
+                        "kind": "history_attempt", "stage": "matched_chat_chunk", **match,
                         "attempt_ref": _attempt_ref(current["request_token"]), "attempt": current["attempts"],
                         **({"alias_result": alias_result, "alias_attempt_ref": _attempt_ref(alias["request_token"])}
                            if alias else {}),
@@ -578,7 +653,7 @@ def observe_history(account_id: str, generation: int, proto, *, outcomes=None, t
     return advanced
 
 
-def capture_history(account_id: str, generation: int, proto, self_jid: str, *, outcomes=None, traces=None):
+def capture_history(account_id: str, generation: int, proto, self_jid: str, *, outcomes=None, traces=None, session_id=None, original_id=None, complete_access=None):
     from messaging_archive import stage_records
     from messaging_normalization import MAX_BATCH, history_records
 
@@ -608,7 +683,8 @@ def capture_history(account_id: str, generation: int, proto, self_jid: str, *, o
     if errors:
         raise ValueError("history_incomplete")
     counts["accepted_inbox_projections"] += accepted_records
-    advanced = observe_history(account_id, generation, proto, outcomes=counts, traces=traces)
+    advanced = observe_history(account_id, generation, proto, outcomes=counts, traces=traces, session_id=session_id,
+                               original_id=original_id, complete_access=complete_access)
     from whatsapp_media import recover_history_seeds
     recover_history_seeds(account_id, generation, proto, self_jid, connect=get_conn)
     return advanced
@@ -665,18 +741,41 @@ def _alternate_request(cur, account_id):
     return row
 
 
+def _probe_anchors(cur, account_id, chat, row):
+    cur.execute(
+        """SELECT (extract(epoch FROM m.sent_at)*1000)::bigint AS stamp,m.external_id,m.outgoing
+           FROM messaging_conversations c JOIN messaging_messages m USING(account_id,conversation_id)
+           WHERE c.account_id=%s AND c.external_id=%s AND NOT m.deleted AND m.revision_priority=0
+             AND m.sent_at>to_timestamp(%s/1000.0)
+           ORDER BY m.sent_at,m.message_id LIMIT 5""",
+        (account_id, chat, row["oldest_timestamp_ms"]),
+    )
+    return [(m["stamp"], m["external_id"], m["outgoing"]) for m in cur.fetchall()]
+
+
 def _recover_stalled(cur, account_id, cutoff_ms, traces):
     # Revisit one exhausted boundary per idle poll. A fourth request is
     # justified only when a different real anchor can span the old boundary.
     cur.execute(
         """SELECT * FROM whatsapp_history_cursors WHERE account_id=%s AND state='stalled'
-           AND recovery_proof IS NULL AND reason IN ('empty_response','repeated_page','response_timeout')
-           ORDER BY external_chat_id LIMIT 1 FOR UPDATE""", (account_id,),
+           AND (protocol_probe OR recovery_proof IS NULL) AND reason IN ('empty_response','repeated_page','response_timeout')
+           ORDER BY protocol_probe DESC,external_chat_id LIMIT 1 FOR UPDATE""", (account_id,),
     )
     row = cur.fetchone()
     if not row:
         return _alternate_request(cur, account_id)
-    if _already_covered(cur, account_id, row, cutoff_ms, traces) or row["attempts"] > MAX_ATTEMPTS:
+    if _already_covered(cur, account_id, row, cutoff_ms, traces):
+        return None
+    if row["protocol_probe"]:
+        controls = _probe_anchors(cur, account_id, row["external_chat_id"], row)
+        if len(controls) != 5:
+            cur.execute("UPDATE whatsapp_history_cursors SET protocol_probe=false WHERE account_id=%s AND external_chat_id=%s",
+                        (account_id, row["external_chat_id"]))
+            return None
+        stamp, key, outgoing = controls[-1]
+        row.update(oldest_message_id=key, oldest_from_me=outgoing, oldest_timestamp_ms=stamp, overlap=5)
+        return row
+    if row["attempts"] > MAX_ATTEMPTS:
         return None
     _request_anchor(cur, account_id, row, recovery=True)
     if traces is not None:
@@ -684,6 +783,30 @@ def _recover_stalled(cur, account_id, cutoff_ms, traces):
                        "previous_reason": _reason(row["reason"]), "overlap": row.get("overlap", 0),
                        "outcome": "new_anchor" if row.get("overlap") else "no_new_anchor"})
     return row if row.get("overlap") else None
+
+
+def _claim_gap(cur, account_id, cutoff_ms):
+    # Request before the second message after the gap. This leaves one
+    # known message on the recent side as a control.
+    cur.execute("""SELECT g.external_chat_id,m.external_id AS oldest_message_id,
+                     m.outgoing AS oldest_from_me,(extract(epoch FROM m.sent_at)*1000)::bigint AS oldest_timestamp_ms
+                   FROM whatsapp_history_gap_checks g JOIN whatsapp_history_cursors h USING(account_id,external_chat_id)
+                   JOIN messaging_conversations c ON c.account_id=g.account_id AND c.external_id=g.external_chat_id
+                   CROSS JOIN LATERAL (
+                     SELECT sent_at,external_id,outgoing FROM messaging_messages
+                     WHERE account_id=c.account_id AND conversation_id=c.conversation_id AND NOT deleted
+                       AND revision_priority=0 AND sent_at>=g.gap_end
+                     ORDER BY sent_at,message_id LIMIT 1 OFFSET 1
+                   ) m WHERE g.account_id=%s AND g.state='ready' AND h.state='complete'
+                     AND g.gap_start>=to_timestamp(%s/1000.0)
+                   ORDER BY g.external_chat_id LIMIT 1 FOR UPDATE OF g""", (account_id, cutoff_ms))
+    row = cur.fetchone()
+    if row:
+        row.update(state="gap", request_token=uuid4().hex, attempts=0, reason=None, protocol_probe=True)
+        cur.execute("""UPDATE whatsapp_history_gap_checks SET state='waiting',request_token=%s,
+                       deadline=now()+interval '2 minutes' WHERE account_id=%s AND external_chat_id=%s""",
+                    (row["request_token"], account_id, row["external_chat_id"]))
+    return row
 
 
 def claim_request(account_id: str, generation: int, *, traces=None) -> dict | None:
@@ -714,13 +837,25 @@ def claim_request(account_id: str, generation: int, *, traces=None) -> dict | No
             (account_id, cutoff_ms),
         )
         cur.execute(
-            """UPDATE whatsapp_history_cursors SET state = 'stalled',
+            """UPDATE whatsapp_history_cursors SET state = 'stalled', protocol_probe=false,
             reason = CASE WHEN reason IN ('request_failed','empty_response','repeated_page') THEN reason
                           WHEN request_id IS NULL THEN 'send_unconfirmed' ELSE 'response_timeout' END,
             request_token = NULL WHERE account_id = %s AND state IN ('ready', 'waiting')
             AND attempts >= %s AND next_attempt_at <= NOW()""",
             (account_id, MAX_ATTEMPTS),
         )
+        cur.execute("""SELECT deadline<=now() AS expired,request_token FROM whatsapp_history_gap_checks
+                       WHERE account_id=%s AND state='waiting' FOR UPDATE""", (account_id,))
+        outstanding = cur.fetchone()
+        if outstanding and outstanding["expired"]:
+            cur.execute("""UPDATE whatsapp_history_gap_checks SET state='timeout',request_token=NULL,request_id=NULL
+                           WHERE account_id=%s AND request_token=%s""", (account_id, outstanding["request_token"]))
+            if traces is not None:
+                traces.append({"kind": "history_attempt", "stage": "gap_timeout",
+                               "attempt_ref": _attempt_ref(outstanding["request_token"])})
+        elif outstanding:
+            conn.commit()
+            return None
         # One outstanding phone request per account; no unbounded per-chat fan-out.
         cur.execute(
             "SELECT 1 FROM whatsapp_history_cursors WHERE account_id = %s AND state = 'waiting' AND next_attempt_at > NOW()",
@@ -742,6 +877,10 @@ def claim_request(account_id: str, generation: int, *, traces=None) -> dict | No
         if row:
             _request_anchor(cur, account_id, row)
         else:
+            gap = _claim_gap(cur, account_id, cutoff_ms)
+            if gap:
+                conn.commit()
+                return gap
             row = _recover_stalled(cur, account_id, cutoff_ms, traces)
         if row:
             row["request_token"] = uuid4().hex
@@ -762,7 +901,12 @@ def finish_send(account_id: str, generation: int, request: dict, request_id: str
     with get_conn() as conn, conn.cursor() as cur:
         if not _eligible(cur, account_id, generation):
             return False
-        if request_id:
+        if request["state"] == "gap":
+            cur.execute("""UPDATE whatsapp_history_gap_checks SET request_id=%s,state=%s
+                           WHERE account_id=%s AND external_chat_id=%s AND request_token=%s AND state='waiting'""",
+                        (request_id, "waiting" if request_id else "send_failed", account_id,
+                         request["external_chat_id"], request["request_token"]))
+        elif request_id:
             cur.execute(
                 """UPDATE whatsapp_history_cursors SET request_id = %s
                 WHERE account_id = %s AND external_chat_id = %s AND request_token = %s AND state = 'waiting'""",
@@ -800,7 +944,7 @@ async def request_once(client, account_id: str, generation: int, *, on_progress=
     server = "unknown"
     # Sparse chats may run out of alternative anchors. Try smaller pages
     # without changing the boundary or inferring that the chat is exhausted.
-    count = REQUEST_COUNT
+    count = 50 if request["protocol_probe"] else REQUEST_COUNT
     if (request["state"] != "stalled" and request["attempts"] > request.get("overlap", 0)
             and request["reason"] != "request_failed"):
         count = 50 if request["attempts"] == 1 else 25
@@ -830,6 +974,7 @@ async def request_once(client, account_id: str, generation: int, *, on_progress=
                       "attempt_ref": _attempt_ref(request["request_token"]), "attempt": request["attempts"] + 1,
                       "overlap": request.get("overlap", 0), "page_size": count,
                       "previous_reason": _reason(request["reason"]),
+                      "protocol_probe": request["protocol_probe"], "gap_check": request["state"] == "gap",
                       "timestamp_unit": "seconds", "chat_type": server, "alternate_address": "request_chat" in request,
                       "anchor_outgoing": request["oldest_from_me"],
                       "send_receipt": bool(request_id), "saved": saved})
@@ -869,7 +1014,7 @@ def retry(owner: str):
                 JOIN messaging_accounts a USING(account_id)
                 WHERE a.user_email=%s AND a.provider='whatsapp' AND h.state='stalled' FOR UPDATE OF h
             ), retried AS (
-                UPDATE whatsapp_history_cursors h SET state='ready',attempts=0,recovery_proof=NULL,alternate_attempted=false,
+                UPDATE whatsapp_history_cursors h SET state='ready',attempts=0,recovery_proof=NULL,alternate_attempted=false,protocol_probe=false,
                     request_token=NULL,next_attempt_at=NOW(),reason=NULL
                 FROM stalled s WHERE h.account_id=s.account_id AND h.external_chat_id=s.external_chat_id
                 RETURNING s.reason

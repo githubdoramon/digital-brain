@@ -71,3 +71,10 @@ def test_list_documents_rejects_unknown_sort_values(monkeypatch):
 
     with pytest.raises(ValueError, match="sort_by"):
         documents.list_documents(sort_by="title")
+
+
+def test_refresh_limits_listing_to_requested_uploads(monkeypatch):
+    cursor = _Cursor()
+    monkeypatch.setattr(documents, "get_conn", lambda: _Connection(cursor))
+    documents.list_documents(document_ids=["doc:1", "doc:2"])
+    assert "WHERE document_id = ANY(%s)" in cursor.queries[0]

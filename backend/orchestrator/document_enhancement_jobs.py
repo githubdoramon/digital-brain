@@ -6,8 +6,11 @@ from typing import Any
 
 import async_jobs
 import documents as documents_service
+import llm_admission
 from db import record_job_owner
 from graph_request_context import as_viewer
+from job_leases import lease_heartbeat
+from observability import learning_activity
 from observability.logger import get_runtime_logger
 from scheduled_jobs import DOCUMENT_ENHANCEMENT
 
@@ -87,6 +90,17 @@ def process_due_once() -> bool:
         return False
     job_id = str(job["job_id"])
     revision = int(job["revision"])
+    started = time.monotonic()
+    logger.info("[document_enhancement_jobs] started job_id=%s revision=%s", job_id, revision)
+    with (
+        lease_heartbeat(lambda: async_jobs.heartbeat_job(job_id, revision)),
+        learning_activity.worker(JOB_TYPE),
+        learning_activity.stage("enhance", revision=revision),
+    ):
+        return _process_claim(job, job_id, revision, started)
+
+
+def _process_claim(job, job_id, revision, started):
     payload = dict(job.get("payload") or {})
     document_id = str(payload.get("document_id") or "").strip()
     user_email = str(payload.get("user_email") or "").strip() or None
@@ -110,7 +124,16 @@ def process_due_once() -> bool:
                 status,
                 **({"error": message} if message else {}),
             )
-    except (documents_service.DocumentUnavailableError, async_jobs.JobSuperseded):
+    except llm_admission.BackgroundDeferred:
+        raise
+    except async_jobs.JobSuperseded:
+        # A newer revision owns the document or recovery must reclaim an expired lease.
+        logger.warning(
+            "[document_enhancement_jobs] claim_lost job_id=%s revision=%s elapsed_s=%.1f",
+            job_id, revision, time.monotonic() - started,
+        )
+        return True
+    except documents_service.DocumentUnavailableError:
         async_jobs.mark_succeeded(
             job_id, result={"document_id": document_id}, status_message="No changes", revision=revision,
         )
@@ -141,18 +164,26 @@ def process_due_once() -> bool:
         )
         return True
 
-    async_jobs.mark_succeeded(
+    published = async_jobs.mark_succeeded(
         job_id,
         result={"document_id": document_id, "enhancement_status": status.value},
         status_message="Text extraction incomplete" if message else "Completed",
         revision=revision,
     )
+    logger.info(
+        "[document_enhancement_jobs] finished job_id=%s revision=%s status=%s elapsed_s=%.1f",
+        job_id, revision, status.value if published else "superseded", time.monotonic() - started,
+    )
     return True
 
 
 def _worker_loop() -> None:
+    next_recovery = 0.0
     while not _STOP_EVENT.is_set():
         try:
+            if time.monotonic() >= next_recovery:
+                async_jobs.recover_stale_jobs(job_type=JOB_TYPE)
+                next_recovery = time.monotonic() + 30
             processed = process_due_once()
         except Exception:
             logger.exception("[document_enhancement_jobs] worker tick failed")

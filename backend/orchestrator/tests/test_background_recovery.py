@@ -467,3 +467,56 @@ def test_prompt_filter_preserves_short_names_and_alias_matches():
         query="Jo prefers tea.",
     )
     assert {c["contact_id"] for c in projected["contacts"]} == {"jo", "joseph"}
+
+
+def test_enhancement_expiry_never_publishes_false_success(jobs_db, monkeypatch):
+    import document_enhancement_jobs as worker
+    import documents
+
+    monkeypatch.setattr(documents, "get_conn", jobs_db)
+    monkeypatch.setattr(gate, "background_ready", lambda: True)
+    with jobs_db() as conn:
+        conn.execute("""ALTER TABLE documents ADD COLUMN enhancement_status TEXT,
+            ADD COLUMN enhancement_error TEXT, ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ""")
+        conn.execute("INSERT INTO documents(document_id) VALUES ('doc')")
+    key = {"job_type": worker.JOB_TYPE, "user_email": OWNER, "dedupe_key": "doc"}
+    async_jobs.enqueue_job(**key, payload={"document_id": "doc"})
+
+    def expire(*args, **kwargs):
+        with jobs_db() as conn:
+            conn.execute("UPDATE async_jobs SET updated_at=NOW()-INTERVAL '3 minutes'")
+        async_jobs.check_current_job()
+
+    monkeypatch.setattr(documents, "enhance_document", expire)
+    assert worker.process_due_once()
+    assert async_jobs.get_job(**key)["status"] == "running"
+    assert async_jobs.recover_stale_jobs(job_type=worker.JOB_TYPE) == 1
+    monkeypatch.setattr(documents, "enhance_document", lambda *args, **kwargs: {})
+    assert worker.process_due_once()
+    assert async_jobs.get_job(**key)["status"] == "succeeded"
+    with jobs_db() as conn:
+        assert conn.execute("SELECT enhancement_status FROM documents").fetchone()["enhancement_status"] == "complete"
+
+
+def test_requeue_only_stuck_document_noops(jobs_db):
+    migration = Path(__file__).parents[1] / "db_migrations/0130_document_enhancement_recovery.sql"
+    with jobs_db() as conn:
+        conn.execute("""ALTER TABLE documents ADD COLUMN enhancement_status TEXT,
+            ADD COLUMN IF NOT EXISTS owner_email TEXT""")
+        for doc, status, owner, message in [
+            ("stuck", "processing", OWNER, "No changes"),
+            ("done", "complete", OWNER, "No changes"),
+            ("other", "processing", "other@example.com", "No changes"),
+            ("different", "processing", OWNER, "Completed"),
+        ]:
+            conn.execute("INSERT INTO documents(document_id, enhancement_status, owner_email) VALUES (%s,%s,%s)",
+                         (doc, status, owner))
+            conn.execute("""INSERT INTO async_jobs(job_id,job_type,user_email,dedupe_key,status,status_message,payload)
+                VALUES (%s,'document_enhancement',%s,%s,'succeeded',%s,jsonb_build_object('document_id',%s::text))""",
+                         (doc, OWNER, doc, message, doc))
+        sql = migration.read_text().split(";", 1)[1]
+        assert conn.execute(sql).rowcount == 1
+        assert conn.execute(sql).rowcount == 0
+        assert conn.execute("SELECT job_id, revision FROM async_jobs WHERE status='pending'").fetchall() == [
+            {"job_id": "stuck", "revision": 2}
+        ]

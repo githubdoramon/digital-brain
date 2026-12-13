@@ -10,8 +10,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends git build-essen
 COPY scripts/build_tryx_history.py /build/scripts/build_tryx_history.py
 COPY vendor/tryx /build/vendor/tryx
 RUN python /build/scripts/build_tryx_history.py --source-dir /src/tryx --wheel-dir /wheels
-RUN pip install --no-cache-dir --find-links=/wheels 'tryx==1.5.0+digitalbrain.1' \
-    && python -c "from tryx.client import AdvancedClient, TryxClient; assert hasattr(AdvancedClient, 'fetch_message_history'); assert hasattr(TryxClient, 'download_media_bounded')"
+RUN pip install --no-cache-dir --find-links=/wheels 'tryx==1.5.0+digitalbrain.2' \
+    && python -c "from tryx.events import EvHistorySync; assert hasattr(EvHistorySync, "complete_access_granted"); from tryx.client import AdvancedClient, TryxClient; assert hasattr(AdvancedClient, 'fetch_message_history'); assert hasattr(TryxClient, 'download_media_bounded')"
 
 FROM python:3.11-slim
 

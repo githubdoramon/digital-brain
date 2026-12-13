@@ -171,6 +171,8 @@ def run(account_id: str, generation: int, session_path: str, pipe, parent_pid: i
                     traces = []
                     advanced = await asyncio.to_thread(
                         capture_history, account_id, generation, proto, own_jid(client), outcomes=outcomes, traces=traces,
+                        session_id=event.peer_data_request_session_id, original_id=event.original_message_id,
+                        complete_access=event.complete_access_granted,
                     )
                     counters["history_chunks_completed"] += 1
                     counters["history_cursors_advanced"] += advanced

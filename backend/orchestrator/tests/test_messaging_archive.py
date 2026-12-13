@@ -248,6 +248,7 @@ def database(monkeypatch):
         conn.execute(migration.with_name("0075_whatsapp_history_requests.sql").read_text())
         conn.execute(migration.with_name("0125_history_reconciliation.sql").read_text())
         conn.execute(migration.with_name("0127_whatsapp_alternate_address.sql").read_text())
+        conn.execute(migration.with_name("0129_whatsapp_history_probe.sql").read_text())
         conn.execute(migration.with_name("0078_messaging_source_links.sql").read_text())
         conn.execute(migration.with_name("0092_messenger_identity_profiles.sql").read_text())
         # This fixture intentionally models only archive tables. Full migration
@@ -1371,7 +1372,7 @@ def test_whatsapp_history_reports_why_waiting_cursors_did_not_advance(database, 
         assert dict(row) == {"state": "waiting", "reason": "empty_response", "shortened": True}
     assert traces == [{
         "kind": "history_attempt", "stage": "matched_chat_chunk", "attempt_ref": history._attempt_ref(request["request_token"]),
-        "attempt": 1, "sync_type": "on_demand", "messages": 0, "anchors": 0, "missing_message_id": 0,
+        "attempt": 1, "session": "absent", "sync_type": "on_demand", "messages": 0, "anchors": 0, "missing_message_id": 0,
         "missing_timestamp": 0, "transfer": "missing", "end_flag": True, "advanced": False,
     }]
     assert request["request_token"] not in repr(traces) and request["external_chat_id"] not in repr(traces)
@@ -2193,4 +2194,91 @@ def test_stalled_boundary_ages_out_of_history_window(database):
                      (account["account_id"],))
     assert history.claim_request(account["account_id"], account["generation"]) is None
     with database() as conn:
+        assert history.cursor_progress(conn.cursor(), OWNER) == {"complete.cutoff_reached": 1}
+
+
+@pytest.mark.asyncio
+async def test_history_protocol_control_matches_receipt_and_keeps_real_boundary(database, proto):
+    from unittest.mock import AsyncMock
+
+    import whatsapp_history as history
+
+    account = ingest()
+    account_id, generation = account["account_id"], account["generation"]
+    entries = [(f"sample-{n}", f"2026-01-01T12:00:0{n}+00:00") for n in range(1, 6)]
+    for key, stamp in entries:
+        ingest(id=key, time=stamp)
+    with database() as conn:
+        conn.execute("""INSERT INTO whatsapp_history_cursors
+                     (account_id,external_chat_id,oldest_timestamp_ms,oldest_message_id,oldest_from_me,state,reason,attempts,recovery_proof)
+                     VALUES (%s,'15550000001@s.whatsapp.net',1767268800000,'ABC',false,'stalled','empty_response',4,'unmapped')""",
+                     (account_id,))
+        conn.execute("DROP TABLE whatsapp_history_gap_checks")
+        conn.execute("ALTER TABLE whatsapp_history_cursors DROP COLUMN protocol_probe")
+        conn.execute((Path(__file__).parents[1] / "db_migrations/0129_whatsapp_history_probe.sql").read_text())
+    method = AsyncMock(return_value="private-receipt")
+    client = SimpleNamespace(advanced=SimpleNamespace(fetch_message_history=method))
+    traces = []
+    assert await history.request_once(client, account_id, generation, on_trace=traces.append)
+    assert method.call_args.args[1:] == ("sample-5", False, 1767268805, 50)
+    assert traces[-1]["protocol_probe"]
+    history.observe_history(account_id, generation, whatsapp_history_proto(proto, [], terminal=1),
+                            session_id="earlier-receipt", traces=traces)
+    assert traces[-1]["session"] == "different_session"
+    with database() as conn:
+        assert conn.execute("SELECT state FROM whatsapp_history_cursors").fetchone()["state"] == "waiting"
+    page = whatsapp_history_proto(proto, [("ABC", "2026-01-01T12:00:00+00:00"), *entries[:4]], terminal=2)
+    assert history.observe_history(account_id, generation, page, session_id="private-receipt", traces=traces) == 0
+    trace = traces[-1]
+    assert trace["session"] == "matched" and trace["boundary_returned"]
+    assert trace["controls_returned"] == trace["controls_expected"] == 4 and not trace["request_anchor_returned"]
+    history.observe_history(account_id, generation, page, session_id="unrelated", original_id="private-receipt",
+                            complete_access=False, traces=traces)
+    assert traces[-1]["session"] == "original_matched" and traces[-1]["complete_access_granted"] is False
+    assert "private-receipt" not in repr(traces) and "earlier-receipt" not in repr(traces) and "sample-" not in repr(traces)
+    history_due(database, account_id)
+    assert history.claim_request(account_id, generation) is None
+    assert history.claim_request(account_id, generation) is None
+    with database() as conn:
+        row = conn.execute("SELECT * FROM whatsapp_history_cursors").fetchone()
+        assert row["state"] == "stalled" and not row["protocol_probe"] and row["oldest_message_id"] == "ABC"
+
+
+@pytest.mark.parametrize("reply", ["inside", "crossed", "empty", "timeout"])
+def test_account_wide_gap_uses_real_control_and_preserves_cutoff(database, proto, reply):
+    import whatsapp_history as history
+
+    account = ingest()
+    ingest(id="after", time="2026-01-01T12:01:00+00:00")
+    account_id, generation = account["account_id"], account["generation"]
+    with database() as conn:
+        conn.execute("""INSERT INTO whatsapp_history_cursors
+                     (account_id,external_chat_id,oldest_timestamp_ms,oldest_message_id,oldest_from_me,state,reason)
+                     VALUES (%s,'15550000001@s.whatsapp.net',1700000000000,'past',false,'complete','cutoff_reached')""",
+                     (account_id,))
+        conn.execute("""INSERT INTO whatsapp_history_gap_checks(account_id,external_chat_id,gap_start,gap_end)
+                     VALUES (%s,'15550000001@s.whatsapp.net','2025-12-24','2026-01-01')""", (account_id,))
+    request = history.claim_request(account_id, generation)
+    assert request["state"] == "gap" and request["oldest_message_id"] == "after"
+    assert history.finish_send(account_id, generation, request, "private-receipt")
+    assert history.claim_request(account_id, generation) is None
+    if reply == "timeout":
+        with database() as conn:
+            conn.execute("UPDATE whatsapp_history_gap_checks SET deadline=now()")
+    else:
+        page = [] if reply == "empty" else [
+            ("ABC", "2026-01-01T12:00:00+00:00"),
+            ("previous", "2025-12-26T00:00:00+00:00" if reply == "inside" else "2025-12-23T00:00:00+00:00"),
+        ]
+        traces = []
+        history.capture_history(account_id, generation, whatsapp_history_proto(proto, page, terminal=3),
+                                "15550000000@s.whatsapp.net", traces=traces, session_id="private-receipt")
+        assert traces[-1]["stage"] == "gap_response" and traces[-1]["inside"] == int(reply=="inside")
+        assert "private-receipt" not in repr(traces)
+    final_traces = []
+    assert history.claim_request(account_id, generation, traces=final_traces) is None
+    if reply == "timeout":
+        assert final_traces[-1]["stage"] == "gap_timeout"
+    with database() as conn:
+        assert conn.execute("SELECT state FROM whatsapp_history_gap_checks").fetchone()["state"] == reply
         assert history.cursor_progress(conn.cursor(), OWNER) == {"complete.cutoff_reached": 1}

@@ -30,6 +30,7 @@ from document_processing import (
 )
 from embeddings import embed_text
 from llm_config import get_smart_model
+from observability import learning_activity
 from observability.logger import get_runtime_logger
 from projects import PROJECT_DOCUMENT_IDS
 from search_normalization import normalize_search_list, normalize_search_text
@@ -220,6 +221,7 @@ def list_documents(
     offset: int = 0,
     contact_ids: Sequence[str] | None = None,
     *,
+    document_ids: Sequence[str] | None = None,
     project_ids: Sequence[str] | None = None,
     user_email: str | None = None,
     sort_by: str = "document_date",
@@ -233,6 +235,9 @@ def list_documents(
         graph_projects.bind(cur,user_email)
         filters: list[str] = []
         params: list[Any] = []
+        if document_ids is not None:
+            filters.append("document_id = ANY(%s)")
+            params.append(list(document_ids))
         if project_ids:
             filters.append(f"document_id IN ({PROJECT_DOCUMENT_IDS})")
             params.extend([user_email, list(project_ids)])
@@ -1087,17 +1092,18 @@ def _build_document_fields(
         if generated_title and _is_generated_pdf(metadata, metadata.get("stored_mime_type"))
         else file_name
     )
-    embedding, chunk_embeddings = _generate_document_embeddings(
-        {
-            "document_id": document_id,
-            "content": content_text,
-            "description": final_description,
-            "title": final_title,
-            "tags": normalized_tags,
-            "file_name": embedding_file_name,
-        },
-        raw_metadata=metadata,
-    )
+    with learning_activity.stage("embeddings"):
+        embedding, chunk_embeddings = _generate_document_embeddings(
+            {
+                "document_id": document_id,
+                "content": content_text,
+                "description": final_description,
+                "title": final_title,
+                "tags": normalized_tags,
+                "file_name": embedding_file_name,
+            },
+            raw_metadata=metadata,
+        )
 
     metadata["suggested_tags"] = suggested_tags
     metadata["title_generated"] = bool(generated_title)
@@ -1155,6 +1161,9 @@ def _set_enhancement_status(
     assignments.append("updated_at = NOW()")
     params.append(document_id)
     with get_conn() as conn, conn.cursor() as cur:
+        from async_jobs import require_current_job
+
+        require_current_job(cur)
         cur.execute(
             f"UPDATE documents SET {', '.join(assignments)} WHERE document_id = %s",
             params,
@@ -1232,9 +1241,10 @@ def _enhance_stored_document(
         source_tags, _ = _evidence_tags(source_tags, "", metadata)
         metadata.pop("suggested_tags", None)
 
-    extraction = _extract_and_normalize_document(
-        stored.path, stored.mime_type, searchable_pdf=searchable_pdf,
-    )
+    with learning_activity.stage("extract"):
+        extraction = _extract_and_normalize_document(
+            stored.path, stored.mime_type, searchable_pdf=searchable_pdf,
+        )
     content_text = extraction.pop("normalized_content")
     metadata_excerpt = extraction.pop("_metadata_excerpt", "")
     old_ocr = metadata.get("normalization_metadata") or {}
@@ -1260,52 +1270,57 @@ def _enhance_stored_document(
         metadata.update(title_provided=False, title_source="provisional", description_provided=False)
     if not metadata.get("title_provided"):
         metadata["provisional_title"] = metadata.get("provisional_title") or row.get("title")
-    content_text, metadata = prepare_document_content_for_storage(
-        content_text,
-        document_id=document_id,
-        raw_metadata=metadata,
-    )
-    tags, suggested_tags = _evidence_tags(source_tags, metadata_excerpt or content_text, metadata)
+    with learning_activity.stage("translate"):
+        content_text, metadata = prepare_document_content_for_storage(
+            content_text,
+            document_id=document_id,
+            raw_metadata=metadata,
+        )
+    with learning_activity.stage("tags"):
+        tags, suggested_tags = _evidence_tags(source_tags, metadata_excerpt or content_text, metadata)
     metadata["suggested_tags"] = suggested_tags
 
-    prepared = _build_document_fields(
-        document_id=document_id,
-        content_text=content_text,
-        tags=tags,
-        provided_title=row.get("title") if metadata.get("title_provided") else "",
-        provided_description=row.get("description") if metadata.get("description_provided") else "",
-        document_date=row.get("document_date"),
-        file_name=stored.file_name,
-        raw_metadata=metadata,
-        metadata_excerpt=metadata_excerpt,
-    )
+    with learning_activity.stage("metadata"):
+        prepared = _build_document_fields(
+            document_id=document_id,
+            content_text=content_text,
+            tags=tags,
+            provided_title=row.get("title") if metadata.get("title_provided") else "",
+            provided_description=row.get("description") if metadata.get("description_provided") else "",
+            document_date=row.get("document_date"),
+            file_name=stored.file_name,
+            raw_metadata=metadata,
+            metadata_excerpt=metadata_excerpt,
+        )
     if generated_pdf and not metadata.get("title_provided") and prepared.generated_title:
         prepared.raw_metadata["title_source"] = "extracted"
         stored.file_name = _generated_download_name(prepared.title)
-    inferred_contacts = _infer_document_contact_ids(
-        user_email=user_email,
-        title=prepared.title,
-        description=prepared.description,
-        file_name=stored.file_name,
-        content=content_text,
-    ) if content_text else []
+    with learning_activity.stage("contacts"):
+        inferred_contacts = _infer_document_contact_ids(
+            user_email=user_email,
+            title=prepared.title,
+            description=prepared.description,
+            file_name=stored.file_name,
+            content=content_text,
+        ) if content_text else []
     existing_contacts = [item.get("contact_id") for item in row.get("linked_contacts") or []]
-    persisted = _upsert_document(
-        document_id=document_id,
-        title=prepared.title,
-        tags=prepared.tags,
-        contact_ids=_merge_document_contact_ids(existing_contacts, inferred_contacts),
-        description=prepared.description,
-        stored=stored,
-        content=content_text,
-        embedding=prepared.embedding,
-        chunk_embeddings=prepared.chunk_embeddings,
-        document_date=prepared.document_date,
-        raw_metadata=prepared.raw_metadata,
-        replace_contact_links=True,
-        expected_updated_at=row.get("updated_at"),
-        searchable_pdf=searchable_pdf if searchable_pdf and searchable_pdf.is_file() else None,
-    )
+    with learning_activity.stage("persist"):
+        persisted = _upsert_document(
+            document_id=document_id,
+            title=prepared.title,
+            tags=prepared.tags,
+            contact_ids=_merge_document_contact_ids(existing_contacts, inferred_contacts),
+            description=prepared.description,
+            stored=stored,
+            content=content_text,
+            embedding=prepared.embedding,
+            chunk_embeddings=prepared.chunk_embeddings,
+            document_date=prepared.document_date,
+            raw_metadata=prepared.raw_metadata,
+            replace_contact_links=True,
+            expected_updated_at=row.get("updated_at"),
+            searchable_pdf=searchable_pdf if searchable_pdf and searchable_pdf.is_file() else None,
+        )
     return _row_to_document(persisted, include_metadata=True, include_content=True)
 
 
@@ -1465,13 +1480,14 @@ def _translate_content_for_storage(
     chunks = _chunk_text_for_translation(cleaned, chunk_chars)
     translated_parts: list[str] = []
     for idx, chunk in enumerate(chunks):
-        translated_chunk = _translate_text_to_english(
-            chunk,
-            len(chunk),
-            document_id=document_id,
-            chunk_index=idx,
-            total_chunks=len(chunks),
-        ).strip()
+        with learning_activity.stage("translate_chunk", chunk=idx + 1, chunks=len(chunks)):
+            translated_chunk = _translate_text_to_english(
+                chunk,
+                len(chunk),
+                document_id=document_id,
+                chunk_index=idx,
+                total_chunks=len(chunks),
+            ).strip()
         translated_parts.append(translated_chunk or chunk)
 
     translated = "".join(translated_parts).strip() or cleaned

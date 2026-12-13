@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -97,6 +98,17 @@ def test_upload_creates_placeholder_and_queues_before_enhancement(monkeypatch, t
 def test_process_due_once_records_document_ocr_outcome(monkeypatch, ocr_status):
     marked: list[tuple[str, dict]] = []
     states: list[tuple[str, str, dict]] = []
+    renewed = []
+
+    @contextmanager
+    def heartbeat(renew):
+        yield
+        assert states[-1][1] in {"complete", "failed"}
+        renew()
+
+    monkeypatch.setattr(document_enhancement_jobs, "lease_heartbeat", heartbeat)
+    monkeypatch.setattr(document_enhancement_jobs.async_jobs, "heartbeat_job",
+                        lambda job_id, revision: renewed.append((job_id, revision)))
 
     monkeypatch.setattr(
         document_enhancement_jobs.async_jobs,
@@ -128,6 +140,7 @@ def test_process_due_once_records_document_ocr_outcome(monkeypatch, ocr_status):
     )
 
     assert document_enhancement_jobs.process_due_once() is True
+    assert renewed == [("job-1", 4)]
     assert states[0] == ("doc:123", "processing", {})
     assert states[1][1] == ("complete" if ocr_status == "complete" else "failed")
     if ocr_status == "partial":

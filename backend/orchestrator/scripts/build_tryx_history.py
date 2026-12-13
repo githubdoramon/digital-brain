@@ -47,19 +47,17 @@ def main():
     run("git", "submodule", "update", "--init", "--recursive", "--depth=1", cwd=source)
     if output("git", "rev-parse", "HEAD", cwd=source / "libs/whatsapp-rust") != lock["rust_commit"]:
         raise SystemExit("Unexpected whatsapp-rust source revision")
-    # Reuse a local source directory/cache only when the exact patch is present.
-    applied = (
-        subprocess.run(
-            ["git", "apply", "--reverse", "--check", str(patch)],
-            cwd=source,
-            capture_output=True,
-            check=False,
-        ).returncode
-        == 0
-    )
-    if not applied:
-        run("git", "apply", "--check", str(patch), cwd=source)
-        run("git", "apply", str(patch), cwd=source)
+    # Verify both patches, including when reusing an already patched build.
+    notification = VENDOR / "notification.patch"
+    if hashlib.sha256(notification.read_bytes()).hexdigest() != lock["notification_sha256"]:
+        raise SystemExit("Tryx notification patch checksum mismatch")
+    for tree, change in ((source, patch), (source / "libs/whatsapp-rust", notification)):
+        applied = subprocess.run(
+            ["git", "apply", "--reverse", "--check", str(change)], cwd=tree, capture_output=True, check=False
+        )
+        if applied.returncode:
+            run("git", "apply", "--check", str(change), cwd=tree)
+            run("git", "apply", str(change), cwd=tree)
     wheels.mkdir(parents=True, exist_ok=True)
     compatibility = ["--compatibility", "linux"] if sys.platform.startswith("linux") else []
     command = (

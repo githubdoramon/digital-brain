@@ -3,6 +3,7 @@
   "commit": "fa649633165484910145a933fe14979f81fd3837",
   "rust_repository": "https://github.com/oxidezap/whatsapp-rust.git",
   "rust_commit": "539ed050817f351d080fb5092179b22cebaceffe",
-  "version": "1.5.0+digitalbrain.1",
-  "patch_sha256": "2624cb6a80cc00c29e86d3c3849e634bb12151242dcd422ed123a4924fcb3ded"
+  "version": "1.5.0+digitalbrain.2",
+  "patch_sha256": "caab9e4dc95d1fb68abc5242330fba44158053a2e7e53d51792cfa3622814773",
+  "notification_sha256": "80736aba816ffc5db82409319f610a524a680c6dfbbb1815471e150ec5c6b5e0"
 }

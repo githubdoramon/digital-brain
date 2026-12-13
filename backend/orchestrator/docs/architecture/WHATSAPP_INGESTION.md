@@ -71,7 +71,7 @@ intelligence builds on the same evidence rather than bypassing archive storage.
   preserves the last known text and revision evidence; stale history cannot
   resurrect deleted state or overwrite an edit. Inbox commits are processing
   checkpoints; poisoned entries retry up to five times and can be retried manually.
-- `whatsapp_native.py` and `whatsapp_runtime.py`: pinned `tryx==1.5.0+digitalbrain.1` in a managed
+- `whatsapp_native.py` and `whatsapp_runtime.py`: pinned `tryx==1.5.0+digitalbrain.2` in a managed
   Python child process inside the existing orchestrator container. Tryx's Python
   surface lacks explicit shutdown and durable upstream capture registration, so
   the child boundary permits termination/reaping and suppresses native raw logs.
@@ -168,7 +168,7 @@ that older history was received. The method returns a request ID; history is del
 This is an explicit protocol request, not a guarantee that all requested history
 will be returned.
 
-Digital Brain now builds `tryx==1.5.0+digitalbrain.1` from the immutable upstream
+Digital Brain now builds `tryx==1.5.0+digitalbrain.2` from the immutable upstream
 revisions in `vendor/tryx/manifest.json`. The checksum-verified patch exposes
 `AdvancedClient.fetch_message_history` and fixes the upstream Cargo.lock root
 version without changing dependency resolutions. The orchestrator Dockerfile
@@ -672,3 +672,32 @@ delivery sample includes `archive_checks_due`, `checked_stalled`,
 across restarts and distinguishes absent mappings, incomplete counterparts,
 disjoint ranges and inconclusive content comparisons. A zero due count only
 means all eligible stalls have been checked.
+
+
+### History pagination diagnostics
+
+The native binding retains the notification's optional session ID, original
+message ID and complete access flag. Compare IDs with the saved receipt only
+inside the account. A different session cannot shorten the wait or establish
+a terminal result. Absent correlation metadata preserves chat-based handling.
+Neither raw ID is logged. An absent access flag means unknown.
+
+Migration 0129 selects one stalled chat per account, address type and failure
+reason for a single control request. Only chats with at least five later
+archived originals qualify. Request the 50 messages before the fifth later
+message on the original address. The stored boundary stays unchanged.
+For a matched response compare the preceding four archived keys, timestamps
+and directions, the boundary and the request anchor, reporting only counts
+and booleans. A full control match with no earlier message demonstrates
+pagination within the known range. It cannot prove the phone has no older data.
+A missing control can also reflect deletion or different device history.
+No timeout, empty reply, access flag or repeated page alone closes a cursor.
+
+
+The same migration checks the longest account-wide silence of at least two
+days within the import window. It samples at most one completed conversation
+per address type with at least two originals in the two days on each side.
+The request starts at the second message after the gap. A `gap_response`
+counts returned anchors inside the silence, before it, and on the recent
+side. Normal capture still stages eligible records. This one-page diagnostic
+does not overwrite depth coverage or certify that a gap is filled.

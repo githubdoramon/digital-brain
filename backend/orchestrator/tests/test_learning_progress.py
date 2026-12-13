@@ -429,3 +429,25 @@ def test_scheduled_errors_separate_later_review_from_initial_work(database):
     lane = progress.snapshot(OWNER)["intelligence"]["scheduled"]
     assert lane["errors"] == {"invalid_request": 1}
     assert lane["review_errors"] == {"invalid_evidence": 1}
+
+
+def test_scheduled_warning_requires_due_covering_run(database, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    monkeypatch.setattr(progress, "_previous", {})
+    setup_owner(database)
+    source(database, "fresh", historical=False, kind="message", sent="2026-01-03T00:00:00+00:00")
+    now = datetime.now(UTC)
+    step = timedelta(seconds=progress.LOG_INTERVAL_SECONDS)
+    with database() as conn:
+        conn.execute("UPDATE intelligence_runs SET cutoff=now()-interval '1 hour',next_attempt_at=now()")
+    lane = progress.snapshot(OWNER)["intelligence"]["scheduled"]
+    assert lane["ready"] == 1 and lane["eligible"] == 0
+    progress.coverage_delta(OWNER, "intelligence_scheduled", now, lane)
+    assert not progress.coverage_delta(OWNER, "intelligence_scheduled", now+step, lane)["ready_without_progress"]
+    with database() as conn:
+        conn.execute("UPDATE intelligence_runs SET cutoff=now()")
+    due = progress.snapshot(OWNER)["intelligence"]["scheduled"]
+    assert due["eligible"] == 1
+    assert not progress.coverage_delta(OWNER, "intelligence_scheduled", now+2*step, due)["ready_without_progress"]
+    assert progress.coverage_delta(OWNER, "intelligence_scheduled", now+3*step, due)["ready_without_progress"]

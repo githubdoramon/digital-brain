@@ -361,7 +361,7 @@ _previous = {}
 def coverage_delta(owner, name, stamp, counts):
     key = (owner, name)
     current = (stamp, counts["total"], counts["processed"], counts["remaining"],
-               counts["ready"], counts.get("last_success_at"))
+               counts.get("eligible", counts["ready"]), counts.get("last_success_at"))
     prior = _previous.get(key)
     _previous[key] = current
     if not prior:
@@ -407,7 +407,7 @@ def log_snapshot(owner):
                 counts["throughput"] = delta
                 if delta["ready_without_progress"]:
                     logger.warning("[learning] ready_without_progress lane=%s ready=%d window_s=%d active=%s",
-                                   name, counts["ready"], delta["window_s"], json.dumps(learning_activity.sample(), default=str))
+                                   name, counts.get("eligible", counts["ready"]), delta["window_s"], json.dumps(learning_activity.sample(), default=str))
         logger.info(
             "[learning] progress owner=%s lane=%s %s", owner, name, json.dumps(counts, default=str)
         )

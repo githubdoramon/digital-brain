@@ -133,6 +133,48 @@ export default function DocumentsPage() {
     void loadDocuments();
   }, [loadDocuments]);
 
+  useEffect(() => {
+    const active = documents.filter((item) =>
+      item.enhancement_status === "pending" || item.enhancement_status === "processing"
+    );
+    if (!active.length) return;
+    let cancelled = false;
+    let inFlight = false;
+    const refresh = async () => {
+      if (document.hidden || inFlight) return;
+      inFlight = true;
+      try {
+        const updates = new Map<string, DocumentItem>();
+        for (let i = 0; i < active.length; i += 40) {
+          const params = new URLSearchParams();
+          for (const item of active.slice(i, i + 40)) params.append("document_ids", item.document_id);
+          const data = await api.get<DocumentCollection>(`/documents?${params}`);
+          if (cancelled) return;
+          for (const item of data.documents) updates.set(item.document_id, item);
+        }
+        setDocuments((current) => {
+          if (current !== documents) return current;
+          return current.flatMap((item) => {
+            const updated = updates.get(item.document_id);
+            if (!updated) return [item];
+            return missingEnhancement && updated.enhancement_status === "complete" ? [] : [updated];
+          });
+        });
+      } catch {
+        // Keep the current results and retry on the next tick.
+      } finally {
+        inFlight = false;
+      }
+    };
+    const timer = window.setInterval(refresh, 15000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [documents, missingEnhancement]);
+
   const handleUpload = useCallback(
     async (event: FormEvent<HTMLFormElement>) => {
       event.preventDefault();
@@ -162,7 +204,7 @@ export default function DocumentsPage() {
       try {
         const created = await api.post<DocumentItem>("/ingest/document", formData);
         setDocuments((previous) => [created, ...previous.filter((doc) => doc.document_id !== created.document_id)]);
-        setStatus({ kind: "success", message: `Uploaded "${created.title}"; enhancement queued` });
+        setStatus({ kind: "success", message: `Uploaded "${created.title}"` });
         setUploadTitle("");
         setUploadTags("");
         setUploadDescription("");

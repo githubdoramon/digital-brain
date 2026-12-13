@@ -246,6 +246,11 @@ def progress_with_cursor(cur, owner, cutoff, *, knowledge_only=False):
             COUNT(*) FILTER (WHERE {processed} IS NULL AND
                 (f.source_id IS NULL OR f.next_attempt_at <= NOW())) AS ready_parts,
             COUNT(*) FILTER (WHERE {processed} IS NULL AND
+                (f.source_id IS NULL OR f.next_attempt_at <= NOW()) AND
+                s.observed_at <= (SELECT max(r.cutoff) FROM intelligence_runs r
+                    WHERE r.user_email=%(owner)s AND r.knowledge_only=%(history)s
+                      AND r.status<>'succeeded' AND r.next_attempt_at<=NOW())) AS eligible_parts,
+            COUNT(*) FILTER (WHERE {processed} IS NULL AND
                 f.next_attempt_at > NOW()) AS retrying_parts,
             COUNT(*) FILTER (WHERE {processed} IS NULL AND
                 f.source_id IS NOT NULL AND f.next_attempt_at IS NULL) AS paused_parts,

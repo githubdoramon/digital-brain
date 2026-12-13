@@ -383,3 +383,15 @@ def test_calendar_arrivals_review_only_changed_relevant_occurrences(database, mo
     assert packet["passages"][-1].endswith("Release review")
     activity = trials.get(OWNER, trial_id)["activity"]
     assert [a["review"]["source"]["ref"] for a in activity] == ["source:5", "source:4", "source:1"]
+
+
+def test_span_replay_targets_only_failed_quote_validation(database):
+    trial_id = trials.start(OWNER, ["map"])
+    with database() as conn:
+        for reason in ("Invalid brief evidence: quote does not match the cited passage", "Missing new evidence"):
+            conn.execute("""INSERT INTO project_brief_arrivals(trial_id,source_id,outcome,review_attempts,failure_reason)
+                         VALUES (%s,%s,'failed',3,%s)""", (trial_id, insert_source(conn), reason))
+        apply_migration(conn, "0128_brief_span_replay.sql")
+        rows = conn.execute("SELECT outcome,review_attempts,replay FROM project_brief_arrivals ORDER BY source_id").fetchall()
+        assert rows == [{"outcome": None, "review_attempts": 0, "replay": True},
+                        {"outcome": "failed", "review_attempts": 3, "replay": False}]

@@ -1,0 +1,34 @@
+diff --git a/src/history_sync.rs b/src/history_sync.rs
+index 877e78d..383bb5e 100644
+--- a/src/history_sync.rs
++++ b/src/history_sync.rs
+@@ -549,3 +549,3 @@ impl Client {
+                 if let Some(compressed) = sync_result.compressed_bytes {
+-                    let lazy_hs = LazyHistorySync::new(
++                    let mut lazy_hs = LazyHistorySync::new(
+                         compressed,
+@@ -559,2 +559,5 @@ impl Client {
+                     );
++                    lazy_hs.original_message_id = notification.original_message_id.take();
++                    lazy_hs.complete_access_granted = notification.message_access_status.as_option()
++                        .and_then(|status| status.complete_access_granted);
+                     self.core
+diff --git a/wacore/src/types/events.rs b/wacore/src/types/events.rs
+index f5355d4..1d74823 100755
+--- a/wacore/src/types/events.rs
++++ b/wacore/src/types/events.rs
+@@ -51,2 +51,4 @@ pub struct LazyHistorySync {
+     /// outstanding `fetchMessageHistory` / `requestPlaceholderResend` request.
++    pub original_message_id: Option<String>,
++    pub complete_access_granted: Option<bool>,
+     peer_data_request_session_id: Option<String>,
+@@ -66,2 +68,4 @@ impl Clone for LazyHistorySync {
+             progress: self.progress,
++            original_message_id: self.original_message_id.clone(),
++            complete_access_granted: self.complete_access_granted,
+             peer_data_request_session_id: self.peer_data_request_session_id.clone(),
+@@ -86,2 +90,4 @@ impl LazyHistorySync {
+             progress,
++            original_message_id: None,
++            complete_access_granted: None,
+             peer_data_request_session_id: None,
