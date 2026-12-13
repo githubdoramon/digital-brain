@@ -476,3 +476,30 @@ def test_subject_errors_expose_categories_only(database):
     assert lane["review_errors"] == {"invalid_subject": 3}
     assert lane["review_subject_errors"] == {"unknown_subject_ref": 2, "unclassified": 1}
     assert "private text" not in str(lane)
+
+
+def test_remaining_review_count_matches_run_cursor(database):
+    setup_owner(database)
+    first, second = [
+        source(database, name, historical=False, kind="message", sent="2100-01-01T00:00:00+00:00")
+        for name in ("first", "second")
+    ]
+    source(database, "history", kind="message")
+    source(
+        database,
+        "other",
+        owner=OTHER,
+        historical=False,
+        kind="message",
+        sent="2100-01-01T00:00:00+00:00",
+    )
+    with database() as conn:
+        cutoff = conn.execute(
+            """INSERT INTO intelligence_runs(run_id,user_email,slot,cutoff,status,review_cursor)
+            VALUES('cursor',%s,'cursor',now(),'running',%s) RETURNING cutoff""",
+            (OWNER, first),
+        ).fetchone()["cutoff"]
+    batch = intelligence.next_batch(OWNER, cutoff, review=True, fresh_only=True, after_source=first)
+    assert [r["source_id"] for r in batch] == [second]
+    rows = progress.snapshot(OWNER)["intelligence"]["scheduled"]["review_backlog"]
+    assert next(row for row in rows if row["slot"] == "cursor")["remaining"] == len(batch)

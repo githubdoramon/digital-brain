@@ -45,7 +45,7 @@ def database(monkeypatch, request):
         with connect() as conn:
             conn.execute("""
                 CREATE TABLE intelligence_sources (
-                    source_id BIGSERIAL PRIMARY KEY, kind TEXT, entity_id TEXT, owner_email TEXT, payload JSONB
+                    source_id BIGSERIAL PRIMARY KEY, kind TEXT, entity_id TEXT, owner_email TEXT, payload JSONB, learning_context_id TEXT
                 );
                 CREATE TABLE intelligence_projects (
                     project_id TEXT PRIMARY KEY, user_email TEXT, title TEXT,
@@ -397,3 +397,120 @@ def test_span_replay_targets_only_failed_quote_validation(database):
         rows = conn.execute("SELECT outcome,review_attempts,replay FROM project_brief_arrivals ORDER BY source_id").fetchall()
         assert rows == [{"outcome": None, "review_attempts": 0, "replay": True},
                         {"outcome": "failed", "review_attempts": 3, "replay": False}]
+
+
+@pytest.mark.parametrize("destination", [None, "other"])
+@pytest.mark.parametrize("conversation", [False, True])
+def test_correct_project_replays_only_scoped_messages(
+    database, monkeypatch, conversation, destination
+):
+    from fastapi import HTTPException
+    from psycopg.types.json import Jsonb
+
+    with database() as conn:
+        conn.execute(
+            "INSERT INTO intelligence_projects(project_id,user_email,title) VALUES ('other',%s,'Other')",
+            (OWNER,),
+        )
+        conn.commit()
+    trial_id = trials.start(OWNER, ["map", "other"])
+
+    def packet(i):
+        return {
+            "source_id": i,
+            "node_id": i,
+            "kind": "message",
+            "entity_id": str(max(2, i)),
+            "container": "chat" if i <= 3 else "elsewhere",
+            "ref": f"source:{i}",
+            "title": "Notes",
+            "passages": ["Update"],
+        }
+
+    project = {
+        "generated": True,
+        "baseline": [],
+        "items": {},
+        "drafts": {},
+        "records": {},
+        "links": [],
+        "routing": [],
+        "title": "Map",
+    }
+    state = {
+        "order": ["map", "other"],
+        "projects": {
+            "other": project,
+            "map": dict(
+                project,
+                items={
+                    str(i): {"id": str(i), "text": "Test", "evidence": [packet(i)]}
+                    for i in [2, 3, 4]
+                },
+            ),
+        },
+    }
+    with database() as conn:
+        version = conn.execute(
+            "UPDATE project_brief_trials SET state=%s RETURNING version", (Jsonb(state),)
+        ).fetchone()["version"]
+        for i in range(1, 5):
+            conn.execute(
+                """INSERT INTO intelligence_sources(kind,entity_id,owner_email,payload,learning_context_id)
+                         VALUES ('message',%s,%s,'{}',%s)""",
+                (packet(i)["entity_id"], OWNER, packet(i)["container"]),
+            )
+        conn.commit()
+    assert trials.dispatch_arrivals() == 4
+    with database() as conn:
+        conn.execute("UPDATE project_brief_arrivals SET outcome='reviewed'")
+        conn.commit()
+
+    def correct(owner, version):
+        return trials.correct(
+            owner, trial_id, "map", 2, version, conversation=conversation, destination=destination
+        )
+
+    with pytest.raises(HTTPException) as denied:
+        correct("other@example.invalid", version)
+    assert denied.value.status_code == 404
+    assert correct(OWNER, version)["queued"] == (3 if conversation else 2)
+    with pytest.raises(HTTPException) as stale:
+        correct(OWNER, version)
+    assert stale.value.status_code == 409
+    seen = []
+
+    def review(projects, hints, arrival, context, **kwargs):
+        assert list(hints) == ["other"] and hints["other"]["assigned"] and kwargs["replay"]
+        seen.append(arrival["source_id"])
+        return {}, {"other": {"relevant": True, "changes": []}}
+
+    monkeypatch.setattr(trials, "arrival_inputs", lambda _, a: (packet(a["source_id"]), []))
+    monkeypatch.setattr(trials.model, "review", review)
+    for _ in range(3 if conversation else 2):
+        assert trials.process_once()
+    assert seen == (([2, 3] if conversation else [2]) if destination else [])
+    with database() as conn:
+        items = conn.execute("SELECT state FROM project_brief_trials").fetchone()["state"][
+            "projects"
+        ]["map"]["items"]
+        assert set(items) == ({"4"} if conversation else {"3", "4"})
+        row = conn.execute("SELECT review FROM project_brief_arrivals WHERE source_id=2").fetchone()
+        assert not row["review"]["projects"]["map"]["relevant"]
+        if destination:
+            assert row["review"]["projects"]["other"]["relevant"]
+        else:
+            assert "other" not in row["review"]["projects"]
+
+
+@pytest.mark.parametrize("protected", ["edited", "pinned"])
+def test_correction_protects_manual_work(protected):
+    from fastapi import HTTPException
+
+    pin = {"kind": "message", "entity_id": "e", "container": "c", "source_id": 1}
+    item = {protected: True, "evidence": [pin]}
+    project = {"items": {"keep": item}}
+    with pytest.raises(HTTPException) as conflict:
+        trials._remove_affected(project, {"container": "c"})
+    assert conflict.value.status_code == 409
+    assert project["items"]["keep"] == item

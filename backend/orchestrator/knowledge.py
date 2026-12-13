@@ -409,6 +409,43 @@ def entities_for(owner, query=None, limit=100):
             WHERE scope.owner_email=%(owner)s AND to_tsvector('simple',a.label) @@ to_tsquery('simple',%(words)s)
         ),"""
         shortlist = graph and query is not None
+        # Resolve matching names to candidate assertion keys before projecting
+        # subjects. The canonical view still verifies the exact ref and head.
+        if shortlist:
+            owned = """
+                SELECT s.subject_ref,c.assertion_id,v.version AS graph_version
+                FROM candidates c JOIN graph_claim_keys k USING(assertion_id)
+                CROSS JOIN LATERAL (
+                    SELECT scope_id,version FROM graph_assertion_versions
+                    WHERE assertion_id=c.assertion_id AND NOT archived_snapshot AND replaced_at IS NULL
+                      AND qualifiers->>'deleted_at' IS NULL OFFSET 0
+                ) v
+                JOIN graph_scopes scope ON scope.scope_id=v.scope_id
+                CROSS JOIN LATERAL (
+                    SELECT subject_ref,version FROM graph_claim_subject_rows
+                    WHERE knowledge_id=k.knowledge_id AND version=v.version OFFSET 0
+                ) s
+                WHERE scope.owner_email=%(owner)s"""
+            candidate_labels += """
+            nodes AS MATERIALIZED (
+                SELECT o.node_id FROM names n JOIN graph_node_origins o
+                  ON o.relation=CASE split_part(n.subject_ref,':',1)
+                      WHEN 'contact' THEN 'contacts' WHEN 'identity' THEN 'messaging_identities'
+                      WHEN 'project' THEN 'intelligence_projects' WHEN 'document' THEN 'documents'
+                      WHEN 'event' THEN 'events' WHEN 'place' THEN 'places' END
+                 AND o.row_key=jsonb_build_array(substr(n.subject_ref,strpos(n.subject_ref,':')+1))
+                UNION SELECT a.node_id FROM names n JOIN graph_subject_aliases a ON a.entity_ref=n.subject_ref
+                  JOIN graph_scopes scope USING(scope_id) WHERE scope.owner_email=%(owner)s
+                UNION SELECT node_id FROM graph_nodes n JOIN graph_scopes scope USING(scope_id)
+                  WHERE scope.owner_email=%(owner)s AND n.kind IN ('principal','general')
+                    AND EXISTS (SELECT FROM names WHERE subject_ref=CASE n.kind WHEN 'principal' THEN 'self' ELSE 'general' END)
+            ), candidates AS MATERIALIZED (
+                SELECT assertion_id FROM graph_assertion_versions
+                WHERE shape='claim' AND NOT archived_snapshot AND replaced_at IS NULL
+                  AND qualifiers->>'subject_ref'=ANY(ARRAY(SELECT subject_ref FROM names))
+                UNION SELECT p.assertion_id FROM nodes n JOIN graph_participants p USING(node_id)
+                  WHERE p.role<>'primary'
+            ),"""
         readable = """
             WHERE EXISTS (
                 SELECT FROM (SELECT assertion_id,graph_version FROM owned
@@ -420,9 +457,10 @@ def entities_for(owner, query=None, limit=100):
         """ if graph else ""
         learning_activity.execute(
             cur, "context_entity_labels",
-            f"""WITH owned AS MATERIALIZED (
+            f"""WITH {candidate_labels if shortlist else ""}
+            owned AS MATERIALIZED (
                 {owned}
-            ), {candidate_labels if shortlist else ""}
+            ),
             refs AS MATERIALIZED (
                 SELECT DISTINCT subject_ref FROM owned {"JOIN names USING(subject_ref)" if shortlist else ""}
             ), labels AS MATERIALIZED (

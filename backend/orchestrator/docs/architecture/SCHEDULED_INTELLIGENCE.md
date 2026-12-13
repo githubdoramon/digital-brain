@@ -29,6 +29,12 @@ status and attendee membership can change the evidence. A sync watermark,
 attendee reordering or a repeated cancellation contributes no new evidence.
 Separate occurrences retain their own histories, including genuine restorations.
 
+## Project brief trial
+
+The trial runs independently of scheduled analysis. See
+[Evidence and worknotes](EVIDENCE_AND_WORKNOTES.md) for the planned shared flow
+and the boundaries between project, meeting and task decisions.
+
 The project brief trial checks the meeting's current project links, previous
 agenda and independently supported project work before requesting a review.
 Unmatched meetings and identical arrivals bypass model review and stay out of
@@ -40,6 +46,30 @@ spans of up to 400 characters. Only the controller expands IDs into exact
 quotes and original references. It still checks project scope, arrival support
 and calendar corroboration before applying any trial change. Migration 0128
 replays only active trials' failed quote mismatch reviews once.
+
+For message arrivals the trial compares candidate projects with other ongoing
+projects. A change requires a passage from the conversation and independent
+support from the project definition or its tasks or documents. Generated text
+cannot supply that support. User assignments can establish project scope.
+Every change still needs a citation from the arrival itself.
+
+Use **Wrong project?** on message-backed entries to exclude one message across
+revisions or its entire conversation, optionally assigning it to another
+project already followed in the trial. A correction invalidates the worker
+lease, removes affected trial changes and queues the affected arrivals.
+Edited and pinned entries block removal. The original snapshot stays intact.
+Later arrivals apply the same exclusions to their conversation context.
+No membership, task, document or message in the live account is edited.
+
+## Scheduled review progress
+
+Scheduled progress includes `review_backlog` for every unfinished run. Each
+count covers remaining first-pass sources after the run cursor, excluding
+completed newer coverage, skipped sources and separate review retries.
+Overlapping open windows may include the same source. The counts measure work
+per run and must not be summed to estimate unique messages.
+
+## Owner activation and historical learning
 
 On the first worker tick each authorized owner gets a durable activation boundary.
 Existing messages/events/documents are seeded once. Since migration 0086 their

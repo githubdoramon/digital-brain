@@ -6,6 +6,12 @@
 
 The LLM suggests actions, but the runtime enforces contracts, validates tool usage, and decides whether to continue, escalate, clarify, or stop.
 
+## Evidence and ongoing work
+
+[Evidence and worknotes](EVIDENCE_AND_WORKNOTES.md) describes how an arrival
+can affect several subjects independently. Project briefs are the first trial.
+Meeting preparation is the planned second consumer.
+
 ## Messaging Memory
 
 [MESSAGING_MEMORY.md](MESSAGING_MEMORY.md) records the agreed direction for a

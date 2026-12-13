@@ -345,3 +345,60 @@ def test_generation_and_calendar_expand_selected_pins():
     wire, citations = model._brief_spans({"projects": [{"items": [{"evidence": citations}]}]})
     expanded = model._expand_brief_spans({"projects": [{"project_evidence": 0, "changes": []}]}, citations)
     assert expanded["projects"][0]["project_evidence"] == {"ref": TASK["ref"], "quote": TASK["passages"][0]}
+
+
+@pytest.mark.parametrize(
+    "connection,anchor,accepted",
+    [
+        ("different_project", "task:map", False),
+        ("uncertain", "task:map", False),
+        ("named_project", "source:7", False),
+        ("specific_work", "task:map", True),
+    ],
+)
+def test_message_requires_independent_project_evidence(monkeypatch, connection, anchor, accepted):
+    import project_brief_model as model
+
+    packet = {
+        **ARRIVAL,
+        "kind": "message",
+        "alternatives": [{"project_id": "other", "title": "Other"}],
+    }
+
+    def respond(schema, system, payload):
+        assert schema is model.MessageReview
+        assert payload["other_ongoing_projects"] == packet["alternatives"]
+        return schema(
+            projects=[
+                model.MessageImpact(
+                    project_id="map",
+                    connection=connection,
+                    relevant=True,
+                    reason="Review",
+                    changes=[],
+                    project_evidence=Citation(ref=anchor, quote=TASK["title"]),
+                    message_evidence=Citation(ref=packet["ref"], quote=packet["passages"][0]),
+                )
+            ]
+        )
+
+    monkeypatch.setattr(model, "ask_model", respond)
+    _, reviews = model.review(
+        {"map": {**PROJECT, "title": "Map"}}, {"map": {"known_source": True}}, packet, []
+    )
+    assert reviews["map"]["relevant"] is accepted
+    assert bool(reviews["map"].get("project_evidence")) is accepted
+
+
+def test_generated_text_cannot_expand_its_own_message_routing():
+    import project_brief_evidence as evidence
+
+    message = {**ARRIVAL, "kind": "message", "title": "Notes", "container": "thread"}
+    project = {
+        **PROJECT,
+        "routing": [],
+        "links": [],
+        "baseline": [],
+        "items": {"guess": {"text": message["passages"][0], "evidence": [message]}},
+    }
+    assert evidence.candidates({"map": project}, message, []) == {}

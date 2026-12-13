@@ -151,6 +151,8 @@ def source_packet(row, query=""):
         **({"start_day": meeting["start_day"]} if meeting and meeting.get("all_day") and meeting.get("start_day") else {}),
         "observed_at": row["observed_at"].isoformat(),
         "outgoing": p.get("outgoing"),
+        **({"speaker": "owner" if p["outgoing"] else "other participant"}
+           if row["kind"] == "message" and isinstance(p.get("outgoing"), bool) else {}),
         "forwarded": p.get("forwarded"),
         "historical_import": row["historical"],
         "passages": [text for text in passages if text],
@@ -486,7 +488,7 @@ def candidates(projects, arrival, context):
         linked = [membership, target] in project["links"]
         text = " ".join(
             [
-                *(item["text"] for item in project["items"].values()),
+                *(item["text"] for item in project["items"].values() if item.get("edited") or item.get("pinned")),
                 *(
                     packet.get("title", "")
                     for packet in project["baseline"]
@@ -500,7 +502,7 @@ def candidates(projects, arrival, context):
         work_overlap = (incoming | surrounding) & words(text)
         known_source = any(
             pin.get("container") == target or pin["entity_id"] == arrival["entity_id"]
-            for item in project["items"].values()
+            for item in project.get("initial_items", [])
             for pin in item["evidence"]
             if pin.get("source_id")
         )

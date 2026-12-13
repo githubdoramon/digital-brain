@@ -84,3 +84,16 @@ def edit(
         text=body.text,
         pinned=body.pinned,
     )
+
+
+class CorrectProject(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: int = Field(ge=1)
+    source_id: int = Field(gt=0)
+    conversation: bool = False
+    destination: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+@router.post("/{trial_id}/projects/{project_id}/correct")
+def correct(trial_id: UUID, project_id: str, body: CorrectProject, user=Depends(get_current_user)):
+    return trials.correct(user["email"], trial_id, project_id, **body.model_dump())

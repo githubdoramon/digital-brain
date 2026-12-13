@@ -145,6 +145,11 @@ Never copy diagnostic content into tests or examples. See
 Learning diagnostics measure proposal-context lookup and deferred source/identity rechecks separately.
 WhatsApp history diagnostics correlate send receipts with waiting-chat observations using a per-attempt reference.
 
+**Evidence and worknotes**: See [the architecture decision](backend/orchestrator/docs/architecture/EVIDENCE_AND_WORKNOTES.md).
+Keep discovery independent of project membership and assess factual impact and
+useful preparation separately. Trial corrections stay local to the trial.
+Extract shared operations when meeting preparation exercises the same flow.
+
 **Learning query paths**: Migration 0117 maintains owner-scoped source parts alongside
 source revisions, scheduled receipts and knowledge jobs. Use these parts for queue
 selection and coverage. Keep chunk boundaries consistent with `intelligence.CHUNK_SIZE`.

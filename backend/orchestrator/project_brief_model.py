@@ -117,6 +117,16 @@ class Review(Strict):
     projects: list[ReviewImpact] = Field(max_length=REVIEW_BATCH_SIZE)
 
 
+class MessageImpact(ReviewImpact):
+    connection: Literal["named_project", "specific_work", "different_project", "uncertain"]
+    project_evidence: Citation | None
+    message_evidence: Citation | None
+
+
+class MessageReview(Strict):
+    projects: list[MessageImpact] = Field(max_length=REVIEW_BATCH_SIZE)
+
+
 class CalendarImpact(ReviewImpact):
     work_connection: Literal["project_work", "scheduling_only", "unrelated"]
     project_evidence: Citation | None
@@ -174,6 +184,21 @@ Cite the new arrival in every change, along with earlier evidence when needed. A
 )
 
 
+MESSAGE_UPDATE = UPDATE + """
+First establish which project the exchange belongs to. Other ongoing projects are comparison context only.
+The right answer may be a different project or none. Check names, organizations, URLs, speakers and conflicts.
+The owner sent outgoing messages. Never reverse who welcomed, joined, requested or promised something.
+An edited message replaces its earlier wording. Revise any existing item instead of adding it again.
+For named_project or specific_work select two span IDs. message_evidence must identify this particular
+project or distinctive deliverable in the arrival or a preceding message. project_evidence must independently
+identify the same project or work in project_definition or records. Explain the connection in reason.
+Shared people, generic activities, topic similarity, previous brief entries and routing hints cannot establish
+the connection. If another project fits better choose different_project. If ambiguous choose uncertain.
+In both cases set relevant=false, changes=[], both evidence fields null. An explicit user correction assigning
+the message to this project establishes the connection without requiring spans for attribution.
+"""
+
+
 CALENDAR_UPDATE = (
     UPDATE
     + """
@@ -182,7 +207,7 @@ When preceding_context contains an earlier revision of this meeting, compare it 
 Use the arrival for its current schedule and agenda. The earlier revision can explain a change or removal.
 Classify shared participants, bookings, times, series patterns and cancellation status alone as scheduling_only.
 Earlier brief text repeating a calendar association is not independent evidence. For an unlinked event about project work,
-put ONE exact citation from project_definition, records, or evidence on an existing item in project_evidence.
+put ONE exact citation from project_definition or records in project_evidence.
 Choose the passage identifying the project purpose or work that the meeting concerns. This citation establishes
 the connection once for all changes. Use null when there is no connection or the event is already linked.
 An agenda mentioning a need that matches a project task can justify preparing work even without an assignment.
@@ -196,7 +221,7 @@ def projection(packet):
     return {
         k: v
         for k, v in packet.items()
-        if k not in {"node_id", "source_id", "entity_id", "container", "routing_text", "linked_projects", "unchanged_meeting"}
+        if k not in {"node_id", "source_id", "entity_id", "container", "routing_text", "linked_projects", "unchanged_meeting", "alternatives", "prior_refs"}
     }
 
 
@@ -279,8 +304,9 @@ def _expand_brief_spans(result, citations):
 
     result = deepcopy(result)
     for group in result.get("projects", []):
-        if group.get("project_evidence") is not None:
-            group["project_evidence"] = lookup(group["project_evidence"])
+        for key in ("project_evidence", "message_evidence"):
+            if group.get(key) is not None:
+                group[key] = lookup(group[key])
         for change in group["changes"]:
             change["evidence"] = [lookup(i) for i in change["evidence"]]
     for item in result.get("items", []):
@@ -296,7 +322,7 @@ def ask_model(response, system, payload):
         if response is Generated:
             return Generated(items=[])
         raise BriefRejection("Invalid brief evidence: no citable passages")
-    if response in (Review, CalendarReview):
+    if response in (Review, CalendarReview, MessageReview):
         project_ids = [p["project_id"] for p in payload["projects"]]
         result_list = definition["properties"]["projects"]
         result_list.update(minItems=len(project_ids), maxItems=len(project_ids))
@@ -365,12 +391,6 @@ def calendar_impact(impact, hint, view):
         packets = [
             *view["project_definition"],
             *view["records"],
-            *(
-                {**pin, "passages": [pin["quote"]]}
-                for item in view["items"]
-                for pin in item["evidence"]
-                if pin["kind"] != "event"
-            ),
         ]
         for packet in packets:
             if packet["ref"] == anchor.ref and any(
@@ -386,8 +406,26 @@ def calendar_impact(impact, hint, view):
     ), []
 
 
+def message_impact(impact, hint, view, arrival, context):
+    if not impact.relevant:
+        return impact.model_copy(update={"changes": []}), []
+    if hint.get("assigned"):
+        return impact, []
+    anchor, message = impact.project_evidence, impact.message_evidence
+    definitions = {p["ref"]: p for p in [*view["project_definition"], *view["records"]]}
+    sources = {p["ref"]: p for p in [arrival, *context] if p["kind"] == "message"}
+    if (impact.connection in ("named_project", "specific_work") and anchor and message
+            and anchor.ref in definitions and message.ref in sources and anchor.ref != message.ref):
+        return impact, cite([anchor], definitions) + cite([message], sources)
+    return impact.model_copy(update={
+        "changes": [], "relevant": False,
+        "reason": "The conversation did not establish a connection to this project.",
+    }), []
+
+
 def review(projects, hints, arrival, context, *, previous_failure=None, replay=False):
     calendar = arrival["kind"] == "event"
+    message = arrival["kind"] == "message"
     views = {}
     for ident, hint in hints.items():
         project = projects[ident]
@@ -411,10 +449,11 @@ def review(projects, hints, arrival, context, *, previous_failure=None, replay=F
             "test_record_changes": list(project["records"].values())[-14:],
         }
     response = ask_model(
-        CalendarReview if calendar else Review,
-        CALENDAR_UPDATE if calendar else UPDATE,
+        CalendarReview if calendar else MessageReview if message else Review,
+        CALENDAR_UPDATE if calendar else MESSAGE_UPDATE if message else UPDATE,
         {
             "arrival": projection(arrival),
+            "other_ongoing_projects": [p for p in arrival.get("alternatives", []) if p["project_id"] not in views],
             "preceding_context": list(map(projection, context)),
             "previous_attempt_rejection": previous_failure,
             "replaying_older_arrival": replay,
@@ -437,6 +476,8 @@ def review(projects, hints, arrival, context, *, previous_failure=None, replay=F
         connection = []
         if calendar:
             impact, connection = calendar_impact(impact, hints[ident], views[ident])
+        elif message:
+            impact, connection = message_impact(impact, hints[ident], views[ident], arrival, context)
         revised[ident], changes = apply(project, impact, arrival, context)
         reviews[ident] = {
             "hint": hints[ident],
@@ -444,6 +485,7 @@ def review(projects, hints, arrival, context, *, previous_failure=None, replay=F
             "reason": impact.reason,
             "changes": changes,
             **({"project_evidence": connection} if connection else {}),
+            **({"connection": impact.connection} if message else {}),
         }
     return revised, reviews
 
@@ -479,6 +521,10 @@ def apply(project, impact, arrival, context):
             "after": change.text,
             "evidence": pins,
         }
+        if change.action in {"add_item", "prepare_draft"} and arrival.get("prior_refs"):
+            collection = updated["items" if change.action == "add_item" else "drafts"]
+            if any(pin["ref"] in arrival["prior_refs"] for entry in collection.values() for pin in entry["evidence"]):
+                raise BriefRejection("This message already produced an entry. Revise its existing ID or leave unchanged.")
         if change.action in {"add_item", "revise_item", "resolve_item"}:
             apply_item(updated["items"], change, pins, summary)
         elif change.action in {"prepare_draft", "revise_draft", "retire_draft"}:
@@ -503,7 +549,7 @@ def apply_item(items, change, pins, summary):
         raise BriefRejection("Unknown brief item")
     else:
         summary["before"] = old["text"]
-        if old["pinned"] or old["state"] == "resolved":
+        if old["pinned"] or old.get("edited") or old["state"] == "resolved":
             summary.update(action="kept_item", after=old["text"])
             return
     if change.action != "resolve_item" and len(change.text) > 500:

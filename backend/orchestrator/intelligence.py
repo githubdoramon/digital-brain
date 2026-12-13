@@ -123,6 +123,49 @@ def outstanding_failure_sql():
           AND (NOT f.review{skip}))"""
 
 
+def review_window_end(owner, cutoff):
+    """Use the same newer-run coverage boundary for selection and progress."""
+    return f"""coalesce((
+                    SELECT min(newer.cutoff) - interval '2 days' FROM intelligence_runs newer
+                    WHERE newer.user_email={owner} AND NOT newer.knowledge_only AND newer.reviewed
+                      AND newer.status='succeeded' AND newer.cutoff>{cutoff}
+                      AND newer.cutoff<={cutoff}::timestamptz+interval '2 days'
+                ), 'infinity'::timestamptz)"""
+
+
+def review_backlog(cur, owner):
+    """Count remaining first-pass reviews per open run, separately from shared retries."""
+    indexed = graph_tasks.enabled()
+    table = "intelligence_source_parts" if indexed else "intelligence_sources"
+    scope = "p.owner_email=r.user_email AND p.part=0" if indexed else "(p.owner_email IS NULL OR p.owner_email=r.user_email)"
+    sent = "p.sent_at" if indexed else "(p.payload->>'sent_at')"
+    # The same skipped source can be in several overlapping windows. Hash the
+    # non-null receipt keys once instead of probing a receipt per source per run.
+    skip = """AND p.source_id NOT IN (
+        SELECT source_id FROM intelligence_processed
+        WHERE user_email=%(owner)s AND part=0 AND skip_reason IS NOT NULL
+    )""" if indexed else ""
+    cur.execute(
+        f"""WITH runs AS MATERIALIZED (
+                SELECT r.*, {review_window_end("r.user_email","r.cutoff")} AS until_time
+                FROM intelligence_runs r WHERE r.user_email=%(owner)s AND NOT r.knowledge_only AND r.status<>'succeeded'
+            ) SELECT r.run_id,r.slot,r.cutoff,r.status,r.review_cursor,r.reviewed,
+            CASE WHEN r.reviewed THEN 0 ELSE (
+                SELECT count(*) FROM {table} p
+                LEFT JOIN intelligence_failures f ON f.user_email=r.user_email AND f.review
+                  AND f.source_id=p.source_id AND f.part=0
+                WHERE {scope} AND NOT p.historical AND p.kind IN ('message','event','document')
+                  AND p.source_id>r.review_cursor AND p.observed_at<=r.cutoff
+                  AND p.observed_at>=greatest(st.started_at,r.cutoff-interval '2 days')
+                  AND ({sent} IS NULL OR {sent}::timestamptz>=st.started_at)
+                  AND f.source_id IS NULL {skip} AND p.observed_at<r.until_time
+            ) END AS remaining
+            FROM runs r JOIN intelligence_state st USING(user_email)
+            ORDER BY r.cutoff""", {"owner": owner},
+    )
+    return [dict(row) for row in cur.fetchall()]
+
+
 def next_batch(
     owner: str, cutoff: datetime, *, knowledge_only=False, review=False, retry_only=False, fresh_only=False, after_source=0
 ):
@@ -163,12 +206,8 @@ def next_batch(
                 conditions.append(f"NOT p.historical AND {part}=0 AND p.observed_at >= %(cutoff)s::timestamptz-INTERVAL '2 days'")
                 # A finished newer pass covers the intersection of its two-day
                 # window with this run. Keep the older prefix and all explicit retries.
-                conditions.append("""(f.source_id IS NOT NULL OR p.observed_at < coalesce((
-                    SELECT min(r.cutoff) - interval '2 days' FROM intelligence_runs r
-                    WHERE r.user_email=%(owner)s AND NOT r.knowledge_only AND r.reviewed
-                      AND r.status='succeeded' AND r.cutoff>%(cutoff)s
-                      AND r.cutoff<=%(cutoff)s::timestamptz+interval '2 days'
-                ), 'infinity'::timestamptz))""")
+                end = review_window_end("%(owner)s", "%(cutoff)s")
+                conditions.append(f"(f.source_id IS NOT NULL OR p.observed_at < {end})")
         if not review:
             conditions.append("p.processed_at IS NULL" if indexed else f"""NOT EXISTS (
                 SELECT FROM intelligence_processed done WHERE done.user_email=%(owner)s
@@ -456,15 +495,25 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
                     WHERE scope.owner_email=%s AND v.shape='claim' AND NOT v.archived_snapshot
                       AND v.replaced_at IS NULL AND (v.qualifiers->>'subject_ref'=ANY(%s)
                         OR to_tsvector('simple',v.qualifiers->>'statement') @@ to_tsquery('simple',%s))
+                ), first_page AS MATERIALIZED (
+                    SELECT * FROM matched ORDER BY updated_at DESC,assertion_id LIMIT 60
+                ), admitted AS MATERIALIZED (
+                    SELECT p.* FROM first_page p
+                    JOIN graph_readable_roots(ARRAY(SELECT assertion_id FROM first_page)) v
+                      ON v.node_id=p.assertion_id
+                    WHERE graph_premises_current(p.assertion_id,p.graph_version)
                 ), page AS MATERIALIZED (
-                    SELECT * FROM (SELECT * FROM matched ORDER BY updated_at DESC OFFSET 0) ranked
-                    WHERE graph_can_read_nodes(ARRAY[assertion_id])
-                      AND graph_premises_current(assertion_id,graph_version)
-                    ORDER BY updated_at DESC LIMIT 60
+                    SELECT * FROM admitted
+                    UNION ALL (
+                        SELECT * FROM (SELECT * FROM matched ORDER BY updated_at DESC,assertion_id OFFSET 60) rest
+                        WHERE graph_can_read_nodes(ARRAY[assertion_id])
+                          AND graph_premises_current(assertion_id,graph_version)
+                        ORDER BY updated_at DESC,assertion_id LIMIT (SELECT 60-count(*) FROM admitted)
+                    )
                 )
                 SELECT k.* FROM page p CROSS JOIN LATERAL (
                     SELECT * FROM graph_claim_rows WHERE knowledge_id=p.knowledge_id OFFSET 0
-                ) k ORDER BY p.updated_at DESC""",
+                ) k ORDER BY p.updated_at DESC,p.assertion_id""",
                 (owner, subjects, query),
             )
         else:
@@ -482,13 +531,25 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
         elif graph_tasks.enabled():
             learning_activity.execute(
                 cur, "context_graph_tasks",
-                f"""WITH linked AS MATERIALIZED (
-                    SELECT e.subject_id FROM unnest(%s::text[]) contact(id)
+                f"""WITH links AS MATERIALIZED (
+                    SELECT e.subject_id,e.object_id,e.assertion_id,e.version
+                    FROM (SELECT DISTINCT unnest(%s::text[]) AS id) contact
                     JOIN graph_node_origins o ON o.relation='contacts' AND o.row_key=jsonb_build_array(contact.id)
                     CROSS JOIN LATERAL (
-                        SELECT subject_id FROM graph_readable_binary
+                        SELECT subject_id,object_id,assertion_id,version FROM graph_binary_heads
                         WHERE object_id=o.node_id AND predicate='TASK_CONTACT' OFFSET 0
                     ) e
+                ), readable AS MATERIALIZED (
+                    SELECT node_id FROM graph_readable_roots(ARRAY(
+                        SELECT assertion_id FROM links UNION SELECT subject_id FROM links UNION SELECT object_id FROM links
+                    ))
+                ), linked AS (
+                    -- Same premises and three roots as graph_readable_binary, checked as a set.
+                    SELECT l.subject_id FROM links l
+                    JOIN readable a ON a.node_id=l.assertion_id
+                    JOIN readable t ON t.node_id=l.subject_id
+                    JOIN readable c ON c.node_id=l.object_id
+                    WHERE graph_premises_current(l.assertion_id,l.version)
                 ), matches AS (
                     SELECT todo_id FROM todos WHERE learning_words @@ to_tsquery('simple',%s)
                         AND owner_email=%s

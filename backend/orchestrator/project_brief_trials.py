@@ -156,7 +156,7 @@ def get(owner, trial_id, *, before=None, project_id=None):
         for ident in state["order"]:
             project = state["projects"][ident]
             projects.append(
-                {k: v for k, v in project.items() if k not in {"baseline", "routing", "links"}}
+                {k: v for k, v in project.items() if k not in {"baseline", "routing", "links", "excluded", "assigned"}}
                 | {
                     "sources_used": sum(
                         1 for p in project.get("baseline", ()) if p.get("source_id")
@@ -268,6 +268,151 @@ def edit(owner, trial_id, project_id, kind, ident, version, *, text, pinned):
         conn.commit()
 
 
+def _matching(rule, source):
+    return source.get("kind") == "message" and (
+        source.get("container") == rule["container"]
+        if rule.get("container")
+        else source.get("entity_id") == rule["entity_id"]
+    )
+
+
+def _matches(project, name, source):
+    return any(_matching(rule, source) for rule in project.get(name, []))
+
+
+def _pins(entry):
+    return [*entry.get("evidence", []), *entry.get("resolution_evidence", [])]
+
+
+def _remove_affected(project, rule):
+    """Undo trial-only effects supported by the corrected source, preserving manual work."""
+    affected = set()
+    initial = {item["id"]: item for item in project.get("initial_items", [])}
+    for kind in ("items", "drafts", "records"):
+        entries = project.get(kind, {})
+        for key, entry in list(entries.items()):
+            if not any(_matching(rule, pin) for pin in _pins(entry)):
+                continue
+            if entry.get("pinned"):
+                raise HTTPException(409, "Unpin the matching brief item before correcting it.")
+            if entry.get("edited"):
+                raise HTTPException(
+                    409, "This would remove an entry you edited. Your changes have been preserved."
+                )
+            affected.update(pin["source_id"] for pin in _pins(entry) if pin.get("source_id"))
+            if not any(_matching(rule, pin) for pin in entry["evidence"]):
+                entry.pop("resolution", None)
+                entry.pop("resolution_evidence", None)
+                entry["state"] = "open" if kind == "items" else "ready"
+            elif (
+                kind == "items"
+                and key in initial
+                and not any(_matching(rule, p) for p in _pins(initial[key]))
+            ):
+                entries[key] = initial[key].copy()
+            else:
+                del entries[key]
+    return affected
+
+
+def correct(owner, trial_id, project_id, source_id, version, *, conversation, destination):
+    with db.bounded_graph_reads(), db.get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur, owner)
+        trial = read_trial(cur, owner, trial_id, lock=True)
+        if trial["stopped_at"] or trial["version"] != version:
+            raise HTTPException(409, "Refresh the active trial before correcting a project.")
+        if not evidence.inputs_readable(cur, trial_id):
+            raise HTTPException(409, "The original evidence is no longer available.")
+        state = trial["state"]
+        projects = state["projects"]
+        project = projects.get(project_id)
+        if (
+            not project
+            or destination == project_id
+            or (destination and destination not in projects)
+        ):
+            raise HTTPException(400, "Choose another project in this trial.")
+        source = next(
+            (
+                pin
+                for kind in ("items", "drafts", "records")
+                for entry in project.get(kind, {}).values()
+                for pin in _pins(entry)
+                if pin.get("kind") == "message" and pin.get("source_id") == source_id
+            ),
+            None,
+        )
+        if (
+            not source
+            or not source.get("entity_id")
+            or (conversation and not source.get("container"))
+        ):
+            raise HTTPException(404, "Message evidence not found in this brief.")
+        rule = (
+            {"container": source["container"]}
+            if conversation
+            else {"entity_id": source["entity_id"]}
+        )
+        affected = _remove_affected(project, rule)
+        project.setdefault("excluded", []).append(rule)
+        if destination:
+            target = projects[destination]
+            if _matches(target, "excluded", source):
+                raise HTTPException(409, "That project already excludes this message.")
+            target.setdefault("assigned", []).append(rule)
+        # Recheck only affected projects. Retain the other projects’ decisions,
+        # including when an arrival is deferred or has to be retried.
+        cur.execute(
+            """WITH affected AS MATERIALIZED (
+                SELECT source_id,bool_or(direct) AS direct FROM (
+                    SELECT source_id,true AS direct FROM intelligence_sources
+                    WHERE owner_email=%(owner)s AND kind='message'
+                      AND ((%(whole)s AND learning_context_id=%(conversation)s)
+                        OR (NOT %(whole)s AND entity_id=%(entity)s))
+                    UNION ALL
+                    SELECT source_id,false FROM intelligence_sources
+                    WHERE owner_email=%(owner)s AND source_id=ANY(%(affected)s)
+                ) candidates GROUP BY source_id
+            )
+            UPDATE project_brief_arrivals a SET outcome=NULL,review_attempts=0,replay=true,failure_reason=NULL,
+                review=coalesce(a.review,'{}'::jsonb)||jsonb_build_object('recheck',
+                    coalesce(a.review->'recheck','[]'::jsonb) ||
+                    CASE WHEN a.outcome='failed' AND NOT coalesce(a.review ? 'recheck',false)
+                      THEN %(all_projects)s::jsonb
+                    WHEN f.direct AND %(destination)s::text IS NOT NULL AND
+                      NOT coalesce((a.review->'projects'->(%(destination)s::text)->>'relevant')::boolean,false)
+                    THEN jsonb_build_array(%(project)s::text,%(destination)s::text)
+                    ELSE jsonb_build_array(%(project)s::text) END)
+            FROM affected f WHERE a.source_id=f.source_id AND a.trial_id=%(trial)s
+               AND (a.outcome IN ('reviewed','quiet','failed','superseded') OR a.review ? 'recheck')""",
+            {
+                "whole": conversation,
+                "conversation": source.get("container"),
+                "entity": source["entity_id"],
+                "trial": trial_id,
+                "project": project_id,
+                "owner": owner,
+                "destination": destination,
+                "affected": list(affected),
+                "all_projects": Jsonb(list(projects)),
+            },
+        )
+        queued = cur.rowcount
+        cur.execute(
+            """UPDATE project_brief_trials SET state=%s,version=version+1,retry_at=now(),
+                       failures=0,lease_token=NULL,lease_until=NULL WHERE trial_id=%s""",
+            (Jsonb(state), trial_id),
+        )
+        conn.commit()
+        logger.info(
+            "[project_brief_trial] corrected conversation=%s redirected=%s queued=%d",
+            conversation,
+            bool(destination),
+            queued,
+        )
+        return {"queued": queued}
+
+
 @learning_activity.stage("brief_claim")
 def claim():
     owners = [DEV_USER_EMAIL] if DEV_BYPASS_AUTH else sorted(ALLOWED_USERS)
@@ -304,11 +449,12 @@ def next_arrival(job, *, generating):
         learning_activity.execute(
             cur, "brief_next_arrival",
             """WITH pending AS MATERIALIZED (
-                    SELECT trial_id,arrival_id,source_id,arrived_at,review_attempts,failure_reason,replay,source_transaction
+                    SELECT trial_id,arrival_id,source_id,arrived_at,review_attempts,failure_reason,replay,source_transaction,
+                           CASE WHEN review ? 'recheck' THEN review END AS correction
                     FROM project_brief_arrivals WHERE trial_id=%s AND outcome IS NULL
                     ORDER BY arrival_id LIMIT 1
                 )
-                SELECT a.arrival_id,a.source_id,a.arrived_at,a.review_attempts,a.failure_reason,a.replay,coalesce(
+                SELECT a.correction,a.arrival_id,a.source_id,a.arrived_at,a.review_attempts,a.failure_reason,a.replay,coalesce(
                     pg_visible_in_snapshot(a.source_transaction,t.baseline_snapshot), false
                 ) AS in_baseline,
                     CASE WHEN a.replay THEN EXISTS(
@@ -317,7 +463,8 @@ def next_arrival(job, *, generating):
                            AND newer.entity_id=original.entity_id AND newer.source_id>original.source_id
                            AND newer.owner_email IS NOT DISTINCT FROM original.owner_email
                         JOIN project_brief_arrivals later ON later.source_id=newer.source_id
-                           AND later.trial_id=a.trial_id AND later.outcome IN ('reviewed','quiet','unrelated')
+                           AND later.trial_id=a.trial_id AND (later.outcome IN ('reviewed','quiet','unrelated')
+                              OR (a.correction IS NOT NULL AND later.review ? 'recheck'))
                         WHERE original.source_id=a.source_id
                     ) ELSE false END AS superseded
                 FROM pending a JOIN project_brief_trials t USING(trial_id)""",
@@ -330,9 +477,25 @@ def next_arrival(job, *, generating):
 def arrival_inputs(job, arrival):
     with db.bounded_graph_reads(), db.get_conn() as conn, conn.cursor() as cur:
         graph_projects.bind(cur, job["owner_email"])
-        return evidence.arrival_context(
+        packet, context = evidence.arrival_context(
             cur, arrival["source_id"], arrival["arrived_at"], job["started_at"], job["owner_email"]
         )
+        return packet, context
+
+
+def message_context(job, packet):
+    with db.bounded_graph_reads(), db.get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur, job["owner_email"])
+        cur.execute("""SELECT project_id,title,left(goal,300) AS goal FROM intelligence_projects
+                WHERE user_email=%s AND status='ongoing' AND NOT archived
+                AND graph_read_origin('project','intelligence_projects',jsonb_build_array(project_id)) IS NOT NULL
+                ORDER BY project_id""", (job["owner_email"],))
+        packet["alternatives"] = [dict(row) for row in cur.fetchall()]
+        packet["prior_refs"] = [pin["ref"] for project in job["state"]["projects"].values()
+                                for kind in ("items", "drafts") for entry in project[kind].values()
+                                for pin in _pins(entry) if pin.get("kind") == "message" and pin.get("entity_id") == packet["entity_id"]
+                                and pin["ref"] != packet["ref"]]
+        packet["edited_message"] = bool(packet["prior_refs"])
 
 
 @learning_activity.stage("brief_save")
@@ -383,6 +546,19 @@ def finish(
                     finish(job, blocked=True)
                 return
         if not changed and not blocked and arrival and not defer_seconds:
+            if correction := arrival.get("correction"):
+                if failed:
+                    review = correction
+                else:
+                    saved = dict(correction.get("projects", {}))
+                    for ident in correction["recheck"]:
+                        saved.pop(ident, None)
+                    if review:
+                        saved.update(review.get("projects", {}))
+                    if saved or review:
+                        review = {"source": (review or correction).get("source"), "projects": saved}
+                        if saved:
+                            outcome = "reviewed"
             attempts = arrival["review_attempts"] + int(failed)
             if failed:
                 outcome = "failed" if attempts >= 3 else None
@@ -504,28 +680,48 @@ def _process_job(job):
                 inputs=[packet],
             )
             return True
-        hints = evidence.candidates(projects, packet, context)
+        correction = arrival.get("correction")
+        scope = list(dict.fromkeys(correction["recheck"])) if correction else list(projects)
+        excluded = {ident for ident in scope if _matches(projects[ident], "excluded", packet)}
+        contexts = {}
+        hints = {}
+        # A rejected message must not get back in through a later reply.
+        if packet.get("kind") == "message" and any(p.get("excluded") or p.get("assigned") for p in projects.values()):
+            for ident in scope:
+                if ident in excluded:
+                    continue
+                project = projects[ident]
+                contexts[ident] = [p for p in context if not _matches(project, "excluded", p)]
+                hints.update(evidence.candidates({ident: project}, packet, contexts[ident]))
+                if _matches(project, "assigned", packet):
+                    hints.setdefault(ident, {"linked": False, "known_source": False, "terms": []})["assigned"] = True
+        else:
+            hints = evidence.candidates({key: projects[key] for key in scope}, packet, context)
         if not hints and packet.get("kind") == "event":
             finish(job, arrival=arrival, outcome="unrelated")
             return True
+        if hints and packet.get("kind") == "message":
+            message_context(job, packet)
         revised = {}
-        reviews = {}
+        reviews = {ident: {"relevant": False, "changes": [], "reason": "Excluded by your project correction.",
+                           "hint": {"linked": False, "known_source": False, "terms": []}} for ident in excluded}
         candidates = list(hints)
+        width = 1 if contexts else model.REVIEW_BATCH_SIZE
         stage = "arrival_review"
-        for offset in range(0, len(candidates), model.REVIEW_BATCH_SIZE):
+        for offset in range(0, len(candidates), width):
             if offset and (_STOP.is_set() or not extend_lease(job)):
                 finish(job)
                 return True
             batch = {
                 ident: hints[ident]
-                for ident in candidates[offset : offset + model.REVIEW_BATCH_SIZE]
+                for ident in candidates[offset : offset + width]
             }
             with learning_activity.stage("brief_review", candidates=len(batch), replay=arrival["replay"]):
                 batch_projects, batch_reviews = model.review(
                     projects,
                     batch,
                     packet,
-                    context,
+                    contexts.get(candidates[offset], context),
                     previous_failure=arrival["failure_reason"],
                     replay=arrival["replay"],
                 )
@@ -539,7 +735,7 @@ def _process_job(job):
             job,
             state=state if changed else None,
             arrival=arrival,
-            outcome="reviewed" if hints else "quiet",
+            outcome="reviewed" if hints or reviews else "quiet",
             review=entry,
             inputs=[packet, *context] if hints else [],
         )

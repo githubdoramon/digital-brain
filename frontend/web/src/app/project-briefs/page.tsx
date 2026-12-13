@@ -32,7 +32,7 @@ const sourceLabels: Record<string, string> = {
   project: "Project details", knowledge: "Project knowledge", task: "Task",
 };
 
-type Citation = { ref: string; kind: string; title?: string; quote: string; observed_at?: string };
+type Citation = { source_id?: number; container?: string; ref: string; kind: string; title?: string; quote: string; observed_at?: string };
 type Entry = {
   id: string;
   section?: string;
@@ -119,7 +119,14 @@ function Evidence({ evidence }: { evidence: Citation[] }) {
   );
 }
 
-function ChangeView({ change }: { change: Change }) {
+type Correct = (pins: Citation[]) => void;
+function CorrectionButton({ pins, correct }: { pins: Citation[]; correct?: Correct }) {
+  const messages = pins.filter((pin) => pin.kind === "message" && pin.source_id);
+  if (!correct || !messages.length) return null;
+  return <button className={styles.link} onClick={() => correct(messages)}>Wrong project?</button>;
+}
+
+function ChangeView({ change, correct }: { change: Change; correct?: Correct }) {
   const compared = change.before !== null && change.before !== change.after;
   return (
     <div className={styles.change}>
@@ -135,6 +142,7 @@ function ChangeView({ change }: { change: Change }) {
       ) : <p className={styles.copy}>{change.after}</p>}
       {change.reason && <p className={styles.copy}>{change.reason}</p>}
       <Evidence evidence={change.evidence} />
+      <CorrectionButton pins={change.evidence} correct={correct} />
     </div>
   );
 }
@@ -185,14 +193,15 @@ function ActivityEntry({ event, names }: { event: Arrival; names: Record<string,
 }
 
 function EntryView({
-  entry, edit, pin, busy,
-}: { entry: Entry; edit?: () => void; pin?: () => void; busy: boolean }) {
+  entry, edit, pin, busy, correct,
+}: { entry: Entry; correct?: Correct; edit?: () => void; pin?: () => void; busy: boolean }) {
   return (
     <article className={styles.entry}>
       {entry.title && <h4>{entry.title}</h4>}
       <p className={styles.copy}>{entry.text}</p>
       {entry.resolution && <p className={styles.resolution}>{entry.resolution}</p>}
       <Evidence evidence={entry.resolution_evidence ? [...entry.evidence, ...entry.resolution_evidence] : entry.evidence} />
+      <CorrectionButton pins={[...entry.evidence, ...(entry.resolution_evidence || [])]} correct={correct} />
       {(edit || pin) && (
         <div className={styles.entryActions}>
           {edit && <button className={styles.link} onClick={edit} disabled={busy}>Edit</button>}
@@ -218,6 +227,9 @@ export default function ProjectBriefsPage() {
   const [older, setOlder] = useState<Arrival[]>([]);
   const [olderBefore, setOlderBefore] = useState<number | null>(null);
   const [edit, setEdit] = useState<Edit | null>(null);
+  const [correction, setCorrection] = useState<{ pins: Citation[]; project: Project; version: number } | null>(null);
+  const [messageIndex, setMessageIndex] = useState(0);
+  const [notice, setNotice] = useState("");
   const [editText, setEditText] = useState("");
 
   const refreshHistory = useCallback(async () => {
@@ -262,7 +274,7 @@ export default function ProjectBriefsPage() {
       try {
         const data = await api.get<Trial>(`${trialPath}?${filter}`);
         if (!cancelled) {
-          setTrial(data);
+          setTrial((old) => old && old.trial_id === data.trial_id && old.version > data.version ? old : data);
           if (data.stopped_at) setHistory((rows) => rows.map((row) => row.trial_id === data.trial_id
             ? { ...row, stopped_at: data.stopped_at } : row));
         }
@@ -276,6 +288,8 @@ export default function ProjectBriefsPage() {
   }, [trialId, trialPath, filter]);
 
   function openTrial(id: string) {
+    setCorrection(null);
+    setNotice("");
     setTrialId(id);
     setTrial(null);
     setProjectId("");
@@ -338,6 +352,14 @@ export default function ProjectBriefsPage() {
   const records = Object.values(project?.records || {});
   const closed = [...items.filter((entry) => entry.state === "resolved"), ...drafts.filter((entry) => entry.state === "retired")];
 
+  const correct = currentTrial && project && !currentTrial.stopped_at && !busy ? (pins: Citation[]) => {
+    setError("");
+    setNotice("");
+    setMessageIndex(0);
+    setCorrection({ pins, project, version: currentTrial.version });
+  } : undefined;
+  const message = correction?.pins[messageIndex];
+
   return (
     <div className={styles.page}>
       <header className={styles.header}>
@@ -359,6 +381,7 @@ export default function ProjectBriefsPage() {
         )}
       </header>
       {error && <p className={styles.error} role="alert">{error}</p>}
+      {notice && <p role="status">{notice}</p>}
       {!ready && <p role="status">Loading trials…</p>}
 
       {ready && !active && (
@@ -459,7 +482,7 @@ export default function ProjectBriefsPage() {
                       <h3>{label}</h3>
                       {entries.map((entry) => {
                         const target: Edit = { project: project.id, kind: "items", entry, version: currentTrial.version };
-                        return <EntryView key={entry.id} entry={entry} busy={busy} edit={() => openEdit(target)} pin={() => updateEntry({ pinned: !entry.pinned }, target)} />;
+                        return <EntryView key={entry.id} entry={entry} busy={busy} correct={correct} edit={() => openEdit(target)} pin={() => updateEntry({ pinned: !entry.pinned }, target)} />;
                       })}
                     </section>
                   );
@@ -468,7 +491,7 @@ export default function ProjectBriefsPage() {
                   <section className={styles.section}>
                     <h3>Prepared drafts</h3>
                     {drafts.filter((entry) => entry.state === "ready").map((entry) => (
-                      <EntryView key={entry.id} entry={entry} busy={busy} edit={() => openEdit({
+                      <EntryView key={entry.id} entry={entry} busy={busy} correct={correct} edit={() => openEdit({
                         project: project.id, kind: "drafts", entry, version: currentTrial.version,
                       })} />
                     ))}
@@ -477,7 +500,7 @@ export default function ProjectBriefsPage() {
                 {records.length > 0 && (
                   <section className={styles.section}>
                     <h3>Proposed record changes</h3>
-                    {records.map((record, index) => <ChangeView key={index} change={record} />)}
+                    {records.map((record, index) => <ChangeView key={index} change={record} correct={correct} />)}
                   </section>
                 )}
                 {project.initial_items && project.initial_items.length > 0 && (
@@ -489,7 +512,7 @@ export default function ProjectBriefsPage() {
                 {closed.length > 0 && (
                   <details className={styles.closed}>
                     <summary>Resolved items and retired drafts ({closed.length})</summary>
-                    {closed.map((entry) => <EntryView key={entry.id} entry={entry} busy={busy} />)}
+                    {closed.map((entry) => <EntryView correct={correct} key={entry.id} entry={entry} busy={busy} />)}
                   </details>
                 )}
               </div>
@@ -523,6 +546,50 @@ export default function ProjectBriefsPage() {
         </>
       )}
 
+      {correction && message && (
+        <dialog className={styles.editor} aria-labelledby="correct-heading"
+          ref={(dialog) => { if (dialog && !dialog.open) dialog.showModal(); }}
+          onCancel={(event) => { event.preventDefault(); if (!busy) setCorrection(null); }}>
+          <form onSubmit={(event) => {
+            event.preventDefault();
+            const data = new FormData(event.currentTarget);
+            void act(async () => {
+              const result = await api.post<{ queued: number }>(
+                `${trialPath}/projects/${encodeURIComponent(correction.project.id)}/correct`, {
+                  version: correction.version, source_id: message.source_id,
+                  conversation: data.has("conversation"), destination: data.get("destination") || null,
+                });
+              setCorrection(null);
+              setOlder([]);
+              setOlderBefore(null);
+              setNotice(`Correction saved. ${result.queued} arrivals queued for review.`);
+              await refresh();
+            });
+          }}>
+            <h2 id="correct-heading">Remove from {correction.project.title}</h2>
+            {correction.pins.length > 1 && <label className={styles.selectLabel}>Message
+              <select value={messageIndex} onChange={(event) => setMessageIndex(Number(event.target.value))}>
+                {correction.pins.map((pin, index) => <option key={index} value={index}>{index + 1}. {pin.quote.slice(0, 65)}</option>)}
+              </select>
+            </label>}
+            <p className={styles.meta}>{message.title}</p>
+            <p className={styles.copy}>{message.quote}</p>
+            {message.container && <label key={messageIndex}><input type="checkbox" name="conversation" /> Exclude the whole conversation, including future messages</label>}
+            {projects.length > 1 && <label className={styles.selectLabel}>Review for another project
+              <select name="destination">
+                <option value="">Exclude only</option>
+                {projects.filter((p) => p.id !== correction.project.id).map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}
+              </select>
+            </label>}
+            <p>This removes affected suggestions from this trial and reviews the related arrivals again. Your live records stay unchanged.</p>
+            {error && <p className={styles.error} role="alert">{error}</p>}
+            <div className={styles.controls}>
+              <button type="button" disabled={busy} onClick={() => setCorrection(null)}>Cancel</button>
+              <button className={styles.primary} disabled={busy}>Correct and replay</button>
+            </div>
+          </form>
+        </dialog>
+      )}
       {edit && (
         <dialog
           className={styles.editor}

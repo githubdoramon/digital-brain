@@ -332,24 +332,28 @@ def expand(
         if db.GRAPH_TASK_SCHEMA:
             learning_activity.execute(
                 cur, "context_graph_accepted_tasks",
-                f"""WITH picked AS MATERIALIZED (
+                f"""WITH cited AS MATERIALIZED (
+                    SELECT DISTINCT a.action_id,(c.passage->>'source_id')::bigint AS source_id
+                    FROM graph_task_actions a JOIN graph_nodes n ON n.node_id=a.action_id
+                    JOIN graph_scopes scope ON scope.scope_id=n.scope_id
+                    JOIN graph_record_citations c ON c.record_id=a.action_id AND c.path='evidence.source_id'
+                    WHERE scope.owner_email=%s
+                ), related AS MATERIALIZED (
+                    SELECT DISTINCT c.action_id FROM cited c CROSS JOIN LATERAL (
+                        SELECT payload FROM intelligence_sources
+                        WHERE source_id=c.source_id AND owner_email=%s OFFSET 0
+                    ) s WHERE s.payload->>'conversation_id'=ANY(%s)
+                ), picked AS MATERIALIZED (
                     SELECT DISTINCT ON (t.todo_id) {TASK_FIELDS},a.action_id,TRUE AS graph_link
-                    FROM graph_task_actions a JOIN graph_nodes action ON action.node_id=a.action_id
-                    JOIN graph_scopes author ON author.scope_id=action.scope_id
+                    FROM related JOIN graph_task_actions a USING(action_id)
                     JOIN graph_structure e ON e.basis_id=a.action_id AND e.predicate='ACTION_ON'
                     JOIN graph_node_origins o ON o.node_id=e.object_id AND o.relation='todos'
                     JOIN todos t ON t.todo_id=o.row_key->>0
                     JOIN graph_nodes task ON task.node_id=o.node_id
                     JOIN graph_scopes audience ON audience.scope_id=task.scope_id
-                    WHERE author.owner_email=%s AND t.status='pending'
+                    WHERE t.status='pending'
                       AND (t.analysis_owner IS NULL OR t.analysis_owner=%s)
                       AND (audience.owner_email IS NULL OR audience.owner_email=%s)
-                      AND EXISTS (
-                          SELECT FROM graph_record_citations c
-                          JOIN intelligence_sources s ON s.source_id=(c.passage->>'source_id')::bigint
-                          WHERE c.record_id=a.action_id AND c.path='evidence.source_id'
-                            AND s.owner_email=%s AND s.payload->>'conversation_id'=ANY(%s)
-                      )
                       AND graph_can_read_nodes(ARRAY[a.action_id])
                     ORDER BY t.todo_id,a.recorded_at ASC LIMIT 16
                 )
@@ -358,7 +362,7 @@ def expand(
                     (SELECT jsonb_agg(c.passage ORDER BY c.ordinal) FROM graph_record_citations c
                      WHERE c.record_id=p.action_id AND c.path='evidence.source_id') AS request_evidence
                 FROM picked p ORDER BY p.todo_id""",
-                (owner, owner, owner, owner, conversations),
+                (owner, owner, conversations, owner, owner),
             )
             accepted = task_assignments(cur, owner, cur.fetchall())
         else:

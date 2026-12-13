@@ -253,6 +253,7 @@ def _intelligence(cur, owner, cutoff):
         item = dict(row)
         if not item.pop("knowledge_only"):
             lanes["scheduled"]["active"].append(item)
+    lanes["scheduled"]["review_backlog"] = intelligence.review_backlog(cur, owner)
     # Runs claim batches, not individual parts. Do not count active runs as parts.
     for counts in lanes.values():
         counts["running_runs"] = len(counts["active"])
@@ -419,6 +420,12 @@ def log_snapshot(owner):
                 if delta["ready_without_progress"]:
                     logger.warning("[learning] ready_without_progress lane=%s ready=%d window_s=%d active=%s",
                                    name, counts.get("eligible", counts["ready"]), delta["window_s"], json.dumps(learning_activity.sample(), default=str))
+        if backlog := counts.get("review_backlog"):
+            # Keep long queues readable even where log lines are truncated.
+            for start in range(0, len(backlog), 8):
+                logger.info("[learning] review_backlog owner=%s runs=%s",
+                            owner, json.dumps(backlog[start:start+8], default=str))
+            counts = {**counts, "review_backlog": {"runs": len(backlog)}}
         logger.info(
             "[learning] progress owner=%s lane=%s %s", owner, name, json.dumps(counts, default=str)
         )
