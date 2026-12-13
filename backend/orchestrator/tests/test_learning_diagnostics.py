@@ -94,7 +94,7 @@ def test_reconciliation_keeps_resolved_people_and_new_entity_bindings(monkeypatc
 
     def ask(payload, **kwargs):
         assert payload["context"]["contacts"] == context["contacts"]
-        return {"findings": [result], "deferred_refs": []}
+        return {"findings": [result], "deferred_claims": []}
 
     monkeypatch.setattr(model, "_ask", ask)
     payload = {

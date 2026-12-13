@@ -238,7 +238,7 @@ def test_full_finding_response_splits_before_committing_or_reconciling(database,
 
     def ask(*args, **kw):
         calls.append(1)
-        return {"findings": [{}] * 20, "deferred_refs": []}
+        return {"findings": [{}] * 20, "deferred_claims": []}
 
     monkeypatch.setattr(model, "_ask", ask)
     with pytest.raises(model.SourceBatchSplit) as exc:

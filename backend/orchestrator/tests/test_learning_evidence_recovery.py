@@ -143,7 +143,7 @@ def test_scheduled_citations_allow_short_replies_only_for_completion_and_attenda
     sources = [{"ref": "a", "text_spans": ["OK", "Confirmed at noon"]}]
     item = finding({"ref": "a", "text": "OK"}, kind=kind, confidence="high", project_goal=None, project_status=None)
     item["evidence"] = [{"ref": "a", "span_index": 0, "quote": None}]
-    output = {"findings": [item], "deferred_refs": []}
+    output = {"findings": [item], "deferred_claims": []}
     for spans in (["OK"], ["OK", "Confirmed at noon"]):
         sources[0]["text_spans"] = spans
         check = Draft202012Validator(model.request_schema(False, sources))

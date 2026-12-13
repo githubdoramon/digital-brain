@@ -169,6 +169,10 @@ def test_upgrade_recovers_cancelled_followup_ownership_and_revokes_leases(databa
         )
         # Even a fresh historical seeder must respect ownership.
         conn.execute("DELETE FROM knowledge_learning")
+    from tests.test_intelligence import install_waits
+
+    with database() as conn:
+        install_waits(conn)
     knowledge_jobs.initialize_owner(OWNER)
     assert knowledge_jobs.claim([OWNER]) is None
 

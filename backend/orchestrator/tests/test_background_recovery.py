@@ -77,7 +77,7 @@ def test_knowledge_prompt_omits_work_actions_and_wire_fields_without_weakening_v
 
     def ask(prompt, **kwargs):
         calls.append(kwargs)
-        return {"findings": [], "deferred_refs": []}
+        return {"findings": [], "deferred_claims": []}
 
     monkeypatch.setattr(model, "call_llm_json", ask)
     model._ask(

@@ -16,6 +16,7 @@ from tests.test_intelligence import (  # noqa: F401
     OWNER,
     context,
     database,
+    deferred,
     finding,
     ingest,
     run,
@@ -266,7 +267,7 @@ def test_chat_clarification_retries_deferred_source_with_original_evidence(datab
 
     def defer(owner, batch, **kwargs):
         first.append(batch[0])
-        return {"deferred_refs": [batch[0]["ref"]]}, []
+        return deferred(batch[0]["ref"]), []
 
     monkeypatch.setattr(jobs.intelligence_model, "analyze", defer)
     assert jobs.process_once([OWNER])
@@ -276,6 +277,8 @@ def test_chat_clarification_retries_deferred_source_with_original_evidence(datab
         conn.execute(
             "INSERT INTO conversation_messages(thread_id,role,content) VALUES('thread','user','I mean Alex Carter.')"
         )
+
+    jobs.initialize_owner(OWNER)
 
     def learn(owner, batch, **kwargs):
         assert any("I mean Alex Carter." in r["text"] for r in batch)
@@ -289,7 +292,7 @@ def test_chat_clarification_retries_deferred_source_with_original_evidence(datab
             }
             for r in batch
         ]
-        return {}, [{**finding(original), "subject_ref": "contact:alex", "evidence": evidence}]
+        return {"wait_outcome":"resolved"}, [{**finding(original), "subject_ref": "contact:alex", "evidence": evidence}]
 
     monkeypatch.setattr(jobs.intelligence_model, "analyze", learn)
     assert jobs.process_once([OWNER])
@@ -322,23 +325,25 @@ def test_deferred_revisit_requires_new_context_in_same_owner_scope(database):
             """INSERT INTO intelligence_sources(kind,entity_id,owner_email,fingerprint,payload,observed_at)
                VALUES ('message','old-msg',%s,'m','{"text":"first","conversation_id":"conversation"}',now()-interval '2 hours'),
                       ('chat','old-chat',%s,'c','{"text":"first","thread_id":"thread"}',now()-interval '2 hours'),
-                      ('event','same-event',NULL,'e','{"text":"first"}',now()-interval '2 hours'),
+                      ('event','same-event',%s,'e','{"text":"first"}',now()-interval '2 hours'),
                       ('chat','unresolved',%s,'u','{"text":"first","thread_id":"unrelated"}',now()-interval '2 hours')""",
-            (OWNER, OWNER, OWNER),
+            (OWNER, OWNER, OWNER, OWNER),
         )
         conn.execute(
             """INSERT INTO knowledge_learning(user_email,source_id,part,status,attempts,next_attempt_at,historical)
                SELECT %s,source_id,0,'deferred',2,now()-interval '1 hour',true FROM intelligence_sources""",
             (OWNER,),
         )
+        conn.execute("""INSERT INTO knowledge_waits(user_email,source_id,part,claim_key,claim,contacts,checked_at)
+            SELECT user_email,source_id,part,'test','{}','{}',next_attempt_at FROM knowledge_learning""")
         conn.execute(
             """INSERT INTO intelligence_sources(kind,entity_id,owner_email,fingerprint,payload,observed_at)
-               VALUES ('message','reply',NULL,'mr','{"text":"new","conversation_id":"conversation"}',now()),
+               VALUES ('message','reply',%s,'mr','{"text":"new","conversation_id":"conversation"}',now()),
                       ('chat','followup',%s,'cr','{"text":"new","thread_id":"thread"}',now()),
-                      ('event','same-event',NULL,'er','{"text":"new"}',now()),
+                      ('event','same-event',%s,'er','{"text":"new"}',now()),
                       ('chat','foreign',%s,'f','{"text":"new","thread_id":"unrelated"}',now()),
                       ('chat','older',%s,'o','{"text":"old","thread_id":"unrelated"}',now()-interval '90 minutes')""",
-            (OWNER, OTHER, OWNER),
+            (OWNER, OWNER, OWNER, OTHER, OWNER),
         )
     jobs.initialize_owner(OWNER)
     with database() as conn:
@@ -365,7 +370,12 @@ def test_ambiguous_person_is_skipped_without_dropping_clear_fact(database):
     clear = {**finding(batch[0]), "predicate": "laptop_preference"}
     fs = intelligence.validate_findings({"findings": [unclear, clear]}, batch, ctx)
     assert len(fs) == 1 and fs[0]["subject_ref"] == "self"
-    assert ctx["deferred_refs"] == [batch[0]["ref"]]
+    claim, = ctx["deferred_claims"]
+    assert claim["ref"] == batch[0]["ref"]
+    assert set(claim["candidate_refs"]) == {"contact:alex", "contact:other-alex"}
+    intelligence.apply_batch(OWNER, run(database), batch, ctx, fs)
+    with database() as conn:
+        assert conn.execute("SELECT claim FROM knowledge_waits").fetchone()["claim"] == claim
 
 
 def test_backfill_revisits_all_sources_once_and_yields_to_live_chat(database):

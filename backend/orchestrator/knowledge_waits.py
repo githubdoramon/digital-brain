@@ -1,0 +1,223 @@
+"""Private, per-claim questions. Only a fresh validated finding can become knowledge."""
+
+from collections import Counter
+
+from psycopg.types.json import Jsonb
+
+import graph_archive_links as archive
+import intelligence
+from observability.diagnostics import diagnostic
+from observability.logger import get_runtime_logger
+
+logger = get_runtime_logger(__name__)
+
+
+def receipt(job):
+    return job["user_email"], job["source_id"], job["part"]
+
+
+def register(cur, job, claims, seen, *, changed=False):
+    """Keep distinct questions on one receipt independent, even across scheduled reviews."""
+    counts = Counter()
+    for claim in claims:
+        if claim["ref"] != f"{job['source_id']}:{job['part']}":
+            continue
+        key = intelligence.key(claim["statement"].casefold().strip())
+        cur.execute(
+            """INSERT INTO knowledge_waits(user_email,source_id,part,claim_key,claim,contacts,seen,wake,checked_at)
+            VALUES(%s,%s,%s,%s,%s,%s,%s,%s,coalesce(%s,now()))
+            ON CONFLICT(user_email,source_id,part,claim_key) DO NOTHING""",
+            (
+                *receipt(job),
+                key,
+                Jsonb(claim),
+                claim["candidate_refs"],
+                list(seen),
+                Jsonb({"contact": "contact_created"})
+                if changed and claim["reason"] == "pending_contact"
+                else None,
+                job.get("started_at"),
+            ),
+        )
+        counts[claim["reason"]] += cur.rowcount
+    if counts:
+        logger.info("[learning] claims_deferred reasons=%s", dict(counts))
+
+
+def signal(cur, owner, contacts, evidence):
+    """A graph subject is a discovery hint. Supply the cited source, never the derived fact."""
+    refs = {ref for ref in contacts if ref.startswith("contact:")}
+    identities = [ref.removeprefix("identity:") for ref in contacts if ref.startswith("identity:")]
+    if identities:
+        # Match the indexed native identity first. Read only current graph assignments.
+        table = f"({archive.IDENTITY_LOOKUP})" if archive.ENABLED else archive.IDENTITIES
+        cur.execute(
+            f"""SELECT i.contact_id FROM {table} i JOIN messaging_accounts a USING(account_id)
+                     WHERE i.identity_id=ANY(%s) AND a.user_email=%s AND i.contact_id IS NOT NULL""",
+            (identities, owner),
+        )
+        refs.update("contact:" + r["contact_id"] for r in cur.fetchall())
+    if not refs:
+        return
+    for e in evidence:
+        ref = f"{e['source_id']}:{e.get('part', 0)}"
+        cur.execute(
+            """UPDATE knowledge_waits SET wake=coalesce(wake,'{}') || jsonb_build_object(%s::text,'contact_evidence')
+            WHERE user_email=%s AND contacts && %s::text[] AND source_id<>%s
+              AND NOT (%s=ANY(seen)) AND NOT coalesce(wake ? %s,false)""",
+            (ref, owner, sorted(refs), e["source_id"], ref, ref),
+        )
+        if cur.rowcount:
+            logger.info("[learning] claim_matches reason=contact_evidence count=%d", cur.rowcount)
+
+
+def revisit(cur, owner):
+    # Look up new revisions and nearby conversation turns through separate indexes.
+    # An unrelated arrival months later cannot restart an entire conversation.
+    nearby = " UNION ALL ".join(
+        f"""SELECT neighbor.source_id::text||':0','conversation'
+        FROM LATERAL (
+          SELECT x.source_id,x.observed_at,x.fingerprint
+          FROM intelligence_sources x WHERE x.kind=s.kind AND x.owner_email=w.user_email
+            AND x.learning_context_id=s.learning_context_id AND x.duplicate_of_source_id IS NULL
+            AND (x.learning_at,x.source_id) {op} (s.learning_at,s.source_id)
+            AND x.learning_at BETWEEN s.learning_at-interval '2 days' AND s.learning_at+interval '7 days'
+            AND knowledge_source_learnable(x.payload)
+          ORDER BY x.learning_at {order},x.source_id {order} LIMIT 3
+        ) neighbor WHERE neighbor.observed_at>w.checked_at AND neighbor.fingerprint<>s.fingerprint"""
+        for op, order in (("<", "DESC"), (">", "ASC"))
+    )
+    replies = (
+        ""
+        if not archive.ENABLED
+        else """
+        UNION ALL
+        SELECT candidate.source_id::text||':0','reply' FROM LATERAL (
+        SELECT x.source_id,o.node_id AS original,reply.node_id AS answer
+        FROM graph_node_origins o
+        JOIN graph_structure edge ON edge.object_id=o.node_id AND edge.predicate='REPLY_TO'
+        JOIN graph_node_origins reply ON reply.node_id=edge.basis_id AND reply.relation='messaging_messages'
+        JOIN intelligence_sources x ON x.kind='message' AND x.entity_id=reply.row_key->>0
+        WHERE s.kind='message' AND o.relation='messaging_messages' AND o.row_key=jsonb_build_array(s.entity_id)
+          AND x.owner_email=w.user_email AND x.observed_at>w.checked_at AND x.duplicate_of_source_id IS NULL
+          AND knowledge_source_learnable(x.payload) OFFSET 0
+        ) candidate WHERE graph_can_read_nodes(ARRAY[candidate.original,candidate.answer])
+    """
+    )
+    cur.execute(
+        f"""WITH matches AS MATERIALIZED (
+          SELECT w.source_id,w.part,w.claim_key,n.ref,n.reason
+          FROM knowledge_waits w JOIN intelligence_sources s USING(source_id)
+          CROSS JOIN LATERAL (
+            SELECT x.source_id::text||':0' AS ref,'revision' AS reason
+            FROM intelligence_sources x WHERE x.kind=s.kind AND x.entity_id=s.entity_id
+              AND x.owner_email=w.user_email AND x.source_id>s.source_id AND x.observed_at>w.checked_at
+              AND x.duplicate_of_source_id IS NULL AND knowledge_source_learnable(x.payload)
+            UNION ALL
+            {nearby}
+            {replies}
+          ) n
+          WHERE w.user_email=%s AND s.owner_email=w.user_email AND s.duplicate_of_source_id IS NULL
+            AND NOT (n.ref=ANY(w.seen)) AND NOT coalesce(w.wake ? n.ref,false)
+        ), grouped AS (
+          SELECT source_id,part,claim_key,jsonb_object_agg(ref,reason) AS signals
+          FROM matches GROUP BY 1,2,3
+        ) UPDATE knowledge_waits w SET wake=coalesce(wake,'{{}}') || g.signals
+          FROM grouped g WHERE w.user_email=%s AND (w.source_id,w.part,w.claim_key)=(g.source_id,g.part,g.claim_key)""",
+        (owner, owner),
+    )
+    cur.execute(
+        """UPDATE knowledge_learning j SET status='pending',attempts=0,next_attempt_at=now()
+        WHERE user_email=%s AND status='deferred' AND EXISTS (
+          SELECT FROM knowledge_waits w WHERE (w.user_email,w.source_id,w.part)=(j.user_email,j.source_id,j.part)
+          AND w.wake IS NOT NULL)""",
+        (owner,),
+    )
+    return cur.rowcount
+
+
+def select(cur, job):
+    # Direct identity changes and accepted contact edits already wake the receipt.
+    cur.execute(
+        """SELECT claim_key,claim,wake FROM knowledge_waits
+           WHERE (user_email,source_id,part)=(%s,%s,%s)
+           ORDER BY wake IS NULL,checked_at,claim_key LIMIT 1""",
+        receipt(job),
+    )
+    row = cur.fetchone()
+    if not row:
+        return
+    if not row["wake"]:
+        cur.execute(
+            """UPDATE knowledge_waits SET wake='{"contact":"identity_change"}'
+            WHERE (user_email,source_id,part)=(%s,%s,%s) AND wake IS NULL""",
+            receipt(job),
+        )
+        row["wake"] = {"contact": "identity_change"}
+    job["wait"] = row
+
+
+def selected_refs(wait):
+    refs = sorted(
+        (r for r in wait["wake"] if r != "contact"),
+        key=lambda r: (wait["wake"][r] == "conversation", -int(r.split(":")[0])),
+    )
+    # Leave additional signals queued until actually considered.
+    return refs[:4]
+
+
+def finish(cur, job, outcome, seen, claims):
+    wait = job["wait"]
+    handled = list(set(selected_refs(wait)) | set(seen) | {"contact"})
+    # Preserve the original question and evidence. A clarification can narrow
+    # or expand the supplied candidates before another source resolves it.
+    updated = wait["claim"]
+    if len(claims) == 1 and claims[0]["ref"] == updated["ref"]:
+        updated = {
+            **updated,
+            "missing": claims[0]["missing"],
+            "reason": claims[0]["reason"],
+            "candidate_refs": claims[0]["candidate_refs"] or updated["candidate_refs"],
+        }
+    if outcome == "stale":
+        cur.execute(
+            "DELETE FROM knowledge_waits WHERE (user_email,source_id,part)=(%s,%s,%s)",
+            receipt(job),
+        )
+    elif outcome in {"resolved", "unsupported"}:
+        cur.execute(
+            """DELETE FROM knowledge_waits WHERE (user_email,source_id,part,claim_key)=(%s,%s,%s,%s)""",
+            (*receipt(job), wait["claim_key"]),
+        )
+    else:
+        cur.execute(
+            """UPDATE knowledge_waits SET wake=nullif(wake-%s::text[],'{}'::jsonb),
+               seen=ARRAY(SELECT DISTINCT unnest(seen || %s::text[])),checked_at=%s,claim=%s,contacts=%s
+               WHERE (user_email,source_id,part,claim_key)=(%s,%s,%s,%s)""",
+            (
+                handled,
+                list(set(seen) | set(handled)),
+                job["started_at"],
+                Jsonb(updated),
+                updated["candidate_refs"],
+                *receipt(job),
+                wait["claim_key"],
+            ),
+        )
+    logger.info(
+        "[learning] claim_review reason=%s triggers=%s outcome=%s",
+        wait["claim"]["reason"],
+        sorted(set(wait["wake"].values())),
+        outcome,
+    )
+    diagnostic("knowledge_claim_review", claim=wait["claim"], wake=wait["wake"], outcome=outcome)
+
+
+def status(cur, job):
+    cur.execute(
+        """SELECT count(*) AS total,bool_or(wake IS NOT NULL) AS ready FROM knowledge_waits
+            WHERE (user_email,source_id,part)=(%s,%s,%s)""",
+        receipt(job),
+    )
+    row = cur.fetchone()
+    return "pending" if row["ready"] else "deferred" if row["total"] else "done"

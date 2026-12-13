@@ -456,6 +456,8 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
                 {r["contact_id"] for r in people}
                 | {r["payload"].get("contact_id") for r in batch}
                 | {ident for r in batch for ident in r["payload"].get("confirmed_contact_ids", [])}
+                | {ref.removeprefix("contact:") for r in batch
+                   for ref in r.get("pending_claim", {}).get("candidate_refs", [])}
             )
             - {None}
         )
@@ -975,8 +977,15 @@ def validate_findings(result, batch, context, *, knowledge_only=False):
         if f["kind"] == "knowledge":
             import knowledge
 
-            if knowledge.ambiguous_contact(f, context, e):
-                context.setdefault("deferred_refs", []).extend(x["ref"] for x in f["evidence"])
+            if candidates := knowledge.ambiguous_candidates(f, context, e):
+                primary = {r["ref"] for r in batch if not r.get("supporting")}
+                citations = [x["ref"] for x in f["evidence"]]
+                if anchor := next((ref for ref in citations if ref in primary), None):
+                    context.setdefault("deferred_claims", []).append({
+                        "ref": anchor, "statement": f["statement"][:400],
+                        "reason": "ambiguous_person", "missing": "Which contact does the shared name refer to?",
+                        "candidate_refs": candidates, "supporting_refs": [r for r in citations if r != anchor],
+                    })
                 continue
             f = {**f, **knowledge.validate_entities(f, context, e)}
             labels = knowledge_prose.context_labels(context)
@@ -1082,21 +1091,24 @@ def apply_batch(owner, run, batch, context, findings, *, review=False, advance_r
             else:
                 outcome = _save_proposal(cur, owner, f)
             counts[outcome or "findings_skipped"] += 1
-        for ref in context.get("deferred_refs", []):
+        import knowledge_waits
+
+        claims = context.get("deferred_claims", [])
+        for ref in dict.fromkeys(c["ref"] for c in claims):
             row = next((r for r in batch if r["ref"] == ref), None)
-            if row:
+            if row and _current(cur, row, owner):
                 cur.execute(
                     """INSERT INTO knowledge_learning(user_email,source_id,part,status,historical)
-                    VALUES(%s,%s,%s,%s,TRUE) ON CONFLICT(user_email,source_id,part)
-                    DO UPDATE SET status=EXCLUDED.status,next_attempt_at=NOW(),
-                        attempts=CASE WHEN EXCLUDED.status='pending' THEN 0 ELSE knowledge_learning.attempts END""",
-                    (
-                        owner,
-                        row["source_id"],
-                        row["part"],
-                        "pending" if counts["contact_changes_applied"] else "deferred",
-                    ),
+                    VALUES(%s,%s,%s,'deferred',TRUE) ON CONFLICT(user_email,source_id,part)
+                    DO UPDATE SET status='deferred',next_attempt_at=NOW()
+                    WHERE knowledge_learning.status IN ('done','deferred') RETURNING *""",
+                    (owner, row["source_id"], row["part"]),
                 )
+                if job := cur.fetchone():
+                    knowledge_waits.register(
+                        cur, {**job, "started_at": run.get("cutoff")}, claims,
+                        [r["ref"] for r in batch], changed=counts["contact_changes_applied"],
+                    )
         for r in batch:
             cur.execute(
                 """DELETE FROM intelligence_failures WHERE user_email=%s AND source_id=%s
@@ -1207,9 +1219,14 @@ def _save_knowledge(cur, owner, f):
     cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("knowledge:" + owner,))
     if graph_tasks.enabled():
         import graph_knowledge
-        return graph_knowledge.save(cur, owner, f)
-    outcome = _save_knowledge_base(cur, owner, f)
-    knowledge.decorate(cur, owner, f, outcome)
+        outcome = graph_knowledge.save(cur, owner, f)
+    else:
+        outcome = _save_knowledge_base(cur, owner, f)
+        knowledge.decorate(cur, owner, f, outcome)
+    if outcome in {"facts_created", "facts_updated", "facts_supported"}:
+        import knowledge_waits
+
+        knowledge_waits.signal(cur, owner, [f["subject_ref"], *f.get("related_subjects", [])], f["evidence"])
     return outcome
 
 

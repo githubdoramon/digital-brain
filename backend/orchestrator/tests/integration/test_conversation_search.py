@@ -463,7 +463,7 @@ async def test_chat_resumes_persisted_goal_and_correction_after_detours(database
             "confidence": 0.99,
             "pre_resolve_contacts": False,
             **{key: False for key in response_format["json_schema"]["schema"]["required"] if key.startswith("read_")},
-            "workspace_relation": "side" if question.startswith("Quick aside") else "continue",
+            "workspace_relation": _relation,
             "workspace_note_kind": "correction" if question == correction else "follow_up",
             "needs_saved_notes": question == resume,
         }
@@ -496,8 +496,11 @@ async def test_chat_resumes_persisted_goal_and_correction_after_detours(database
     monkeypatch.setattr(AgentController, "_call_llm", respond)
     monkeypatch.setattr(AgentController, "_stream_llm", stream)
 
-    turns = [goal, correction, *(f"Quick aside, define term {i}." for i in range(7)), resume]
-    for i, question in enumerate(turns):
+    # The fixture already has a watering goal. Script the semantic router
+    # to replace it on the first turn and resume the handover after detours.
+    turns = [(goal, "replace"), (correction, "continue"),
+             *((f"Quick aside, define term {i}.", "side") for i in range(7)), (resume, "continue")]
+    for i, (question, _relation) in enumerate(turns):
         args = {"question": question, "session_id": "current", "user_email": "user@example.com"}
         if i % 2:
             events = [event async for event in llm.answer_question_stream(**args)]

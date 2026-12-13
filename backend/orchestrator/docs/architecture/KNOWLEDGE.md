@@ -120,8 +120,9 @@ repetition/whitespace loops; no partial result is salvaged from those responses.
 
 Primary source text is never truncated to fit. Oversized primary batches split while
 retaining nearby clarification as supporting evidence. Chat learning reads the
-nearest three earlier/later messages, with at most 1,500 characters per supporting
-message; those messages keep their own independent full learning jobs. Supporting
+nearest three earlier/later messages by source time and source ID, with at most
+1,500 characters per ordinary neighbor. A claim review keeps its cited and triggering
+chunks in full. In both paths, those messages keep their own independent full learning jobs. Supporting
 messages can clarify a primary assertion but cannot independently create findings
 for that job. A rejection reduces optional context before retrying/splitting; an
 individual unsplittable input retains its failure instead of receiving a success
@@ -183,10 +184,10 @@ Other source kinds and current chat learning retain individual claims. Each batc
 counts as one fairness turn. Primary parts retain their complete source chunk;
 at most six deduplicated neighboring parts provide supporting context. The shared
 extractor still enforces its model input budget and knowledge-only permissions.
-Every claimed part has its own receipt, retry budget and deferred identity state.
+Every claimed part has its own receipt and retry budget. Each unresolved claim has its own wait.
 All claimed leases are checked before applying findings atomically: losing one
 lease discards the whole result for safe retry, while extraction failure advances
-no receipt. A successful batch can commit clear facts while only ambiguous parts
+no receipt. A successful batch can commit clear facts while individual claims
 wait for clarification. Completed, delayed, exhausted and deferred parts are never
 consumed as new primary work. Start/completion logs include batch part counts,
 reclaimed part counts and bounded source sizes; worker status exposes lease,
@@ -249,11 +250,34 @@ that creates a contact retries its own deferred facts once with fresh contact co
 an unchanged replay does not repeat that wakeup. Further facts about that person can
 therefore attach without waiting for a new user message.
 
-Ambiguous person facts are omitted, while clear facts from the same source may
-commit. Chat asks for clarification. Deferred source parts are retried when the
-same conversation receives new context or an identity is linked. No unresolved
-knowledge item is created. Original assertions and later clarifications retain
-their own source dates and exact evidence links.
+### Claim review and recovery in 0134
+
+Migration 0134 requeues previously deferred, learnable, nonduplicate parts once.
+The existing age, on-demand, fairness, lease and knowledge-only rules still apply.
+Successful receipts and failed work stay untouched. Each blocked durable assertion
+gets a private `knowledge_waits` row with its original source part, tentative
+statement, missing clarification, reason, candidate contacts and supporting refs.
+A source receipt remains deferred while it has unanswered claims and no new signal.
+An empty extraction creates no wait. Generated questions never serve as evidence.
+
+The worker checks the three nearest turns on each side within two days before and
+seven days after the assertion, plus direct graph replies beyond that neighborhood
+and revisions of the original record. Accepted facts about candidate contacts,
+including through a linked identity, can supply evidence from other conversations
+or sources. Contact notes, confirmed contact IDs and identity changes also prompt
+review. Without a known link, the worker cannot connect arbitrary mentions across
+sources. It never uses a shared contact alone as proof.
+
+One review handles one claim. It includes up to four triggering source parts,
+retains additional signals and rechecks ownership and current evidence. A new
+source clarification must be cited alongside the original assertion. A resolved
+claim closes only after the validated finding commits. An explicit unsupported
+decision retires that question, and stale originals retire their waits. A still
+ambiguous claim retains its dependencies and seen references. Other claims on
+the same receipt keep their own signals. Progress exposes claim totals and
+signalled counts by reason in `knowledge_waits`. Worker logs report
+`claims_deferred`, `claim_matches` and `claim_review`. Detailed local learning
+diagnostics include the question and trigger refs when enabled.
 
 ## Summaries, retrieval and deletion
 
@@ -489,7 +513,7 @@ profiles/entities, retaining source-linked identities/relationships and every li
 name/alias match rather than choosing among ambiguous names. Reconciliation retains
 its independent retrieval and controller checks use complete original records.
 
-Prompts explicitly demonstrate the empty result (`findings` and `deferred_refs`),
+Prompts explicitly demonstrate the empty result (`findings` and `deferred_claims`),
 request one compact object followed by termination, and discourage expanding
 acknowledgements into speculative facts. They do not lower reasoning effort or
 weaken grounded inference. Instructions alone do not establish why a provider emits
@@ -529,7 +553,7 @@ previous full-size defaults rise to 48. Extraction that fills all twenty finding
 from multiple primary sources is split before reconciliation/commit so a saturated
 response cannot silently receipt the rest of that group. Single-source extraction still
 has the existing bounded twenty-finding contract. The response permits up to 64
-clarification references so a larger ambiguous batch cannot lose its deferred markers.
+deferred claims. Filling that limit also splits a multi-part batch.
 
 WhatsApp imports already cover roughly six months, so the horizon alone may remove
 little messaging work. Review-loop recovery removes repeated calls; larger bounded

@@ -533,6 +533,10 @@ def source_is_current(cur, row, owner, *, lock=True):
 
 
 def ambiguous_contact(finding, context, evidence):
+    return bool(ambiguous_candidates(finding, context, evidence))
+
+
+def ambiguous_candidates(finding, context, evidence):
     """A shared first name is insufficient to attach a fact to one of several contacts."""
     finding = normalize_finding(finding, context)
     refs = [finding.get("subject_ref", ""), *finding.get("related_subjects", [])]
@@ -545,7 +549,7 @@ def ambiguous_contact(finding, context, evidence):
         if not target:
             continue
         if any(
-            r.get("payload", {}).get("contact_id") == target["contact_id"]
+            not r.get("supporting") and r.get("payload", {}).get("contact_id") == target["contact_id"]
             for r in context.get("source_context", [])
         ):
             continue
@@ -558,8 +562,9 @@ def ambiguous_contact(finding, context, evidence):
             and re.search(r"\b" + re.escape(first) + r"\b", text)
             and sum(c["display_name"].casefold().split()[:1] == [first] for c in people) > 1
         ):
-            return True
-    return False
+            return [contact_ref(c["contact_id"]) for c in people
+                    if c["display_name"].casefold().split()[:1] == [first]]
+    return []
 
 
 def contact_matches(owner, query, limit=40):

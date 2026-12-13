@@ -17,6 +17,7 @@ import intelligence_model
 import knowledge
 import knowledge_batching
 import knowledge_prose
+import knowledge_waits
 import learning_fairness
 import learning_ownership
 import llm_admission
@@ -128,31 +129,9 @@ def initialize_owner(owner):
 
 
 def revisit_deferred(cur, owner):
-    # The personal graph has an exact owner on every source. This also lets
-    # PostgreSQL probe the owner/thread and owner/conversation expression indexes.
-    if graph_archive.ENABLED:
-        source_owner = "n.owner_email=j.user_email"
-        same_context = "n.kind=s.kind AND n.learning_context_id=s.learning_context_id"
-    else:
-        source_owner = "(n.owner_email IS NULL OR n.owner_email=j.user_email)"
-        same_context = """n.kind=s.kind AND (
-            (n.kind='chat' AND n.payload->>'thread_id'=s.payload->>'thread_id') OR
-            (n.kind='message' AND n.payload->>'conversation_id'=s.payload->>'conversation_id'))"""
     started = time.monotonic()
-    learning_activity.execute(
-        cur, "revisit_deferred_sources",
-        f"""UPDATE knowledge_learning j SET status='pending',attempts=0,next_attempt_at=NOW()
-            FROM intelligence_sources s WHERE j.user_email=%s AND j.source_id=s.source_id AND j.status='deferred'
-              AND s.duplicate_of_source_id IS NULL AND (
-                EXISTS(SELECT FROM intelligence_sources n
-                    WHERE n.kind=s.kind AND n.entity_id=s.entity_id AND n.source_id>s.source_id
-                      AND {source_owner} AND n.duplicate_of_source_id IS NULL AND n.observed_at>j.next_attempt_at)
-                OR (s.kind IN ('chat','message') AND EXISTS(SELECT FROM intelligence_sources n
-                    WHERE {same_context} AND {source_owner} AND n.source_id>s.source_id
-                      AND n.duplicate_of_source_id IS NULL AND n.observed_at>j.next_attempt_at)))""",
-        (owner,),
-    )
-    source_count = cur.rowcount
+    with learning_activity.stage("revisit_deferred_sources"):
+        source_count = knowledge_waits.revisit(cur, owner)
     sources_ms = (time.monotonic()-started)*1000
     started = time.monotonic()
     if graph_archive.ENABLED:
@@ -223,15 +202,17 @@ def claim(owners, *, batched=False):
         if not row:
             return None
         row = dict(row)
-        rows = knowledge_batching.select(cur, row) if batched else [row]
+        knowledge_waits.select(cur, row)
+        rows = knowledge_batching.select(cur, row) if batched and not row.get("wait") else [row]
         token = uuid4().hex
         for item in rows:
             cur.execute(
                 f"""UPDATE knowledge_learning SET status='running',attempts=attempts+1,
                 lease_token=%s,lease_until=NOW()+{LEASE_INTERVAL_SQL},started_at=NOW()
-                WHERE user_email=%s AND source_id=%s AND part=%s""",
+                WHERE user_email=%s AND source_id=%s AND part=%s RETURNING started_at""",
                 (token, item["user_email"], item["source_id"], item["part"]),
             )
+            item["started_at"] = cur.fetchone()["started_at"]
         learning_fairness.record_claim(cur, "knowledge", row["user_email"], row["historical"])
         conn.commit()
         claimed = [{**item, "lease_token": token} for item in rows]
@@ -247,29 +228,39 @@ def source_batch(job):
         )
         original = dict(cur.fetchone())
         rows = [original]
-        if original["kind"] in {"chat", "message"}:
-            field = "thread_id" if original["kind"] == "chat" else "conversation_id"
-            for operator, count in (("<", 3), (">", 3)):
-                order = "DESC" if operator == "<" else "ASC"
-                # Operators and limits are application constants. The database bounds retrieval.
+        wait = job.get("wait")
+        if wait:
+            original["pending_claim"] = wait["claim"]
+            signals = knowledge_waits.selected_refs(wait)
+            if "contact" not in wait["wake"]:
+                original["clarification_refs"] = signals
+            refs = dict.fromkeys([*signals, *wait["claim"]["supporting_refs"]])
+            refs.pop(f"{job['source_id']}:{job['part']}", None)
+            if refs:
+                pairs = [tuple(map(int, ref.split(":"))) for ref in refs]
                 cur.execute(
-                    f"""SELECT * FROM intelligence_sources WHERE kind=%s
-                    AND owner_email=%s AND knowledge_source_learnable(payload) AND payload->>%s=%s AND source_id {operator} %s
-                    ORDER BY source_id {order} LIMIT %s""",
-                    (
-                        original["kind"],
-                        job["user_email"],
-                        field,
-                        original["payload"].get(field),
-                        original["source_id"],
-                        count,
-                    ),
+                    """SELECT s.*,r.part AS support_part FROM
+                    unnest(%s::bigint[],%s::integer[]) r(source_id,part)
+                    JOIN intelligence_sources s USING(source_id) WHERE s.owner_email=%s
+                    AND s.duplicate_of_source_id IS NULL AND knowledge_source_learnable(s.payload)""",
+                    ([key for key, _ in pairs], [part for _, part in pairs], job["user_email"]),
+                )
+                rows.extend({**r, "required_support": True} for r in cur.fetchall())
+        if original["kind"] in {"chat", "message"} and original.get("learning_context_id"):
+            for operator, order in (("<", "DESC"), (">", "ASC")):
+                cur.execute(
+                    f"""SELECT * FROM intelligence_sources WHERE kind=%s AND owner_email=%s
+                    AND learning_context_id=%s AND duplicate_of_source_id IS NULL
+                    AND knowledge_source_learnable(payload) AND (learning_at,source_id) {operator} (%s,%s)
+                    ORDER BY learning_at {order},source_id {order} LIMIT 3""",
+                    (original["kind"], job["user_email"], original["learning_context_id"],
+                     original["learning_at"], original["source_id"]),
                 )
                 rows.extend(dict(r) for r in cur.fetchall())
         batch = []
         for row in rows:
-            part = job["part"] if row["source_id"] == job["source_id"] else 0
-            supporting = row["source_id"] != job["source_id"]
+            part = row.get("support_part", job["part"] if row is original else 0)
+            supporting = row is not original
             text = row["payload"].get("text", "") or ""
             batch.append(
                 {
@@ -279,7 +270,7 @@ def source_batch(job):
                     "supporting": supporting,
                     "text": text[
                         part * intelligence.CHUNK_SIZE : (part + 1) * intelligence.CHUNK_SIZE + 400
-                    ][: 1500 if supporting else intelligence.CHUNK_SIZE + 400],
+                    ][: 1500 if supporting and not row.get("required_support") else intelligence.CHUNK_SIZE + 400],
                     "actionable": False,
                     "skip": not intelligence._current(cur, row, job["user_email"]),
                 }
@@ -367,7 +358,18 @@ def process_once(owners):
     try:
         with learning_activity.stage("learn", historical=job["historical"], parts=len(jobs)), _heartbeat(job, jobs=jobs):
             batch = knowledge_batching.sources(jobs, source_batch)
-            needs_model = bool(intelligence_model.eligible_sources(batch))
+            eligible = intelligence_model.eligible_sources(batch)
+            primary_current = any(not r.get("supporting") for r in eligible)
+            if wait := job.get("wait"):
+                # Deleted or excluded triggers supply no new information. A
+                # missing primary may never promote supporting text to evidence.
+                has_trigger = "contact" in wait["wake"] or any(
+                    r["ref"] in knowledge_waits.selected_refs(wait) for r in eligible
+                )
+                if not primary_current or not has_trigger:
+                    batch = [{**r, "skip": True} for r in batch]
+                    eligible = []
+            needs_model = primary_current and bool(eligible)
             if needs_model and not llm_admission.background_ready():
                 raise llm_admission.BackgroundDeferred("background_wait", 1)
             logger.info(
@@ -405,6 +407,14 @@ def process_once(owners):
                     for r in batch
                     if intelligence._current(cur, r, job["user_email"])
                 }
+                for r in batch:
+                    if r.get("supporting") or r["source_id"] not in current:
+                        continue
+                    linked = set(r["payload"].get("confirmed_contact_ids", []))
+                    if r["kind"] == "contact_note":
+                        linked.add(r["entity_id"])
+                    if linked:
+                        knowledge_waits.signal(cur, job["user_email"], ["contact:" + c for c in linked], [r])
                 contacts_changed = False
                 effects = Counter()
                 for f in findings:
@@ -419,14 +429,27 @@ def process_once(owners):
                             contacts_changed |= outcome == "contact_changes_applied"
                     else:
                         effects["stale_source_skipped"] += 1
-                deferred = set(context.get("deferred_refs", []))
+                claims = context.get("deferred_claims", [])
+                deferred = {c["ref"] for c in claims}
+                seen = [r["ref"] for r in eligible if r["source_id"] in current]
                 statuses = []
                 for item in jobs:
-                    status = (
-                        "deferred" if f"{item['source_id']}:{item['part']}" in deferred else "done"
-                    )
-                    if status == "deferred" and contacts_changed:
-                        status = "pending"
+                    ref = f"{item['source_id']}:{item['part']}"
+                    if item.get("wait"):
+                        outcome = context.get("wait_outcome", "waiting")
+                        if item["source_id"] not in current or not primary_current:
+                            outcome = "stale"
+                        elif outcome == "resolved" and not any(effects[k] for k in (
+                            "facts_created", "facts_updated", "facts_supported"
+                        )):
+                            outcome = "waiting"
+                        knowledge_waits.finish(cur, item, outcome, seen, claims)
+                        status = knowledge_waits.status(cur, item)
+                    elif ref in deferred and ref in seen:
+                        knowledge_waits.register(cur, item, claims, seen, changed=contacts_changed)
+                        status = knowledge_waits.status(cur, item)
+                    else:
+                        status = "done"
                     cur.execute(
                         """UPDATE knowledge_learning SET status=%s,lease_until=NULL,lease_token=NULL,
                             error_code=NULL,next_attempt_at=NOW(),last_success_at=NOW(),

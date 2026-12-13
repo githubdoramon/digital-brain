@@ -154,6 +154,11 @@ def run():
         ]
         with as_viewer(OWNER), db.get_conn() as conn:
             conn.execute("INSERT INTO intelligence_state(user_email) VALUES(%s) ON CONFLICT DO NOTHING", (OWNER,))
+            replay = conn.execute("""INSERT INTO intelligence_sources(kind,entity_id,owner_email,fingerprint,payload)
+                VALUES ('message','wait-test',%s,'v1','{"text":"An unresolved claim","conversation_id":"trial"}')
+                RETURNING source_id""", (OWNER,)).fetchone()["source_id"]
+            conn.execute("""INSERT INTO knowledge_learning(user_email,source_id,status,attempts)
+                VALUES (%s,%s,'deferred',2)""", (OWNER, replay))
             conn.execute("UPDATE events SET start_date=now()+interval '1 day', summary=repeat('a',5100)")
             conn.execute("UPDATE events SET summary='Changed agenda'")
             conn.execute("INSERT INTO messaging_accounts(account_id,user_email,provider) VALUES('fixture',%s,'whatsapp')", (OWNER,))
@@ -163,10 +168,36 @@ def run():
                        ('fixture','b','anchor',false,1700000000000,'stalled',3,'source_unavailable'),
                        ('fixture','c','anchor',false,1700000000000,'complete',1,'source_exhausted')""")
             conn.commit()
-        assert run_pending_migrations() == ["0120_calendar_and_history.sql", "0121_bounded_recovery.sql", "0122_history_and_recovery_turns.sql", "0123_review_and_alias_coverage.sql", "0124_learning_recovery.sql", "0125_history_reconciliation.sql", "0126_proposal_reads.sql", "0127_whatsapp_alternate_address.sql", "0128_brief_span_replay.sql", "0129_whatsapp_history_probe.sql", "0130_document_enhancement_recovery.sql", "0131_graph_context_reads.sql", "0132_review_context.sql", "0133_learning_candidates.sql"]
+        assert run_pending_migrations() == ["0120_calendar_and_history.sql", "0121_bounded_recovery.sql", "0122_history_and_recovery_turns.sql", "0123_review_and_alias_coverage.sql", "0124_learning_recovery.sql", "0125_history_reconciliation.sql", "0126_proposal_reads.sql", "0127_whatsapp_alternate_address.sql", "0128_brief_span_replay.sql", "0129_whatsapp_history_probe.sql", "0130_document_enhancement_recovery.sql", "0131_graph_context_reads.sql", "0132_review_context.sql", "0133_learning_candidates.sql", "0134_knowledge_waits.sql"]
         with as_viewer(OWNER), db.get_conn() as conn:
             import intelligence
 
+            assert conn.execute("SELECT status,attempts FROM knowledge_learning WHERE source_id=%s",
+                                (replay,)).fetchone() == {"status": "pending", "attempts": 0}
+            conn.execute("""INSERT INTO knowledge_waits(user_email,source_id,part,claim_key,claim,contacts)
+                VALUES (%s,%s,0,'test','{}','{}')""", (OWNER, replay))
+            conn.commit()
+            with as_viewer(OTHER), db.get_conn() as other:
+                assert not other.execute("SELECT 1 FROM knowledge_waits").fetchall()
+            import knowledge_waits
+
+            conn.execute("UPDATE knowledge_learning SET status='deferred' WHERE source_id=%s", (replay,))
+            followup = conn.execute("""INSERT INTO intelligence_sources(kind,entity_id,owner_email,fingerprint,payload)
+                VALUES ('message','wait-reply',%s,'v2','{"text":"An answer","conversation_id":"trial"}')
+                RETURNING source_id""", (OWNER,)).fetchone()["source_id"]
+            assert knowledge_waits.revisit(conn.cursor(), OWNER) == 1
+            assert conn.execute("SELECT wake FROM knowledge_waits").fetchone()["wake"] == {f"{followup}:0":"conversation"}
+            conn.execute("""INSERT INTO messaging_identities(identity_id,account_id,external_id)
+                VALUES ('wait-author','fixture','wait-author')""")
+            conn.execute("SELECT graph_link_identity('wait-author','legacy-contact','manual')")
+            conn.execute("UPDATE knowledge_waits SET wake=NULL,contacts=ARRAY['contact:legacy-contact']")
+            knowledge_waits.signal(conn.cursor(), OWNER, ["identity:wait-author"],
+                                   [{"source_id": followup, "part": 0}])
+            assert conn.execute("SELECT wake FROM knowledge_waits").fetchone()["wake"] == {
+                f"{followup}:0": "contact_evidence"
+            }
+            conn.execute("DELETE FROM intelligence_sources WHERE source_id IN (%s,%s)", (replay,followup))
+            assert not conn.execute("SELECT 1 FROM knowledge_waits").fetchall()
             cursor = conn.execute("""SELECT state,attempts,oldest_timestamp_ms FROM whatsapp_history_cursors
                                      WHERE account_id='fixture' ORDER BY external_chat_id""").fetchall()
             assert [(r["state"], r["attempts"]) for r in cursor] == [("ready",0),("stalled",3),("complete",1)]

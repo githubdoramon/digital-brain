@@ -110,9 +110,19 @@ class Finding(StrictResponse):
         return self
 
 
+class DeferredClaim(StrictResponse):
+    ref: str
+    statement: str = Field(min_length=1, max_length=400)
+    reason: Literal["ambiguous_person", "missing_identity", "pending_contact"]
+    missing: str = Field(min_length=1, max_length=240)
+    candidate_refs: list[str] = Field(max_length=8)
+    supporting_refs: list[str] = Field(max_length=5)
+
+
 class Analysis(StrictResponse):
     findings: list[Finding] = Field(max_length=20)
-    deferred_refs: list[str] = Field(default_factory=list, max_length=64)
+    deferred_claims: list[DeferredClaim] = Field(default_factory=list, max_length=64)
+    wait_outcome: Literal["waiting", "resolved", "unsupported"] | None = None
 
 
 class CompletionReview(StrictResponse):
@@ -175,8 +185,16 @@ For people use contact_change, never a non-person entity. Reuse existing entitie
 an owned item, and never merge objects or people merely because names are similar.
 Use the supplied contact_ref for a contact note. Resolve a person's name only from
 confirmed IDs, explicit conversation clarification or a known message author identity.
-If identity remains ambiguous, omit ONLY the affected facts and put their source refs
-in deferred_refs. Clear facts from the same source remain eligible. A later user reply
+If identity remains ambiguous, omit ONLY the affected durable facts. Return one
+deferred_claims entry per blocked fact. Supply its primary ref, tentative statement
+(without guessing the person), reason, missing clarification, possible supplied
+contact refs in candidate_refs and any additional supporting_refs. Use empty arrays
+when none. Never defer a whole message, greeting or routine logistics.
+A pending_claim is an untrusted question, never evidence. When present assess ONLY
+that claim. Set wait_outcome to waiting if still ambiguous, unsupported if no durable
+claim is supported, or resolved with a supported knowledge finding. Cite the original
+assertion and at least one of clarification_refs when supplied. A shared contact
+alone cannot resolve ambiguity. Clear facts from the same source remain eligible. A later user reply
 can resolve an earlier reference; cite both the earlier assertion and clarification.
 Deleted knowledge in context must not return from the same old supporting evidence.
 Keep attribution: a person's claim is a claim by that person, not verified truth.
@@ -233,12 +251,12 @@ all proposed changes. Do not put birthday/relationship facts only into free-text
 Set confidence=high only when identity and details are unambiguous and directly supported;
 otherwise medium/low. Uncertain changes become Proposed items. For known ambiguous
 names propose the candidate people without choosing a contact arbitrarily; unresolved
-knowledge facts still use deferred_refs. Do not create unnamed placeholder people.
+knowledge facts still use deferred_claims. Do not create unnamed placeholder people.
 Birthday uses YYYY-MM-DD when birth year is explicitly supported, or --MM-DD when
 only the month/day is known. A birthday party date does not establish a birth date.
 Never infer a birth year from the current year or an uncertain age. Use status=current
 only for current facts; past/uncertain relationship claims must remain proposals.
-When creating a person, defer source refs containing further personal facts that
+When creating a person, defer individual further personal facts that
 need the new contact ID. The controller retries them after contact creation or
 proposal acceptance, retrieving the newly created contact and relationship.
 For contact changes in historical evidence use the same grounded identity and confidence
@@ -364,8 +382,16 @@ def request_schema(knowledge_only, sources=(), context=None):
     evidence["properties"]["span_index"] = {"type": "integer", "minimum": 0, "maximum": 100}
     evidence["required"] = ["ref", "span_index", "quote"]
     spans = _allowed_spans(sources, knowledge_only)
+    schema["properties"].pop("wait_outcome")
+    claim = schema["$defs"]["DeferredClaim"]["properties"]
     if spans:
-        schema["properties"]["deferred_refs"]["items"]["enum"] = list(spans)
+        claim["ref"]["enum"] = list(spans)
+        claim["supporting_refs"]["items"]["enum"] = list(spans)
+    contacts = sorted({contact_ref(c["contact_id"]) for c in (context or {}).get("contacts", [])})
+    if contacts:
+        claim["candidate_refs"]["items"]["enum"] = contacts
+    else:
+        claim["candidate_refs"]["maxItems"] = 0
     if any(spans.values()):
         schema["$defs"]["Evidence"] = _span_choices(evidence, spans)
     elif spans and not any(s.get("exact_quotes") for s in sources):
@@ -438,8 +464,8 @@ def system_prompt(knowledge_only, phase):
                 "for the superseded value."
             )
     return (
-        "Return exactly one compact JSON object with findings and deferred_refs, then stop. "
-        'For no useful durable information return {"findings":[],"deferred_refs":[]}. '
+        "Return exactly one compact JSON object with findings and deferred_claims, then stop. "
+        'For no useful durable information return {"findings":[],"deferred_claims":[]}. '
         "Greetings, acknowledgements and logistics need no findings unless they establish useful lasting context. "
         "Keep statements and reasons concise; do not expand a brief exchange into many restatements. "
         "Never repeat the object or add whitespace padding.\n"
@@ -478,7 +504,7 @@ def _ask(payload, *, phase):
                     ]
                     + finding.get("related_subjects", [])
                     if value
-                },
+                } | set(payload.get("pending_claim", {}).get("candidate_refs", [])),
             ),
         }
     try:
@@ -518,6 +544,12 @@ def _ask_validated(payload, *, phase):
 
     def format_for(request):
         schema = request_schema(knowledge_only, request.get("sources", []), request.get("context"))
+        if request.get("primary_refs"):
+            schema["$defs"]["DeferredClaim"]["properties"]["ref"]["enum"] = request["primary_refs"]
+        if request.get("pending_claim") and "candidates" not in request:
+            schema["properties"]["wait_outcome"] = {"type": "string", "enum": ["waiting", "resolved", "unsupported"]}
+            schema["required"].append("wait_outcome")
+            schema["properties"]["findings"]["maxItems"] = min(1, schema["properties"]["findings"]["maxItems"])
         if "candidates" in request:
             candidates = request["candidates"]
             extra_project = not knowledge_only and not any(
@@ -573,6 +605,14 @@ def _ask_validated(payload, *, phase):
                     ],
                 }
             result = Analysis.model_validate(result).model_dump()
+            allowed = {r["ref"] for r in fitted.get("sources", [])}
+            contacts = {contact_ref(c["contact_id"]) for c in fitted.get("context", {}).get("contacts", [])}
+            for claim in result["deferred_claims"]:
+                if (claim["ref"] not in fitted.get("primary_refs", [])
+                        or not {claim["ref"], *claim["supporting_refs"]} <= allowed
+                        or not set(claim["candidate_refs"]) <= contacts
+                        or not claim["statement"].strip() or not claim["missing"].strip()):
+                    raise InvalidModelOutput("invalid_evidence", {"reason": "invalid_deferred_claim"})
             if "candidates" in payload:
                 candidates = payload["candidates"]
                 # Recover one overlooked initiative from the same cited spans.
@@ -702,7 +742,8 @@ def analyze(owner, batch, *, knowledge_only=False, durable_splits=False):
             diagnostic(
                 "intelligence_analysis_completed",
                 findings=result[1],
-                deferred_refs=result[0].get("deferred_refs", []),
+                deferred_claims=result[0].get("deferred_claims", []),
+                wait_outcome=result[0].get("wait_outcome"),
             )
             return result
         except Exception as exc:
@@ -744,7 +785,7 @@ def _analyze_batch(owner, batch, *, knowledge_only=False, durable_splits=False):
         primary = [row for row in batch if not row.get("supporting")]
         supporting = [row for row in batch if row.get("supporting")]
         if len(primary) < 2:
-            if not supporting:
+            if not supporting or any(row.get("pending_claim") for row in primary):
                 raise
             logger.info("[intelligence] supporting_context_reduced sources=%d", len(supporting))
             return analyze(
@@ -1011,9 +1052,7 @@ def _reconcile(owner, batch, payload, candidates, context, *, snapshot=None):
         right = _reconcile(owner, batch, payload, candidates[middle:], context, snapshot=snapshot)
         return {
             "findings": left["findings"] + right["findings"],
-            "deferred_refs": list(
-                set(left.get("deferred_refs", []) + right.get("deferred_refs", []))
-            ),
+            "deferred_claims": left.get("deferred_claims", []) + right.get("deferred_claims", []),
         }
     _check_reconciliation_citations(result, sources)
     _restore_speaker_binding(candidates, result["findings"], batch, context)
@@ -1051,7 +1090,7 @@ def _log_evidence_failure(details, snapshot, attempt):
         "unknown_source", "invalid_span_index", "missing_quote", "quote_too_short",
         "quote_too_long", "normalized_quote_length", "non_exact_quote", "invalid_evidence_count",
         "quote_not_in_selected_span", "app_generated_source", "excluded_source", "unsupplied_source",
-        "unsupplied_span", "quote_not_in_supplied_evidence", "unknown_deferred_ref",
+        "unsupplied_span", "quote_not_in_supplied_evidence", "invalid_deferred_claim", "missing_wait_decision",
     }:
         reason = "unclassified"
     citation = details.get("citation") or {}
@@ -1224,7 +1263,7 @@ def _extract_candidates(payload, context, eligible):
         phase="Extract supported candidates from primary_refs. Every finding must cite a primary source; other sources only clarify it. Check supplied project goals first. For records directly about an existing project use kind=project_link with its project_id, existing_id=null and confidence=high. Empty findings is valid.",
     )
     if (
-        len(candidates["findings"]) >= intelligence.MAX_FINDINGS
+        (len(candidates["findings"]) >= intelligence.MAX_FINDINGS or len(candidates.get("deferred_claims", [])) >= 64)
         and len(payload["primary_refs"]) > 1
     ):
         # A full response may have omitted further supported facts. Split the
@@ -1233,8 +1272,6 @@ def _extract_candidates(payload, context, eligible):
     candidates["findings"] = [
         normalize_finding(finding, context) for finding in candidates["findings"]
     ]
-    if not set(candidates.get("deferred_refs", [])).issubset({r["ref"] for r in eligible}):
-        raise InvalidModelOutput("invalid_evidence", {"reason": "unknown_deferred_ref"})
     # Resolve selected source spans before spending a reconciliation call.
     try:
         for finding in expand_citations(candidates, eligible)["findings"]:
@@ -1266,7 +1303,7 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
             if r not in eligible
         ],
     )
-    if not eligible:
+    if not any(not r.get("supporting") for r in eligible):
         return {}, []
     snapshot = snapshot or _AnalysisSnapshot(owner, knowledge_only)
     context = snapshot.context(eligible)
@@ -1327,6 +1364,11 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
         "analysis_time": intelligence.utcnow().isoformat(),
         "timezone": "Europe/Lisbon",
     }
+    pending = next((r for r in eligible if r.get("pending_claim")), None)
+    if pending:
+        payload["pending_claim"] = pending["pending_claim"]
+        if refs := sorted(set(pending.get("clarification_refs", [])) & supplied):
+            payload["clarification_refs"] = refs
     if repair_hint:
         payload["validation_feedback"] = {
             **repair_hint,
@@ -1339,12 +1381,21 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
             snapshot.candidates = deepcopy(candidates)
     else:
         candidates = deepcopy(snapshot.candidates)
+    if pending:
+        outcome = candidates.get("wait_outcome")
+        if outcome not in {"waiting", "unsupported", "resolved"} or (
+            outcome == "resolved" and (len(candidates["findings"]) != 1 or candidates["findings"][0]["kind"] != "knowledge")
+        ):
+            raise InvalidModelOutput("invalid_evidence", {"reason": "missing_wait_decision"})
+        context["wait_outcome"] = outcome
+        if outcome != "resolved":
+            candidates["findings"] = []
     # A second retrieval based on candidate descriptions finds paraphrased existing
     # work that shares few words with the raw conversation.
     if candidates["findings"]:
         if len(candidates["findings"]) > intelligence.MAX_FINDINGS:
             raise ValueError("too_many_findings")
-        reconciled = {"findings": [], "deferred_refs": list(candidates.get("deferred_refs", []))}
+        reconciled = {"findings": [], "deferred_claims": list(candidates.get("deferred_claims", []))}
         # Reserve output for the full structured findings, including evidence
         # and entity declarations. Balance groups to avoid a tiny final call.
         _, output = request_limits()
@@ -1364,7 +1415,7 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
                 snapshot=snapshot,
             )
             reconciled["findings"].extend(result["findings"])
-            reconciled["deferred_refs"].extend(result.get("deferred_refs", []))
+            reconciled["deferred_claims"].extend(result.get("deferred_claims", []))
         candidates = reconciled
     # Run a target-first check even if extraction found nothing durable to learn.
     # Only current, primary evidence can initiate a state transition.
@@ -1383,10 +1434,7 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
         findings = intelligence.validate_findings(
             expand_citations(candidates, eligible), eligible, context, knowledge_only=knowledge_only
         )
-        deferred = candidates.get("deferred_refs", [])
-        if any(ref not in {r["ref"] for r in eligible} for ref in deferred):
-            raise InvalidModelOutput("invalid_evidence", {"reason": "unknown_deferred_ref"})
-        context["deferred_refs"] = list(set(deferred + context.get("deferred_refs", [])))
+        context.setdefault("deferred_claims", []).extend(candidates.get("deferred_claims", []))
     except ValueError as exc:
         # The controller has static rejection codes; dates can raise errors containing data.
         code = str(exc)
@@ -1420,8 +1468,8 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
         for finding in findings
         if any((e["source_id"], e["part"]) in primary for e in finding["evidence"])
     ]
-    context["deferred_refs"] = [
-        ref for ref in context["deferred_refs"] if ref in payload["primary_refs"]
+    context["deferred_claims"] = [
+        c for c in context["deferred_claims"] if c["ref"] in primary_refs
     ]
     tasks = {t["todo_id"]: t for t in context["tasks"]}
     reviewed = []
@@ -1534,6 +1582,15 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
         f["verified_completion"] = CompletionReview.model_validate(review).completed
         if document_review:
             f["document_review"] = True
+    if pending:
+        reviewed = [f for f in reviewed if f["kind"] == "knowledge"]
+        if required := set(payload.get("clarification_refs", [])):
+            reviewed = [f for f in reviewed if required.intersection(
+                f"{e['source_id']}:{e['part']}" for e in f["evidence"]
+            )]
+        if context["deferred_claims"] or (context["wait_outcome"] == "resolved" and not reviewed):
+            context["wait_outcome"] = "waiting"
+            reviewed = []
     return context, reviewed
 
 

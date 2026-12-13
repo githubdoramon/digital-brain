@@ -128,7 +128,7 @@ def test_summary_and_both_extraction_phases_share_prose_guidance(monkeypatch):
         intelligence_model,
         "call_llm_json",
         lambda *a, **kw: (
-            prompts.append(kw["system_prompt"]) or {"findings": [], "deferred_refs": []}
+            prompts.append(kw["system_prompt"]) or {"findings": [], "deferred_claims": []}
         ),
     )
     for phase in ("Extract", "Reconcile"):

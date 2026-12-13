@@ -45,6 +45,8 @@ def select(cur, anchor):
         f"""SELECT j.*,s.payload FROM knowledge_learning j JOIN intelligence_sources s USING(source_id)
         WHERE j.user_email=%s AND j.historical AND s.kind=%s AND s.owner_email=%s
         AND s.payload->>%s=%s AND s.duplicate_of_source_id IS NULL
+        AND NOT EXISTS (SELECT FROM knowledge_waits w WHERE
+          (w.user_email,w.source_id,w.part)=(j.user_email,j.source_id,j.part))
         AND (j.source_id,j.part)>=(%s,%s)
         AND {eligible_sql()}
         ORDER BY j.source_id,j.part FOR UPDATE OF j SKIP LOCKED LIMIT %s""",
@@ -91,14 +93,21 @@ def sources(jobs, load):
     for job in jobs:
         for row in load(job):
             target = supporting if row["supporting"] else primary
-            target[row["ref"]] = row
+            target.setdefault(row["ref"], row)
     neighbors = [row for ref, row in supporting.items() if ref not in primary]
-    # Prefer context immediately around the claimed range over distant neighbors.
-    low, high = (
-        min(r["source_id"] for r in primary.values()),
-        max(r["source_id"] for r in primary.values()),
-    )
-    neighbors.sort(key=lambda row: min(abs(row["source_id"] - low), abs(row["source_id"] - high)))
+
+    def timestamp(row):
+        return row.get("learning_at") or row.get("observed_at") or _date(row.get("payload", {}))
+
+    times = [timestamp(r) for r in primary.values() if timestamp(r)]
+
+    def distance(row):
+        stamp = timestamp(row)
+        return min(abs((stamp - t).total_seconds()) for t in times) if stamp and times else 0
+
+    neighbors.sort(key=lambda r: (not r.get("required_support"), distance(r)))
+    limit = max(6, sum(bool(r.get("required_support")) for r in neighbors))
     return sorted(
-        [*primary.values(), *neighbors[:6]], key=lambda row: (row["source_id"], row["part"])
+        [*primary.values(), *neighbors[:limit]],
+        key=lambda r: (timestamp(r), r["source_id"], r["part"]),
     )

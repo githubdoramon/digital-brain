@@ -88,7 +88,7 @@ def test_prefixed_contacts_survive_extract_reconcile_validate_without_repair(dat
 
     def respond(prompt, **kwargs):
         payloads.append(json.loads(prompt))
-        return {"findings": [f], "deferred_refs": []}
+        return {"findings": [f], "deferred_claims": []}
 
     monkeypatch.setattr(intelligence_model, "call_llm_json", respond)
     ctx, findings = intelligence_model.analyze(OWNER, batch)

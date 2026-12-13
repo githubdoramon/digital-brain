@@ -197,14 +197,14 @@ def test_context_rejection_splits_without_dropping_parts_or_downgrading_history(
         if len(batch) > 1:
             raise policy.LLMRequestRejected("context_length_exceeded")
         seen.append(batch[0]["ref"])
-        return {"deferred_refs": [batch[0]["ref"]]}, [{"statement": batch[0]["ref"]}]
+        return {"deferred_claims": [{"ref": batch[0]["ref"]}]}, [{"statement": batch[0]["ref"]}]
 
     monkeypatch.setattr(model, "_analyze_repaired", analyze)
     refs = [f"{n}:0" for n in range(5)]
     context, findings = model.analyze(
         "reader@example.com", [{"ref": ref} for ref in refs], knowledge_only=True
     )
-    assert seen == refs == context["deferred_refs"]
+    assert seen == refs == [claim["ref"] for claim in context["deferred_claims"]]
     assert [f["statement"] for f in findings] == refs
 
 

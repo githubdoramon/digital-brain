@@ -16,6 +16,7 @@ from tests.test_intelligence import (  # noqa: F401
     OTHER,
     OWNER,
     database,
+    deferred,
     finding,
     ingest,
     setup_owner,
@@ -68,6 +69,8 @@ def states(database):
 
 @pytest.mark.parametrize("kind", ["chat", "message"])
 def test_tiny_history_uses_one_analysis_and_individual_receipts(database, monkeypatch, kind):
+    # queue() creates only snapshots. Model live canonical records for this receipt test.
+    monkeypatch.setattr(intelligence, "_current", lambda *args, **kwargs: True)
     ids = queue(database, 8, kind=kind)
     calls = []
 
@@ -76,7 +79,7 @@ def test_tiny_history_uses_one_analysis_and_individual_receipts(database, monkey
         assert owner == OWNER and kwargs == {"knowledge_only": True, "durable_splits": True}
         assert [row["source_id"] for row in batch if not row["supporting"]] == ids
         assert all(not row["actionable"] for row in batch)
-        return {"deferred_refs": [f"{ids[2]}:0"]}, []
+        return deferred(f"{ids[2]}:0"), []
 
     monkeypatch.setattr(jobs.intelligence_model, "analyze", analyze)
     assert jobs.process_once([OWNER])

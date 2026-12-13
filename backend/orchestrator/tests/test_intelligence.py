@@ -21,6 +21,21 @@ OTHER = "other@example.com"
 FUTURE = datetime(2100, 1, 1, tzinfo=timezone.utc)
 
 
+def install_waits(conn):
+    # This isolated schema has no graph roles. Exercise the same DDL and recovery.
+    root = Path(__file__).resolve().parents[1] / "db_migrations"
+    conn.execute((root / "0116_learning_context_indexes.sql").read_text().split(";", 1)[0].replace("brain.", ""))
+    migration = (root / "0134_knowledge_waits.sql").read_text().split(";", 1)[1]
+    conn.execute(migration[:migration.index("ALTER TABLE knowledge_waits ENABLE")] +
+                 migration[migration.index("-- Index actual"):])
+
+
+def deferred(ref, reason="ambiguous_person"):
+    return {"deferred_claims": [{"ref": ref, "reason": reason, "candidate_refs": [],
+                                 "statement": "Alex likes quiet keyboards.", "supporting_refs": [],
+                                 "missing": "Which Alex?"}]}
+
+
 @pytest.fixture
 def database(monkeypatch, request):
     dsn = os.getenv("MESSAGING_TEST_DSN")
@@ -154,6 +169,8 @@ def database(monkeypatch, request):
             conn.execute((root / "0122_history_and_recovery_turns.sql").read_text().split(";", 2)[1])
             conn.execute((root / "0106_messaging_media.sql").read_text())
             conn.execute((root / "0107_messaging_media_evidence.sql").read_text())
+            if getattr(request, "param", None) not in {"pre_fairness", "pre_command_ownership"}:
+                install_waits(conn)
         import knowledge
         import knowledge_jobs
         import learning_progress

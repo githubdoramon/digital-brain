@@ -17,6 +17,7 @@ from tests.test_intelligence import (  # noqa: F401
     OTHER,
     OWNER,
     database,
+    deferred,
     finding,
     ingest,
     run,
@@ -468,9 +469,10 @@ def test_new_contact_retries_other_deferred_facts_without_another_message(databa
         ctx = intelligence.context_for(owner, batch)
         calls.append(1)
         if len(calls) == 1:
-            ctx["deferred_refs"] = [batch[0]["ref"]]
+            ctx.update(deferred(batch[0]["ref"], "pending_contact"))
             f = candidate(batch[0])
         else:
+            ctx["wait_outcome"] = "resolved"
             child = next(c for c in ctx["contacts"] if c["display_name"] == "Mia")
             f = {
                 **finding(batch[0]),

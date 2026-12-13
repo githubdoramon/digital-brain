@@ -312,6 +312,11 @@ def snapshot(owner):
         state = dict(cur.fetchone())
         initialized = bool(state["seeded"] and (state["version"] or 0) >= 1)
         learning, counts = _learning(cur, owner)
+        cur.execute("""SELECT claim->>'reason' AS reason,count(*) AS total,
+            count(*) FILTER (WHERE wake IS NOT NULL) AS signalled
+            FROM knowledge_waits WHERE user_email=%s GROUP BY 1""", (owner,))
+        waits = {row["reason"]: {"total": row["total"], "signalled": row["signalled"]}
+                 for row in cur.fetchall()}
         analysis = _intelligence(cur, owner, state["as_of"])
         summaries = _summaries(cur, owner)
         cur.execute(
@@ -334,6 +339,7 @@ def snapshot(owner):
     knowledge_workers = knowledge_jobs.get_worker_status()
     return {
         "as_of": state["as_of"],
+        "knowledge_waits": waits,
         "initialized": initialized,
         "history_caught_up": initialized
         and all(
@@ -394,6 +400,7 @@ def log_snapshot(owner):
             "as_of",
             "initialized",
             "history_caught_up",
+            "knowledge_waits",
             "workers",
             "learning_cutoff",
             "history_policy",

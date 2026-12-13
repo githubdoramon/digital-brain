@@ -1,0 +1,199 @@
+# ruff: noqa: F811
+"""Exercise the real extractor, controller, worker and durable wait receipts."""
+
+import json
+
+import pytest
+
+import intelligence_model
+import knowledge
+import knowledge_jobs as jobs
+import knowledge_waits
+import learning_progress
+from tests.test_intelligence import (  # noqa: F401
+    OTHER,
+    OWNER,
+    database,
+    deferred,
+    finding,
+    setup_owner,
+)
+
+
+def chat(conn, thread, text, when="now"):
+    conn.execute(
+        "INSERT INTO conversation_threads VALUES(%s,%s) ON CONFLICT DO NOTHING", (thread, OWNER)
+    )
+    conn.execute(
+        """INSERT INTO conversation_messages(thread_id,role,content,created_at)
+        VALUES(%s,'user',%s,%s::timestamptz)""",
+        (thread, text, when),
+    )
+    return conn.execute("SELECT max(source_id) AS id FROM intelligence_sources").fetchone()["id"]
+
+
+@pytest.mark.parametrize("cite_trigger", [True, False])
+def test_cross_thread_claim_resolution_preserves_sibling_and_requires_real_citations(
+    database, monkeypatch, cite_trigger
+):
+    setup_owner(database)
+    with database() as conn:
+        original = chat(conn, "one", "Alex likes quiet keyboards. Sam has a dog.")
+    ref = f"{original}:0"
+    blocked = deferred(ref)["deferred_claims"][0]
+    blocked["candidate_refs"] = ["contact:alex"]
+    sibling = {
+        **blocked,
+        "statement": "Sam has a dog.",
+        "missing": "Which Sam?",
+        "candidate_refs": [],
+    }
+
+    def extract(body, **kwargs):
+        payload = json.loads(body)
+        if payload["primary_refs"] == [ref] and "pending_claim" not in payload:
+            return {"findings": [], "deferred_claims": [blocked, sibling]}
+        if "pending_claim" in payload:
+            assert payload["pending_claim"] == blocked
+            if "candidates" not in payload:
+                assert payload["clarification_refs"] == [other]
+                assert {s["ref"] for s in payload["sources"]} == {ref, other}
+            citations = [ref, other] if cite_trigger else [ref]
+        else:
+            citations = [other]
+        item = {
+            **finding({"ref": ref, "text": "fixture"}),
+            "subject_ref": "contact:alex",
+            "statement": "Alex Carter likes quiet keyboards."
+            if "pending_claim" in payload
+            else "Alex Carter works in Paris.",
+            "predicate": "preference" if "pending_claim" in payload else "office",
+            "evidence": [{"ref": r, "span_index": 0, "quote": None} for r in citations],
+        }
+        result = {"findings": [item], "deferred_claims": []}
+        if "pending_claim" in payload and "candidates" not in payload:
+            result["wait_outcome"] = "resolved"
+        return result
+
+    monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
+    assert jobs.process_once([OWNER])
+    assert learning_progress.snapshot(OWNER)["knowledge_waits"]["ambiguous_person"]["total"] == 2
+    with database() as conn:
+        other = f"{chat(conn, 'two', 'The keyboard fan is Alex Carter, who works in Paris.')}:0"
+        knowledge_waits.signal(
+            conn.cursor(),
+            OTHER,
+            ["contact:alex"],
+            [{"source_id": int(other.split(":")[0]), "part": 0}],
+        )
+        assert not conn.execute("SELECT 1 FROM knowledge_waits WHERE wake IS NOT NULL").fetchone()
+    assert jobs.process_once([OWNER])
+    jobs.initialize_owner(OWNER)
+    assert jobs.process_once([OWNER])
+    with database() as conn:
+        if not cite_trigger:
+            assert conn.execute("SELECT count(*) AS n FROM knowledge_waits").fetchone()["n"] == 2
+            assert not any(k["predicate"] == "preference" for k in knowledge.list_items(OWNER))
+            return
+        assert conn.execute("SELECT claim FROM knowledge_waits").fetchall() == [{"claim": sibling}]
+        assert (
+            conn.execute(
+                "SELECT status FROM knowledge_learning WHERE source_id=%s", (original,)
+            ).fetchone()["status"]
+            == "deferred"
+        )
+    fact = next(k for k in knowledge.list_items(OWNER) if k["predicate"] == "preference")
+    assert {e["source_id"] for e in fact["evidence"]} == {original, int(other.split(":")[0])}
+
+
+def test_waiting_again_deduplicates_signal_and_unrelated_distant_chat(database, monkeypatch):
+    setup_owner(database)
+    with database() as conn:
+        original = chat(conn, "one", "Alex likes quiet keyboards.", "2026-01-01")
+    ref = f"{original}:0"
+    claim = deferred(ref)["deferred_claims"][0]
+    claim["candidate_refs"] = ["contact:alex"]
+
+    def extract(body, **kwargs):
+        if "pending_claim" in json.loads(body):
+            return {"findings": [], "deferred_claims": [], "wait_outcome": "waiting"}
+        return {"findings": [], "deferred_claims": [claim]}
+
+    monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
+    assert jobs.process_once([OWNER])
+    with database() as conn:
+        update = chat(conn, "one", "Alex Carter works in Paris.", "2026-02-01")
+        conn.execute("UPDATE knowledge_learning SET status='done' WHERE source_id=%s", (update,))
+        assert knowledge_waits.revisit(conn.cursor(), OWNER) == 0
+        evidence = [{"source_id": update, "part": 0}]
+        knowledge_waits.signal(conn.cursor(), OWNER, ["contact:alex"], evidence)
+        assert knowledge_waits.revisit(conn.cursor(), OWNER) == 1
+    assert jobs.process_once([OWNER])
+    with database() as conn:
+        knowledge_waits.signal(conn.cursor(), OWNER, ["contact:alex"], evidence)
+        assert knowledge_waits.revisit(conn.cursor(), OWNER) == 0
+        assert conn.execute("SELECT wake FROM knowledge_waits").fetchone()["wake"] is None
+    assert not jobs.process_once([OWNER])
+
+
+def test_neighbor_time_includes_offsets_and_reverse_import(database):
+    with database() as conn:
+        ids = [
+            chat(conn, "time", f"Message {i}", f"2026-10-01T{i:02}:00:00Z")
+            for i in [8, 7, 6, 5, 4, 3, 2, 1]
+        ]
+        anchor = chat(conn, "time", "Time anchor", "2026-10-01T10:30:00+05:00")
+    batch = jobs.source_batch({"user_email": OWNER, "source_id": anchor, "part": 0})
+    assert [r["source_id"] for r in batch] == [anchor, *ids[3:6], *reversed(ids[:3])]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"ref": "999:0"}, {"candidate_refs": ["contact:foreign"]}, {"supporting_refs": ["999:0"]}],
+)
+def test_unbound_waits_rejected(change, monkeypatch):
+    claim = {**deferred("1:0")["deferred_claims"][0], **change}
+    monkeypatch.setattr(
+        intelligence_model,
+        "call_llm_json",
+        lambda *a, **k: {"findings": [], "deferred_claims": [claim]},
+    )
+    with pytest.raises(intelligence_model.InvalidModelOutput, match="invalid_evidence"):
+        intelligence_model._ask_validated(
+            {
+                "primary_refs": ["1:0"],
+                "sources": [{"ref": "1:0", "text_spans": ["A statement"]}],
+                "context": {},
+                "knowledge_only": True,
+            },
+            phase="Extract",
+        )
+
+
+def test_replay_discards_only_explicitly_unsupported_claim(database, monkeypatch):
+    setup_owner(database)
+    with database() as conn:
+        original = chat(conn, "one", "Alex likes quiet keyboards.")
+    ref = f"{original}:0"
+    claim = deferred(ref)["deferred_claims"][0]
+
+    def extract(body, **kwargs):
+        if "pending_claim" in json.loads(body):
+            return {"findings": [], "deferred_claims": [], "wait_outcome": "unsupported"}
+        return {"findings": [], "deferred_claims": [claim]}
+
+    monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
+    assert jobs.process_once([OWNER])
+    with database() as conn:
+        chat(conn, "one", "That was a hypothetical example.")
+    jobs.initialize_owner(OWNER)
+    assert jobs.process_once([OWNER])
+    with database() as conn:
+        assert not conn.execute("SELECT 1 FROM knowledge_waits").fetchall()
+        assert (
+            conn.execute(
+                "SELECT status FROM knowledge_learning WHERE source_id=%s", (original,)
+            ).fetchone()["status"]
+            == "done"
+        )
+    assert knowledge.list_items(OWNER) == []
