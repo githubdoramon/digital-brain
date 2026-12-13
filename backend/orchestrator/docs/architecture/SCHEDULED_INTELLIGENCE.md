@@ -66,8 +66,14 @@ No membership, task, document or message in the live account is edited.
 Scheduled progress includes `review_backlog` for every unfinished run. Each
 count covers remaining first-pass sources after the run cursor, excluding
 completed newer coverage, skipped sources and separate review retries.
-Overlapping open windows may include the same source. The counts measure work
-per run and must not be summed to estimate unique messages.
+Migration 0133 records the latest successful first-pass review cutoff on
+each existing extraction receipt in the same transaction as the findings.
+An older run skips that exact part once a newer overlapping review commits,
+even while the newer run is open. An advanced cursor alone proves no such
+coverage. Explicit retries remain eligible, later cutoffs can reconsider the
+source, and a review never creates or advances an extraction receipt.
+Open windows may still overlap. Counts measure work per run and must not be
+summed to estimate unique messages.
 
 ## Owner activation and historical learning
 
@@ -140,6 +146,17 @@ the projection in the same transaction. Deleting a receipt makes its part eligib
 replay. Activation time, source dates, retry delays and review cutoffs are evaluated at
 selection time. Full coverage includes eligible parts that have yet to enter a job.
 Coverage aggregates occupied source-ID ranges within a repeatable-read snapshot.
+
+Migration 0133 indexes a conservative seed time on unqueued parts. It uses
+the earlier of observation and source time, with historical parts, chat and
+contact notes always considered. Owner activation, seed time and automatic
+history limits still decide eligibility. This keeps empty seeding passes from
+scanning every current message and calendar revision.
+
+Contact lookups order candidate keys before checking access. Proposal lookups
+check the first page of dependencies together, verify the projected payload
+and fill missing slots from older visible proposals. Keep the bulk reader
+and the canonical `graph_proposals` view equivalent when changing either.
 
 Conversation context reads shortlist indexed message IDs per anchor, then resolve shared
 candidates once per batch. A visibility gap triggers a longer ordered read. Direct replies

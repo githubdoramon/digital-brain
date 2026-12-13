@@ -82,13 +82,17 @@ def initialize_owner(owner):
             stamp = "s.sent_at"
             learning_activity.execute(cur, "seed_unqueued_parts", f"""
                 INSERT INTO knowledge_learning(user_email,source_id,part,historical)
-                SELECT s.owner_email,s.source_id,s.part,s.historical OR s.kind NOT IN ('chat','contact_note')
-                FROM intelligence_source_parts s JOIN knowledge_backfills b ON b.user_email=s.owner_email
-                JOIN intelligence_state st ON st.user_email=b.user_email
-                WHERE s.owner_email=%s AND s.learnable AND NOT s.knowledge_enqueued
-                    AND {learning_ownership.seed_scope_sql(stamp)}
-                    AND {learning_ownership.automatic_source_sql(stamp)}
-                ORDER BY s.source_id,s.part LIMIT 500 ON CONFLICT DO NOTHING""", (owner,))
+                SELECT b.user_email,q.source_id,q.part,q.historical
+                FROM knowledge_backfills b JOIN intelligence_state st USING(user_email)
+                CROSS JOIN LATERAL (
+                    SELECT s.source_id,s.part,s.historical OR s.kind NOT IN ('chat','contact_note') AS historical
+                    FROM intelligence_source_parts s
+                    WHERE s.owner_email=b.user_email AND s.learnable AND NOT s.knowledge_enqueued
+                      AND s.seed_at<=greatest(b.seeded_at,st.started_at)
+                      AND {learning_ownership.seed_scope_sql(stamp)}
+                      AND {learning_ownership.automatic_source_sql(stamp)}
+                    ORDER BY s.seed_at,s.source_id,s.part LIMIT 500
+                ) q WHERE b.user_email=%s ON CONFLICT DO NOTHING""", (owner,))
         else:
             learning_activity.execute(
                 cur, "seed_unqueued_parts",

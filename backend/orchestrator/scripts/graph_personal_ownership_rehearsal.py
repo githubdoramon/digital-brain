@@ -59,6 +59,71 @@ def check_contact_ranking(conn):
         assert [row["id"] for row in related] == [f"rank-{n}" for n in range(8, 0, -1)]
 
 
+def check_review_coverage():
+    """Only successfully reviewed parts may cover another open run."""
+    from datetime import timedelta
+
+    import db
+    import intelligence
+
+    with db.get_conn() as conn:
+        ids = [row["source_id"] for row in conn.execute("""
+            INSERT INTO intelligence_sources(kind,entity_id,owner_email,fingerprint,payload)
+            SELECT 'message','review-'||i,%s,'v1','{"text":"Example"}'
+            FROM generate_series(1,3) i RETURNING source_id""", (OWNER,))]
+        first, retry, late = ids
+        conn.execute("""INSERT INTO intelligence_processed(user_email,source_id)
+            SELECT %s,unnest(%s::bigint[])""", (OWNER, ids))
+        cutoff = conn.execute("SELECT clock_timestamp() AS t").fetchone()["t"]
+        run = conn.execute("""INSERT INTO intelligence_runs(run_id,user_email,slot,cutoff,lease_token,lease_until)
+            VALUES ('newer',%s,'newer',%s,'token',now()+interval '1 minute') RETURNING *""",
+            (OWNER, cutoff+timedelta(hours=1))).fetchone()
+        conn.execute("""INSERT INTO intelligence_runs(run_id,user_email,slot,cutoff,review_cursor)
+            VALUES ('older',%s,'older',%s,%s)""", (OWNER, cutoff, first-1))
+        conn.commit()
+
+    def remaining():
+        with db.get_conn() as conn, conn.cursor() as cur:
+            backlog = intelligence.review_backlog(cur, OWNER)
+            return next(row["remaining"] for row in backlog if row["slot"] == "older")
+
+    def fresh():
+        return intelligence.next_batch(OWNER, cutoff, review=True, fresh_only=True, after_source=first-1)
+
+    assert remaining() == 3
+    batch = fresh()
+    assert [r["source_id"] for r in batch] == ids
+    intelligence.apply_batch(OWNER, run, batch[:2], {}, [], review=True, advance_review=True)
+    assert remaining() == 1
+    assert [r["source_id"] for r in fresh()] == [late]
+    with db.get_conn() as conn:
+        conn.execute("""INSERT INTO intelligence_failures
+            (user_email,source_id,part,review,knowledge_only,error_code,next_attempt_at)
+            VALUES (%s,%s,0,true,false,'invalid_request',now())""", (OWNER,retry))
+        conn.commit()
+    assert retry in [r["source_id"] for r in intelligence.next_batch(OWNER, cutoff, review=True, retry_only=True)]
+    assert first in [r["source_id"] for r in intelligence.next_batch(
+        OWNER, cutoff+timedelta(hours=2), review=True, fresh_only=True, after_source=first-1)]
+
+
+def check_late_seed():
+    import db
+    import knowledge_jobs
+
+    knowledge_jobs.initialize_owner(OWNER)
+    with db.get_conn() as conn:
+        ids = conn.execute("""INSERT INTO intelligence_sources(kind,entity_id,owner_email,fingerprint,payload)
+            SELECT 'message','seed-'||i,%s,'v1',jsonb_build_object('text','Seed example',
+                'sent_at',now()-i*interval '1 day') FROM generate_series(0,1) i RETURNING source_id""",
+            (OWNER,)).fetchall()
+        conn.commit()
+    knowledge_jobs.initialize_owner(OWNER)
+    with db.get_conn() as conn:
+        queued = conn.execute("SELECT source_id FROM knowledge_learning WHERE source_id=ANY(%s)",
+                              ([r["source_id"] for r in ids],)).fetchall()
+        assert queued == ids[1:], queued
+
+
 def run():
     from graph_request_context import as_viewer
 
@@ -98,7 +163,7 @@ def run():
                        ('fixture','b','anchor',false,1700000000000,'stalled',3,'source_unavailable'),
                        ('fixture','c','anchor',false,1700000000000,'complete',1,'source_exhausted')""")
             conn.commit()
-        assert run_pending_migrations() == ["0120_calendar_and_history.sql", "0121_bounded_recovery.sql", "0122_history_and_recovery_turns.sql", "0123_review_and_alias_coverage.sql", "0124_learning_recovery.sql", "0125_history_reconciliation.sql", "0126_proposal_reads.sql", "0127_whatsapp_alternate_address.sql", "0128_brief_span_replay.sql", "0129_whatsapp_history_probe.sql", "0130_document_enhancement_recovery.sql", "0131_graph_context_reads.sql", "0132_review_context.sql"]
+        assert run_pending_migrations() == ["0120_calendar_and_history.sql", "0121_bounded_recovery.sql", "0122_history_and_recovery_turns.sql", "0123_review_and_alias_coverage.sql", "0124_learning_recovery.sql", "0125_history_reconciliation.sql", "0126_proposal_reads.sql", "0127_whatsapp_alternate_address.sql", "0128_brief_span_replay.sql", "0129_whatsapp_history_probe.sql", "0130_document_enhancement_recovery.sql", "0131_graph_context_reads.sql", "0132_review_context.sql", "0133_learning_candidates.sql"]
         with as_viewer(OWNER), db.get_conn() as conn:
             import intelligence
 
@@ -145,12 +210,50 @@ def run():
                 return conn.execute(f"""SELECT v.payload,v.evidence FROM {PENDING_PROPOSALS}
                     WHERE v.user_email=%s AND v.proposal_id='sample' FOR UPDATE OF locked""", (OWNER,)).fetchone()
 
+            def check_page():
+                page = conn.execute("SELECT * FROM graph_review_proposals(ARRAY['sample'])").fetchall()
+                assert page == conn.execute("SELECT * FROM graph_proposals WHERE proposal_id='sample'").fetchall()
+
+            import project_brief_evidence
+
+            trial_id = conn.execute("""INSERT INTO project_brief_trials(trial_id,owner_email,state)
+                VALUES (gen_random_uuid(),%s,'{}') RETURNING trial_id""", (OWNER,)).fetchone()["trial_id"]
+            conn.execute("""INSERT INTO project_brief_inputs(trial_id,node_id)
+                SELECT %s,d.decision_node FROM graph_proposal_decisions d JOIN graph_node_origins o
+                ON d.proposal_node=o.node_id WHERE o.relation='intelligence_proposals' AND o.row_key='["sample"]'""",
+                (trial_id,))
+            with conn.cursor() as cur:
+                assert project_brief_evidence.inputs_readable(cur, trial_id)
+            check_page()
             assert lock_pending()["payload"]["assignee_ref"] == "fixture-identity"
             # A revoked decision hides the whole proposal, even from the owner.
             conn.execute("""DELETE FROM graph_read_grants WHERE node_id IN (
                 SELECT decision_node FROM graph_proposal_decisions d JOIN graph_node_origins o
                 ON d.proposal_node=o.node_id WHERE o.relation='intelligence_proposals' AND o.row_key='["sample"]')""")
+            check_page()
+            with conn.cursor() as cur:
+                assert not project_brief_evidence.inputs_readable(cur, trial_id)
             assert lock_pending() is None
+            conn.rollback()
+
+            # An invisible result on page one must be replaced by the next
+            # visible result in order. Compare all fields to the canonical view.
+            import intelligence_graph
+
+            conn.execute("""INSERT INTO graph_proposals(proposal_id,user_email,kind,dedupe_key,payload,evidence,reason)
+                SELECT 'page-'||i,%s,'task','page-'||i,'{"statement":"pagefixture"}','[]','fixture'
+                FROM generate_series(1,61) i""", (OWNER,))
+            denied = conn.execute("""SELECT proposal_id FROM graph_proposals
+                WHERE payload->>'statement'='pagefixture' ORDER BY created_at DESC,proposal_id LIMIT 1""").fetchone()
+            conn.execute("""DELETE FROM graph_read_grants WHERE node_id IN (
+                SELECT decision_node FROM graph_proposal_decisions d JOIN graph_node_origins o
+                ON d.proposal_node=o.node_id WHERE o.relation='intelligence_proposals'
+                AND o.row_key=jsonb_build_array(%s::text))""", (denied["proposal_id"],))
+            expected = conn.execute("""SELECT * FROM graph_proposals WHERE payload->>'statement'='pagefixture'
+                ORDER BY created_at DESC,proposal_id""").fetchall()
+            assert len(expected) == 60
+            with conn.cursor() as cur:
+                assert intelligence_graph.related_proposals(cur, OWNER, "pagefixture", []) == expected
             conn.rollback()
         # Reproduce the scheduled project-link check with the real projection,
         # then verify that another mention retains the original proposal.
@@ -245,6 +348,9 @@ def run():
 
         with as_viewer(OWNER), db.get_conn() as conn:
             check_contact_ranking(conn)
+        with as_viewer(OWNER):
+            check_review_coverage()
+            check_late_seed()
 
     print("Personal ownership migration, graph constraints, imports, and two-account isolation passed")
 

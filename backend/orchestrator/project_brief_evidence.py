@@ -49,7 +49,7 @@ def inputs_readable(cur, trial_id):
         cur, "brief_validate_inputs",
         f"""WITH pinned AS MATERIALIZED (
             SELECT node_id,source_id,context_only FROM project_brief_inputs WHERE trial_id=%s
-        ), dependencies AS (
+        ), dependencies AS MATERIALIZED (
             SELECT p.node_id FROM pinned p WHERE source_id IS NULL AND NOT p.context_only
             UNION
             SELECT d.input_id FROM pinned p CROSS JOIN LATERAL graph_inputs_for(p.node_id) d
@@ -59,7 +59,11 @@ def inputs_readable(cur, trial_id):
             {RETAINED_SOURCE.format(node="p.node_id")}, false))
         AND NOT EXISTS(SELECT FROM pinned p WHERE p.context_only
             AND NOT {ASSISTANT_CONTEXT_READABLE.format(node="p.node_id")})
-        AND graph_can_read_nodes(ARRAY(SELECT node_id FROM dependencies)) AS readable""",
+        AND EXISTS(SELECT FROM graph_scopes WHERE owner_email=graph_session_owner())
+        AND NOT EXISTS (
+            SELECT node_id FROM dependencies EXCEPT
+            SELECT node_id FROM graph_readable_roots(ARRAY(SELECT node_id FROM dependencies))
+        ) AS readable""",
         (trial_id,),
     )
     return cur.fetchone()["readable"]

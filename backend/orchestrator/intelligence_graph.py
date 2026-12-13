@@ -89,16 +89,28 @@ def related_proposals(cur, owner, query, conversations):
                        AND to_tsvector('simple',c.passage::text) @@ to_tsquery('simple',%(query)s)))
                UNION ALL
                SELECT p.proposal_id,true FROM pending_sources p JOIN linked_sources USING(source_id)
-           ), candidates AS (
+           ), candidates AS MATERIALIZED (
                SELECT p.proposal_id,p.created_at,bool_or(m.linked) AS linked FROM matches m
                JOIN intelligence_proposals p USING(proposal_id)
                GROUP BY p.proposal_id ORDER BY p.created_at DESC,p.proposal_id OFFSET 0
+           ), first_page AS MATERIALIZED (
+               SELECT * FROM candidates ORDER BY created_at DESC,proposal_id LIMIT 60
+           ), projected AS MATERIALIZED (
+               SELECT * FROM graph_review_proposals(ARRAY(SELECT proposal_id FROM first_page))
+           ), visible AS MATERIALIZED (
+               SELECT p.* FROM projected p JOIN first_page k USING(proposal_id)
+               WHERE k.linked OR to_tsvector('simple',p.payload::text) @@ to_tsquery('simple',%(query)s)
            )
-           SELECT visible.* FROM candidates k CROSS JOIN LATERAL (
-               SELECT p.* FROM graph_proposals p WHERE p.proposal_id=k.proposal_id AND
-                   (k.linked OR to_tsvector('simple',p.payload::text) @@ to_tsquery('simple',%(query)s))
-               OFFSET 0
-           ) visible ORDER BY k.created_at DESC,k.proposal_id LIMIT 60""",
+           SELECT * FROM visible
+           UNION ALL (
+               SELECT p.* FROM (
+                   SELECT * FROM candidates ORDER BY created_at DESC,proposal_id OFFSET 60
+               ) k CROSS JOIN LATERAL (
+                   SELECT * FROM graph_proposals p WHERE p.proposal_id=k.proposal_id AND
+                       (k.linked OR to_tsvector('simple',p.payload::text) @@ to_tsquery('simple',%(query)s))
+                   OFFSET 0
+               ) p ORDER BY k.created_at DESC,k.proposal_id LIMIT (SELECT 60-count(*) FROM visible)
+           ) ORDER BY created_at DESC,proposal_id""",
         {"owner": owner, "query": query, "conversations": conversations},
     )
     return [dict(row) for row in cur.fetchall()]

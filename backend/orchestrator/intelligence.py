@@ -133,6 +133,13 @@ def review_window_end(owner, cutoff):
                 ), 'infinity'::timestamptz)"""
 
 
+def review_covered(cutoff):
+    # A newer, still-running pass can cover an older review only for the
+    # exact part it committed. Cursors can jump over retries or late inserts.
+    return f"""done.reviewed_through>{cutoff} AND
+        done.reviewed_through<={cutoff}::timestamptz+interval '2 days'"""
+
+
 def review_backlog(cur, owner):
     """Count remaining first-pass reviews per open run, separately from shared retries."""
     indexed = graph_tasks.enabled()
@@ -145,6 +152,11 @@ def review_backlog(cur, owner):
         SELECT source_id FROM intelligence_processed
         WHERE user_email=%(owner)s AND part=0 AND skip_reason IS NOT NULL
     )""" if indexed else ""
+    if indexed:
+        skip += f""" AND NOT EXISTS (
+            SELECT FROM intelligence_processed done
+            WHERE done.user_email=r.user_email AND done.source_id=p.source_id
+              AND done.part=0 AND {review_covered("r.cutoff")})"""
     cur.execute(
         f"""WITH runs AS MATERIALIZED (
                 SELECT r.*, {review_window_end("r.user_email","r.cutoff")} AS until_time
@@ -202,6 +214,11 @@ def next_batch(
                 conditions.append("""NOT EXISTS (SELECT FROM intelligence_processed skip
                     WHERE skip.user_email=p.owner_email AND skip.source_id=p.source_id
                       AND skip.part=p.part AND skip.skip_reason IS NOT NULL)""")
+                if not retry_only:
+                    conditions.append(f"""(f.source_id IS NOT NULL OR NOT EXISTS (
+                        SELECT FROM intelligence_processed done
+                        WHERE done.user_email=p.owner_email AND done.source_id=p.source_id
+                          AND done.part=0 AND {review_covered("%(cutoff)s")}))""")
             if not retry_only:
                 conditions.append(f"NOT p.historical AND {part}=0 AND p.observed_at >= %(cutoff)s::timestamptz-INTERVAL '2 days'")
                 # A finished newer pass covers the intersection of its two-day
@@ -454,16 +471,19 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
             FROM {graph_contacts.RELATIONSHIPS} WHERE from_contact_id=ANY(%s) OR to_contact_id=ANY(%s)
             ORDER BY relationship_id LIMIT 100"""
         if graph_tasks.enabled():
+            # Order the cheap keys first. The canonical reader can then stop
+            # after 100 visible relationships even if earlier rows are denied.
             relationships = """
-                WITH candidates AS MATERIALIZED (
-                    SELECT assertion_id FROM graph_binary_heads
+                WITH candidates AS (
+                    SELECT assertion_id,qualifiers->>'relationship_id' AS relationship_id FROM graph_binary_heads
                     WHERE subject_kind='contact' AND object_kind='contact' AND qualifiers ? 'relationship_id'
                     AND (qualifiers->>'from_contact_id'=ANY(%s) OR qualifiers->>'to_contact_id'=ANY(%s))
+                    ORDER BY relationship_id OFFSET 0
                 )
                 SELECT r.relationship_id,r.from_contact_id,r.to_contact_id,r.relationship_type,r.reciprocal_type
                 FROM candidates c CROSS JOIN LATERAL (
                     SELECT * FROM graph_contact_relationships WHERE basis_id=c.assertion_id OFFSET 0
-                ) r ORDER BY r.relationship_id LIMIT 100"""
+                ) r ORDER BY c.relationship_id LIMIT 100"""
         learning_activity.execute(
             cur, "context_contact_relationships",
             relationships,
@@ -1097,6 +1117,14 @@ def apply_batch(owner, run, batch, context, findings, *, review=False, advance_r
             (review and finish_review and not advance_review, run["run_id"]),
         )
         if advance_review and batch:
+            if review and graph_tasks.enabled():
+                # Do not create an extraction receipt or change processed_at.
+                cur.execute(
+                    """UPDATE intelligence_processed SET reviewed_through=%s
+                    WHERE user_email=%s AND part=0 AND source_id=ANY(%s)
+                      AND skip_reason IS NULL AND (reviewed_through IS NULL OR reviewed_through<%s)""",
+                    (run["cutoff"], owner, [r["source_id"] for r in batch], run["cutoff"]),
+                )
             cur.execute(
                 "UPDATE intelligence_runs SET review_cursor=GREATEST(review_cursor,%s) WHERE run_id=%s",
                 (max(r["source_id"] for r in batch), run["run_id"]),
