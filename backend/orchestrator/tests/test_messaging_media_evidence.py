@@ -172,9 +172,11 @@ def test_whatsapp_history_recovers_only_matching_archived_media(evidence_databas
 
 
 @pytest.mark.asyncio
-async def test_whatsapp_recovery_requests_window_before_next_archived_message(evidence_database, monkeypatch):
+@pytest.mark.parametrize("paused", [False, True])
+async def test_whatsapp_recovery_requests_window_before_next_archived_message(evidence_database, monkeypatch, paused):
     monkeypatch.setattr(whatsapp_media, "get_conn", evidence_database)
     with evidence_database() as conn:
+        conn.execute("UPDATE messaging_accounts SET history_backfill_paused=%s", (paused,))
         conn.execute("UPDATE messaging_conversations SET external_id='123@s.whatsapp.net'")
         conn.execute("""INSERT INTO messaging_messages(message_id,account_id,conversation_id,sender_identity_id,
             external_id,sent_at,effective_at,outgoing,attachments,body)
@@ -190,6 +192,9 @@ async def test_whatsapp_recovery_requests_window_before_next_archived_message(ev
             calls.append(args)
     client = SimpleNamespace(advanced=Advanced())
     await whatsapp_media.request_historical_window(client, job)
+    if paused:
+        assert calls == []
+        return
     assert len(calls) == 1
     assert calls[0][1] == "later-external" and calls[0][2] is True and calls[0][4] == 100
 

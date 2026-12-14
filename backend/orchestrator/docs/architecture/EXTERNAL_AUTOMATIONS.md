@@ -29,13 +29,14 @@ eligible for the existing retry flow. The status is exposed by the authenticated
 
 ## Google Calendar Sync
 
-The web frontend provides a separate Google OAuth connection using the same
-Google account as Digital Brain sign-in and read-only Calendar access. It checks
-that the authorized Google email matches the signed-in account, then sends the
-refresh token directly from the frontend server to the authenticated backend.
+The web frontend supports multiple Google accounts per Digital Brain user with
+read-only Calendar access. It verifies the authorized Google email, then sends the
+refresh token and account email from the frontend server to the authenticated backend.
 The backend encrypts the token with Fernet before storing it in
 `google_calendar_connections`; access and refresh tokens are never returned to
-the browser. Selected calendar IDs are stored with the connection.
+the browser. Selected calendar IDs and sync status are stored separately for each
+owner and connected Google account. Reconnecting an account preserves its selection.
+Migration 0138 retains existing connections under their original Google email.
 
 Configure `GOOGLE_CALENDAR_TOKEN_ENCRYPTION_KEY` in the existing
 `backend/.env`. Calendar token refresh uses `GOOGLE_CLIENT_ID` (or the first

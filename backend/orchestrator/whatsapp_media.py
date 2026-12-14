@@ -233,6 +233,7 @@ async def request_historical_window(client, job):
               AND (later.sent_at,later.message_id)>(target.sent_at,target.message_id)
             JOIN messaging_accounts a ON a.account_id=target.account_id
             WHERE target.message_id=%s AND a.enabled AND a.generation=%s
+              AND NOT a.history_backfill_paused
             ORDER BY later.sent_at,later.message_id LIMIT 1""", (job["message_id"], job["generation"]))
         anchor = cur.fetchone()
     if not anchor:

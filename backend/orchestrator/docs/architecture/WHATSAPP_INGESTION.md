@@ -676,6 +676,15 @@ means all eligible stalls have been checked.
 
 ### History pagination diagnostics
 
+The WhatsApp connection settings can pause older history import for the
+signed-in account. Migration 0137 stores the preference separately from
+connection state. A pause prevents new cursor, gap and historical media
+descriptor requests. It keeps existing cursors and accepts any history a
+device already sent or sends on its own. Live messages and attachments with
+download descriptors continue as usual. Retry import can still retry failed
+archive writes while paused. Resuming restores cursor scheduling and the
+option to retry stalled cursors.
+
 The native binding retains the notification's optional session ID, original
 message ID and complete access flag. Compare IDs with the saved receipt only
 inside the account. A different session cannot shorten the wait or establish

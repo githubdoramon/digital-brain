@@ -249,6 +249,7 @@ def database(monkeypatch):
         conn.execute(migration.with_name("0125_history_reconciliation.sql").read_text())
         conn.execute(migration.with_name("0127_whatsapp_alternate_address.sql").read_text())
         conn.execute(migration.with_name("0129_whatsapp_history_probe.sql").read_text())
+        conn.execute(migration.with_name("0137_whatsapp_backfill_pause.sql").read_text())
         conn.execute(migration.with_name("0078_messaging_source_links.sql").read_text())
         conn.execute(migration.with_name("0092_messenger_identity_profiles.sql").read_text())
         # This fixture intentionally models only archive tables. Full migration
@@ -1252,6 +1253,55 @@ def test_whatsapp_history_claim_seeds_existing_archive_and_bounds_retries(databa
     assert client.post("/messaging/retry").status_code == 200
     assert client.get("/messaging/status").json()["history_stalled"] == 0
     assert history.claim_request(account["account_id"], account["generation"])
+
+
+def test_pause_whatsapp_backfill_preserves_cursors_and_live_ingestion(database):
+    import whatsapp_history as history
+
+    account = ingest()
+    peer = ingest(OTHER)
+    account_id, generation = account["account_id"], account["generation"]
+    request = history.claim_request(account_id, generation)
+    assert history.finish_send(account_id, generation, request, "fixture-receipt")
+
+    def cursor():
+        with database() as conn:
+            return conn.execute(
+                "SELECT * FROM whatsapp_history_cursors WHERE account_id=%s", (account_id,)
+            ).fetchone()
+
+    with database() as conn:
+        conn.execute(
+            """UPDATE whatsapp_history_cursors SET state='stalled', reason='empty_response'
+               WHERE account_id=%s""", (account_id,)
+        )
+    saved = cursor()
+    assert history.counts(OWNER)["history_stalled"] == 1
+
+    app = FastAPI()
+    app.include_router(create_messaging_router())
+    client = TestClient(app)
+    endpoint = "/messaging/whatsapp/backfill"
+    assert client.put(endpoint, json={"paused": True}).status_code == 401
+    app.dependency_overrides[get_current_user] = lambda: {"email": OWNER}
+    assert client.put(endpoint, json={"paused": True}).json() == {"paused": True}
+    status = client.get("/messaging/status").json()
+    assert status["enabled"] and status["history_backfill_paused"]
+    assert status["history_pending"] == status["history_stalled"] == 0
+    assert archive.account(OWNER)["generation"] == generation
+
+    assert history.claim_request(account_id, generation) is None
+    assert client.post("/messaging/retry").status_code == 200
+    assert cursor() == saved
+    assert history.claim_request(peer["account_id"], peer["generation"])
+    ingest(id="LIVE", body="A new message while paused")
+    assert archive.search(OWNER, "while paused")
+
+    assert client.put(endpoint, json={"paused": False}).json() == {"paused": False}
+    assert client.get("/messaging/status").json()["history_stalled"] == 1
+    assert cursor() == saved
+    assert client.post("/messaging/retry").status_code == 200
+    assert history.claim_request(account_id, generation)
 
 
 @pytest.mark.parametrize("send_id,reason", [(None, "request_failed"), ("sent", "response_timeout")])

@@ -82,7 +82,7 @@ export async function GET(request: NextRequest) {
     const profile = (await profileResponse.json()) as GoogleUserInfo;
     if (
       !profile.verified_email ||
-      profile.email?.trim().toLowerCase() !== sessionEmail
+      !profile.email?.trim()
     ) {
       return redirectWithError(request, "account_mismatch");
     }
@@ -95,7 +95,7 @@ export async function GET(request: NextRequest) {
         Authorization: `Bearer ${session.idToken}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ refreshToken: tokens.refresh_token }),
+      body: JSON.stringify({ refreshToken: tokens.refresh_token, connectedEmail: profile.email!.trim().toLowerCase() }),
       cache: "no-store",
     });
     if (!saveResponse.ok) {

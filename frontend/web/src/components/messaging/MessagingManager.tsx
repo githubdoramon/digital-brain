@@ -14,6 +14,7 @@ type Status = {
   pending: number;
   history_pending: number;
   history_stalled: number;
+  history_backfill_paused: boolean;
   failed: number;
   configured: boolean;
   password_challenge: string | null;
@@ -501,10 +502,13 @@ export default function MessagingManager({
             {status?.messages ?? 0} archived messages
             {status?.pending ? ` · ${status.pending} waiting to be added` : ""}
           </p>
-          {!!(status?.enabled && status.history_pending) && (
+          {status?.history_backfill_paused && (
+            <p className={styles.muted}>Older history import is paused.</p>
+          )}
+          {!!(status?.enabled && !status.history_backfill_paused && status.history_pending) && (
             <p className={styles.muted}>Importing older conversations…</p>
           )}
-          {!!status?.history_stalled && (
+          {!!(status?.history_stalled && !status.history_backfill_paused) && (
             <p className={styles.muted}>
               Some conversations are waiting for history. Keep WhatsApp online
               on your phone, then retry.
@@ -533,7 +537,24 @@ export default function MessagingManager({
             >
               {status?.enabled ? "Disconnect" : `Connect ${providerName}`}
             </button>
-            {!!(status?.failed || status?.history_stalled) && (
+            {provider === "whatsapp" && status && (
+              <button
+                disabled={busy}
+                onClick={() =>
+                  void act(async () => {
+                    const paused = !status.history_backfill_paused;
+                    await providerApi.put(`${base}/whatsapp/backfill`, { paused });
+                    statusVersion.current += 1;
+                    setStatus((current) =>
+                      current ? { ...current, history_backfill_paused: paused } : current,
+                    );
+                  })
+                }
+              >
+                {status.history_backfill_paused ? "Resume older history import" : "Pause older history import"}
+              </button>
+            )}
+            {!!(status?.failed || (status?.history_stalled && !status.history_backfill_paused)) && (
               <button
                 disabled={busy}
                 onClick={() =>

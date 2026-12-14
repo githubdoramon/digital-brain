@@ -51,6 +51,18 @@ def account(owner: str, provider: Provider = Provider.WHATSAPP) -> dict:
         return row or {"enabled": False, "state": "disconnected", "context": "mixed"}
 
 
+def set_whatsapp_backfill_paused(owner: str, paused: bool) -> None:
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """INSERT INTO messaging_accounts(account_id, user_email, provider, history_backfill_paused)
+               VALUES (%s, %s, 'whatsapp', %s)
+               ON CONFLICT (user_email, provider) DO UPDATE SET
+                   history_backfill_paused = EXCLUDED.history_backfill_paused""",
+            (stable_id(owner, Provider.WHATSAPP.value), owner, paused),
+        )
+        conn.commit()
+
+
 def set_connection(owner: str, enabled: bool, provider: Provider = Provider.WHATSAPP) -> dict:
     account_id = stable_id(owner, provider.value)
     with get_conn() as conn, conn.cursor() as cur:

@@ -31,6 +31,10 @@ class ConnectionUpdate(BaseModel):
     enabled: bool
 
 
+class WhatsAppBackfillUpdate(BaseModel):
+    paused: bool
+
+
 class ClassificationUpdate(BaseModel):
     context: archive.Context
     conversation_id: str | None = None
@@ -175,7 +179,13 @@ def create_messaging_router() -> APIRouter:
             "password_challenge": whatsapp_runtime.password_challenge(row.get("account_id", "")),
             "capture_failures": row.get("capture_failures", 0),
             "history_coverage": "observed_only",
+            "history_backfill_paused": row.get("history_backfill_paused", False) if provider == Provider.WHATSAPP else False,
         }
+
+    @router.put("/whatsapp/backfill")
+    def update_whatsapp_backfill(payload: WhatsAppBackfillUpdate, user: dict = Depends(get_current_user)):
+        archive.set_whatsapp_backfill_paused(_owner(user), payload.paused)
+        return {"paused": payload.paused}
 
     @router.put("/connection")
     def connection(

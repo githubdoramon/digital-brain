@@ -72,6 +72,7 @@ def sync_once(*, now_utc: datetime | None = None) -> dict[str, int]:
 
     for connection in connections:
         email = str(connection.get("user_email") or "").strip()
+        account = str(connection.get("connected_email") or email).strip()
         from graph_request_context import as_viewer
         with as_viewer(email):
             selected_ids = connection.get("selected_calendar_ids") or []
@@ -79,7 +80,7 @@ def sync_once(*, now_utc: datetime | None = None) -> dict[str, int]:
             account_reconciled = False
             try:
                 if not selected_ids:
-                    google_calendar.record_sync_result(email)
+                    google_calendar.record_sync_result(email, connected_email=account)
                     continue
                 for calendar_id in selected_ids:
                     calendar_id = str(calendar_id).strip()
@@ -90,6 +91,7 @@ def sync_once(*, now_utc: datetime | None = None) -> dict[str, int]:
                         calendar_id,
                         time_min=window_start,
                         time_max=window_end,
+                        connected_email=account,
                     )
                     seen_ids: set[str] = set()
                     occurrences = events_service.calendar_occurrences(provider_events)
@@ -118,7 +120,7 @@ def sync_once(*, now_utc: datetime | None = None) -> dict[str, int]:
                         for local_id in local_ids:
                             if local_id in seen_ids:
                                 continue
-                            current = google_calendar.get_event(email, calendar_id, local_id)
+                            current = google_calendar.get_event(email, calendar_id, local_id, connected_email=account)
                             if not current or current.get("status") == "cancelled":
                                 if events_service.mark_google_calendar_event_cancelled(calendar_id, local_id):
                                     outcomes["cancelled_by_id"] += 1
@@ -126,11 +128,11 @@ def sync_once(*, now_utc: datetime | None = None) -> dict[str, int]:
                                 events_service.ingest_google_calendar_event(calendar_id, current, outcomes=outcomes)
                             reconciled_count += 1
                 account_reconciled = reconcile
-                google_calendar.record_sync_result(email, reconciled=account_reconciled)
+                google_calendar.record_sync_result(email, connected_email=account, reconciled=account_reconciled)
             except Exception as exc:
                 account_error = _safe_error(exc)
                 errors.append(f"{email}: {account_error}")
-                google_calendar.record_sync_result(email, error=account_error)
+                google_calendar.record_sync_result(email, connected_email=account, error=account_error)
                 logger.exception("[google_calendar.sync] account sync failed user=%s", email)
 
     completed_at = now.isoformat()

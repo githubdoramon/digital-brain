@@ -49,8 +49,9 @@ def _oauth_client() -> tuple[str, str]:
     return client_id, client_secret
 
 
-def store_connection(user_email: str, refresh_token: str) -> dict[str, Any]:
+def store_connection(user_email: str, refresh_token: str, connected_email: str | None = None) -> dict[str, Any]:
     normalized_email = str(user_email or "").strip().lower()
+    account = str(connected_email or user_email).strip().lower()
     normalized_token = str(refresh_token or "").strip()
     if not normalized_email or not normalized_token:
         raise ValueError("user email and refresh token are required")
@@ -58,30 +59,30 @@ def store_connection(user_email: str, refresh_token: str) -> dict[str, Any]:
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             """
-            INSERT INTO google_calendar_connections (user_email, refresh_token_encrypted)
-            VALUES (%s, %s)
-            ON CONFLICT (user_email) DO UPDATE
+            INSERT INTO google_calendar_connections (user_email, connected_email, refresh_token_encrypted)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (user_email, connected_email) DO UPDATE
               SET refresh_token_encrypted = EXCLUDED.refresh_token_encrypted,
                   updated_at = NOW(),
                   last_error = NULL
             """,
-            (normalized_email, encrypted_token),
+            (normalized_email, account, encrypted_token),
         )
         conn.commit()
-    return get_connection_status(normalized_email)
+    return get_connection_status(normalized_email, account)
 
 
-def get_connection_status(user_email: str) -> dict[str, Any]:
+def get_connection_status(user_email: str, connected_email: str | None = None) -> dict[str, Any]:
     normalized_email = str(user_email or "").strip().lower()
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             """
-            SELECT user_email, selected_calendar_ids, connected_at, updated_at,
+            SELECT user_email, connected_email, selected_calendar_ids, connected_at, updated_at,
                    last_sync_at, last_reconciliation_at, last_error
             FROM google_calendar_connections
-            WHERE user_email = %s
+            WHERE user_email = %s AND connected_email = %s
             """,
-            (normalized_email,),
+            (normalized_email, str(connected_email or user_email).strip().lower()),
         )
         row = cur.fetchone()
     if not row:
@@ -89,6 +90,7 @@ def get_connection_status(user_email: str) -> dict[str, Any]:
     return {
         "connected": True,
         "user_email": row["user_email"],
+        "connected_email": row["connected_email"],
         "selected_calendar_ids": row.get("selected_calendar_ids") or [],
         "connected_at": _iso(row.get("connected_at")),
         "updated_at": _iso(row.get("updated_at")),
@@ -98,16 +100,24 @@ def get_connection_status(user_email: str) -> dict[str, Any]:
     }
 
 
-def get_connection(user_email: str) -> dict[str, Any] | None:
+def list_connection_statuses(user_email: str) -> list[dict[str, Any]]:
+    owner = str(user_email or "").strip().lower()
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute("SELECT connected_email FROM google_calendar_connections WHERE user_email = %s ORDER BY connected_email", (owner,))
+        accounts = [row["connected_email"] for row in cur.fetchall()]
+    return [get_connection_status(owner, account) for account in accounts]
+
+
+def get_connection(user_email: str, connected_email: str | None = None) -> dict[str, Any] | None:
     normalized_email = str(user_email or "").strip().lower()
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             """
-            SELECT user_email, refresh_token_encrypted, selected_calendar_ids
+            SELECT user_email, connected_email, refresh_token_encrypted, selected_calendar_ids
             FROM google_calendar_connections
-            WHERE user_email = %s
+            WHERE user_email = %s AND connected_email = %s
             """,
-            (normalized_email,),
+            (normalized_email, str(connected_email or user_email).strip().lower()),
         )
         row = cur.fetchone()
     if not row:
@@ -120,22 +130,23 @@ def get_connection(user_email: str) -> dict[str, Any] | None:
         raise GoogleCalendarError("Stored Google Calendar connection cannot be decrypted") from exc
     return {
         "user_email": row["user_email"],
+        "connected_email": row["connected_email"],
         "refresh_token": refresh_token,
         "selected_calendar_ids": row.get("selected_calendar_ids") or [],
     }
 
 
-def disconnect(user_email: str) -> None:
+def disconnect(user_email: str, connected_email: str | None = None) -> None:
     normalized_email = str(user_email or "").strip().lower()
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            "DELETE FROM google_calendar_connections WHERE user_email = %s",
-            (normalized_email,),
+            "DELETE FROM google_calendar_connections WHERE user_email = %s AND connected_email = %s",
+            (normalized_email, str(connected_email or user_email).strip().lower()),
         )
         conn.commit()
 
 
-def set_selected_calendars(user_email: str, calendar_ids: list[str]) -> dict[str, Any]:
+def set_selected_calendars(user_email: str, calendar_ids: list[str], connected_email: str | None = None) -> dict[str, Any]:
     normalized_email = str(user_email or "").strip().lower()
     cleaned_ids = list(dict.fromkeys(str(value).strip() for value in calendar_ids if str(value).strip()))
     with get_conn() as conn, conn.cursor() as cur:
@@ -143,22 +154,22 @@ def set_selected_calendars(user_email: str, calendar_ids: list[str]) -> dict[str
             """
             UPDATE google_calendar_connections
             SET selected_calendar_ids = %s, updated_at = NOW(), last_error = NULL
-            WHERE user_email = %s
+            WHERE user_email = %s AND connected_email = %s
             RETURNING user_email
             """,
-            (cleaned_ids, normalized_email),
+            (cleaned_ids, normalized_email, str(connected_email or user_email).strip().lower()),
         )
         if not cur.fetchone():
             raise ValueError("Google Calendar is not connected")
         conn.commit()
-    return get_connection_status(normalized_email)
+    return get_connection_status(normalized_email, connected_email)
 
 
-def list_calendars(user_email: str) -> list[dict[str, Any]]:
+def list_calendars(user_email: str, connected_email: str | None = None) -> list[dict[str, Any]]:
     params: dict[str, Any] = {"maxResults": 250}
     calendars: list[dict[str, Any]] = []
     while True:
-        response = _google_get(user_email, "/users/me/calendarList", params=params)
+        response = _google_get(user_email, "/users/me/calendarList", params=params, connected_email=connected_email)
         calendars.extend(
             {
                 "id": item.get("id"),
@@ -182,6 +193,7 @@ def list_events(
     *,
     time_min: datetime,
     time_max: datetime,
+    connected_email: str | None = None,
 ) -> list[dict[str, Any]]:
     encoded_calendar_id = quote(calendar_id, safe="")
     path = f"/calendars/{encoded_calendar_id}/events"
@@ -195,7 +207,7 @@ def list_events(
     }
     events: list[dict[str, Any]] = []
     while True:
-        page = _google_get(user_email, path, params=params)
+        page = _google_get(user_email, path, params=params, connected_email=connected_email)
         events.extend(item for item in page.get("items", []) if isinstance(item, dict))
         page_token = page.get("nextPageToken")
         if not page_token:
@@ -203,8 +215,8 @@ def list_events(
         params["pageToken"] = page_token
 
 
-def get_event(user_email: str, calendar_id: str, event_id: str) -> dict[str, Any] | None:
-    token = _get_access_token(user_email)
+def get_event(user_email: str, calendar_id: str, event_id: str, connected_email: str | None = None) -> dict[str, Any] | None:
+    token = _get_access_token(user_email, connected_email)
     path = (
         f"{GOOGLE_API_BASE}/calendars/{quote(calendar_id, safe='')}/events/"
         f"{quote(event_id, safe='')}"
@@ -228,7 +240,7 @@ def get_event(user_email: str, calendar_id: str, event_id: str) -> dict[str, Any
     return payload if isinstance(payload, dict) else None
 
 
-def record_sync_result(user_email: str, *, error: str | None = None, reconciled: bool = False) -> None:
+def record_sync_result(user_email: str, *, connected_email: str | None = None, error: str | None = None, reconciled: bool = False) -> None:
     normalized_email = str(user_email or "").strip().lower()
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
@@ -237,9 +249,9 @@ def record_sync_result(user_email: str, *, error: str | None = None, reconciled:
             SET last_sync_at = CASE WHEN %s::text IS NULL THEN NOW() ELSE last_sync_at END,
                 last_reconciliation_at = CASE WHEN %s THEN NOW() ELSE last_reconciliation_at END,
                 last_error = %s
-            WHERE user_email = %s
+            WHERE user_email = %s AND connected_email = %s
             """,
-            (error, reconciled, str(error)[:500] if error else None, normalized_email),
+            (error, reconciled, str(error)[:500] if error else None, normalized_email, str(connected_email or user_email).strip().lower()),
         )
         conn.commit()
 
@@ -247,14 +259,14 @@ def record_sync_result(user_email: str, *, error: str | None = None, reconciled:
 def list_connections() -> list[dict[str, Any]]:
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            "SELECT user_email FROM google_calendar_connections ORDER BY user_email"
+            "SELECT user_email, connected_email, selected_calendar_ids FROM google_calendar_connections ORDER BY user_email, connected_email"
         )
         rows = cur.fetchall()
-    return [connection for row in rows if (connection := get_connection(row["user_email"]))]
+    return [dict(row) for row in rows]
 
 
-def _google_get(user_email: str, path: str, *, params: dict[str, Any]) -> dict[str, Any]:
-    token = _get_access_token(user_email)
+def _google_get(user_email: str, path: str, *, params: dict[str, Any], connected_email: str | None = None) -> dict[str, Any]:
+    token = _get_access_token(user_email, connected_email)
     try:
         response = requests.get(
             f"{GOOGLE_API_BASE}{path}",
@@ -279,8 +291,8 @@ def _google_get(user_email: str, path: str, *, params: dict[str, Any]) -> dict[s
     return payload
 
 
-def _get_access_token(user_email: str) -> str:
-    connection = get_connection(user_email)
+def _get_access_token(user_email: str, connected_email: str | None = None) -> str:
+    connection = get_connection(user_email, connected_email)
     if not connection:
         raise GoogleCalendarError("Google Calendar is not connected")
     client_id, client_secret = _oauth_client()
@@ -313,7 +325,7 @@ def _get_access_token(user_email: str) -> str:
         raise GoogleCalendarError("Google OAuth response did not include an access token")
     refreshed_token = payload.get("refresh_token")
     if refreshed_token and refreshed_token != connection["refresh_token"]:
-        _replace_refresh_token(user_email, refreshed_token)
+        _replace_refresh_token(user_email, refreshed_token, connected_email)
     return str(access_token)
 
 
@@ -349,16 +361,16 @@ def _provider_error_code(response: requests.Response) -> str | None:
     return None
 
 
-def _replace_refresh_token(user_email: str, refresh_token: str) -> None:
+def _replace_refresh_token(user_email: str, refresh_token: str, connected_email: str | None = None) -> None:
     encrypted = _fernet().encrypt(refresh_token.encode("utf-8")).decode("ascii")
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             """
             UPDATE google_calendar_connections
             SET refresh_token_encrypted = %s, updated_at = NOW()
-            WHERE user_email = %s
+            WHERE user_email = %s AND connected_email = %s
             """,
-            (encrypted, str(user_email).strip().lower()),
+            (encrypted, str(user_email).strip().lower(), str(connected_email or user_email).strip().lower()),
         )
         conn.commit()
 

@@ -31,9 +31,8 @@ export async function GET(request: NextRequest) {
       response_type: "code",
       scope: ["openid", "email", "profile", ...GOOGLE_CALENDAR_SCOPES].join(" "),
       access_type: "offline",
-      prompt: "consent",
+      prompt: "select_account consent",
       include_granted_scopes: "true",
-      login_hint: signedInEmail,
       state,
     }).toString();
 

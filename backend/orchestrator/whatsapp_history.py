@@ -43,11 +43,12 @@ SYNC_TYPES = {
 }
 
 
-def _eligible(cur, account_id: str, generation: int) -> bool:
+def _eligible(cur, account_id: str, generation: int, *, backfill: bool = False) -> bool:
     cur.execute(
         """SELECT account_id FROM messaging_accounts WHERE account_id = %s
-        AND provider = 'whatsapp' AND enabled AND generation = %s FOR UPDATE""",
-        (account_id, generation),
+        AND provider = 'whatsapp' AND enabled AND generation = %s
+        AND (NOT %s OR NOT history_backfill_paused) FOR UPDATE""",
+        (account_id, generation, backfill),
     )
     return cur.fetchone() is not None
 
@@ -812,7 +813,7 @@ def _claim_gap(cur, account_id, cutoff_ms):
 def claim_request(account_id: str, generation: int, *, traces=None) -> dict | None:
     cutoff_ms = int(history_cutoff().timestamp() * 1000)
     with get_conn() as conn, conn.cursor() as cur:
-        if not _eligible(cur, account_id, generation):
+        if not _eligible(cur, account_id, generation, backfill=True):
             return None
         # Also seed existing sessions/chats when no new bootstrap callback arrives.
         cur.execute(
@@ -1009,10 +1010,13 @@ def cursor_progress(cur, owner):
 def retry(owner: str):
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """WITH stalled AS (
-                SELECT h.account_id,h.external_chat_id,h.reason FROM whatsapp_history_cursors h
-                JOIN messaging_accounts a USING(account_id)
-                WHERE a.user_email=%s AND a.provider='whatsapp' AND h.state='stalled' FOR UPDATE OF h
+            """WITH account AS (
+                SELECT account_id FROM messaging_accounts
+                WHERE user_email=%s AND provider='whatsapp' AND NOT history_backfill_paused FOR UPDATE
+            ), stalled AS (
+                SELECT h.account_id,h.external_chat_id,h.reason
+                FROM account JOIN whatsapp_history_cursors h USING(account_id)
+                WHERE h.state='stalled' FOR UPDATE OF h
             ), retried AS (
                 UPDATE whatsapp_history_cursors h SET state='ready',attempts=0,recovery_proof=NULL,alternate_attempted=false,protocol_probe=false,
                     request_token=NULL,next_attempt_at=NOW(),reason=NULL
@@ -1034,7 +1038,7 @@ def counts(owner: str) -> dict:
             """SELECT count(*) FILTER (WHERE h.state IN ('ready', 'waiting')) AS history_pending,
             count(*) FILTER (WHERE h.state = 'stalled') AS history_stalled
             FROM whatsapp_history_cursors h JOIN messaging_accounts a USING(account_id)
-            WHERE a.user_email = %s AND a.provider = 'whatsapp'""",
+            WHERE a.user_email = %s AND a.provider = 'whatsapp' AND NOT a.history_backfill_paused""",
             (owner,),
         )
         return cur.fetchone()
