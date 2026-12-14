@@ -558,9 +558,30 @@ def identities(
         # Collapse only a provider-verified pair with compatible contact links.
         # Filtering/pagination happen after grouping; message identities stay intact.
         graph_archive.bind_owner(cur,owner)
-        identities_from = f"{graph_archive.IDENTITIES} i"
+        identities_from = "messaging_identities i JOIN accounts USING(account_id)"
         identity_args = ()
-        if graph_archive.ENABLED and contact_id is not None:
+        if graph_archive.ENABLED and contact_id is None:
+            # Scope by account before walking graph dependencies. The general
+            # identity view can authorize every identity before this join.
+            identities_from = """(
+                WITH candidates AS MATERIALIZED (
+                    SELECT i.identity_id, o.node_id FROM accounts
+                    JOIN messaging_identities i USING(account_id)
+                    JOIN graph_node_origins o
+                      ON o.relation='messaging_identities' AND o.row_key=jsonb_build_array(i.identity_id)
+                )
+                SELECT n.*, contact.row_key->>0 AS contact_id, link.qualifiers->>'link_origin' AS link_origin
+                FROM candidates src
+                JOIN graph_readable_roots(ARRAY(SELECT node_id FROM candidates)) visible USING(node_id)
+                JOIN messaging_identities n USING(identity_id)
+                LEFT JOIN LATERAL (
+                    SELECT object_id, qualifiers FROM graph_readable_binary
+                    WHERE subject_id=src.node_id AND predicate='RESOLVES_TO' OFFSET 0
+                ) link ON true
+                LEFT JOIN graph_node_origins contact
+                  ON contact.node_id=link.object_id AND contact.relation='contacts'
+            ) i"""
+        elif graph_archive.ENABLED:
             identities_from = """(
                 SELECT n.*,contact.row_key->>0 AS contact_id,link.qualifiers->>'link_origin' AS link_origin
                 FROM graph_node_origins contact
@@ -571,6 +592,7 @@ def identities(
                 JOIN graph_node_origins source
                   ON source.node_id=link.subject_id AND source.relation='messaging_identities'
                 JOIN messaging_identities n ON n.identity_id=source.row_key->>0
+                JOIN accounts a ON a.account_id=n.account_id
                 WHERE contact.relation='contacts' AND contact.row_key=jsonb_build_array(%s::text)
             ) i"""
             identity_args = (contact_id,)
@@ -579,41 +601,41 @@ def identities(
             if provider == Provider.SLACK else ""
         )
         cur.execute(
-            f"""WITH resolved AS (
-                SELECT i.*, CASE WHEN p.identity_id IS NOT NULL
-                    AND p.contact_id IS NOT DISTINCT FROM i.contact_id
-                    THEN p.identity_id ELSE i.identity_id END AS canonical_id{workspace}
-                FROM {identities_from} JOIN messaging_accounts a USING(account_id)
+            f"""WITH accounts AS (
+                SELECT account_id FROM messaging_accounts WHERE user_email=%s AND provider=%s
+            ), scoped AS MATERIALIZED (
+                SELECT i.*{workspace} FROM {identities_from}
+                WHERE (%s::text IS NULL OR i.contact_id=%s)
+            ), resolved AS (
+                SELECT i.*, c.display_name AS contact_name,
+                    COALESCE(p.identity_id, i.identity_id) AS canonical_id
+                FROM scoped i
                 LEFT JOIN messaging_identity_mappings m ON m.account_id=i.account_id
                     AND m.lid=i.external_id AND NOT m.conflicted
-                LEFT JOIN LATERAL (
-                    SELECT p.identity_id,p.contact_id FROM {graph_archive.IDENTITIES} p
-                    WHERE p.account_id=i.account_id AND p.external_id=m.phone OFFSET 0
-                ) p ON true
-                WHERE a.user_email=%s AND a.provider=%s
-                    AND (%s::text IS NULL OR i.contact_id=%s)
-            ) SELECT r.*, c.display_name AS contact_name,
-                COALESCE(NULLIF(r.display_name,''),
-                    (SELECT NULLIF(alias.display_name,'') FROM resolved alias
-                     WHERE alias.canonical_id=r.identity_id AND alias.display_name<>'' LIMIT 1),
-                    c.display_name,'') AS resolved_display_name,
-                (SELECT jsonb_agg(jsonb_build_object('identity_id',alias.identity_id,
-                    'external_id',alias.external_id) ORDER BY alias.external_id)
-                 FROM resolved alias WHERE alias.canonical_id=r.identity_id) AS source_identities,
+                LEFT JOIN scoped p ON p.account_id=i.account_id AND p.external_id=m.phone
+                    AND p.contact_id IS NOT DISTINCT FROM i.contact_id
+                LEFT JOIN contacts c ON c.contact_id=i.contact_id
+            ), aliases AS (
+                SELECT canonical_id, min(NULLIF(display_name,'')) AS alias_name,
+                    jsonb_agg(jsonb_build_object('identity_id',identity_id,
+                        'external_id',external_id) ORDER BY external_id) AS source_identities,
+                    bool_or(strpos(lower(concat_ws(' ', display_name,external_id,
+                        source_username,source_phone,contact_name)),lower(%s))>0) AS matches_query
+                FROM resolved GROUP BY canonical_id
+            ) SELECT r.*,
+                COALESCE(NULLIF(r.display_name,''),a.alias_name,r.contact_name,'') AS resolved_display_name,
+                a.source_identities,
                 COALESCE((SELECT jsonb_agg(suggestion) FROM (
                     SELECT p.contact_id,p.display_name FROM contacts p
                     WHERE r.contact_id IS NULL AND r.external_id LIKE '%%@s.whatsapp.net'
                       AND EXISTS (SELECT 1 FROM unnest(p.phones) AS phone
                         WHERE regexp_replace(phone,'[^0-9]','','g')=split_part(r.external_id,'@',1))
                     ORDER BY p.contact_id LIMIT 3) suggestion),'[]'::jsonb) AS suggested_contacts
-            FROM resolved r LEFT JOIN contacts c USING(contact_id)
-            WHERE r.identity_id=r.canonical_id AND (%s::text IS NULL OR r.contact_id=%s)
-              AND (%s='' OR EXISTS (SELECT 1 FROM resolved alias
-                WHERE alias.canonical_id=r.identity_id AND strpos(lower(concat_ws(' ',
-                  alias.display_name,alias.external_id,alias.source_username,alias.source_phone,c.display_name)),lower(%s))>0))
+            FROM resolved r JOIN aliases a ON a.canonical_id=r.identity_id
+            WHERE r.identity_id=r.canonical_id AND a.matches_query
             ORDER BY resolved_display_name,r.external_id,r.identity_id LIMIT %s OFFSET %s""",
-            (*identity_args, owner, provider.value, contact_id, contact_id, contact_id, contact_id,
-             query.strip(), query.strip(), min(max(limit, 1), 500), max(offset, 0)),
+            (owner, provider.value, *identity_args, contact_id, contact_id,
+             query.strip(), min(max(limit, 1), 500), max(offset, 0)),
         )
         rows = cur.fetchall()
         # Show a recent message as evidence for identifying otherwise opaque IDs.
