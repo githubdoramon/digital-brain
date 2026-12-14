@@ -384,10 +384,12 @@ def test_call_llm_json_agentic_continues_reasoning_only_response(monkeypatch):
         system_prompt="Return JSON.",
         reasoning_effort="xhigh",
         max_turns=3,
+        sensitive_payload=True,
     )
 
     assert result == {"summary": "Done", "action_items": []}
     assert len(calls) == 2
+    assert all(kwargs["sensitive_payload"] for _, kwargs in calls)
     continuation_messages = calls[1][0]
     assert continuation_messages[-2] == {"role": "assistant", "content": ""}
     assert "prior_reasoning" in continuation_messages[-1]["content"]

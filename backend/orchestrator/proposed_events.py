@@ -1251,13 +1251,14 @@ def _lookup_google_place_candidates(segment: StaySegment) -> tuple[list[dict[str
             cache_hits += 1
             results = cached
         else:
-            live_queries += 1
             response = google_places.search_nearby(
                 lat=query_lat,
                 lon=query_lon,
                 radius_m=_place_query_radius_m(),
                 max_results=_env_int("GOOGLE_PLACES_MAX_RESULTS", 10),
             )
+            if not response.get("skipped") and response.get("error") != "missing_api_key":
+                live_queries += 1
             results = response.get("results") or []
             if not response.get("available"):
                 error = str(response.get("error") or "unavailable")

@@ -61,13 +61,6 @@ def _coerce_float(value: str | None, fallback: float) -> float:
         return fallback
 
 
-def _preview_response_text(response: requests.Response | None) -> str:
-    if response is None:
-        return ""
-    text = (response.text or "").strip().replace("\n", " ")
-    return text[:400]
-
-
 # ---------------------------------------------------------------------------
 # Constants / feed registry
 # ---------------------------------------------------------------------------
@@ -128,7 +121,7 @@ RSS_FEEDS: dict[str, dict[str, str]] = {
     },
 }
 
-RSS_FETCH_TIMEOUT = 15  # seconds
+RSS_FETCH_TIMEOUT = 10  # seconds
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -197,11 +190,12 @@ def fetch_news(
     tavily_start = perf_counter()
     tavily_total = 0
     tavily_searches = 0
+    keys = _tavily_keys()
     try:
         for topic in topics:
             for kw in topic["keywords"]:
                 tavily_searches += 1
-                results = _search_tavily_news(kw, max_results=max_tavily_per_topic)
+                results = _search_tavily_news(kw, max_results=max_tavily_per_topic, keys=keys)
                 for r in results:
                     r["topic_matches"] = [topic["label"]]
                 tavily_total += len(results)
@@ -497,17 +491,34 @@ class _TavilyAccessError(Exception):
         self.status = status
 
 
+def _tavily_keys() -> list[str]:
+    parts = os.getenv("TAVILY_API_KEY", "").split(",")
+    return list(dict.fromkeys(key.strip() for key in parts if key.strip()))
+
+
 def _search_tavily_news(
     query: str,
     *,
     max_results: int = DEFAULT_TAVILY_NEWS_RESULTS,
+    keys: list[str] | None = None,
 ) -> list[NewsArticle]:
-    """Search Tavily with a daily news filter."""
-    api_key = os.getenv("TAVILY_API_KEY")
-    if not api_key:
-        logger.debug("TAVILY_API_KEY not set, skipping Tavily news search")
-        return []
+    """Retry the same query on credit exhaustion, sharing the remaining keys across this run."""
+    if keys is None:
+        keys = _tavily_keys()
+    while keys:
+        try:
+            return _search_tavily_key(query, keys[0], max_results)
+        except _TavilyAccessError as exc:
+            if exc.status != 432:
+                raise
+            keys.pop(0)
+            if not keys:
+                raise
+            logger.warning("[news.tavily] Credits exhausted status=432 remaining_keys=%d", len(keys))
+    return []
 
+
+def _search_tavily_key(query: str, api_key: str, max_results: int) -> list[NewsArticle]:
     api_url = os.getenv("TAVILY_API_URL", "https://api.tavily.com/search")
     timeout = int(os.getenv("TAVILY_TIMEOUT", "30"))
     max_retries = max(1, _coerce_int(os.getenv("TAVILY_NEWS_MAX_RETRIES"), fallback=3))
@@ -533,27 +544,24 @@ def _search_tavily_news(
             if response.status_code in {401, 403, 432}:
                 raise _TavilyAccessError(response.status_code)
             if response.status_code == 429 or response.status_code >= 500:
-                preview = _preview_response_text(response)
                 if attempt < max_retries:
                     delay = base_delay * (2 ** (attempt - 1))
                     logger.warning(
-                        "[news.tavily] Retryable HTTP status=%s query=%r elapsed=%.0fms attempt=%d/%d retry_in=%.1fs response=%s",
+                        "[news.tavily] Retryable HTTP status=%s query=%r elapsed=%.0fms attempt=%d/%d retry_in=%.1fs",
                         response.status_code,
                         query,
                         elapsed_ms,
                         attempt,
                         max_retries,
                         delay,
-                        preview,
                     )
                     time.sleep(delay)
                     continue
                 logger.error(
-                    "[news.tavily] Search failed after retries status=%s query=%r elapsed=%.0fms response=%s",
+                    "[news.tavily] Search failed after retries status=%s query=%r elapsed=%.0fms",
                     response.status_code,
                     query,
                     elapsed_ms,
-                    preview,
                 )
                 return []
             response.raise_for_status()
@@ -593,23 +601,21 @@ def _search_tavily_news(
             if attempt < max_retries:
                 delay = base_delay * (2 ** (attempt - 1))
                 logger.warning(
-                    "[news.tavily] Network error type=%s query=%r elapsed=%.0fms attempt=%d/%d retry_in=%.1fs error=%s",
+                    "[news.tavily] Network error type=%s query=%r elapsed=%.0fms attempt=%d/%d retry_in=%.1fs",
                     type(exc).__name__,
                     query,
                     elapsed_ms,
                     attempt,
                     max_retries,
                     delay,
-                    exc,
                 )
                 time.sleep(delay)
                 continue
             logger.error(
-                "[news.tavily] Search failed after retries type=%s query=%r elapsed=%.0fms error=%s",
+                "[news.tavily] Search failed after retries type=%s query=%r elapsed=%.0fms",
                 type(exc).__name__,
                 query,
                 elapsed_ms,
-                exc,
             )
             return []
         except ValueError:
@@ -654,24 +660,20 @@ def _fetch_rss_feed(
     limit: int = 10,
 ) -> list[NewsArticle]:
     """Parse an RSS feed and return up to *limit* articles."""
-    try:
-        t0 = perf_counter()
-        feed = feedparser.parse(
-            feed_url,
-            request_headers={"User-Agent": "digital-brain/1.0"},
-        )
-        logger.debug(
-            "[news.rss] Fetched '%s': %d entries (%.0fms)",
-            label,
-            len(feed.entries),
-            _ms_since(t0),
-        )
-    except Exception:
-        logger.warning("Failed to fetch RSS feed '%s'", label, exc_info=True)
-        return []
-
-    if feed.bozo and not feed.entries:
-        logger.warning("RSS feed '%s' returned no entries (bozo=%s)", label, feed.bozo_exception)
+    urls = [feed_url]
+    if source == "hacker_news":
+        urls.append("https://news.ycombinator.com/rss")
+    for index, url in enumerate(urls):
+        try:
+            response = requests.get(url, headers={"User-Agent": "digital-brain/1.0"}, timeout=RSS_FETCH_TIMEOUT)
+            response.raise_for_status()
+            feed = feedparser.parse(response.content)
+            if feed.entries:
+                break
+            logger.warning("[news.rss] Empty feed source=%s fallback=%s malformed=%s", label, bool(index), bool(feed.bozo))
+        except Exception as exc:
+            logger.warning("[news.rss] Fetch failed source=%s fallback=%s error=%s", source, bool(index), type(exc).__name__)
+    else:
         return []
 
     articles: list[NewsArticle] = []

@@ -17,6 +17,7 @@ from time import perf_counter
 from psycopg.types.json import Jsonb
 
 import graph_archive_links as graph_archive
+import graph_associations
 import graph_contacts
 import graph_knowledge
 import graph_projects
@@ -473,19 +474,18 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
             FROM {graph_contacts.RELATIONSHIPS} WHERE from_contact_id=ANY(%s) OR to_contact_id=ANY(%s)
             ORDER BY relationship_id LIMIT 100"""
         if graph_tasks.enabled():
-            # Order the cheap keys first. The canonical reader can then stop
-            # after 100 visible relationships even if earlier rows are denied.
-            relationships = """
-                WITH candidates AS (
-                    SELECT assertion_id,qualifiers->>'relationship_id' AS relationship_id FROM graph_binary_heads
-                    WHERE subject_kind='contact' AND object_kind='contact' AND qualifiers ? 'relationship_id'
-                    AND (qualifiers->>'from_contact_id'=ANY(%s) OR qualifiers->>'to_contact_id'=ANY(%s))
-                    ORDER BY relationship_id OFFSET 0
-                )
-                SELECT r.relationship_id,r.from_contact_id,r.to_contact_id,r.relationship_type,r.reciprocal_type
-                FROM candidates c CROSS JOIN LATERAL (
-                    SELECT * FROM graph_contact_relationships WHERE basis_id=c.assertion_id OFFSET 0
-                ) r ORDER BY c.relationship_id LIMIT 100"""
+            visible = graph_associations.readable_links("""
+                SELECT assertion_id,version,subject_id,object_id,qualifiers FROM graph_binary_heads
+                WHERE subject_kind='contact' AND object_kind='contact' AND qualifiers ? 'relationship_id'
+                  AND (qualifiers->>'from_contact_id'=ANY(%s) OR qualifiers->>'to_contact_id'=ANY(%s))
+            """)
+            relationships = f"""
+                SELECT qualifiers->>'relationship_id' AS relationship_id,
+                       qualifiers->>'from_contact_id' AS from_contact_id,
+                       qualifiers->>'to_contact_id' AS to_contact_id,
+                       qualifiers->>'relationship_type' AS relationship_type,
+                       qualifiers->>'reciprocal_type' AS reciprocal_type
+                FROM ({visible}) r ORDER BY relationship_id LIMIT 100"""
         learning_activity.execute(
             cur, "context_contact_relationships",
             relationships,
@@ -551,9 +551,7 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
         if knowledge_only:
             tasks = []
         elif graph_tasks.enabled():
-            learning_activity.execute(
-                cur, "context_graph_tasks",
-                f"""WITH links AS MATERIALIZED (
+            visible = graph_associations.readable_links("""
                     SELECT e.subject_id,e.object_id,e.assertion_id,e.version
                     FROM (SELECT DISTINCT unnest(%s::text[]) AS id) contact
                     JOIN graph_node_origins o ON o.relation='contacts' AND o.row_key=jsonb_build_array(contact.id)
@@ -561,17 +559,11 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
                         SELECT subject_id,object_id,assertion_id,version FROM graph_binary_heads
                         WHERE object_id=o.node_id AND predicate='TASK_CONTACT' OFFSET 0
                     ) e
-                ), readable AS MATERIALIZED (
-                    SELECT node_id FROM graph_readable_roots(ARRAY(
-                        SELECT assertion_id FROM links UNION SELECT subject_id FROM links UNION SELECT object_id FROM links
-                    ))
-                ), linked AS (
-                    -- Same premises and three roots as graph_readable_binary, checked as a set.
-                    SELECT l.subject_id FROM links l
-                    JOIN readable a ON a.node_id=l.assertion_id
-                    JOIN readable t ON t.node_id=l.subject_id
-                    JOIN readable c ON c.node_id=l.object_id
-                    WHERE graph_premises_current(l.assertion_id,l.version)
+            """)
+            learning_activity.execute(
+                cur, "context_graph_tasks",
+                f"""WITH linked AS MATERIALIZED (
+                    SELECT subject_id FROM ({visible}) links
                 ), matches AS (
                     SELECT todo_id FROM todos WHERE learning_words @@ to_tsquery('simple',%s)
                         AND owner_email=%s

@@ -31,7 +31,7 @@ from agents.daily_briefing.validators import (
     validate_news_section,
     validate_summary,
 )
-from db import get_conn
+from db import bounded_graph_reads, get_conn
 from llm_helpers import (
     build_json_schema_response_format,
     call_llm,
@@ -169,15 +169,19 @@ def build_daily_briefing(
     t0 = perf_counter()
     from contacts import get_self_contact_id
 
-    events = [_apply_timezone(event, tz) for event in _fetch_events_for_span(start_utc, end_utc)]
-    self_contact_id = get_self_contact_id(user_email) if user_email else None
-    event_contexts = _build_event_contexts_parallel(
-        events,
-        tz,
-        start_utc,
-        self_contact_id=self_contact_id,
-        user_email=user_email,
-    )
+    with bounded_graph_reads():
+        raw_events = _run_briefing_stage("event_span", _fetch_events_for_span, start_utc, end_utc)
+        events = [_apply_timezone(event, tz) for event in raw_events]
+        self_contact_id = (
+            _run_briefing_stage("self_contact", get_self_contact_id, user_email) if user_email else None
+        )
+        event_contexts = _build_event_contexts_parallel(
+            events,
+            tz,
+            start_utc,
+            self_contact_id=self_contact_id,
+            user_email=user_email,
+        )
     logger.info(
         "[briefing] Events: %d found, %d with similar history (%.0fms)",
         len(events),
@@ -500,18 +504,18 @@ def _build_single_event_context(
     *,
     user_email: str | None = None,
 ) -> dict[str, Any]:
-    similar_events = [
-        _apply_timezone(similar, tz)
-        for similar in _fetch_similar_events(
-            event,
-            start_utc,
-            DEFAULT_SIMILAR_LIMIT,
-            self_contact_id=self_contact_id,
-        )
-    ]
-    event_todos = todos_service.list_event_todos(event["id"], pending_only=True, user_email=user_email)
-    related_todos = _collect_related_event_todos(similar_events, user_email=user_email)
-    contacts = _fetch_contact_summaries(event.get("people") or [])
+    history = _run_briefing_stage(
+        "event_history", _fetch_similar_events, event, start_utc, DEFAULT_SIMILAR_LIMIT,
+        self_contact_id=self_contact_id,
+    )
+    similar_events = [_apply_timezone(similar, tz) for similar in history]
+    ids = [event["id"], *(row["id"] for row in similar_events)]
+    tasks = _run_briefing_stage(
+        "event_tasks", todos_service.list_todos_by_event, ids, pending_only=True, user_email=user_email
+    )
+    event_todos = tasks.get(event["id"], [])
+    related_todos = _collect_related_event_todos(similar_events, tasks)
+    contacts = _run_briefing_stage("event_contacts", _fetch_contact_summaries, event.get("people") or [])
     return {
         **event,
         "similar_events": similar_events,
@@ -679,52 +683,38 @@ def _fetch_similar_by_attendee_overlap(
     from db import fetch_event_people
 
     with get_conn() as conn, conn.cursor() as cur:
+        links = "SELECT event_id,contact_id FROM event_contacts WHERE contact_id=ANY(%s)"
+        if graph_assoc.ENABLED:
+            links = graph_assoc.readable_links("""
+                SELECT ev.row_key->>0 AS event_id, requested.contact_id,
+                       link.assertion_id,link.version,link.subject_id,link.object_id
+                FROM unnest(%s::text[]) requested(contact_id)
+                JOIN graph_node_origins c ON c.relation='contacts'
+                  AND c.row_key=jsonb_build_array(requested.contact_id)
+                CROSS JOIN LATERAL (
+                    SELECT assertion_id,version,subject_id,object_id FROM graph_binary_heads
+                    WHERE object_id=c.node_id AND predicate='EVENT_CONTACT' OFFSET 0
+                ) link
+                JOIN graph_node_origins ev ON ev.node_id=link.subject_id AND ev.relation='events'
+            """)
         cur.execute(
             f"""
-            SELECT
-              e.id,
-              e.start_date,
-              e.end_date,
-              e.tags,
-              e.types,
-              e.title,
-              e.summary,
-              e.external_id,
-              e.raw,
-              e.place_id,
-              p.name AS place_name,
-              p.city,
-              p.country,
-              p.lat,
-              p.lon,
-              COUNT(DISTINCT CASE WHEN ec.contact_id = ANY(%s) THEN ec.contact_id END) AS overlap_count
-            FROM {graph_assoc.EVENTS} AS e
-            LEFT JOIN places AS p ON p.place_id = e.place_id
-            LEFT JOIN {graph_assoc.EVENT_CONTACTS} ec ON ec.event_id = e.id
-            WHERE e.id <> %s
-              AND e.is_cancelled = FALSE
-              AND e.start_date < %s
-            GROUP BY
-              e.id,
-              e.start_date,
-              e.end_date,
-              e.tags,
-              e.types,
-              e.title,
-              e.summary,
-              e.external_id,
-              e.raw,
-              e.place_id,
-              p.name,
-              p.city,
-              p.country,
-              p.lat,
-              p.lon
-            HAVING COUNT(DISTINCT CASE WHEN ec.contact_id = ANY(%s) THEN ec.contact_id END) >= %s
-            ORDER BY overlap_count DESC, e.start_date DESC
-            LIMIT %s
+            WITH links AS MATERIALIZED ({links}), ranked AS MATERIALIZED (
+                SELECT e.id, count(DISTINCT l.contact_id) AS overlap_count
+                FROM links l JOIN events e ON e.id=l.event_id
+                WHERE e.id<>%s AND NOT e.is_cancelled AND e.start_date<%s
+                GROUP BY e.id,e.start_date
+                HAVING count(DISTINCT l.contact_id)>=%s
+                ORDER BY overlap_count DESC,e.start_date DESC,e.id LIMIT %s
+            )
+            SELECT e.id,e.start_date,e.end_date,e.tags,e.types,e.title,e.summary,
+                   e.external_id,e.raw,e.place_id,p.name AS place_name,p.city,p.country,
+                   p.lat,p.lon,r.overlap_count
+            FROM ranked r JOIN {graph_assoc.EVENTS} e USING(id)
+            LEFT JOIN places p ON p.place_id=e.place_id
+            ORDER BY r.overlap_count DESC,e.start_date DESC,e.id
             """,
-            (list(current_set), event_id, day_start, list(current_set), min_overlap, limit),
+            (list(current_set), event_id, day_start, min_overlap, limit),
         )
         rows = [dict(row) for row in cur.fetchall()]
         event_ids = [r["id"] for r in rows]
@@ -2980,7 +2970,7 @@ def _format_contacts(contacts: list[dict[str, Any]]) -> str:
 
 
 def _collect_related_event_todos(
-    similar_events: list[dict[str, Any]], *, user_email: str | None = None
+    similar_events: list[dict[str, Any]], tasks: dict[str, list[dict[str, Any]]]
 ) -> list[dict[str, Any]]:
     if not similar_events:
         return []
@@ -2990,7 +2980,7 @@ def _collect_related_event_todos(
         event_id = similar.get("id")
         if not event_id:
             continue
-        todos = todos_service.list_event_todos(event_id, pending_only=True, user_email=user_email)
+        todos = tasks.get(event_id, [])
         source_label = similar.get("title") or event_id
         for todo in todos:
             todo_id = todo.get("todo_id") or ""

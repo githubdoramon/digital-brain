@@ -13,6 +13,28 @@ CONTACT_PLACES = "graph_contact_places" if ENABLED else "contact_places"
 GROUP_MEMBERS = "graph_contact_group_members" if ENABLED else "contact_group_members"
 
 
+def readable_links(candidates: str) -> str:
+    """Batch the graph_readable_binary checks over selected graph_binary_heads.
+
+    Callers supply a static query for candidate keys, never user SQL. Only
+    rows passing all three root checks and premise validation leave this CTE.
+    """
+    return f"""
+        WITH heads AS MATERIALIZED ({candidates}),
+        allowed AS MATERIALIZED (
+            SELECT node_id FROM graph_readable_roots(ARRAY(
+                SELECT assertion_id FROM heads UNION SELECT subject_id FROM heads
+                UNION SELECT object_id FROM heads
+            ))
+        )
+        SELECT h.* FROM heads h
+        JOIN allowed a ON a.node_id=h.assertion_id
+        JOIN allowed s ON s.node_id=h.subject_id
+        JOIN allowed o ON o.node_id=h.object_id
+        WHERE graph_premises_current(h.assertion_id,h.version)
+    """
+
+
 def change(cur, pred, left, right, add=True, attributes=None):
     cur.execute(
         "SELECT graph_change_association(%s,%s,%s,%s,%s) AS changed",

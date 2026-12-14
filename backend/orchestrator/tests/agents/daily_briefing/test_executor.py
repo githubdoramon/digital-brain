@@ -1537,3 +1537,13 @@ class TestBannedPhraseValidation:
         )
         with patch("llm_helpers.call_llm", return_value="PASS"):
             assert validate_briefing(good, {}).valid
+
+
+def test_news_curation_calls_real_agentic_helper_with_private_payload():
+    from agents.daily_briefing.news_curation import _curate_news_bucket
+
+    response = {"choices": [{"message": {"content": '{"decisions":[{"article_id":"a","keep":true}]}'}}]}
+    with patch("llm_helpers.call_llm_chat", autospec=True, return_value=response) as chat:
+        result = _curate_news_bucket("general", None, [("a", {"title": "Fixture"})], [])
+    assert result == {"a": {"article_id": "a", "keep": True}}
+    assert chat.call_args.kwargs["sensitive_payload"] is True

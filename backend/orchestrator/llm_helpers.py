@@ -1467,6 +1467,7 @@ def call_llm_json_agentic(
     reasoning_effort: Optional[str] = None,
     response_format: Optional[dict[str, Any]] = None,
     extra_body: Optional[dict[str, Any]] = None,
+    sensitive_payload: bool = False,
     max_turns: int = 3,
     max_reasoning_chars: int = 32_000,
     result_validator: Optional[Callable[[dict[str, Any]], bool]] = None,
@@ -1517,6 +1518,7 @@ def call_llm_json_agentic(
             reasoning_effort=reasoning_effort,
             response_format=response_format,
             extra_body=extra_body,
+            sensitive_payload=sensitive_payload,
         )
         message = data.get("choices", [{}])[0].get("message", {})
         if not isinstance(message, dict):

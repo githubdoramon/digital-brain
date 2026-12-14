@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import os
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -15,6 +17,26 @@ GOOGLE_PLACES_SEARCH_URL = "https://places.googleapis.com/v1/places:searchNearby
 DEFAULT_TIMEOUT_SECONDS = 8
 DEFAULT_MAX_RESULTS = 10
 MAX_RESULTS = 20
+_DENIAL_BACKOFF = 900
+_denied: tuple[bytes, float] | None = None
+
+
+def _denial_reason(response: requests.Response) -> str:
+    # Never log raw messages, locations, key material or provider metadata.
+    try:
+        details = response.json()["error"]["details"]
+    except (ValueError, KeyError, TypeError):
+        return "PERMISSION_DENIED"
+    for item in details if isinstance(details, list) else []:
+        reason = item.get("reason") if isinstance(item, dict) else None
+        if reason in (
+            "SERVICE_DISABLED", "BILLING_DISABLED", "API_KEY_SERVICE_BLOCKED",
+            "API_KEY_IP_ADDRESS_BLOCKED", "API_KEY_HTTP_REFERRER_BLOCKED",
+            "API_KEY_ANDROID_APP_BLOCKED", "API_KEY_IOS_APP_BLOCKED", "API_KEY_INVALID",
+            "CONSUMER_INVALID", "ACCESS_TOKEN_SCOPE_INSUFFICIENT",
+        ):
+            return reason
+    return "PERMISSION_DENIED"
 
 
 def search_nearby(
@@ -28,6 +50,12 @@ def search_nearby(
     api_key = os.getenv("GOOGLE_PLACES_API_KEY", "").strip()
     if not api_key:
         return {"available": False, "results": [], "error": "missing_api_key"}
+
+    global _denied
+    fingerprint = hashlib.sha256(api_key.encode()).digest()
+    denial = _denied
+    if denial and denial[0] == fingerprint and time.monotonic() < denial[1]:
+        return {"available": False, "results": [], "error": "http_error", "status": 403, "skipped": True}
 
     result_limit = max(1, min(int(max_results), MAX_RESULTS))
     field_mask = ",".join(
@@ -69,10 +97,17 @@ def search_nearby(
         return {"available": False, "results": [], "error": "timeout"}
     except requests.HTTPError as exc:
         status = exc.response.status_code if exc.response is not None else None
-        logger.warning("[google_places] nearby search failed status=%s", status)
+        if status == 403:
+            _denied = (fingerprint, time.monotonic() + _DENIAL_BACKOFF)
+            logger.warning(
+                "[google_places] nearby search failed status=403 reason=%s retry_after_s=%d",
+                _denial_reason(exc.response), _DENIAL_BACKOFF,
+            )
+        else:
+            logger.warning("[google_places] nearby search failed status=%s", status)
         return {"available": False, "results": [], "error": "http_error", "status": status}
     except requests.RequestException as exc:
-        logger.warning("[google_places] nearby search request failed: %s", exc)
+        logger.warning("[google_places] nearby search request failed: %s", type(exc).__name__)
         return {"available": False, "results": [], "error": "request_error"}
     except ValueError:
         logger.warning("[google_places] nearby search returned invalid JSON")

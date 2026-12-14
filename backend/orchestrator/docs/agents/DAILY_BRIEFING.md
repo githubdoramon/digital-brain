@@ -36,7 +36,16 @@ This document captures behavior and quality rules for the daily briefing profile
   - final event-section and news-section generation.
 - Results are merged back in deterministic event order.
 
+Event context reads use the bounded graph connection settings. The worker ranks
+attendee matches by visible contact links before loading full event records.
+Each event and its related history share one task lookup. Look for `event_span`,
+`self_contact`, `event_history`, `event_tasks` and `event_contacts` in the stage timings.
+
 ## News Relevance and Selection
+
+- `TAVILY_API_KEY` accepts a single key or an ordered comma-separated list. Whitespace, empty entries and duplicates are ignored. HTTP 432 retries the same keyword on the next key and skips the exhausted key for the rest of that run. Each new run starts at the first key. HTTP 401 and 403 stop Tavily searches for that run. Other sources still run.
+- If the Hacker News feed fails or has no entries, the worker tries the Hacker News site's own RSS feed. Each feed request uses a ten-second timeout.
+- Editorial calls mark every model turn as sensitive, including retries.
 
 - News selection is bounded before per-article summary generation to avoid prompt overload; editorial curation is also bounded per topic/general bucket (28 candidates per request, processed sequentially with a 300-second timeout per bucket).
 - Each structured editorial bucket compares article content within that topic/general set and keeps one representative of the same underlying story when outlets, URLs, titles, and wording differ, while preserving genuinely distinct developments or reporting angles.

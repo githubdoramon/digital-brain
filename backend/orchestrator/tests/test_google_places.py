@@ -54,3 +54,29 @@ def test_search_nearby_is_disabled_without_key(monkeypatch):
     result = google_places.search_nearby(lat=1, lon=2, radius_m=100)
 
     assert result == {"available": False, "results": [], "error": "missing_api_key"}
+
+
+def test_permission_denial_backoff_is_bounded_and_scoped_to_key(monkeypatch, caplog):
+    from unittest.mock import Mock
+
+    import requests
+
+    clock = Mock(return_value=100)
+    monkeypatch.setattr(google_places, "_denied", None)
+    monkeypatch.setattr(google_places, "time", Mock(monotonic=clock))
+    monkeypatch.setenv("GOOGLE_PLACES_API_KEY", "private-key")
+    denied = requests.Response()
+    denied.status_code = 403
+    denied._content = b'{"error":{"details":[{"reason":"SERVICE_DISABLED","metadata":"private-key"}]}}'
+    post = Mock(return_value=denied)
+    monkeypatch.setattr(google_places.requests, "post", post)
+    point = {"lat": 1, "lon": 2, "radius_m": 100}
+    assert google_places.search_nearby(**point)["status"] == 403
+    assert google_places.search_nearby(**point)["skipped"]
+    assert post.call_count == 1
+    assert "SERVICE_DISABLED" in caplog.text and "private-key" not in caplog.text
+    clock.return_value += 901
+    google_places.search_nearby(**point)
+    monkeypatch.setenv("GOOGLE_PLACES_API_KEY", "changed")
+    google_places.search_nearby(**point)
+    assert post.call_count == 3

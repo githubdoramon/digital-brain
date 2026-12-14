@@ -6,6 +6,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
 import requests
 
 from news_feeds import (
@@ -333,6 +334,22 @@ class TestSearchTavilyNews:
 
 
 class TestFetchRssFeed:
+    @pytest.fixture(autouse=True)
+    def mock_get(self):
+        with patch("news_feeds.requests.get") as get:
+            yield get
+
+    def test_hacker_news_malformed_falls_back_to_first_party(self, mock_get):
+        mock_get.side_effect = [
+            MagicMock(content=b"<rss><channel></rss>"),
+            MagicMock(content=b"<rss><channel><item><title>Story</title><link>https://example.org/1</link></item></channel></rss>"),
+        ]
+        rows = _fetch_rss_feed("https://fake.rss", source="hacker_news", label="Hacker News")
+        assert rows[0]["title"] == "Story"
+        assert mock_get.call_args.args[0] == "https://news.ycombinator.com/rss"
+        assert mock_get.call_args.kwargs["timeout"] == 10
+
+
     @patch("news_feeds.feedparser.parse")
     def test_parses_entries(self, mock_parse):
         entry = {
@@ -465,3 +482,35 @@ class TestFetchNews:
         ai_idx = next(i for i, r in enumerate(results) if "ai" in r["title"].lower())
         sport_idx = next(i for i, r in enumerate(results) if "sport" in r["title"].lower())
         assert ai_idx < sport_idx
+
+
+def test_tavily_switches_once_per_exhausted_key_and_keeps_query(monkeypatch, caplog):
+    monkeypatch.setenv("TAVILY_API_KEY", " first-secret, ,first-secret,second-secret, third-secret ")
+    monkeypatch.setenv("TAVILY_NEWS_MAX_RETRIES", "1")
+    ok = MagicMock(status_code=200)
+    ok.json.return_value = {"results": [{"title": "Good", "url": "https://example.org/story"}]}
+    exhausted = MagicMock(status_code=432)
+    with (
+        patch("news_feeds.list_topics", return_value=[_topic("AI", ["a", "b", "c"])]),
+        patch("news_feeds._fetch_rss_feed", return_value=[]),
+        patch("news_feeds._search_newsdata_news", return_value=[]),
+        patch("news_feeds.requests.post", side_effect=[exhausted, ok, exhausted, exhausted]) as post,
+    ):
+        assert any(row["title"] == "Good" for row in fetch_news())
+    calls = [call.kwargs["json"] for call in post.call_args_list]
+    assert [row["api_key"] for row in calls] == [
+        "first-secret", "second-secret", "second-secret", "third-secret"
+    ]
+    assert [row["query"] for row in calls] == ["a", "a", "b", "b"]
+    assert "-secret" not in caplog.text
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_tavily_auth_errors_do_not_rotate(monkeypatch, status):
+    from news_feeds import _TavilyAccessError
+
+    monkeypatch.setenv("TAVILY_API_KEY", "key1,key2")
+    with patch("news_feeds.requests.post", return_value=MagicMock(status_code=status)) as post:
+        with pytest.raises(_TavilyAccessError):
+            _search_tavily_news("a")
+        post.assert_called_once()

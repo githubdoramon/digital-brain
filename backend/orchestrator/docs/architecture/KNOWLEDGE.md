@@ -647,3 +647,13 @@ reasoning for targeted claim reviews and retries. Scheduled work extraction
 keeps medium reasoning. The `output_limit` entry includes the requested budget,
 effort, visible and reasoning lengths and provider token counts when available.
 Partial output remains unusable.
+
+### Graph dependencies in 0136
+
+The dependency reader loads the active assertion once. It follows direct
+participants and citations even when there are no version pins. Only pinned
+assertions need the recursive version traversal. Bulk reads reuse the plan and
+reevaluate permissions on every statement. The shared link query checks the
+assertion and both endpoints before returning a relationship. Claim writes
+disable JIT locally. For writes taking at least a second, `slow_claim_write`
+records the operation type and the number of related subjects and citations.

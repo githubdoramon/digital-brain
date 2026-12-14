@@ -197,11 +197,21 @@ def list_event_todos(
 ) -> list[dict[str, Any]]:
     if not event_id:
         return []
+    return list_todos_by_event(
+        [event_id], days=days, pending_only=pending_only, user_email=user_email
+    ).get(event_id, [])
+
+
+def list_todos_by_event(
+    event_ids: list[str], *, days: int = 14, pending_only: bool = False, user_email: str | None = None
+) -> dict[str, list[dict[str, Any]]]:
+    if not event_ids:
+        return {}
     status_expr = _status_sql_expression("t.status")
     if pending_only:
         status_filter = f"AND ({status_expr}) = %s"
         params: tuple = (
-            event_id,
+            event_ids,
             *_status_sql_params(),
             TODO_STATUS_PENDING,
         )
@@ -217,7 +227,7 @@ def list_event_todos(
             ")"
         )
         params = (
-            event_id,
+            event_ids,
             *_status_sql_params(),
             TODO_STATUS_PENDING,
             *_status_sql_params(),
@@ -228,19 +238,28 @@ def list_event_todos(
     with get_conn() as conn, conn.cursor() as cur:
         if user_email:
             graph_projects.bind(cur, user_email)
+        # Resolve only links from the requested events. The broad task view
+        # also expands assignments, which this read never displays.
+        links = "SELECT event_id,todo_id FROM todo_events WHERE event_id=ANY(%s)"
+        if task_links.GRAPH:
+            links = """
+                SELECT requested.event_id,origin.row_key->>0 AS todo_id
+                FROM (SELECT DISTINCT unnest(%s::text[]) AS event_id) requested
+                JOIN graph_node_origins ev ON ev.relation='events'
+                  AND ev.row_key=jsonb_build_array(requested.event_id)
+                CROSS JOIN LATERAL (
+                    SELECT subject_id FROM graph_readable_binary
+                    WHERE object_id=ev.node_id AND predicate='TASK_EVENT' OFFSET 0
+                ) link
+                JOIN graph_node_origins origin ON origin.node_id=link.subject_id AND origin.relation='todos'
+                WHERE graph_can_read_nodes(ARRAY[origin.node_id])
+            """
         cur.execute(
             f"""
-            SELECT
-              t.todo_id,
-              t.description,
-              t.status,
-              t.due_date,
-              t.created_at,
-              t.updated_at
-            FROM {graph_projects.TASKS} AS t
-            INNER JOIN {task_links.EVENTS} AS te ON te.todo_id = t.todo_id
-            WHERE te.event_id = %s
-              {status_filter}
+            WITH links AS MATERIALIZED ({links})
+            SELECT te.event_id,t.todo_id,t.description,t.status,t.due_date,t.created_at,t.updated_at
+            FROM links te JOIN todos t USING(todo_id)
+            WHERE TRUE {status_filter}
             ORDER BY
               CASE WHEN t.due_date IS NULL THEN 1 ELSE 0 END,
               t.due_date ASC NULLS LAST,
@@ -249,7 +268,10 @@ def list_event_todos(
             params,
         )
         rows = [dict(row) for row in cur.fetchall()]
-    return _serialize_todo_rows(rows)
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        grouped.setdefault(row["event_id"], []).append(row)
+    return {key: _serialize_todo_rows(items) for key, items in grouped.items()}
 
 
 def list_unlinked_relevant_todos(

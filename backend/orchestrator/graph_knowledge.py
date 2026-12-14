@@ -1,5 +1,7 @@
 """Owner-scoped concept labels share the same identity as graph assertion subjects."""
 
+from time import perf_counter
+
 from psycopg import Error
 
 import db
@@ -34,10 +36,17 @@ SUBJECTS = "graph_knowledge_subjects" if db.GRAPH_TASK_SCHEMA else "knowledge_su
 def _write(cur, ident, version, fields, related, evidence, *, archive=False):
     from intelligence import json_value
 
+    started = perf_counter()
     learning_activity.execute(
         cur, "store_claim", "SELECT graph_store_claim(%s,%s,%s,%s,%s,%s) AS version",
         (ident, version, json_value(fields), related, json_value(evidence), archive),
     )
+    elapsed = perf_counter() - started
+    if elapsed >= 1:
+        logger.info(
+            "[learning] slow_claim_write elapsed_s=%.2f update=%s archived=%s related=%d citations=%d",
+            elapsed, version is not None, archive, len(related), len(evidence),
+        )
     return cur.fetchone()["version"]
 
 
