@@ -2,44 +2,12 @@
 
 from __future__ import annotations
 
-import os
-from urllib.parse import urlsplit
-
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import InvalidToken
 
 from db import get_conn
 from messaging_normalization import stable_id
 from slack_api import USER_SCOPES, SlackError, actor_key, identifier, request, workspace_host
-
-
-def config() -> dict:
-    settings = {
-        key: os.getenv(f"SLACK_{key.upper()}", "").strip()
-        for key in (
-            "app_id",
-            "client_id",
-            "client_secret",
-            "workspace_id",
-            "redirect_uri",
-            "token_encryption_key",
-            "signing_secret",
-        )
-    }
-    redirect = urlsplit(settings["redirect_uri"])
-    if (
-        not all(settings.values())
-        or not identifier(settings["app_id"])
-        or not identifier(settings["workspace_id"])
-        or redirect.scheme != "https"
-        or not redirect.hostname
-        or redirect.username is not None
-        or redirect.path != "/api/slack/callback"
-        or redirect.query
-        or redirect.fragment
-    ):
-        raise ValueError("slack_not_configured")
-    Fernet(settings["token_encryption_key"].encode())
-    return settings
+from slack_config import SlackApp, SlackConfig, config
 
 
 def allowed_owners() -> list[str]:
@@ -48,21 +16,24 @@ def allowed_owners() -> list[str]:
     return [DEV_USER_EMAIL] if DEV_BYPASS_AUTH else sorted(ALLOWED_USERS)
 
 
-def connect(owner: str, code: str) -> None:
+def connect(owner: str, code: str, workspace_id: str | None = None) -> str:
     settings = config()
+    if settings is None:
+        raise LookupError("slack_workspace_not_configured")
+    app = settings.workspace(workspace_id)
     grant = request(
         "oauth.v2.access",
-        data={"code": code, "redirect_uri": settings["redirect_uri"]},
-        auth=(settings["client_id"], settings["client_secret"]),
+        data={"code": code, "redirect_uri": settings.redirect_uri},
+        auth=(app.client_id, app.client_secret),
     )
     user = grant.get("authed_user") or {}
     team = grant.get("team") or {}
     workspace_id, user_id = identifier(team.get("id")), identifier(user.get("id"))
     token = user.get("access_token")
     if (
-        grant.get("app_id") != settings["app_id"]
+        grant.get("app_id") != app.app_id
         or grant.get("is_enterprise_install")
-        or workspace_id != settings["workspace_id"]
+        or workspace_id != app.workspace_id
         or not user_id
         or user.get("token_type") != "user"
         or not isinstance(token, str)
@@ -76,19 +47,25 @@ def connect(owner: str, code: str) -> None:
     if actual.get("team_id") != workspace_id or actual.get("user_id") != user_id or not host:
         raise ValueError("slack_identity_mismatch")
 
-    account_id = stable_id(owner, "slack")
-    encrypted = Fernet(settings["token_encryption_key"].encode()).encrypt(token.encode()).decode()
+    new_account_id = stable_id(owner, "slack", workspace_id)
+    encrypted = settings.token_encryption_key.encrypt(token.encode()).decode()
     self_id = actor_key(workspace_id, user_id)
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """INSERT INTO messaging_accounts(account_id,user_email,provider,enabled,state,context)
-            VALUES (%s,%s,'slack',TRUE,'connected','work') ON CONFLICT (user_email,provider) DO NOTHING""",
-            (account_id, owner),
+            """INSERT INTO messaging_accounts(account_id,user_email,provider,enabled,state,context,slack_workspace_id)
+            VALUES (%s,%s,'slack',TRUE,'connected','work',%s)
+            ON CONFLICT (user_email,slack_workspace_id) WHERE provider='slack' DO NOTHING""",
+            (new_account_id, owner, workspace_id),
         )
         cur.execute(
-            "SELECT account_id FROM messaging_accounts WHERE account_id=%s AND user_email=%s FOR UPDATE",
-            (account_id, owner),
+            """SELECT account_id FROM messaging_accounts WHERE user_email=%s AND provider='slack'
+            AND slack_workspace_id=%s FOR UPDATE""",
+            (owner, workspace_id),
         )
+        row = cur.fetchone()
+        if not row:
+            raise LookupError("slack_connection_unavailable")
+        account_id = row["account_id"]
         cur.execute(
             "SELECT workspace_id,slack_user_id FROM slack_connections WHERE account_id=%s",
             (account_id,),
@@ -98,9 +75,9 @@ def connect(owner: str, code: str) -> None:
             raise ValueError("slack_identity_mismatch")
         cur.execute(
             """INSERT INTO slack_connections
-            (account_id,workspace_id,workspace_name,workspace_host,slack_user_id,token_encrypted)
-            VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT(account_id) DO UPDATE SET
-            token_encrypted=excluded.token_encrypted,workspace_name=excluded.workspace_name,
+            (account_id,workspace_id,workspace_name,workspace_host,slack_user_id,token_encrypted,app_id)
+            VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(account_id) DO UPDATE SET
+            token_encrypted=excluded.token_encrypted,workspace_name=excluded.workspace_name,app_id=excluded.app_id,
             workspace_host=excluded.workspace_host,last_error=NULL,connected_at=NOW(),
             discovery_complete=FALSE,discovery_cursor='',discovery_started_at=NULL,discovery_due_at=NOW()""",
             (
@@ -110,6 +87,7 @@ def connect(owner: str, code: str) -> None:
                 host,
                 user_id,
                 encrypted,
+                app.app_id,
             ),
         )
         cur.execute(
@@ -128,27 +106,49 @@ def connect(owner: str, code: str) -> None:
             ),
         )
         conn.commit()
+    return workspace_id
 
 
-def token(row: dict, settings: dict) -> str:
-    if row["workspace_id"] != settings["workspace_id"] or not row["token_encrypted"]:
+def adopt_legacy_connections(settings: SlackConfig) -> None:
+    with get_conn() as conn, conn.cursor() as cur:
+        for app in settings.apps.values():
+            cur.execute(
+                "UPDATE slack_connections SET app_id=%s WHERE workspace_id=%s AND app_id IS NULL",
+                (app.app_id, app.workspace_id),
+            )
+        conn.commit()
+
+
+def token(row: dict, settings: SlackConfig, app: SlackApp) -> str:
+    if (
+        row["workspace_id"] != app.workspace_id
+        or row["app_id"] != app.app_id
+        or not row["token_encrypted"]
+    ):
         raise SlackError("invalid_auth")
     try:
-        return (
-            Fernet(settings["token_encryption_key"].encode())
-            .decrypt(row["token_encrypted"].encode())
-            .decode()
-        )
+        return settings.token_encryption_key.decrypt(row["token_encrypted"].encode()).decode()
     except (InvalidToken, ValueError) as exc:
         raise SlackError("invalid_auth") from exc
 
 
-def disconnect(owner: str) -> None:
+def account(owner: str, workspace_id: str) -> dict | None:
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """SELECT a.account_id,a.generation,a.enabled,a.state,c.app_id
+            FROM messaging_accounts a JOIN slack_connections c USING(account_id)
+            WHERE a.user_email=%s AND c.workspace_id=%s""",
+            (owner, workspace_id),
+        )
+        return cur.fetchone()
+
+
+def disconnect(owner: str, workspace_id: str) -> None:
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             """UPDATE messaging_accounts SET enabled=FALSE,state='disconnected',generation=generation+1
-            WHERE provider='slack' AND user_email=%s AND enabled RETURNING account_id""",
-            (owner,),
+            WHERE provider='slack' AND user_email=%s AND slack_workspace_id=%s AND enabled RETURNING account_id""",
+            (owner, workspace_id),
         )
         row = cur.fetchone()
         if row:

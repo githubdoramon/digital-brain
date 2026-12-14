@@ -14,9 +14,11 @@ import db
 import messaging_archive as archive
 import messaging_sources
 import slack_api
+import slack_config
 import slack_connection
 import slack_events
 import slack_sync
+from auth import get_current_user
 from graph_request_context import as_viewer
 from messaging_links import source_link, trusted_url
 from messaging_normalization import Provider
@@ -30,6 +32,9 @@ SECRET = "synthetic-webhook-secret"
 
 @pytest.fixture
 def settings(monkeypatch):
+    slack_config.config.cache_clear()
+    monkeypatch.delenv("SLACK_APPS_FILE", raising=False)
+    monkeypatch.delenv("SLACK_APPS_JSON", raising=False)
     for name, value in {
         "APP_ID": APP,
         "WORKSPACE_ID": TEAM,
@@ -40,13 +45,14 @@ def settings(monkeypatch):
         "TOKEN_ENCRYPTION_KEY": Fernet.generate_key().decode(),
     }.items():
         monkeypatch.setenv(f"SLACK_{name}", value)
-    return slack_connection.config()
+    yield slack_config.config()
+    slack_config.config.cache_clear()
 
 
-def signed(payload, now=None):
+def signed(payload, now=None, *, secret=SECRET):
     raw = json.dumps(payload, separators=(",", ":")).encode()
     timestamp = str(int(datetime.now(timezone.utc).timestamp()) if now is None else now)
-    mac = hmac.new(SECRET.encode(), b"v0:" + timestamp.encode() + b":" + raw, sha256)
+    mac = hmac.new(secret.encode(), b"v0:" + timestamp.encode() + b":" + raw, sha256)
     return raw, {
         "x-slack-signature": f"v0={mac.hexdigest()}",
         "x-slack-request-timestamp": timestamp,
@@ -177,7 +183,7 @@ def test_graph_sync_replays_and_keeps_selections_and_owners_isolated(settings, m
     for owner, user in zip(owners, users, strict=True):
         with as_viewer(owner):
             slack_connection.connect(owner, user)
-            account = archive.account(owner, Provider.SLACK)
+            account = slack_connection.account(owner, TEAM)
             assert account["state"] == "connected"
             with db.get_conn() as conn:
                 assert (
@@ -220,8 +226,8 @@ def test_graph_sync_replays_and_keeps_selections_and_owners_isolated(settings, m
             "text": "Slack synthetic reply",
         },
     }
-    slack_events.capture(payload, settings)
-    slack_events.capture(payload, settings)
+    slack_events.capture(payload, settings.workspace(TEAM))
+    slack_events.capture(payload, settings.workspace(TEAM))
     with db.get_conn() as conn:
         assert (
             conn.execute(
@@ -230,7 +236,7 @@ def test_graph_sync_replays_and_keeps_selections_and_owners_isolated(settings, m
             ).fetchone()["total"]
             == 1
         )
-    slack_sync._drain_events()
+    slack_sync._drain_events(settings)
     archive.drain_once()
     first_items = archive.search(owners[0], "synthetic", provider=Provider.SLACK)
     assert len(first_items) == 1 and first_items[0]["reply_id"] == parent
@@ -268,8 +274,8 @@ def test_graph_sync_replays_and_keeps_selections_and_owners_isolated(settings, m
         "deleted_ts": ts,
         "event_ts": slack_api.boundary(datetime.now(timezone.utc) + timedelta(seconds=1)),
     }
-    slack_events.capture(payload, settings)
-    slack_sync._drain_events()
+    slack_events.capture(payload, settings.workspace(TEAM))
+    slack_sync._drain_events(settings)
     archive.drain_once()
     with db.get_conn() as conn:
         assert (
@@ -301,13 +307,13 @@ def test_graph_sync_replays_and_keeps_selections_and_owners_isolated(settings, m
         "ts": slack_api.boundary(datetime.now(timezone.utc)),
         "text": "Stale Slack event",
     }
-    slack_events.capture(payload, settings)
+    slack_events.capture(payload, settings.workspace(TEAM))
     messaging_sources.set_selected(owners[0], first["account_id"], source["source_key"], False)
-    slack_sync._drain_events()
+    slack_sync._drain_events(settings)
     archive.drain_once()
     assert archive.search(owners[0], "stale", provider=Provider.SLACK) == []
     with as_viewer(owners[0]):
-        slack_connection.disconnect(owners[0])
+        slack_connection.disconnect(owners[0], TEAM)
         assert not archive.account(owners[0], Provider.SLACK)["enabled"]
 
 
@@ -343,7 +349,7 @@ def test_backfill_checkpoints_old_thread_replies_after_staging(settings, monkeyp
     )
     with as_viewer(owner):
         slack_connection.connect(owner, "synthetic-code")
-        account = archive.account(owner, Provider.SLACK)
+        account = slack_connection.account(owner, TEAM)
     account.update(workspace_id=TEAM, workspace_host="pilot.slack.com", slack_user_id="USELF1")
     source = slack_api.source(TEAM, {"id": CHANNEL, "is_member": True}, lambda _: "")
     messaging_sources.replace_discovery(
@@ -417,3 +423,206 @@ def test_backfill_checkpoints_old_thread_replies_after_staging(settings, monkeyp
     assert len(rows) == 2 and all(
         row["historical"] and not row["payload"]["excluded"] for row in rows
     )
+
+
+def registrations():
+    return [
+        {
+            "workspace_id": TEAM,
+            "app_id": APP,
+            "name": "First test workspace",
+            "client_id": "123.456",
+            "client_secret": "fixture-oauth-first",
+            "signing_secret": SECRET,
+        },
+        {
+            "workspace_id": "TTEST2",
+            "app_id": "ATEST2",
+            "name": "Second test workspace",
+            "client_id": "123.789",
+            "client_secret": "fixture-oauth-second",
+            "signing_secret": "fixture-signing-second",
+        },
+    ]
+
+
+def use_registrations(monkeypatch, apps):
+    monkeypatch.setenv("SLACK_APPS_JSON", json.dumps(apps))
+    slack_config.config.cache_clear()
+    return slack_config.config()
+
+
+def test_registration_file_and_legacy_settings(settings, monkeypatch, tmp_path):
+    assert settings.workspace(None).workspace_id == TEAM
+    path = tmp_path / "slack-fixtures.json"
+    path.write_text(json.dumps(registrations()), encoding="utf-8")
+    monkeypatch.setenv("SLACK_APPS_FILE", str(path))
+    slack_config.config.cache_clear()
+    configured = slack_config.config()
+    assert set(configured.apps) == {TEAM, "TTEST2"}
+    assert configured.workspace("TTEST2").name == "Second test workspace"
+    assert "fixture-oauth-second" not in repr(configured)
+    assert "fixture-signing-second" not in repr(configured)
+    with pytest.raises(LookupError):
+        configured.workspace(None)
+    monkeypatch.setenv("SLACK_APPS_JSON", json.dumps(registrations()))
+    slack_config.config.cache_clear()
+    with pytest.raises(ValueError, match="slack_multiple_registration_sources"):
+        slack_config.config()
+
+
+@pytest.mark.parametrize("duplicate", ["workspace_id", "app_id", "signing_secret"])
+def test_registration_rejects_duplicate_workspace_app_or_secret(settings, monkeypatch, duplicate):
+    apps = registrations()
+    apps[1][duplicate] = apps[0][duplicate]
+    with pytest.raises(ValueError, match="slack_duplicate_registration"):
+        use_registrations(monkeypatch, apps)
+
+
+def test_second_app_can_verify_the_shared_events_url(settings, monkeypatch):
+    configured = use_registrations(monkeypatch, registrations())
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_current_user] = lambda: {"email": "example@example.test"}
+    client = TestClient(app)
+    second = configured.workspace("TTEST2")
+    raw, headers = signed(
+        {"type": "url_verification", "challenge": "second"}, secret=second.signing_secret
+    )
+    assert client.post("/messaging/slack/events", content=raw, headers=headers).json() == {
+        "challenge": "second"
+    }
+    assert client.get("/messaging/slack/oauth").status_code == 404
+    response = client.get("/messaging/slack/oauth?workspace_id=TTEST2")
+    assert response.status_code == 200 and response.json()["client_id"] == second.client_id
+    assert response.json()["workspace_id"] == second.workspace_id
+    assert set(response.json()) == {"client_id", "workspace_id", "redirect_uri", "user_scope"}
+
+
+@pytest.mark.skipif(
+    os.getenv("SLACK_GRAPH_TEST") != "1", reason="requires the disposable full graph database"
+)
+def test_one_owner_can_sync_and_disconnect_each_workspace_independently(settings, monkeypatch):
+    assert db.GRAPH_TASK_SCHEMA == "brain_graph"
+    assert os.getenv("POSTGRES_HOST") == "127.0.0.1"
+    settings = use_registrations(monkeypatch, registrations())
+    owner = f"slack-{uuid4().hex}@example.test"
+    monkeypatch.setattr(slack_connection, "allowed_owners", lambda: [owner])
+    by_client = {app.client_id: app for app in settings.apps.values()}
+
+    def fake_grant(method, **kwargs):
+        if method == "oauth.v2.access":
+            app = by_client[kwargs["auth"][0]]
+            assert kwargs["auth"][1] == app.client_secret
+            return {
+                "app_id": app.app_id,
+                "team": {"id": app.workspace_id},
+                "authed_user": {
+                    "id": "USELF",
+                    "token_type": "user",
+                    "access_token": app.workspace_id,
+                    "scope": ",".join(slack_api.USER_SCOPES),
+                },
+            }
+        workspace_id = kwargs["token"]
+        return {
+            "team_id": workspace_id,
+            "user_id": "USELF",
+            "team": workspace_id,
+            "url": f"https://{workspace_id.casefold()}.slack.com/",
+        }
+
+    monkeypatch.setattr(slack_connection, "request", fake_grant)
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_current_user] = lambda: {"email": owner}
+    client = TestClient(app)
+    accounts = {}
+    timestamps = slack_api.boundary(datetime.now(timezone.utc) + timedelta(seconds=1))
+    for workspace_id, registration in settings.apps.items():
+        with as_viewer(owner):
+            assert slack_connection.connect(owner, "fixture", workspace_id) == workspace_id
+            account = slack_connection.account(owner, workspace_id)
+            assert account["app_id"] == registration.app_id
+        accounts[workspace_id] = account
+        source = slack_api.source(
+            workspace_id, {"id": CHANNEL, "name": "general", "is_member": True}, str
+        )
+        messaging_sources.replace_discovery(
+            owner,
+            account["account_id"],
+            [source],
+            generation=account["generation"],
+        )
+        path = f"/messaging/slack/sources?workspace_id={workspace_id}"
+        assert client.get(path).json()["sources"][0]["selected"] is False
+        assert (
+            client.put(
+                path, json={"source_key": source["source_key"], "selected": True}
+            ).status_code
+            == 200
+        )
+
+        event = {
+            "type": "event_callback",
+            "api_app_id": registration.app_id,
+            "team_id": workspace_id,
+            "event_id": "Ev" + uuid4().hex.upper(),
+            "authorizations": [{"team_id": workspace_id, "user_id": "USELF", "is_bot": False}],
+            "event": {
+                "type": "message",
+                "channel": CHANNEL,
+                "user": "UPEER",
+                "ts": timestamps,
+                "text": f"Workspace evidence {workspace_id}",
+            },
+        }
+        wrong_secret = next(
+            other.signing_secret for key, other in settings.apps.items() if key != workspace_id
+        )
+        raw, headers = signed(event, secret=wrong_secret)
+        assert (
+            client.post("/messaging/slack/events", content=raw, headers=headers).status_code == 200
+        )
+        with db.get_conn() as conn:
+            assert (
+                conn.execute(
+                    "SELECT FROM slack_event_inbox WHERE event_id=%s", (event["event_id"],)
+                ).fetchone()
+                is None
+            )
+        raw, headers = signed(event, secret=registration.signing_secret)
+        assert (
+            client.post("/messaging/slack/events", content=raw, headers=headers).status_code == 200
+        )
+
+    assert accounts[TEAM]["account_id"] != accounts["TTEST2"]["account_id"]
+    assert (
+        client.put(
+            f"/messaging/slack/sources?workspace_id={TEAM}",
+            json={"source_key": f"TTEST2/{CHANNEL}", "selected": False},
+        ).status_code
+        == 404
+    )
+    slack_sync._drain_events(settings)
+    archive.drain_once()
+    assert archive.counts(owner, Provider.SLACK)["messages"] == 2
+    assert {row["workspace_name"] for row in archive.search(owner, provider=Provider.SLACK)} == {
+        TEAM,
+        "TTEST2",
+    }
+    assert {row["workspace_name"] for row in archive.conversations(owner, Provider.SLACK)} == {
+        TEAM,
+        "TTEST2",
+    }
+    assert {
+        row["workspace_name"] for row in archive.identities(owner, provider=Provider.SLACK)
+    } == {TEAM, "TTEST2"}
+    assert client.delete("/messaging/slack/connection").status_code == 400
+    assert client.delete("/messaging/slack/connection?workspace_id=TTEST2").status_code == 200
+    states = {
+        row["workspace_id"]: row
+        for row in client.get("/messaging/slack/workspaces").json()["workspaces"]
+    }
+    assert states[TEAM]["state"] == "connected" and states["TTEST2"]["state"] == "disconnected"
+    assert archive.counts(owner, Provider.SLACK)["messages"] == 2

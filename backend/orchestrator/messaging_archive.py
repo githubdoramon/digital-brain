@@ -46,10 +46,21 @@ class Context(str, Enum):
 
 def account(owner: str, provider: Provider = Provider.WHATSAPP) -> dict:
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute(
-            "SELECT * FROM messaging_accounts WHERE user_email = %s AND provider = %s",
-            (owner, provider.value),
-        )
+        if provider == Provider.SLACK:
+            cur.execute(
+                """SELECT bool_or(enabled) AS enabled,
+                   CASE WHEN bool_or(enabled AND state='connected') THEN 'connected'
+                        WHEN bool_or(enabled AND state='attention') THEN 'attention' ELSE 'disconnected' END AS state,
+                   CASE WHEN min(context)=max(context) THEN min(context) ELSE 'mixed' END AS context,
+                   max(last_capture_at) AS last_capture_at, sum(capture_failures) AS capture_failures
+                   FROM messaging_accounts WHERE user_email=%s AND provider='slack' HAVING count(*)>0""",
+                (owner,),
+            )
+        else:
+            cur.execute(
+                "SELECT * FROM messaging_accounts WHERE user_email = %s AND provider = %s",
+                (owner, provider.value),
+            )
         row = cur.fetchone()
         return row or {"enabled": False, "state": "disconnected", "context": "mixed"}
 
@@ -59,7 +70,7 @@ def set_whatsapp_backfill_paused(owner: str, paused: bool) -> None:
         cur.execute(
             """INSERT INTO messaging_accounts(account_id, user_email, provider, history_backfill_paused)
                VALUES (%s, %s, 'whatsapp', %s)
-               ON CONFLICT (user_email, provider) DO UPDATE SET
+               ON CONFLICT (user_email, provider) WHERE provider<>'slack' DO UPDATE SET
                    history_backfill_paused = EXCLUDED.history_backfill_paused""",
             (stable_id(owner, Provider.WHATSAPP.value), owner, paused),
         )
@@ -73,7 +84,7 @@ def set_connection(owner: str, enabled: bool, provider: Provider = Provider.WHAT
             """
             INSERT INTO messaging_accounts(account_id, user_email, provider, enabled, state)
             VALUES (%s, %s, %s, %s, %s)
-            ON CONFLICT (user_email, provider) DO UPDATE SET
+            ON CONFLICT (user_email, provider) WHERE provider<>'slack' DO UPDATE SET
                 enabled = EXCLUDED.enabled,
                 generation = messaging_accounts.generation + 1,
                 state = CASE WHEN EXCLUDED.enabled THEN 'connecting' ELSE 'disconnected' END,
@@ -114,7 +125,7 @@ def set_context(
                 "UPDATE messaging_accounts SET context = %s WHERE user_email = %s AND provider = %s",
                 (context.value, owner, provider.value),
             )
-        if cur.rowcount != 1:
+        if not cur.rowcount:
             raise LookupError("not_found")
         conn.commit()
 
@@ -563,11 +574,15 @@ def identities(
                 WHERE contact.relation='contacts' AND contact.row_key=jsonb_build_array(%s::text)
             ) i"""
             identity_args = (contact_id,)
+        workspace = (
+            ", (SELECT workspace_name FROM slack_connections WHERE account_id=i.account_id) AS workspace_name"
+            if provider == Provider.SLACK else ""
+        )
         cur.execute(
             f"""WITH resolved AS (
                 SELECT i.*, CASE WHEN p.identity_id IS NOT NULL
                     AND p.contact_id IS NOT DISTINCT FROM i.contact_id
-                    THEN p.identity_id ELSE i.identity_id END AS canonical_id
+                    THEN p.identity_id ELSE i.identity_id END AS canonical_id{workspace}
                 FROM {identities_from} JOIN messaging_accounts a USING(account_id)
                 LEFT JOIN messaging_identity_mappings m ON m.account_id=i.account_id
                     AND m.lid=i.external_id AND NOT m.conflicted
@@ -680,9 +695,13 @@ def conversations(
         ", (SELECT count(*) FROM @messages m WHERE m.conversation_id = c.conversation_id) AS message_count"
         if include_message_counts and not db.GRAPH_TASK_SCHEMA else ""
     )
+    workspace = (
+        ", (SELECT workspace_name FROM slack_connections WHERE account_id=a.account_id) AS workspace_name"
+        if provider == Provider.SLACK else ""
+    )
     with db.bounded_graph_reads(), get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            messenger_reads.query(cur,owner,f"""SELECT c.*, COALESCE(c.context, a.context) AS effective_context{totals}
+            messenger_reads.query(cur,owner,f"""SELECT c.*, COALESCE(c.context, a.context) AS effective_context{totals}{workspace}
             FROM messaging_conversations c JOIN messaging_accounts a USING(account_id)
             WHERE a.user_email = %s AND a.provider = %s ORDER BY c.title, c.external_id LIMIT 500"""),
             (owner, provider.value),
@@ -738,11 +757,15 @@ def search(
         media_text = "COALESCE((SELECT messaging_media_text(raw) FROM messaging_messages raw WHERE raw.message_id=m.message_id),'')"
         full_body = f"(m.body || {media_text})"
         content_columns = f"left({full_body},1200) AS snippet,m.reply_id" if preview_only else f"{full_body} AS body,m.attachments,m.reply_id"
+        workspace = (
+            ", (SELECT workspace_name FROM slack_connections WHERE account_id=a.account_id) AS workspace_name"
+            if provider == Provider.SLACK else ""
+        )
         candidates = f"""SELECT m.message_id, m.conversation_id, m.sent_at,
             {content_columns}, m.deleted, m.outgoing, m.external_id,
             c.source_username, c.source_phone,
             {sender_columns},
-            c.title AS conversation_title, c.external_id AS conversation_external_id, a.provider,
+            c.title AS conversation_title, c.external_id AS conversation_external_id, a.provider{workspace},
             COALESCE(c.context, a.context) AS context,
             CASE WHEN %s = '' THEN 0 ELSE
                 ts_rank(m.body_tsv, websearch_to_tsquery('simple', %s)) END AS score
@@ -890,14 +913,14 @@ def message_context(owner: str, message_id: str, provider: Provider | None = Non
 
 def counts(owner: str, provider: Provider = Provider.WHATSAPP) -> dict:
     message_count = (
-        "0" if db.GRAPH_TASK_SCHEMA else "(SELECT count(*) FROM @messages m WHERE m.account_id = a.account_id)"
+        "0" if db.GRAPH_TASK_SCHEMA else "coalesce(sum((SELECT count(*) FROM @messages m WHERE m.account_id = a.account_id)),0)::bigint"
     )
     with db.bounded_graph_reads(), get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             messenger_reads.query(cur,owner,f"""SELECT
             {message_count} AS messages,
-            (SELECT count(*) FROM messaging_inbox i WHERE i.account_id = a.account_id AND processed_at IS NULL) AS pending,
-            (SELECT count(*) FROM messaging_inbox i WHERE i.account_id = a.account_id AND processed_at IS NULL AND attempts >= 5) AS failed
+            coalesce(sum((SELECT count(*) FROM messaging_inbox i WHERE i.account_id = a.account_id AND processed_at IS NULL)),0)::bigint AS pending,
+            coalesce(sum((SELECT count(*) FROM messaging_inbox i WHERE i.account_id = a.account_id AND processed_at IS NULL AND attempts >= 5)),0)::bigint AS failed
             FROM messaging_accounts a WHERE a.user_email = %s AND a.provider = %s"""),
             (owner, provider.value),
         )

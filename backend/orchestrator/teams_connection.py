@@ -45,7 +45,7 @@ def store(owner: str, tenant: str, user_id: str, email: str, refresh_token: str)
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute("""INSERT INTO messaging_accounts(account_id, user_email, provider, enabled, state, context)
             VALUES (%s, %s, 'teams', TRUE, 'connecting', 'work')
-            ON CONFLICT (user_email, provider) DO NOTHING""", (account_id, owner))
+            ON CONFLICT (user_email, provider) WHERE provider<>'slack' DO NOTHING""", (account_id, owner))
         cur.execute("SELECT account_id FROM messaging_accounts WHERE account_id=%s AND user_email=%s FOR UPDATE", (account_id, owner))
         if not cur.fetchone():
             raise ValueError("account_mismatch")

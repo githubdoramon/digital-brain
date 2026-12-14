@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+from contextlib import suppress
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from psycopg import OperationalError
@@ -164,13 +165,10 @@ def create_messaging_router() -> APIRouter:
             raise HTTPException(503, "Could not load archive status. Please try again.") from None
         slack_configured = False
         if provider == Provider.SLACK:
-            import slack_connection
+            from slack_config import config
 
-            try:
-                slack_connection.config()
-                slack_configured = True
-            except ValueError:
-                pass
+            with suppress(ValueError):
+                slack_configured = config() is not None
         return {
             "enabled": row["enabled"],
             "state": row["state"],
@@ -238,7 +236,7 @@ def create_messaging_router() -> APIRouter:
     ):
         response.headers["Cache-Control"] = "no-store"
         row = archive.account(_owner(user), provider)
-        code = whatsapp_runtime.pairing_qr(row.get("account_id", "")) if row["enabled"] else None
+        code = whatsapp_runtime.pairing_qr(row["account_id"]) if row["enabled"] and row.get("account_id") else None
         if not code:
             return {"svg": None}
         import qrcode
