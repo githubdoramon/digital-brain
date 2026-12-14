@@ -22,6 +22,7 @@ type Status = {
 };
 type Contact = { contact_id: string; display_name: string };
 type Identity = {
+  workspace_name?: string;
   identity_id: string;
   external_id: string;
   display_name: string;
@@ -32,6 +33,7 @@ type Identity = {
   recent_message?: { title: string; body: string; sent_at: string } | null;
 };
 type Conversation = {
+  workspace_name?: string;
   conversation_id: string;
   title: string;
   external_id: string;
@@ -40,6 +42,7 @@ type Conversation = {
   analysis_excluded: boolean;
 };
 type Message = {
+  workspace_name?: string;
   source_link?: {
     url: string;
     label: string;
@@ -706,6 +709,7 @@ export default function MessagingManager({
             <article className={styles.person} key={i.identity_id}>
               <div>
                 <strong>{i.display_name || (oauthProvider ? `${providerName} member` : i.external_id)}</strong>
+                {i.workspace_name && <p className={styles.muted}>{i.workspace_name}</p>}
                 {!oauthProvider && i.display_name && i.display_name !== i.external_id && (
                   <p className={styles.muted}>{i.external_id}</p>
                 )}
@@ -879,7 +883,7 @@ export default function MessagingManager({
               <option value="">All conversations</option>
               {conversations.map((c) => (
                 <option key={c.conversation_id} value={c.conversation_id}>
-                  {c.title || c.external_id}
+                  {c.title || c.external_id}{c.workspace_name ? ` · ${c.workspace_name}` : ""}
                 </option>
               ))}
             </select>
@@ -940,6 +944,7 @@ export default function MessagingManager({
             <article className={styles.message} key={m.message_id}>
               <p className={styles.muted}>
                 {m.conversation_title || m.conversation_external_id}
+                {m.workspace_name ? ` · ${m.workspace_name}` : ""}
               </p>
               <MessageBody message={m} providerName={providerName} />
               <button
@@ -952,10 +957,8 @@ export default function MessagingManager({
                     }>(`${base}/messages/${m.message_id}`);
                     if (revision === version.current)
                       setDetail({
-                        title:
-                          m.conversation_title ||
-                          m.conversation_external_id ||
-                          "Conversation",
+                        title: [m.conversation_title || m.conversation_external_id || "Conversation",
+                          m.workspace_name].filter(Boolean).join(" · "),
                         messages: result.messages,
                       });
                   });

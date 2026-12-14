@@ -23,6 +23,7 @@ import { theme } from '@/theme';
 
 type Provider = 'whatsapp' | 'telegram' | 'teams' | 'slack';
 type Identity = {
+  workspace_name?: string;
   identity_id: string;
   external_id: string;
   display_name: string;
@@ -39,11 +40,13 @@ const providers: Provider[] = ['whatsapp', 'telegram', 'teams', 'slack'];
 const providerName = (provider: Provider) =>
   ({ whatsapp: 'WhatsApp', telegram: 'Telegram', teams: 'Teams', slack: 'Slack' })[provider];
 const identityDetails = (identity: Identity, provider: Provider) =>
-  (provider === 'teams' || provider === 'slack')
-    ? ''
-    : identity.source_username
-      ? `@${identity.source_username}`
-      : identity.source_phone || identity.external_id.replace(/@s\.whatsapp\.net$/, '');
+  provider === 'slack'
+    ? identity.workspace_name || ''
+    : provider === 'teams'
+      ? ''
+      : identity.source_username
+        ? `@${identity.source_username}`
+        : identity.source_phone || identity.external_id.replace(/@s\.whatsapp\.net$/, '');
 const pageSize = 50;
 
 async function fetchIdentities(provider: Provider, params: Record<string, string>) {

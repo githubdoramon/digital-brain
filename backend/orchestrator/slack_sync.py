@@ -16,6 +16,7 @@ import slack_api as api
 import slack_connection
 from db import get_conn
 from messaging_history import history_cutoff
+from slack_config import SlackConfig, config
 
 PAGE_SIZE = 50
 OLDER_ROOT_PAGES = 20
@@ -512,11 +513,24 @@ def _job_failure(job: dict, exc: api.SlackError, *, thread: bool):
         conn.commit()
 
 
-def _drain_events():
+def _drain_events(settings: SlackConfig):
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute("""DELETE FROM slack_event_inbox WHERE received_at < NOW()-interval '2 days'""")
-        cur.execute("""SELECT account_id,event_id,generation,selection_version,record FROM slack_event_inbox
-            WHERE record IS NOT NULL ORDER BY received_at LIMIT 100""")
+        cur.execute(
+            """SELECT e.account_id,e.event_id,e.generation,e.selection_version,e.record
+            FROM slack_event_inbox e JOIN slack_connections c USING(account_id)
+            JOIN messaging_accounts a USING(account_id)
+            WHERE e.record IS NOT NULL AND a.user_email=ANY(%s)
+              AND (c.workspace_id,c.app_id) IN (
+                  SELECT * FROM unnest(%s::text[],%s::text[])
+              )
+            ORDER BY received_at LIMIT 100""",
+            (
+                slack_connection.allowed_owners(),
+                list(settings.apps),
+                [app.app_id for app in settings.apps.values()],
+            ),
+        )
         rows = cur.fetchall()
         conn.commit()
     for row in rows:
@@ -554,8 +568,8 @@ def _attention(account: dict, code: str):
         conn.commit()
 
 
-def run_once(settings: dict):
-    _drain_events()
+def run_once(settings: SlackConfig):
+    _drain_events(settings)
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             """SELECT c.*,a.generation,a.user_email,NOW() AS db_now FROM slack_connections c
@@ -568,8 +582,11 @@ def run_once(settings: dict):
     for account in accounts:
         if _STOP.is_set():
             break
+        app = settings.apps.get(account["workspace_id"])
+        if app is None or account["app_id"] != app.app_id:
+            continue
         try:
-            client = Client(account, slack_connection.token(account, settings))
+            client = Client(account, slack_connection.token(account, settings, app))
             discover(client, account["db_now"])
             _sync_state(account)
             for thread, scan in ((False, scan_history), (True, scan_thread)):
@@ -594,7 +611,7 @@ def run_once(settings: dict):
             LOGGER.warning("[slack] account_sync_failed")
 
 
-def _loop(settings: dict):
+def _loop(settings: SlackConfig):
     while not _STOP.is_set():
         try:
             with get_conn() as conn, conn.cursor() as cur:
@@ -615,11 +632,13 @@ def _loop(settings: dict):
 def start_worker():
     global _THREAD
     try:
-        settings = slack_connection.config()
+        settings = config()
     except ValueError:
+        LOGGER.warning("[slack] configuration_invalid")
         return
-    if _THREAD and _THREAD.is_alive():
+    if settings is None or (_THREAD and _THREAD.is_alive()):
         return
+    slack_connection.adopt_legacy_connections(settings)
     _STOP.clear()
     _THREAD = threading.Thread(target=_loop, args=(settings,), name="slack-sync", daemon=True)
     _THREAD.start()
