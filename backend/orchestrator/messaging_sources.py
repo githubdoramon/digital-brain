@@ -7,13 +7,16 @@ but it is never evidence that an unobserved source was removed.
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from psycopg.types.json import Jsonb
 
 from db import get_conn
 
 
 def replace_discovery(owner: str, account_id: str, sources: list[dict], *, complete: bool = True,
-                      generation: int | None = None) -> None:
+                      generation: int | None = None,
+                      discovery_started_at: datetime | None = None) -> None:
     """Publish discovery without changing saved selections."""
     keys = [source["source_key"] for source in sources]
     if len(keys) != len(set(keys)) or any(not key or len(key) > 1024 for key in keys):
@@ -50,7 +53,10 @@ def replace_discovery(owner: str, account_id: str, sources: list[dict], *, compl
                         SET display_name=COALESCE(NULLIF(messaging_identities.display_name, ''), EXCLUDED.display_name)""",
                         (stable_id(account_id, external_id), account_id, external_id, person["display_name"]))
         if complete:
-            cur.execute("UPDATE messaging_sources SET available=FALSE WHERE account_id=%s", (account_id,))
+            cur.execute("""UPDATE messaging_sources SET available=FALSE,
+                selection_version=selection_version + CASE WHEN %s AND available THEN 1 ELSE 0 END
+                WHERE account_id=%s AND (%s::timestamptz IS NULL OR last_discovered_at < %s)""",
+                        (account["provider"] == "slack", account_id, discovery_started_at, discovery_started_at))
         for source in sources:
             # Version zero denotes an untouched default. Explicit user choices
             # always win, including when a previously enabled chat is turned off.
@@ -63,7 +69,10 @@ def replace_discovery(owner: str, account_id: str, sources: list[dict], *, compl
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, CASE WHEN %s THEN NOW() ELSE NULL END,
                         CASE WHEN %s THEN 1 ELSE 0 END)
                 ON CONFLICT (account_id, source_key) DO UPDATE SET
-                    kind=EXCLUDED.kind, title=EXCLUDED.title,
+                    kind=EXCLUDED.kind,
+                    title=CASE WHEN EXCLUDED.source_metadata->>'peer'=EXCLUDED.title
+                               THEN COALESCE(NULLIF(messaging_sources.title,''),EXCLUDED.title)
+                               ELSE EXCLUDED.title END,
                     parent_key=EXCLUDED.parent_key, parent_title=EXCLUDED.parent_title,
                     archive_chat=EXCLUDED.archive_chat, source_metadata=EXCLUDED.source_metadata,
                     selected=CASE WHEN EXCLUDED.selected AND messaging_sources.selection_version=0
@@ -91,10 +100,13 @@ def list_sources(owner: str, account_id: str) -> list[dict]:
         return cur.fetchall()
 
 
-def set_selected(owner: str, account_id: str, source_key: str, selected: bool) -> int:
+def set_selected(owner: str, account_id: str, source_key: str, selected: bool, *,
+                 generation: int | None = None) -> int:
     """Change one selection and return its version for guarding in-flight work."""
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute("SELECT account_id FROM messaging_accounts WHERE account_id=%s AND user_email=%s FOR UPDATE", (account_id, owner))
+        cur.execute("""SELECT account_id FROM messaging_accounts WHERE account_id=%s AND user_email=%s
+            AND (%s::bigint IS NULL OR (enabled AND generation=%s)) FOR UPDATE""",
+                    (account_id, owner, generation, generation))
         if not cur.fetchone():
             raise LookupError("account_not_found")
         cur.execute(

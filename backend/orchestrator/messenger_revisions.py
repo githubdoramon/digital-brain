@@ -55,15 +55,16 @@ def reconcile_mapping(cur, account, pair):
 def resolve(cur, account, r, version):
     """The inbox worker holds the account row lock for this entire operation."""
     conv = stable_id(account, r["chat"])
+    slack = r["chat"].endswith("@slack.conversation")
     cur.execute(
         """SELECT m.*,i.external_id AS author FROM messaging_messages m
         JOIN messaging_identities i ON i.identity_id=m.sender_identity_id
-        WHERE m.account_id=%s AND m.conversation_id=%s AND m.external_id=%s AND m.thread_parent=%s
+        WHERE m.account_id=%s AND m.conversation_id=%s AND m.external_id=%s AND (m.thread_parent=%s OR %s)
         AND NOT EXISTS(SELECT FROM messaging_message_redirects d WHERE d.old_id=m.message_id)""",
-        (account, conv, r["id"], r["thread_parent"]),
+        (account, conv, r["id"], r["thread_parent"], slack),
     )
     rows = cur.fetchall()
-    if r["chat"].endswith(("@teams.chat", "@teams.channel")) or "@telegram." in r["chat"]:
+    if slack or r["chat"].endswith(("@teams.chat", "@teams.channel")) or "@telegram." in r["chat"]:
         if len(rows) > 1 or (not rows and r["partial_metadata"]):
             pending(cur, account, r, version, "ambiguous_key" if rows else "awaiting_header")
             return None
@@ -88,10 +89,10 @@ def resolve(cur, account, r, version):
                     sent_at=old["sent_at"].isoformat(),
                     outgoing=old["outgoing"],
                     provisional_sender=old["provisional_sender"],
+                    thread_parent=old["thread_parent"],
                 )
             return old["message_id"]
-        # The Teams connection binds the account to a verified tenant and user.
-        return stable_id(account, conv, r["thread_parent"], r["id"])
+        return stable_id(account, conv, "" if slack else r["thread_parent"], r["id"])
 
     cur.execute(
         """SELECT lid,phone FROM messaging_identity_mappings WHERE account_id=%s
@@ -269,13 +270,13 @@ def write(cur, account, r, mid, conv, actor, version):
             tied,
             r["sent_at"],
             r["provisional_sender"],
-            r["kind"] == "message" and "@teams." not in r["chat"] and "@telegram." not in r["chat"],
+            r["kind"] == "message" and not any(tag in r["chat"] for tag in ("@teams.", "@telegram.", "@slack.")),
             actor,
             r["provisional_sender"],
             mid,
         ),
     )
-    if "@telegram." not in r["chat"] and "@teams." not in r["chat"]:
+    if not any(tag in r["chat"] for tag in ("@teams.", "@telegram.", "@slack.")):
         # A mutation at this key whose author cannot be reconciled might refer to
         # any original at the key. Keep all evidence, withhold those heads.
         cur.execute(
@@ -317,11 +318,12 @@ def write(cur, account, r, mid, conv, actor, version):
                 actor,
                 version,
             )
-    if "@teams." in r["chat"] and not r["partial_metadata"]:
+    slack = r["chat"].endswith("@slack.conversation")
+    if (slack or "@teams." in r["chat"]) and not r["partial_metadata"]:
         cur.execute(
-            """DELETE FROM messaging_pending_mutations WHERE account_id=%s AND chat=%s AND external_id=%s AND thread_parent=%s AND reason='awaiting_header'
-            RETURNING record,selection_version""",
-            (account, r["chat"], r["id"], r["thread_parent"]),
+            """DELETE FROM messaging_pending_mutations WHERE account_id=%s AND chat=%s AND external_id=%s
+            AND (thread_parent=%s OR %s) AND reason='awaiting_header' RETURNING record,selection_version""",
+            (account, r["chat"], r["id"], r["thread_parent"], slack),
         )
         for pending_row in cur.fetchall():
             if pending_row["selection_version"] == version:

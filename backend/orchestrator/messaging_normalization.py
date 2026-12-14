@@ -13,10 +13,11 @@ class Provider(str, Enum):
     WHATSAPP = "whatsapp"
     TELEGRAM = "telegram"
     TEAMS = "teams"
+    SLACK = "slack"
 
 
 def group_identity(value: str) -> bool:
-    return value.endswith(("@g.us", "@telegram.group", "@telegram.channel", "@teams.chat", "@teams.channel"))
+    return value.endswith(("@g.us", "@telegram.group", "@telegram.channel", "@teams.chat", "@teams.channel", "@slack.conversation"))
 
 
 class Origin(str, Enum):
@@ -73,6 +74,8 @@ def jid(value: Any) -> str:
             "teams.user",
             "teams.chat",
             "teams.channel",
+            "slack.user",
+            "slack.conversation",
         }
     ):
         raise ValueError("unsupported_identity")

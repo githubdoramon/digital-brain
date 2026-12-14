@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 
-CHANNELS = {"teams": "Teams", "telegram": "Telegram", "whatsapp": "WhatsApp"}
+CHANNELS = {"slack": "Slack", "teams": "Teams", "telegram": "Telegram", "whatsapp": "WhatsApp"}
 
 
 @dataclass

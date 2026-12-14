@@ -28,6 +28,7 @@ import messaging_media_worker
 import microsoft_calendar_sync_jobs
 import project_brief_trials
 import proposed_event_jobs
+import slack_sync
 import teams_media
 import teams_sync
 import whatsapp_runtime
@@ -61,6 +62,7 @@ from routes.project_brief_trials import router as project_brief_trial_router
 from routes.proposals import create_proposals_router
 from routes.proposed_events import create_proposed_events_router
 from routes.rules import create_rules_router
+from routes.slack import router as slack_router
 from routes.speech import create_speech_router
 from routes.system import create_system_router
 from routes.todos import create_todos_router
@@ -185,6 +187,7 @@ async def lifespan(_app: FastAPI):
     microsoft_calendar_sync_jobs.start_worker()
     whatsapp_runtime.start_worker()
     teams_sync.start_worker()
+    slack_sync.start_worker()
     messaging_media_worker.start_worker()
     teams_media.start_worker()
     intelligence_jobs.start_worker()
@@ -203,6 +206,7 @@ async def lifespan(_app: FastAPI):
         project_brief_trials.stop_worker()
         intelligence_jobs.stop_worker()
         teams_sync.stop_worker()
+        slack_sync.stop_worker()
         messaging_media_worker.stop_worker()
         teams_media.stop_worker()
         whatsapp_runtime.stop_worker()
@@ -231,6 +235,7 @@ api.include_router(create_chat_router())
 api.include_router(create_llm_proxy_router())
 api.include_router(create_contacts_router())
 api.include_router(create_messaging_router())
+api.include_router(slack_router)
 api.include_router(create_intelligence_router())
 api.include_router(project_brief_trial_router)
 api.include_router(create_knowledge_router())

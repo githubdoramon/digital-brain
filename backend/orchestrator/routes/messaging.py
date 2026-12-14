@@ -162,6 +162,15 @@ def create_messaging_router() -> APIRouter:
             totals = archive.counts(owner, provider)
         except (LockNotAvailable, QueryCanceled, OperationalError):
             raise HTTPException(503, "Could not load archive status. Please try again.") from None
+        slack_configured = False
+        if provider == Provider.SLACK:
+            import slack_connection
+
+            try:
+                slack_connection.config()
+                slack_configured = True
+            except ValueError:
+                pass
         return {
             "enabled": row["enabled"],
             "state": row["state"],
@@ -175,7 +184,7 @@ def create_messaging_router() -> APIRouter:
                 else {"history_pending": 0, "history_stalled": 0}
             ),
             "provider": provider.value,
-            "configured": provider in (Provider.WHATSAPP, Provider.TEAMS) or configured(),
+            "configured": slack_configured if provider == Provider.SLACK else (provider != Provider.TELEGRAM or configured()),
             "password_challenge": whatsapp_runtime.password_challenge(row.get("account_id", "")),
             "capture_failures": row.get("capture_failures", 0),
             "history_coverage": "observed_only",
@@ -194,8 +203,8 @@ def create_messaging_router() -> APIRouter:
         user: dict = Depends(get_current_user),
     ):
         owner = _owner(user)
-        if provider == Provider.TEAMS:
-            raise HTTPException(400, "Use the Teams connection controls.")
+        if provider in (Provider.TEAMS, Provider.SLACK):
+            raise HTTPException(400, "Use the provider connection controls.")
         old = archive.account(owner, provider)
         if payload.enabled and provider == Provider.TELEGRAM and not configured():
             raise HTTPException(409, "Telegram connection setup is required.")

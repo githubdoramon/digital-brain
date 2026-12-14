@@ -756,9 +756,7 @@ def _current(cur, row, owner, *, lock=True):
             return False
     if row["kind"] == "message":
         cur.execute(
-            """SELECT md5(intelligence_message_payload(m)::text) AS fingerprint,
-                intelligence_message_payload(m) AS payload,
-                c.analysis_excluded OR (c.kind = 'channel' AND a.provider <> 'teams') AS excluded
+            """SELECT intelligence_message_payload(m) AS payload
             FROM messaging_messages m JOIN messaging_accounts a USING(account_id)
             JOIN messaging_conversations c USING(conversation_id, account_id)
             WHERE m.message_id = %s AND a.user_email = %s""" + (" FOR SHARE OF m, c" if lock else ""),
@@ -806,7 +804,7 @@ def _current(cur, row, owner, *, lock=True):
             "conversation_id",
             "attachments",
         }
-        return not current["excluded"] and all(
+        return not current["payload"].get("excluded") and all(
             current["payload"].get(k) == row["payload"].get(k) for k in semantic_fields
         )
     return bool(

@@ -274,7 +274,7 @@ def _register_all_tools(registry: ToolRegistry) -> None:
                 "Find records by topic across searchable sources. Narrow by sources and use status, archive and date filters for topic searches. "
                 "Find projects by title, goal or description using sources=[project]. Omit query to list projects. Set current_thread_only for projects linked to this chat. "
                 "For learned facts about one person use sources=[knowledge] and one resolved contact_id in contact_ids. Supply a topic or omit query to page through all their facts using next_offset. Use search_graph to test other required relationships. "
-                "Search learned facts and entity relationships with original evidence, personal events, notes, documents, past Brain chats, and archived external messenger exchanges (WhatsApp, Telegram, Teams). "
+                "Search learned facts and entity relationships with original evidence, personal events, notes, documents, past Brain chats, and archived external messenger exchanges (WhatsApp, Telegram, Teams, Slack). "
                 "For a messenger discussion, use a short term from the discussion in its likely language. "
                 "Put sender, channel, chat and dates in filters. Each hit anchors an exchange: read it with get_message, "
                 "including replies before drawing conclusions. Browse a known chat or resolved contact without query if terms miss. "

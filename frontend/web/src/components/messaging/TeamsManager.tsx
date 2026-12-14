@@ -56,6 +56,7 @@ export default function TeamsManager() {
       <Link href="/system/messengers?provider=whatsapp">WhatsApp</Link>
       <Link href="/system/messengers?provider=telegram">Telegram</Link>
       <Link href="/system/messengers?provider=teams" aria-current="page">Teams</Link>
+      <Link href="/system/messengers?provider=slack">Slack</Link>
     </nav>
     {connection?.enabled && <nav className={styles.tabs} aria-label="Teams management">
       <button aria-current="page">Connection</button>

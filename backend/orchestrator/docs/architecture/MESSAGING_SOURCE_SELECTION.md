@@ -1,6 +1,6 @@
 # Messaging source selection
 
-Status: implemented locally for Microsoft Teams. WhatsApp and Telegram retain
+Status: implemented for Microsoft Teams and [Slack](SLACK_INGESTION.md). WhatsApp and Telegram retain
 their existing automatic-ingestion behavior. Live tenant access, approval and
 shared-channel behavior must be verified with the connected work account.
 

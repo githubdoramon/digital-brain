@@ -11,6 +11,7 @@ export type MessagingSource = {
   parent_title: string | null;
   selected: boolean;
   available: boolean;
+  sync_status?: "importing" | "partial" | "current" | null;
 };
 
 export default function SourcePicker({ sources, onSelect, busy }: {
@@ -46,7 +47,12 @@ export default function SourcePicker({ sources, onSelect, busy }: {
       {entries.map((source) => <label key={source.source_key} className={styles.sourceRow}>
         <input type="checkbox" checked={source.selected} disabled={busy || (!source.available && !source.selected)}
           onChange={(event) => onSelect(source.source_key, event.target.checked)} />
-        <span>{source.title}{!source.available && <small> · Unavailable</small>}</span>
+        <span>{source.title}
+          {!source.available ? <small> · Unavailable</small>
+            : source.sync_status === "importing" ? <small> · Importing history</small>
+            : source.sync_status === "partial" ? <small> · Some history unavailable</small>
+            : null}
+        </span>
       </label>)}
     </details>)}
   </div>;

@@ -135,9 +135,10 @@ function MessageBody({
 export default function MessagingManager({
   provider,
 }: {
-  provider: "whatsapp" | "telegram" | "teams";
+  provider: "whatsapp" | "telegram" | "teams" | "slack";
 }) {
-  const providerName = provider === "telegram" ? "Telegram" : provider === "teams" ? "Teams" : "WhatsApp";
+  const providerName = { whatsapp: "WhatsApp", telegram: "Telegram", teams: "Teams", slack: "Slack" }[provider];
+  const oauthProvider = provider === "teams" || provider === "slack";
   const [password, setPassword] = useState("");
   const providerApi = useMemo(() => {
     const scope = (path: string) =>
@@ -152,7 +153,7 @@ export default function MessagingManager({
   }, [provider]);
   const [status, setStatus] = useState<Status | null>(null);
   const [svg, setSvg] = useState<string | null>(null);
-  const [tab, setTab] = useState(provider === "teams" ? "archive" : "connection");
+  const [tab, setTab] = useState(oauthProvider ? "archive" : "connection");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [identities, setIdentities] = useState<Identity[]>([]);
@@ -207,7 +208,7 @@ export default function MessagingManager({
       const revision = statusVersion.current;
       try {
         const next = await providerApi.get<Status>(`${base}/status`);
-        const qr = next.enabled && provider !== "teams"
+        const qr = next.enabled && !oauthProvider
           ? await providerApi.get<{ svg: string | null }>(`${base}/pairing`)
           : { svg: null };
         if (active && revision === statusVersion.current) {
@@ -227,7 +228,7 @@ export default function MessagingManager({
       active = false;
       clearInterval(timer);
     };
-  }, [providerApi, provider]);
+  }, [providerApi, oauthProvider]);
   useEffect(() => {
     if (tab !== "people") return;
     let active = true;
@@ -470,6 +471,7 @@ export default function MessagingManager({
           </Link>
         ))}
         <Link href="/system/messengers?provider=teams" aria-current={provider === "teams" ? "page" : undefined}>Teams</Link>
+        <Link href="/system/messengers?provider=slack" aria-current={provider === "slack" ? "page" : undefined}>Slack</Link>
       </nav>
       <nav className={styles.tabs} aria-label={`${providerName} management`}>
         {["connection", "people", "archive"].map((t) => (
@@ -477,8 +479,8 @@ export default function MessagingManager({
             key={t}
             aria-current={tab === t ? "page" : undefined}
             onClick={() => {
-              if (provider === "teams" && t === "connection") {
-                window.location.href = "/system/messengers?provider=teams";
+              if (oauthProvider && t === "connection") {
+                window.location.href = `/system/messengers?provider=${provider}`;
                 return;
               }
               version.current += 1;
@@ -703,8 +705,8 @@ export default function MessagingManager({
           {visible.map((i) => (
             <article className={styles.person} key={i.identity_id}>
               <div>
-                <strong>{i.display_name || (provider === "teams" ? "Teams member" : i.external_id)}</strong>
-                {provider !== "teams" && i.display_name && i.display_name !== i.external_id && (
+                <strong>{i.display_name || (oauthProvider ? `${providerName} member` : i.external_id)}</strong>
+                {!oauthProvider && i.display_name && i.display_name !== i.external_id && (
                   <p className={styles.muted}>{i.external_id}</p>
                 )}
                 {i.recent_message && (

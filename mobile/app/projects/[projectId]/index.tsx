@@ -152,7 +152,9 @@ function Records({ base, archived }: { base: string; archived: boolean }) {
               ? 'Telegram'
               : record.provider === 'teams'
                 ? 'Teams'
-                : {
+                : record.provider === 'slack'
+                  ? 'Slack'
+                  : {
                     contact: 'Contact',
                     task: 'Task',
                     event: 'Event',

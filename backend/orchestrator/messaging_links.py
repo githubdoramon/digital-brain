@@ -2,11 +2,22 @@
 
 import re
 
+_SLACK_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_SLACK_KEY = r"([A-Z][A-Z0-9]{1,39})/([A-Z][A-Z0-9]{1,39})"
+
+
+def slack_workspace_label(value):
+    return value if isinstance(value, str) and re.fullmatch(_SLACK_LABEL, value) else None
+
 
 def trusted_url(value):
     return isinstance(value, str) and bool(
         re.fullmatch(
             r"https://(?:wa\.me/[1-9][0-9]{6,14}|t\.me/(?:c/[1-9][0-9]*/[1-9][0-9]*|[A-Za-z][A-Za-z0-9_]{0,31}|\+[1-9][0-9]{6,14}))",
+            value,
+        ) or re.fullmatch(
+            rf"https://{_SLACK_LABEL}\.slack\.com/archives/[A-Z][A-Z0-9]{{1,39}}"
+            r"(?:/p[1-9][0-9]{6,16}(?:\?thread_ts=[1-9][0-9]{0,10}\.[0-9]{6}&cid=[A-Z][A-Z0-9]{1,39})?)?",
             value,
         )
     )
@@ -28,7 +39,7 @@ def phone(value):
 
 
 def source_link(
-    provider, chat, message_id=None, *, source_username=None, source_phone=None, deleted=False
+    provider, chat, message_id=None, *, source_username=None, source_phone=None, deleted=False, thread_parent=None
 ):
     if provider == "whatsapp":
         match = re.fullmatch(r"([1-9][0-9]{6,14})@s\.whatsapp\.net", chat or "")
@@ -41,6 +52,20 @@ def source_link(
             if match
             else None
         )
+    if provider == "slack":
+        match = re.fullmatch(rf"{_SLACK_KEY}@slack\.conversation", chat or "")
+        workspace = slack_workspace_label(source_username)
+        if not match or not workspace:
+            return None
+        channel = match[2]
+        url = f"https://{workspace}.slack.com/archives/{channel}"
+        timestamp = r"[1-9][0-9]{0,10}\.[0-9]{6}"
+        if not deleted and re.fullmatch(timestamp, message_id or ""):
+            url += f"/p{message_id.replace('.', '')}"
+            if re.fullmatch(timestamp, thread_parent or ""):
+                url += f"?thread_ts={thread_parent}&cid={channel}"
+            return {"url": url, "label": "Open in Slack", "target": "message"}
+        return {"url": url, "label": "Open in Slack", "target": "conversation"}
     if provider != "telegram":
         return None
     channel = re.fullmatch(r"([1-9][0-9]*)@telegram\.channel", chat or "")
@@ -70,5 +95,6 @@ def enrich(row):
             source_username=row.get("source_username"),
             source_phone=row.get("source_phone"),
             deleted=row.get("deleted", False),
+            thread_parent=row.get("reply_id"),
         ),
     }

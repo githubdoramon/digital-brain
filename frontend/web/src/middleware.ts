@@ -74,6 +74,11 @@ function validateServiceHeader(request: NextRequest, rule: ServiceKeyRule) {
 export default function middleware(request: NextRequest, event: NextFetchEvent) {
   const pathname = request.nextUrl.pathname;
 
+  // Slack authenticates delivery with a signature verified on the original body.
+  if (pathname === "/api/slack/events" && request.method === "POST") {
+    return NextResponse.next();
+  }
+
   if (pathname.startsWith("/llm/") || pathname.startsWith("/api/llm/")) {
     const authHeader = request.headers.get("authorization");
     if (!authHeader?.toLowerCase().startsWith("bearer ")) {

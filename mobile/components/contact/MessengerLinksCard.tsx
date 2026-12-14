@@ -21,7 +21,7 @@ import { Card } from '@/components/Card';
 import { useAppNotice } from '@/hooks/useAppNotice';
 import { theme } from '@/theme';
 
-type Provider = 'whatsapp' | 'telegram' | 'teams';
+type Provider = 'whatsapp' | 'telegram' | 'teams' | 'slack';
 type Identity = {
   identity_id: string;
   external_id: string;
@@ -35,11 +35,11 @@ type Identity = {
   source_link?: { url: string; label: string; target: 'conversation' | 'message' } | null;
 };
 type LinkedIdentity = Identity & { provider: Provider };
-const providers: Provider[] = ['whatsapp', 'telegram', 'teams'];
+const providers: Provider[] = ['whatsapp', 'telegram', 'teams', 'slack'];
 const providerName = (provider: Provider) =>
-  ({ whatsapp: 'WhatsApp', telegram: 'Telegram', teams: 'Teams' })[provider];
+  ({ whatsapp: 'WhatsApp', telegram: 'Telegram', teams: 'Teams', slack: 'Slack' })[provider];
 const identityDetails = (identity: Identity, provider: Provider) =>
-  provider === 'teams'
+  (provider === 'teams' || provider === 'slack')
     ? ''
     : identity.source_username
       ? `@${identity.source_username}`
@@ -308,7 +308,7 @@ export function MessengerLinksCard({
           </Text>
           <TextInput
             accessibilityLabel="Search messenger accounts"
-            placeholder={provider === 'teams' ? 'Search name' : 'Search name, username or phone'}
+            placeholder={provider === 'teams' || provider === 'slack' ? 'Search name' : 'Search name, username or phone'}
             value={query}
             maxLength={200}
             editable={!saving}
@@ -392,7 +392,7 @@ export function MessengerLinksCard({
               />
             ) : !results.length ? (
               <Text style={styles.muted}>
-                {provider === 'teams'
+                {provider === 'teams' || provider === 'slack'
                   ? 'No accounts found. Try another name.'
                   : 'No accounts found. Try another name or number.'}
               </Text>

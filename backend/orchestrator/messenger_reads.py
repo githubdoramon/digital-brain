@@ -27,7 +27,13 @@ def contact_scope(cur, owner, contact_ids):
     )
     SELECT ARRAY(SELECT identity_id FROM identities) AS senders,
            ARRAY(SELECT c.conversation_id FROM identities i JOIN messaging_conversations c
-                 ON c.account_id=i.account_id AND c.external_id=i.external_id AND c.kind='direct') AS chats""")
+                 ON c.account_id=i.account_id AND c.kind='direct' AND
+                 (c.external_id=i.external_id OR (
+                    right(i.external_id,11)='@slack.user' AND EXISTS (
+                      SELECT FROM messaging_sources s WHERE s.account_id=c.account_id AND s.archive_chat=c.external_id
+                        AND i.external_id=split_part(s.source_key,'/',1)||'/'||(s.source_metadata->>'peer')||'@slack.user'
+                    )
+                 ))) AS chats""")
     cur.execute(statement, (contact_ids, owner))
     result = cur.fetchone()
     return result["senders"], result["chats"]

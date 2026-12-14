@@ -34,6 +34,9 @@ from whatsapp_diagnostics import failure_event
 logger = get_runtime_logger(__name__)
 
 
+SELECTED_PROVIDERS = {Provider.TEAMS.value, Provider.SLACK.value}
+
+
 class Context(str, Enum):
     WORK = "work"
     PERSONAL = "personal"
@@ -176,9 +179,10 @@ def validate_record(record: dict) -> dict:
     if any(len(str(result.get(k) or "")) > 512 for k in ("id","reply_id","thread_parent","reply_chat","reply_sender")):
         raise ValueError("invalid_message_key")
     result["conversation_kind"] = record.get("conversation_kind")
-    from messaging_links import phone, username
+    from messaging_links import phone, slack_workspace_label, username
 
-    result["source_username"] = username(record.get("source_username"))
+    source_username = slack_workspace_label if str(result["chat"]).endswith("@slack.conversation") else username
+    result["source_username"] = source_username(record.get("source_username"))
     result["source_phone"] = phone(record.get("source_phone"))
     result["source_metadata_known"] = record.get("source_metadata_known") is True
     from messaging_identity import validate_mappings, validate_profiles
@@ -192,13 +196,13 @@ def validate_record(record: dict) -> dict:
     Origin(result["origin"])
     for key in ("chat", "sender", "self_jid"):
         result[key] = jid(result[key])
-    partial_teams = (db.GRAPH_TASK_SCHEMA and result["partial_metadata"] and result["kind"] in ("edit","revoke")
-                     and result["chat"].endswith(("@teams.chat","@teams.channel")))
-    if result["thread_parent"] and not result["chat"].endswith("@teams.channel"):
+    partial_mutation = (db.GRAPH_TASK_SCHEMA and result["partial_metadata"] and result["kind"] in ("edit","revoke")
+                        and result["chat"].endswith(("@teams.chat","@teams.channel","@slack.conversation")))
+    if result["thread_parent"] and not result["chat"].endswith(("@teams.channel", "@slack.conversation")):
         raise ValueError("invalid_thread_scope")
     if result["provisional_sender"] and "@telegram." not in result["chat"]:
         raise ValueError("invalid_provisional_sender")
-    if not result["chat"] or not (result["sender"] or partial_teams) or not result["id"]:
+    if not result["chat"] or not (result["sender"] or partial_mutation) or not result["id"]:
         raise ValueError("missing_message_identity")
     for key in ("sent_at", "effective_at"):
         parsed = datetime.fromisoformat(result[key])
@@ -225,8 +229,9 @@ def _eligible_arrival(cur, account_id, record, cutoff=None):
     # History limits admission of old messages. An already-retained message
     # still accepts subsequent provider corrections and revocations.
     cur.execute("""SELECT FROM messaging_messages WHERE account_id=%s AND conversation_id=%s
-        AND external_id=%s AND thread_parent=%s LIMIT 1""",(account_id,stable_id(account_id,record["chat"]),
-        record["id"],record.get("thread_parent") or ""))
+        AND external_id=%s AND (thread_parent=%s OR %s) LIMIT 1""",
+                (account_id, stable_id(account_id, record["chat"]), record["id"],
+                 record.get("thread_parent") or "", record["chat"].endswith("@slack.conversation")))
     return cur.fetchone() is not None
 
 
@@ -253,10 +258,11 @@ def stage_records(
                     continue
                 identity_provider = ("telegram" if "@telegram." in record[key]
                                      else "teams" if "@teams." in record[key]
+                                     else "slack" if "@slack." in record[key]
                                      else "whatsapp")
                 if identity_provider != row["provider"]:
                     raise ValueError("provider_mismatch")
-        if row["provider"] == Provider.TEAMS.value:
+        if row["provider"] in SELECTED_PROVIDERS:
             chats = list({record["chat"] for record in records})
             cur.execute("""SELECT archive_chat, selection_version FROM messaging_sources
                 WHERE account_id=%s AND selected AND available AND archive_chat = ANY(%s)""",
@@ -494,7 +500,7 @@ def drain_once(account_id: str | None = None) -> int:
                     cur.execute("SELECT provider, enabled, generation FROM messaging_accounts WHERE account_id=%s FOR UPDATE", (row["account_id"],))
                     account_row = cur.fetchone()
                     allowed = bool(account_row)
-                    if allowed and account_row["provider"] == Provider.TEAMS.value:
+                    if allowed and account_row["provider"] in SELECTED_PROVIDERS:
                         allowed = account_row["enabled"] and account_row["generation"] == row["generation"]
                         cur.execute("""SELECT 1 FROM messaging_sources WHERE account_id=%s
                             AND archive_chat=%s AND selected AND available AND selection_version=%s""",
@@ -731,7 +737,7 @@ def search(
             contact_params = (senders, chats)
         media_text = "COALESCE((SELECT messaging_media_text(raw) FROM messaging_messages raw WHERE raw.message_id=m.message_id),'')"
         full_body = f"(m.body || {media_text})"
-        content_columns = f"left({full_body},1200) AS snippet" if preview_only else f"{full_body} AS body,m.attachments,m.reply_id"
+        content_columns = f"left({full_body},1200) AS snippet,m.reply_id" if preview_only else f"{full_body} AS body,m.attachments,m.reply_id"
         candidates = f"""SELECT m.message_id, m.conversation_id, m.sent_at,
             {content_columns}, m.deleted, m.outgoing, m.external_id,
             c.source_username, c.source_phone,
@@ -823,7 +829,7 @@ def message_link(owner: str, message_id: str):
         message_id = messenger_reads.canonical_id(cur,message_id)
         cur.execute(
             messenger_reads.query(cur,owner,"""SELECT a.provider, c.external_id AS conversation_external_id,
-            c.source_username,c.source_phone,m.external_id,m.deleted
+            c.source_username,c.source_phone,m.external_id,m.deleted,m.reply_id
             FROM @messages m JOIN messaging_accounts a USING(account_id)
             JOIN messaging_conversations c ON c.conversation_id=m.conversation_id
             WHERE a.user_email=%s AND m.message_id=%s"""), (owner,message_id),
@@ -864,7 +870,7 @@ def message_context(owner: str, message_id: str, provider: Provider | None = Non
                  ORDER BY m.sent_at, m.message_id LIMIT 5))
             SELECT n.message_id, n.external_id, n.sent_at, n.body || COALESCE((
                 SELECT messaging_media_text(raw) FROM messaging_messages raw WHERE raw.message_id=n.message_id),'') AS body,
-                n.deleted, n.attachments,
+                n.deleted, n.attachments, n.reply_id,
                 n.outgoing, i.display_name AS sender_name, i.external_id AS sender_external_id
             FROM neighbors n JOIN messaging_identities i ON i.identity_id = n.sender_identity_id
             ORDER BY n.sent_at, n.message_id"""),

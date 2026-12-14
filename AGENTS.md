@@ -145,6 +145,13 @@ Never copy diagnostic content into tests or examples. See
 Learning diagnostics measure proposal-context lookup and deferred source/identity rechecks separately.
 WhatsApp history diagnostics correlate send receipts with waiting-chat observations using a per-attempt reference.
 
+**Slack message sync**. Connect a delegated, read-only Slack user grant through
+System → Messengers → Slack. Keep the workspace, account, and selected
+conversations scoped to the Digital Brain owner. All sources start off. Import
+up to six months of available history and reconcile thread replies separately.
+Synced Slack messages are available to Brain chat and scheduled intelligence.
+See [Slack ingestion](backend/orchestrator/docs/architecture/SLACK_INGESTION.md).
+
 **Evidence and worknotes**: See [the architecture decision](backend/orchestrator/docs/architecture/EVIDENCE_AND_WORKNOTES.md).
 Keep discovery independent of project membership and assess factual impact and
 useful preparation separately. Trial corrections stay local to the trial.
