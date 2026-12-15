@@ -29,7 +29,22 @@ def remove(cur, ident, source):
 
 def merge_visible(cur, survivor, duplicate):
     cur.execute(
-        "SELECT * FROM graph_contact_relationships WHERE %s IN(from_contact_id,to_contact_id) ORDER BY relationship_id",
+        """SELECT e.qualifiers->>'relationship_id' AS relationship_id,
+                  e.qualifiers->>'from_contact_id' AS from_contact_id,
+                  e.qualifiers->>'to_contact_id' AS to_contact_id,
+                  e.qualifiers->>'relationship_type' AS relationship_type,
+                  e.qualifiers->>'reciprocal_type' AS reciprocal_type,
+                  e.basis_id,e.basis_version
+           FROM graph_node_origins contact
+           CROSS JOIN LATERAL (
+               SELECT qualifiers,basis_id,basis_version FROM graph_readable_binary
+               WHERE (subject_id=contact.node_id OR object_id=contact.node_id)
+                 AND subject_kind='contact' AND object_kind='contact'
+                 AND qualifiers ? 'relationship_id'
+               OFFSET 0
+           ) e
+           WHERE contact.relation='contacts' AND contact.row_key=jsonb_build_array(%s::text)
+           ORDER BY relationship_id""",
         (duplicate,),
     )
     for row in cur.fetchall():
@@ -52,3 +67,20 @@ def merge_visible(cur, survivor, duplicate):
                 row["reciprocal_type"],
                 proof,
             )
+
+
+def incoming_links(cur, contact_id, predicate, relation):
+    """Resolve the contact node before checking its incoming links for visibility."""
+    cur.execute(
+        """SELECT source.row_key->>0 AS record_id
+           FROM graph_node_origins contact
+           CROSS JOIN LATERAL (
+               SELECT subject_id FROM graph_readable_binary
+               WHERE object_id=contact.node_id AND predicate=%s OFFSET 0
+           ) link
+           JOIN graph_node_origins source ON source.node_id=link.subject_id AND source.relation=%s
+           WHERE contact.relation='contacts' AND contact.row_key=jsonb_build_array(%s::text)
+           ORDER BY record_id""",
+        (predicate, relation, contact_id),
+    )
+    return [row["record_id"] for row in cur.fetchall()]

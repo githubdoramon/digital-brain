@@ -118,7 +118,7 @@ def _upsert_contact_relationships(cur, contact_id: str, relationships: Sequence[
         )
 
 
-def _generate_contact_embedding(contact: Any) -> list[float]:
+def _contact_embedding_source(contact: Any) -> str:
     def _get(field: str) -> Any:
         if isinstance(contact, dict):
             return contact.get(field)
@@ -159,8 +159,11 @@ def _generate_contact_embedding(contact: Any) -> list[float]:
         segments.append(str(fallback))
 
     combined = " ".join(segments).strip()
-    embed_source = (combined[:MAX_CONTACT_EMBED_CHARS] or "contact").strip()
-    return embed_text(embed_source)
+    return (combined[:MAX_CONTACT_EMBED_CHARS] or "contact").strip()
+
+
+def _generate_contact_embedding(contact: Any) -> list[float]:
+    return embed_text(_contact_embedding_source(contact))
 
 
 def ingest_contact(contact: ContactIn) -> None:
@@ -731,7 +734,9 @@ def merge_contacts(primary_contact_id: str, duplicate_contact_id: str) -> dict[s
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             """
-            SELECT contact_id, display_name, aliases, birthday, birthday_month, birthday_day, emails, phones, links, tags, comments, external_id
+            SELECT contact_id, display_name, aliases, birthday, birthday_month, birthday_day,
+                   emails, phones, links, tags, comments, external_id,
+                   comments_embed IS NOT NULL AS has_embedding
             FROM contacts
             WHERE contact_id = ANY(%s)
             """,
@@ -741,7 +746,6 @@ def merge_contacts(primary_contact_id: str, duplicate_contact_id: str) -> dict[s
         if len(rows) < 2:
             raise LookupError("One or both contacts were not found for merge")
 
-        rows = [dict(row) for row in rows]
         row_map = {row["contact_id"]: row for row in rows}
         primary = row_map.get(primary_contact_id)
         duplicate = row_map.get(duplicate_contact_id)
@@ -758,15 +762,22 @@ def merge_contacts(primary_contact_id: str, duplicate_contact_id: str) -> dict[s
         final_display_name = primary["display_name"] or duplicate["display_name"]
         final_birthday = birthday_value(primary) or birthday_value(duplicate)
         final_external_id = primary["external_id"] or duplicate["external_id"]
-        merged_embedding = _generate_contact_embedding(
-            {
-                "contact_id": primary_contact_id,
-                "display_name": final_display_name,
-                "aliases": merged_aliases,
-                "tags": merged_tags,
-                "comments": merged_comments,
-            }
+        merged_contact = {
+            "contact_id": primary_contact_id,
+            "display_name": final_display_name,
+            "aliases": merged_aliases,
+            "tags": merged_tags,
+            "comments": merged_comments,
+        }
+        reuse_embedding = (
+            primary["has_embedding"]
+            and _contact_embedding_source(primary) == _contact_embedding_source(merged_contact)
         )
+        embedding_assignment = ""
+        embedding_params = ()
+        if not reuse_embedding:
+            embedding_assignment = ", comments_embed = %s"
+            embedding_params = (_generate_contact_embedding(merged_contact),)
 
         if final_external_id and duplicate["external_id"] == final_external_id:
             cur.execute(
@@ -779,7 +790,7 @@ def merge_contacts(primary_contact_id: str, duplicate_contact_id: str) -> dict[s
             )
 
         cur.execute(
-            """
+            f"""
             UPDATE contacts
             SET display_name = %s,
                 aliases = %s,
@@ -791,8 +802,7 @@ def merge_contacts(primary_contact_id: str, duplicate_contact_id: str) -> dict[s
                 links = %s,
                 tags = %s,
                 comments = %s,
-                external_id = %s,
-                comments_embed = %s
+                external_id = %s{embedding_assignment}
             WHERE contact_id = %s
             """,
             (
@@ -805,7 +815,7 @@ def merge_contacts(primary_contact_id: str, duplicate_contact_id: str) -> dict[s
                 merged_tags,
                 merged_comments,
                 final_external_id,
-                merged_embedding,
+                *embedding_params,
                 primary_contact_id,
             ),
         )
@@ -831,32 +841,21 @@ def merge_contacts(primary_contact_id: str, duplicate_contact_id: str) -> dict[s
                 (primary_contact_id, duplicate_contact_id),
             )
 
-        # Update todo linkages
-        cur.execute(
-            f"""
-            SELECT todo_id
-            FROM {task_links.CONTACTS}
-            WHERE contact_id = %s
-            """,
-            (duplicate_contact_id,),
-        )
-        todo_rows = [dict(row) for row in cur.fetchall()]
-        for todo_row in todo_rows:
-            todo_id = todo_row["todo_id"]
-            if task_links.GRAPH:
-                import graph_tasks
-                graph_tasks.change_link(cur,todo_id,"TASK_CONTACT",primary_contact_id,True)
-                graph_tasks.change_link(cur,todo_id,"TASK_CONTACT",duplicate_contact_id,False)
-                continue
+        if task_links.GRAPH:
+            import graph_tasks
+
+            for todo_id in graph_contacts.incoming_links(cur, duplicate_contact_id, "TASK_CONTACT", "todos"):
+                graph_tasks.change_link(cur, todo_id, "TASK_CONTACT", primary_contact_id, True)
+                graph_tasks.change_link(cur, todo_id, "TASK_CONTACT", duplicate_contact_id, False)
+        else:
             cur.execute(
                 """
                 INSERT INTO todo_contacts (todo_id, contact_id)
-                VALUES (%s, %s)
+                SELECT todo_id, %s FROM todo_contacts WHERE contact_id = %s
                 ON CONFLICT DO NOTHING
                 """,
-                (todo_id, primary_contact_id),
+                (primary_contact_id, duplicate_contact_id),
             )
-        if todo_rows and not task_links.GRAPH:
             cur.execute(
                 """
                 DELETE FROM todo_contacts
@@ -865,31 +864,19 @@ def merge_contacts(primary_contact_id: str, duplicate_contact_id: str) -> dict[s
                 (duplicate_contact_id,),
             )
 
-        # Update event linkages
-        cur.execute(
-            f"""
-            SELECT event_id
-            FROM {graph_assoc.EVENT_CONTACTS}
-            WHERE contact_id = %s
-            """,
-            (duplicate_contact_id,),
-        )
-        event_rows = [dict(row) for row in cur.fetchall()]
-        for event_row in event_rows:
-            event_id = event_row["event_id"]
-            if graph_assoc.ENABLED:
-                graph_assoc.change(cur,"EVENT_CONTACT",event_id,primary_contact_id)
-                graph_assoc.change(cur,"EVENT_CONTACT",event_id,duplicate_contact_id,False)
-                continue
+        if graph_assoc.ENABLED:
+            for event_id in graph_contacts.incoming_links(cur, duplicate_contact_id, "EVENT_CONTACT", "events"):
+                graph_assoc.change(cur, "EVENT_CONTACT", event_id, primary_contact_id)
+                graph_assoc.change(cur, "EVENT_CONTACT", event_id, duplicate_contact_id, False)
+        else:
             cur.execute(
                 """
                 INSERT INTO event_contacts (event_id, contact_id)
-                VALUES (%s, %s)
+                SELECT event_id, %s FROM event_contacts WHERE contact_id = %s
                 ON CONFLICT DO NOTHING
                 """,
-                (event_id, primary_contact_id),
+                (primary_contact_id, duplicate_contact_id),
             )
-        if event_rows and not graph_assoc.ENABLED:
             cur.execute(
                 """
                 DELETE FROM event_contacts
@@ -950,49 +937,48 @@ def list_contact_merge_candidates() -> dict[str, Any]:
         else:
             unlinked_contacts.append(serialized)
 
-    from rapidfuzz import fuzz
+    from rapidfuzz import fuzz, process
 
     suggestions: list[dict[str, Any]] = []
     all_contacts = [*unlinked_contacts, *external_contacts]
-    seen_pairs: set[tuple[str, str]] = set()
+    names = []
+    normalized_names = []
+    contact_indices = []
+    name_starts = [0]
     for idx, contact in enumerate(all_contacts):
-        source_candidates = [contact.get("display_name") or "", *contact.get("aliases", [])]
-        source_candidates = [name for name in source_candidates if name]
-        if not source_candidates:
-            continue
+        for name in [contact["display_name"], *contact["aliases"]]:
+            if name:
+                names.append(name)
+                normalized_names.append(normalize_search_text(name))
+                contact_indices.append(idx)
+        name_starts.append(len(names))
 
-        for target in all_contacts[idx + 1 :]:
-            pair_key = tuple(sorted([contact["contact_id"], target["contact_id"]]))
-            if pair_key in seen_pairs:
-                continue
+    for idx, contact in enumerate(all_contacts):
+        target_start = name_starts[idx + 1]
+        targets = normalized_names[target_start:]
+        best_matches = {}
+        for source in normalized_names[name_starts[idx]:target_start]:
+            for _, score, offset in process.extract_iter(
+                source, targets, scorer=fuzz.token_sort_ratio, score_cutoff=85
+            ):
+                name_index = target_start + offset
+                target_index = contact_indices[name_index]
+                best = best_matches.get(target_index)
+                if best is None or score > best[0]:
+                    best_matches[target_index] = (score, names[name_index])
 
-            target_names = [target.get("display_name") or "", *target.get("aliases", [])]
-            best_score = -1
-            best_match_name: str | None = None
-            for candidate_name in source_candidates:
-                for target_name in target_names:
-                    if not target_name:
-                        continue
-                    score = fuzz.token_sort_ratio(
-                        normalize_search_text(candidate_name),
-                        normalize_search_text(target_name),
-                    )
-                    if score > best_score:
-                        best_score = score
-                        best_match_name = target_name
-
-            if best_score >= 85:
-                seen_pairs.add(pair_key)
-                suggestions.append(
-                    {
-                        "contact_a_id": contact["contact_id"],
-                        "contact_a_display_name": contact.get("display_name"),
-                        "contact_b_id": target["contact_id"],
-                        "contact_b_display_name": target.get("display_name"),
-                        "score": best_score,
-                        "matched_on": best_match_name,
-                    }
-                )
+        for target_index, (score, matched_on) in sorted(best_matches.items()):
+            target = all_contacts[target_index]
+            suggestions.append(
+                {
+                    "contact_a_id": contact["contact_id"],
+                    "contact_a_display_name": contact["display_name"],
+                    "contact_b_id": target["contact_id"],
+                    "contact_b_display_name": target["display_name"],
+                    "score": score,
+                    "matched_on": matched_on,
+                }
+            )
 
     suggestions.sort(key=lambda suggestion: suggestion["score"], reverse=True)
     suggestions = suggestions[:20]

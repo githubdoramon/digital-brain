@@ -657,13 +657,14 @@ def relink_contacts(cur, primary, duplicate):
     """Carry canonical subjects and provider links through a confirmed contact merge."""
     import intelligence
 
-    old_ref, new_ref = contact_ref(duplicate), contact_ref(primary)
     if graph_archive.ENABLED:
-        graph_knowledge.move_visible_subject(cur, old_ref, new_ref)
-        cur.execute("SELECT identity_id FROM graph_identity_records WHERE contact_id=%s ORDER BY identity_id",(duplicate,))
-        for row in cur.fetchall():
-            cur.execute("SELECT graph_link_identity(%s,%s,'manual')",(row["identity_id"],primary))
+        import graph_contacts
+
+        graph_knowledge.move_visible_contact_subject(cur, duplicate, primary)
+        for identity_id in graph_contacts.incoming_links(cur, duplicate, "RESOLVES_TO", "messaging_identities"):
+            cur.execute("SELECT graph_link_identity(%s,%s,'manual')", (identity_id, primary))
         return
+    old_ref, new_ref = contact_ref(duplicate), contact_ref(primary)
     cur.execute(
         "SELECT DISTINCT k.user_email FROM intelligence_knowledge k JOIN knowledge_subjects s USING(knowledge_id) WHERE s.subject_ref=%s",
         (old_ref,),

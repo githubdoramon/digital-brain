@@ -672,20 +672,33 @@ def link_identity(
         if db.GRAPH_TASK_SCHEMA:
             cur.execute("SELECT identity_id FROM messaging_identities WHERE identity_id=%s FOR UPDATE",(identity_id,))
         lock="" if db.GRAPH_TASK_SCHEMA else " FOR UPDATE"
-        cur.execute(f'SELECT * FROM {graph_archive.IDENTITIES} WHERE identity_id=%s{lock}', (identity_id,))
+        lookup = (
+            graph_archive.IDENTITY_LOOKUP if db.GRAPH_TASK_SCHEMA
+            else "SELECT i.* FROM messaging_identities i"
+        )
+        cur.execute(f"{lookup} WHERE i.identity_id=%s{lock}", (identity_id,))
         old = cur.fetchone()
+        if not old:
+            raise LookupError('not_found')
         if require_unchanged and old['contact_id'] != expected_contact_id:
             raise ValueError('link_changed')
         if contact_id:
             cur.execute('SELECT contact_id FROM contacts WHERE contact_id=%s', (contact_id,))
             if not cur.fetchone():
                 raise LookupError('contact_not_found')
-        cur.execute(f"""SELECT i.identity_id,i.contact_id FROM {graph_archive.IDENTITIES} i
-            WHERE i.account_id=%s AND (i.identity_id=%s OR EXISTS (
-              SELECT 1 FROM messaging_identity_mappings m WHERE m.account_id=i.account_id AND NOT m.conflicted
-              AND (m.lid=%s OR m.phone=%s) AND i.external_id IN (m.lid,m.phone)))
-            ORDER BY i.identity_id{lock}""",
-                    (account['account_id'], identity_id, old['external_id'], old['external_id']))
+        cur.execute(f"""WITH addresses AS (
+            SELECT %s::text AS external_id
+            UNION SELECT phone FROM messaging_identity_mappings
+                WHERE account_id=%s AND lid=%s AND NOT conflicted
+            UNION SELECT lid FROM messaging_identity_mappings
+                WHERE account_id=%s AND phone=%s AND NOT conflicted
+        )
+        SELECT linked.identity_id,linked.contact_id FROM addresses
+        CROSS JOIN LATERAL (
+            {lookup} WHERE i.account_id=%s AND i.external_id=addresses.external_id{lock} OFFSET 0
+        ) linked ORDER BY linked.identity_id""",
+                    (old['external_id'], account['account_id'], old['external_id'],
+                     account['account_id'], old['external_id'], account['account_id']))
         for row in cur.fetchall():
             if row['identity_id'] != identity_id and row['contact_id'] != old['contact_id']:
                 continue  # Conflicting assignments remain independent and reviewable.

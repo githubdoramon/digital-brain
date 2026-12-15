@@ -6,6 +6,7 @@ from psycopg import Error
 
 import db
 from graph_projects import bind
+from knowledge_references import contact_ref
 from observability import learning_activity
 from observability.logger import get_runtime_logger
 
@@ -214,12 +215,23 @@ def change(cur, owner, ident, *, statement=None, category=None, importance=None,
     return cur.fetchone()
 
 
-def move_visible_subject(cur, before, after):
+def move_visible_contact_subject(cur, duplicate, primary):
     """Correct readable current claims. Keep old evidence and historical endpoints pinned."""
+    before, after = contact_ref(duplicate), contact_ref(primary)
     cur.execute(
-        """SELECT k.* FROM graph_knowledge_items k WHERE EXISTS(SELECT FROM graph_claim_subject_rows s
-        WHERE s.knowledge_id=k.knowledge_id AND s.subject_ref=%s) ORDER BY k.knowledge_id""",
-        (before,),
+        """WITH affected AS MATERIALIZED (
+            SELECT DISTINCT s.knowledge_id
+            FROM graph_node_origins contact
+            CROSS JOIN LATERAL (
+                SELECT knowledge_id FROM graph_claim_subject_rows
+                WHERE node_id=contact.node_id AND subject_ref=%s OFFSET 0
+            ) s
+            WHERE contact.relation='contacts' AND contact.row_key=jsonb_build_array(%s::text)
+        )
+        SELECT k.* FROM affected a CROSS JOIN LATERAL (
+            SELECT * FROM graph_knowledge_items WHERE knowledge_id=a.knowledge_id OFFSET 0
+        ) k ORDER BY k.knowledge_id""",
+        (before, duplicate),
     )
     for row in cur.fetchall():
         fields = dict(row)
