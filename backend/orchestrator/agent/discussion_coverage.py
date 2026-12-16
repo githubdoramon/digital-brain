@@ -1,5 +1,6 @@
 """Track the original sources requested for discussion research across tool calls."""
 
+import json
 from dataclasses import dataclass, field
 
 CHANNELS = {"slack": "Slack", "teams": "Teams", "telegram": "Telegram", "whatsapp": "WhatsApp"}
@@ -31,6 +32,49 @@ class SourceCoverage:
         scope = f" and provider='{self.source}'" if self.source in CHANNELS else ""
         return (f"Search sources=['message']{scope}. Use a short topic or browse a resolved contact "
                 "or known chat within the relevant dates. Read the exchange around a hit.")
+
+    def planning_hint(self):
+        """Guide the model using controller state; original IDs stay in the tool results."""
+        if self.inspected:
+            return f"You have inspected the {self.label}. Use that evidence for the requested finding."
+        if self.source == "event":
+            if self.candidate_id:
+                return "Open the relevant meeting from the search results with get_events by ID."
+            return self.next_read()
+        if self.candidate_id:
+            if self.interrupted:
+                return (
+                    f"A read of the {self.label} was interrupted. Open an untried relevant message "
+                    "with get_message if one is available, or use another source and report the gap."
+                )
+            return (
+                f"The results already contain a matching original in the {self.label}. "
+                "The next read is get_message. Copy the relevant message result's id into message_id. "
+                "For a decision or discussion, use view='exchange' to read the replies. "
+                "For the wording of one particular message, explicitly set view='single'. "
+                "Open the original first, then decide from its contents whether another search is needed. "
+                "A Brain chat hit is only a lead about an external discussion."
+            )
+        if self.browsed_without_hits:
+            return f"The scoped browse of the {self.label} found no matches. Use another supported lead or report the gap."
+        if self.interrupted:
+            return f"Retrieval of the {self.label} was interrupted. Use another available source or explain the gap."
+        if self.keyword_missed:
+            browse = {"sources": ["message"], "conversation_id": "<chat to search>"}
+            if self.source in CHANNELS:
+                browse["provider"] = self.source
+            return (
+                f"The keyword search returned no matches in the {self.label}. "
+                "When a chat is specified, keep it in conversation_id on every search in that chat. "
+                f"To find mentions: search_memories({json.dumps(dict(browse, query='<text to find>'))}). "
+                "Copy the chat to search and the text to find separately from the request or resolved evidence. "
+                "An identifier can be the text to find if the user asks where it was mentioned. "
+                f"To browse replies: search_memories({json.dumps(browse)}); omit the query field. "
+                "Keep requested date bounds. "
+                "The conversation source searches prior Brain chats. External chat history uses the message source. "
+                "If only the participant is known, browse with resolved contact_ids. Without either scope, use another lead."
+            )
+        return self.next_read()
 
     def gap(self):
         if self.interrupted:

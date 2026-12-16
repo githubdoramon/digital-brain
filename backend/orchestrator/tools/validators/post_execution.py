@@ -234,6 +234,12 @@ class PostExecutionValidator:
 
             results = result.get(results_key, result.get("results", []))
             if isinstance(results, list) and len(results) == 0:
+                if tool_name == "search_memories" and params.get("sources") == ["message"] and params.get("query"):
+                    return PostExecutionResult(
+                        coverage=GoalCoverage.NEEDS_MORE_TOOLS,
+                        reason="No matching messages. A scoped search or browse can follow if there is a known chat or participant.",
+                        suggested_next_tools=["search_memories"],
+                    )
                 return PostExecutionResult(
                     coverage=GoalCoverage.NEEDS_MORE_TOOLS,
                     reason=f"No results from {tool_name}, may need different approach",

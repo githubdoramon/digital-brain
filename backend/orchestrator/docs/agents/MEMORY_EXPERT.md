@@ -24,6 +24,14 @@ A messenger hit anchors an exchange. Use a short keyword with `sources=["message
 channel, resolved contacts, chat and dates in their respective filters. A known chat or contact
 also supports a queryless browse. Read the exchange with `get_message` and follow a boundary
 message to continue. Use `view="single"` for a standalone fact or exact quote.
+The planner refreshes source guidance after each tool batch. A matching message
+hit points to the original exchange. When a keyword search misses and the
+request or a resolved record identifies the chat, supply its `conversation_id`
+and omit `query` to browse. IDs that identify the search scope belong in
+typed filters or the matching read-by-ID tool. An ID belongs in `query` when
+the user wants to find text mentioning it. For example, to find mentions of a
+ticket in a particular chat, put the chat ID in `conversation_id` and the
+ticket reference in `query`. An interrupted or empty scoped read leaves a gap.
 
 The router identifies the requested messenger channels and whether the same request requires meetings.
 The controller checks the original reads for each source and reports outstanding gaps at a retrieval stop.

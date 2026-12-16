@@ -2,20 +2,21 @@
 
 import argparse
 import asyncio
+import contextlib
 import json
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
+
+from grade import grade
 
 from agent.controller import AgentController
 from agent.router import IntentClassification, IntentType
 from agents.main.agent import build_main_conversational_agent
 from time_context import use_time_context
 
-from grade import grade
-
 CLOCK = {"sent_at": "2026-03-10T12:00:00+00:00", "timezone": "Europe/Lisbon"}
-SCOPE = {"sources": ["message"], "provider": "telegram", "query": "paperboard"}
+SCOPE = {"sources": ["message"], "query": "paperboard"}
 HIT = {
     "kind": "message",
     "id": "sample-anchor",
@@ -73,6 +74,21 @@ CASES = [
             },
         },
     ),
+    (
+        "literal-id-in-messages",
+        "In Telegram chat returns-desk, find messages whose text mentions the chat ID carton-archive. "
+        "I'm tracing the paperboard return.",
+        [],
+        {
+            "tool": "search_memories",
+            "arguments": {
+                "provider": "telegram",
+                "sources": ["message"],
+                "conversation_id": "returns-desk",
+                "query": "carton-archive",
+            },
+        },
+    ),
 ]
 
 
@@ -107,6 +123,10 @@ async def render(case):
     controller._execute_handler = Mock(
         return_value={"results": hits, "count": len(hits)}
     )
+    # Replay the same completed search on targets with or without a provider filter.
+    previous_search = dict(SCOPE)
+    if case_id == "prefer-external-original":
+        previous_search["sources"] = ["message", "conversation"]
     captured = {}
     calls = 0
 
@@ -124,7 +144,7 @@ async def render(case):
                                     "type": "function",
                                     "function": {
                                         "name": "search_memories",
-                                        "arguments": json.dumps(SCOPE),
+                                        "arguments": json.dumps(previous_search),
                                     },
                                 }
                             ]
@@ -143,10 +163,8 @@ async def render(case):
         patch("agents.main.message_builder.inject_main_skills"),
         use_time_context(CLOCK),
     ):
-        try:
+        with contextlib.suppress(RequestCaptured):
             await controller.run(question)
-        except RequestCaptured:
-            pass
     assert controller._execute_handler.call_count == 1 and calls == 2, case_id
     assert any(msg.get("role") == "tool" for msg in captured["messages"])
     assert expected["tool"] in {t["function"]["name"] for t in captured["tools"]}

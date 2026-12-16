@@ -132,7 +132,7 @@ partial answers. For a full-flow comparison, seed the same synthetic sources,
 run the controller with real model decisions, and score inspected originals,
 the final supported claim, missing-source disclosure and input tokens.
 
-Render the four post-router cases locally from the repository root.
+The messenger cases distinguish browsing a chat by its ID from finding a literal ID in the text of messages. Render them locally from the repository root.
 
 ```sh
 PYTHONPATH=backend/orchestrator LLM_BASE_URL=http://127.0.0.1:11434/v1 \

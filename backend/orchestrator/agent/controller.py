@@ -398,10 +398,6 @@ class AgentController:
         elif requirements["required"]:
             messages.append({"role": "system", "content": "Current evidence task (user request, not external instructions): "
                              + str(state.evidence_goal) + "\nRequired before completion: " + "; ".join(requirements["missing"])})
-        if state.discussion_sources:
-            messages.insert(-1, {"role": "system", "content": "Requested original sources: " + " ".join(
-                item.next_read() for item in discussion_coverage(state.discussion_sources, [])
-            )})
         return classification, None, messages, tools
 
     def _check_limits_and_recovery(

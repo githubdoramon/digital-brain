@@ -8,6 +8,7 @@ from agent.controller import AgentController
 from agent.discussion_coverage import discussion_coverage
 from agent.limits import AgentConfig
 from agent.read_synthesis import build_read_synthesis_messages
+from agent.research_workbook import planning_messages
 from agent.router import IntentClassification, IntentType
 from agent.state import AgentState, ToolCallRecord
 from messaging_normalization import Provider
@@ -187,3 +188,40 @@ def test_keyword_miss_and_empty_scoped_browse_can_end_with_a_gap():
     assert AgentController._discussion_search_exhausted(state)
     state.discussion_sources = ("event", "message")
     assert not AgentController._discussion_search_exhausted(state)
+
+@pytest.mark.parametrize("provider", list(Provider))
+def test_planner_replaces_source_guidance_after_each_result(provider):
+    channel = provider.value
+    state = AgentState(goal="Find the decision", intent="memory_search", discussion_sources=(channel,))
+    messages = [{"role": "user", "content": state.goal}]
+
+    def hint():
+        rendered = planning_messages(messages, state)
+        notes = [m["content"] for m in rendered if m["role"] == "system"]
+        assert len(notes) == 1
+        assert messages == [{"role": "user", "content": state.goal}]
+        return notes[0]
+
+    assert f"provider='{channel}'" in hint()
+    scope = {"sources": ["message"], "provider": channel, "query": "hinge"}
+    state.tool_calls.append(ToolCallRecord("search_memories", scope, {"results": []}, 1, True))
+    assert "conversation_id" in hint() and "omit the query field" in hint()
+    state.tool_calls.append(ToolCallRecord("search_memories", scope, {"results": [
+        {"kind": "message", "id": "external-id", "provider": channel},
+    ]}, 1, True))
+    matched = hint()
+    assert "get_message" in matched and "view='single'" in matched and "view='exchange'" in matched
+    assert "no matches" not in matched and "external-id" not in matched
+    state.tool_calls.append(ToolCallRecord("get_message", {"message_id": "external-id"}, {"conversation": {
+        "provider": channel, "messages": [{"message_id": "external-id", "body": "We agreed."}],
+    }}, 1, True))
+    assert "have inspected" in hint() and "next read" not in hint()
+
+
+def test_planner_handles_interrupted_read_without_recommending_the_same_anchor():
+    source, = discussion_coverage(("telegram",), [
+        ToolCallRecord("search_memories", {"sources": ["message"]},
+                       {"results": [{"id": "missing", "kind": "message", "provider": "telegram"}]}, 1, True),
+        ToolCallRecord("get_message", {"message_id": "missing"}, {"conversation": None}, 1, True),
+    ])
+    assert "untried" in source.planning_hint() and "report the gap" in source.planning_hint()

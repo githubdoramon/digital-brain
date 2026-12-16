@@ -414,10 +414,18 @@ def planning_messages(messages, state):
     if not researching(state):
         return messages
     roll_up_reads(messages, state)
-    if not (state.research_passages or state.workbook_unavailable or state.resumed_gaps):
+    context = []
+    if state.discussion_sources:
+        coverage = discussion_coverage(state.discussion_sources, state.tool_calls)
+        context.append({"role": "system", "content": "Current source guidance:\n" + "\n".join(
+            item.planning_hint() for item in coverage
+        )})
+    if state.research_passages or state.workbook_unavailable or state.resumed_gaps:
+        context.append(workbook_message(state))
+    if not context:
         return messages
     # Keep tool calls immediately adjacent to their responses.
     first_request = next(
         (i for i, msg in enumerate(messages) if msg.get("role") == "user"), len(messages)
     )
-    return [*messages[:first_request], workbook_message(state), *messages[first_request:]]
+    return [*messages[:first_request], *context, *messages[first_request:]]

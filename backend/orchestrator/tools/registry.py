@@ -301,15 +301,16 @@ def _register_all_tools(registry: ToolRegistry) -> None:
                     name="query",
                     type="string",
                     description=(
-                        "Omit to browse a chat or resolved contact, list projects, or list one contact’s learned facts. For message searches, supply words likely to occur together in one message. "
-                        "Use contact_ids and provider for people and channels. For other sources, describe the topic."
+                        "Use words likely to appear in the content. Put scope IDs in filters or read records by ID. "
+                        "Search for an ID here only to find text mentioning it. Omit for scoped chat/contact browsing, "
+                        "project lists, or all learned facts about one contact."
                     ),
                     min_length=1,
                 ),
                 ToolParameter(name="provider", type="string", enum=[p.value for p in Provider],
                               description="Messenger channel. Use with sources=[message]."),
                 ToolParameter(name="conversation_id", type="string", min_length=1,
-                              description="Archived messenger chat ID from search or a project link. Use with sources=[message]."),
+                              description="External chat to search or browse. Copy its ID from the request or a resolved record into this filter. Use with sources=[message]."),
                 ToolParameter(
                     name="current_thread_only", type="boolean",
                     description="Only projects linked to the current Brain chat. Use with sources=[project], or omit sources to imply project.",

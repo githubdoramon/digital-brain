@@ -119,6 +119,19 @@ class TestPreExecutionValidation:
 class TestPostExecutionValidation:
     """Tests for post-execution validation concepts."""
 
+    @pytest.mark.parametrize(
+        ("params", "suggest_memory_search"),
+        [
+            ({"sources": ["message"], "query": "hinge"}, True),
+            ({"sources": ["message"], "conversation_id": "sample-chat"}, False),
+            ({"sources": ["document"], "query": "hinge"}, False),
+        ],
+    )
+    def test_scoped_follow_up_after_empty_message_search(self, params, suggest_memory_search):
+        validator = PostExecutionValidator(enable_llm_validation=False)
+        result = validator.validate("search_memories", params, {"results": []}, "Find the discussion", [])
+        assert ("search_memories" in result.suggested_next_tools) == suggest_memory_search
+
     def test_result_with_error_is_failure(self):
         """Test results with error key are considered failures."""
         result = {"error": "Something went wrong"}
