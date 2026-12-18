@@ -437,22 +437,35 @@ def _apply(cur, owner, finding, plan, *, wake_deferred=True):
     return mapping
 
 
-def save(cur, owner, finding):
-    import intelligence
-
+def lock_changes(cur, owner):
     # Always acquire owner knowledge before the shared graph lock, including mixed batches.
     cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("knowledge:" + owner,))
     # Contacts are installation-shared, so simultaneous owners must not create duplicates.
     cur.execute("SELECT pg_advisory_xact_lock(732141980)")
+
+
+def save(cur, owner, finding, *, replaces=None):
+    import intelligence
+
+    lock_changes(cur, owner)
     dedupe = _dedupe(finding)
+    # The graph projection omits proposals when their evidence is superseded or
+    # otherwise unreadable, but their owner-scoped deduplication receipt remains
+    # authoritative. Check it before _apply: the projection's insert may conflict
+    # even when its read found nothing, after contact changes already took place.
     cur.execute(
-        f"SELECT 1 FROM {graph_projects.PROPOSALS} WHERE user_email=%s AND dedupe_key=%s",
-        (owner, dedupe),
+        """SELECT 1 FROM intelligence_proposals WHERE user_email=%s AND dedupe_key=%s
+           AND NOT (proposal_id IS NOT DISTINCT FROM %s AND status='expired')""",
+        (owner, dedupe, replaces),
     )
     if cur.fetchone():
         return None
     plan = _plan(cur, owner, finding)
-    automatic = not plan["review_reasons"]
+    automatic = not replaces and not plan["review_reasons"]
+    if automatic and graph_projects.enabled():
+        from intelligence_reanalysis import has_pending_contact_review
+
+        automatic = not has_pending_contact_review(cur, owner, finding["evidence"])
     payload = {**finding, "contact_plan": plan}
     result = (
         _apply(cur, owner, finding, plan, wake_deferred=plan["has_changes"]) if automatic else None
@@ -462,7 +475,7 @@ def save(cur, owner, finding):
             status,accepted_id,resolved_at,resolution_evidence)
         VALUES(%s,%s,'contact_change',%s,%s,%s,%s,%s,%s,CASE WHEN %s THEN NOW() END,%s)""",
         (
-            "intel_" + intelligence.key(owner, dedupe),
+            intelligence.proposal_revision_id(cur, owner, dedupe, replaces),
             owner,
             dedupe,
             intelligence.json_value({k: v for k, v in payload.items() if k != "evidence"}),

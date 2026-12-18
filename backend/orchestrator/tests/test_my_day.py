@@ -20,8 +20,8 @@ def client(database, monkeypatch):  # noqa: F811
     with database() as conn:
         conn.execute("""
             ALTER TABLE events ADD COLUMN raw jsonb DEFAULT '{}', ADD COLUMN end_date timestamptz;
-            CREATE TABLE proposed_events(user_email text,status text,expires_at timestamptz);
-            CREATE TABLE contact_enrichment_proposals(user_email text,status text,expires_at timestamptz);
+            CREATE TABLE proposed_events(proposal_id text,user_email text,status text,expires_at timestamptz);
+            CREATE TABLE contact_enrichment_proposals(user_email text,status text,expires_at timestamptz,contact_id text);
             INSERT INTO events(id,title,start_date,end_date,raw) VALUES
               ('overnight','Overnight','2026-03-28T23:00Z','2026-03-29T02:00Z','{}'),
               ('ended','Ended','2026-03-28T22:00Z','2026-03-29T00:00Z','{}'),
@@ -45,14 +45,15 @@ def client(database, monkeypatch):  # noqa: F811
                 (f"t{idx}", f"p{idx}"),
             )
             conn.execute(
-                "INSERT INTO proposed_events VALUES (%s,'pending',now()+interval '1 day')", (owner,)
+                "INSERT INTO proposed_events VALUES (%s,%s,'pending',now()+interval '1 day')", (f'event{idx}', owner)
             )
         conn.execute("""INSERT INTO todos(todo_id,description,status,due_date) VALUES
             ('old','Old','pending','2000-01-01'),('done','Done','done','2000-01-01')""")
         conn.execute(
             """INSERT INTO contact_enrichment_proposals VALUES
-            (%s,'pending',now()+interval '1 day'),(%s,'pending',now()-interval '1 day')""",
-            (OWNER, OWNER),
+            (%s,'pending',now()+interval '1 day','alex'),(%s,'pending',now()-interval '1 day','alex'),
+            (%s,'pending',now()+interval '1 day','missing')""",
+            (OWNER, OWNER, OWNER),
         )
         conn.execute(
             """INSERT INTO intelligence_proposals(proposal_id,user_email,kind,dedupe_key,payload,evidence,reason)
@@ -87,6 +88,26 @@ def test_day_boundaries_membership_and_review(client):
         r["id"] for r in agenda(client, "America/New_York", day="2026-03-28").json()["items"]
     ]
     assert agenda(client, "Invalid/Zone").status_code == 422
+
+
+def test_today_hides_finished_timed_events_but_keeps_all_day_and_history(client, database):  # noqa: F811
+    with database() as conn:
+        conn.execute("""
+            INSERT INTO events(id,title,start_date,end_date,raw) VALUES
+              ('finished','Finished',now()-interval '1 hour',now()-interval '1 minute','{}'),
+              ('no_end_old','No end old',now()-interval '11 minutes',NULL,'{}'),
+              ('no_end_recent','No end recent',now()-interval '5 minutes',NULL,'{}'),
+              ('in_progress','In progress',now()-interval '1 minute',now()+interval '1 hour','{}'),
+              ('all_day_today','All day',date_trunc('day',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC',NULL,
+               jsonb_build_object('all_day',true,'calendarStartDay',to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD')))
+        """)
+    # Use UTC for both the selected day and event boundaries.
+    from datetime import datetime, timezone
+
+    today = datetime.now(timezone.utc).date().isoformat()
+    ids = {row['id'] for row in agenda(client, 'UTC', day=today).json()['items']}
+    assert not {'finished', 'no_end_old'} & ids
+    assert {'no_end_recent', 'in_progress', 'all_day_today'} <= ids
 
 
 def test_overdue_completion_and_visibility(client):

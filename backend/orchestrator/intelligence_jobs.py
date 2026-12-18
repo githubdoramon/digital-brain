@@ -15,6 +15,7 @@ import graph_saved_waits
 import intelligence
 import intelligence_model
 import intelligence_pending
+import intelligence_reanalysis
 import learning_fairness
 import llm_admission
 from db import get_conn
@@ -117,6 +118,10 @@ def claim_run(owners):
 
 def requeue_deferred(owner):
     with get_conn() as conn, conn.cursor() as cur:
+        proposal_retry = ""
+        if db.GRAPH_TASK_SCHEMA:
+            intelligence.graph_projects.bind(cur, owner)
+            proposal_retry = f"OR EXISTS({intelligence_reanalysis.DUE_RETRY})"
         # A pending covering run already owns retry work. Wake at most the latest
         # completed covering run; never reset a successful normal review.
         cur.execute(
@@ -125,10 +130,10 @@ def requeue_deferred(owner):
                 WHERE r.user_email=%s AND NOT r.knowledge_only AND r.status='succeeded'
                 AND NOT EXISTS(SELECT 1 FROM intelligence_runs active WHERE active.user_email=r.user_email
                     AND NOT active.knowledge_only AND active.status<>'succeeded')
-                AND EXISTS(SELECT 1 FROM intelligence_failures f JOIN intelligence_sources s USING(source_id)
+                AND (EXISTS(SELECT 1 FROM intelligence_failures f JOIN intelligence_sources s USING(source_id)
                     WHERE f.user_email=r.user_email AND f.knowledge_only=r.knowledge_only
                     AND s.observed_at<=r.cutoff AND f.next_attempt_at<=NOW()
-                    AND {intelligence.outstanding_failure_sql()})
+                    AND {intelligence.outstanding_failure_sql()}) {proposal_retry})
                 ORDER BY r.cutoff DESC,r.run_id LIMIT 1)""",
             (owner,),
         )
@@ -268,6 +273,11 @@ def _process_run(run):
         if _STOP.is_set():
             finish_run(run, more=True)
             return True
+        if db.GRAPH_TASK_SCHEMA and not run["knowledge_only"]:
+            with learning_activity.stage("reanalyse_pending_proposal"):
+                if intelligence_reanalysis.review_next(run):
+                    finish_run(run, more=True)
+                    return True
         batch, review_batch, review_retry = _select_work(run)
         if not batch:
             if review_batch or (not run["knowledge_only"] and not run["reviewed"]):

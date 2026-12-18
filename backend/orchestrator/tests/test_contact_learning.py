@@ -27,6 +27,24 @@ from tests.test_intelligence import (  # noqa: F401
 TEXT = "Alex Carter's daughter Mia has her birthday on May 12."
 
 
+def test_hidden_deduplication_receipt_stops_contact_changes(monkeypatch):
+    class Cursor:
+        def __init__(self):
+            self.queries = []
+
+        def execute(self, query, params=None):
+            self.queries.append(query)
+
+        def fetchone(self):
+            return {"exists": 1}
+
+    cur = Cursor()
+    monkeypatch.setattr(contact_learning, "_dedupe", lambda finding: "same-proposal")
+    monkeypatch.setattr(contact_learning, "_plan", lambda *args: pytest.fail("must not apply again"))
+    assert contact_learning.save(cur, OWNER, {}) is None
+    assert "FROM intelligence_proposals" in cur.queries[-1]
+
+
 def candidate(row, **changes):
     return {
         **finding(row),

@@ -125,7 +125,7 @@ export default ({ config }: ConfigContext): ExpoConfig => {
     ...config,
     extra,
     name: appName,
-    ...(appScheme ? { scheme: appScheme } : {}),
+    scheme: appScheme && appScheme !== bundleId ? [appScheme, bundleId] : bundleId,
     ...(expoOwner ? { owner: expoOwner } : {}),
     ios: {
       ...(appJson.expo.ios ?? {}),

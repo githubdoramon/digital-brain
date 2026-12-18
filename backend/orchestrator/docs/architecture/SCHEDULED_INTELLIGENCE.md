@@ -194,6 +194,17 @@ event, document or project-specific messenger conversation. The controller deriv
 target from the citations and rechecks evidence and project version on acceptance. Linking a conversation supplies
 context for interpretation and never assigns every subsequent task in it to that project.
 Project proposals start as planned, or ongoing when evidence shows work has begun.
+
+Pending intelligence proposals can lose visibility when a cited record gets a
+new revision. Scheduled intelligence finds these proposals by their citations,
+including proposals created before re-analysis was introduced. It runs the
+normal extractor on readable current revisions and checks whether a fresh
+candidate replaces the original suggestion. It expires the old proposal and
+saves any replacement in the same transaction. The original evidence is
+preserved, and replacement contact changes require review. If the underlying
+records are unavailable, it expires the old proposal without sending its
+contents for analysis. Failed analysis is retried with persisted backoff, and
+the worker checks the lease and source revisions again before committing.
 Done and cancelled projects remain available as context. The controller checks status
 during validation, persistence and acceptance before assigning new work or proposing
 new source links. Changes to an existing task can retain its primary project. Users

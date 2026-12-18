@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 import graph_projects
+import proposed_events
 from auth import get_current_user
 from db import get_conn
 from todos import LEGACY_COMPLETED_STATUSES, TODO_STATUS_COMPLETED
@@ -48,13 +49,16 @@ def my_day(
         graph_projects.bind(cur, owner)
         # The review screen fetches the first 100 pending rows of each kind.
         cur.execute(
-            """
-            SELECT (SELECT count(*) FROM (SELECT 1 FROM proposed_events WHERE user_email=%(owner)s
-                    AND status='pending' AND expires_at>now() LIMIT 100) e)
-                 + (SELECT count(*) FROM (SELECT 1 FROM contact_enrichment_proposals WHERE user_email=%(owner)s
-                    AND status='pending' AND expires_at>now() LIMIT 100) c)
-                 + (SELECT count(*) FROM (SELECT 1 FROM intelligence_proposals WHERE user_email=%(owner)s
-                    AND status='pending' LIMIT 100) i) AS pending
+            f"""
+            SELECT (SELECT count(*) FROM (SELECT 1 FROM proposed_events pe WHERE pe.user_email=%(owner)s
+                    AND pe.status='pending' AND pe.expires_at>now() {proposed_events.DRAFT_VISIBLE} LIMIT 100) e)
+                 + (SELECT count(*) FROM (SELECT 1 FROM contact_enrichment_proposals p
+                    JOIN contacts c ON c.contact_id=p.contact_id WHERE p.user_email=%(owner)s
+                    AND p.status='pending' AND p.expires_at>now() LIMIT 100) c)
+                 + (SELECT count(*) FROM (SELECT 1 FROM intelligence_proposals k CROSS JOIN LATERAL (
+                    SELECT 1 FROM {graph_projects.PROPOSALS} p WHERE p.proposal_id=k.proposal_id
+                    AND p.user_email=k.user_email OFFSET 0) v
+                    WHERE k.user_email=%(owner)s AND k.status='pending' LIMIT 100) i) AS pending
         """,
             params,
         )
@@ -118,6 +122,9 @@ def my_day(
                        coalesce(e.raw->>'all_day',e.raw->>'is_all_day',e.raw->>'allDay','false')='true'{event_node}
                 FROM events e {event_origin}
                 WHERE NOT %(overdue)s AND NOT e.is_cancelled
+                AND (%(day)s <> %(today)s OR
+                     coalesce(e.raw->>'all_day',e.raw->>'is_all_day',e.raw->>'allDay','false')='true' OR
+                     coalesce(e.end_date, e.start_date + interval '10 minutes') > now())
                 AND CASE WHEN e.raw->>'calendarStartDay' IS NOT NULL THEN
                     (e.raw->>'calendarStartDay') <= %(civil_day)s AND
                     ((e.raw->>'calendarStartDay') = %(civil_day)s OR

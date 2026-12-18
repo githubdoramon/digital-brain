@@ -179,6 +179,15 @@ def review_backlog(cur, owner):
     return [dict(row) for row in cur.fetchall()]
 
 
+def source_is_actionable(row, *, knowledge_only=False):
+    actionable = not knowledge_only and not row["historical"] and row["observed_at"] >= row["started_at"]
+    if sent := row["payload"].get("sent_at"):
+        actionable = actionable and datetime.fromisoformat(sent) >= row["started_at"]
+    if row["kind"] == "message":
+        actionable = actionable and row["payload"].get("original_known", False)
+    return actionable and not row["payload"].get("deleted", False)
+
+
 def next_batch(
     owner: str, cutoff: datetime, *, knowledge_only=False, review=False, retry_only=False, fresh_only=False, after_source=0
 ):
@@ -261,15 +270,7 @@ def next_batch(
         rows = rows[:limit]
         for r in rows:
             r["ref"] = f"{r['source_id']}:{r['part']}"
-            r["actionable"] = (
-                not knowledge_only and not r["historical"] and r["observed_at"] >= r["started_at"]
-            )
-            if r["payload"].get("sent_at"):
-                sent = datetime.fromisoformat(r["payload"]["sent_at"])
-                r["actionable"] = r["actionable"] and sent >= r["started_at"]
-            if r["kind"] == "message":
-                r["actionable"] = r["actionable"] and r["payload"].get("original_known", False)
-            r["actionable"] = r["actionable"] and not r["payload"].get("deleted", False)
+            r["actionable"] = source_is_actionable(r, knowledge_only=knowledge_only)
             r["skip"] = bool(
                 r["payload"].get("deleted")
                 or r["payload"].get("excluded")
@@ -1355,7 +1356,7 @@ def _project_accepts_work(cur, owner, finding):
     return cur.fetchone() is not None
 
 
-def _save_proposal(cur, owner, f):
+def _save_proposal(cur, owner, f, *, replaces=None):
     # Semantic reconciliation happens before this controller-derived replay key.
     # An unchanged dismissed proposal must never resurface on a later run.
     if f["kind"] in {"task", "event"}:
@@ -1450,13 +1451,14 @@ def _save_proposal(cur, owner, f):
                 f"UPDATE {graph_projects.PROPOSALS} SET status='expired',resolved_at=NOW() WHERE proposal_id=%s",
                 (pending["proposal_id"],),
             )
+    proposal_id = proposal_revision_id(cur, owner, dedupe, replaces)
     learning_activity.execute(
         cur, "proposal_insert",
         f"""INSERT INTO {graph_projects.PROPOSALS}(proposal_id, user_email, kind, dedupe_key,
         payload, evidence, reason,work_reviewed_at) VALUES (%s,%s,%s,%s,%s,%s,%s,CASE WHEN %s THEN NOW() END)
         ON CONFLICT DO NOTHING""",
         (
-            "intel_" + key(owner, dedupe),
+            proposal_id,
             owner,
             f["kind"],
             dedupe,
@@ -1467,6 +1469,19 @@ def _save_proposal(cur, owner, f):
         ),
     )
     return "proposals_created" if cur.rowcount else None
+
+
+def proposal_revision_id(cur, owner, dedupe, replaces):
+    if replaces:
+        # Release only the expired predecessor's dedupe slot. Its ID and
+        # evidence remain in the audit history, and other receipts still win.
+        cur.execute(
+            """UPDATE intelligence_proposals SET dedupe_key=%s
+               WHERE user_email=%s AND proposal_id=%s AND status='expired' AND dedupe_key=%s""",
+            ("superseded:" + replaces, owner, replaces, dedupe),
+        )
+        return "intel_" + key(owner, dedupe, replaces)
+    return "intel_" + key(owner, dedupe)
 
 
 def _complete_task(cur, owner, f, task, batch, _context):

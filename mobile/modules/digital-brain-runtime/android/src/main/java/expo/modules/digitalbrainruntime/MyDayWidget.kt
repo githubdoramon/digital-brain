@@ -218,6 +218,7 @@ class MyDayWidget : AppWidgetProvider() {
     internal fun openIntent(c: Context, path: String): Intent {
       val launch = requireNotNull(c.packageManager.getLaunchIntentForPackage(c.packageName))
       launch.action = Intent.ACTION_VIEW
+      launch.removeCategory(Intent.CATEGORY_LAUNCHER)
       launch.data = Uri.parse("${c.packageName}:///$path")
       launch.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
       return launch
