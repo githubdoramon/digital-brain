@@ -147,13 +147,11 @@ _REQUIRED_SECTIONS_WITH_EVENTS = [
     "## Day Overview",
     "## Schedule",
     "## Event Prep",
-    "## Outstanding Todos",
 ]
 
 # Required sections when no events
 _REQUIRED_SECTIONS_NO_EVENTS = [
     "## Day Overview",
-    "## Outstanding Todos",
 ]
 
 # Minimum content length (chars) when events exist

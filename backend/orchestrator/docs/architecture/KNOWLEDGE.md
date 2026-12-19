@@ -225,14 +225,18 @@ extraction output: named people, birthday updates and reciprocal relationships.
 Chat, contact-note, scheduled external-source and historical learning all use
 `contact_learning.py`. A connected change commits contacts, relationships, linked
 knowledge and its durable decision receipt in one transaction. Contacts retain
-their existing installation-wide access; knowledge and decision receipts are private
+their account ownership. Knowledge and decision receipts are private
 to the learner. Learned details never append to manual Notes.
 
 High-confidence current changes apply automatically when controller identity checks
 succeed and existing birthdays/relationships do not conflict. Supported inferences
-retain their inferred label and explanation. Full names, confirmed source identities,
-and an existing parent/child relationship can establish identity; a shared first name
-alone cannot choose between people. Possible duplicates, uncertain evidence and
+retain their inferred label and explanation. A source-quoted full name on a proposed
+new person reuses a single matching contact across display names and aliases, ignoring
+case and extra spaces. Existing pending questions use the same check against the
+original candidates. Conflicting relationship evidence, multiple matches or incomplete
+candidate searches keep the choice open. A confirmed source identity or an existing
+parent/child relationship can resolve a first name. A saved display name copied from
+an existing contact is insufficient evidence by itself. Possible duplicates, uncertain evidence and
 conflicts become contact changes in Proposed items, with source inspection and
 explicit existing-person/new-contact choices where needed. Review acceptance checks
 the source revision and selected contact snapshots again. The controller writes

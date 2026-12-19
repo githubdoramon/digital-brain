@@ -49,6 +49,8 @@ import {
   pendingContactChoices,
   contactChoiceOptions,
   type ContactChangeGraph,
+  type ContactChange,
+  describeChange,
   type ContactChoice,
 } from '@/utils/proposalActions';
 import { ProposalContactQuestionSheet } from '@/components/ProposalContactQuestionSheet';
@@ -127,26 +129,39 @@ type ProposedEnrichment = {
     contact_changes?: ContactChangeGraph;
     contact_plan?: {
       choices: ContactChoice[];
+      changes?: ContactChange[];
       review_reasons: string[];
     };
   };
   source_evidence?: ArchiveSource[];
 };
 
-function formatTimeRange(startValue: string, endValue: string): string {
+function formatTimeRange(startValue: string, endValue?: string | null, zone?: string | null): string {
   const start = new Date(startValue);
-  const end = new Date(endValue);
-  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
-    return 'Time unknown';
-  }
-  const date = start.toLocaleDateString(undefined, {
+  if (Number.isNaN(start.getTime())) return 'Time unknown';
+  const timeZone = zone || 'UTC';
+  const date = new Intl.DateTimeFormat(undefined, {
     weekday: 'short',
     month: 'short',
     day: 'numeric',
+    timeZone,
   });
-  const startTime = start.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
-  const endTime = end.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
-  return `${date}, ${startTime} - ${endTime}`;
+  const time = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', timeZone });
+  const from = `${date.format(start)}, ${time.format(start)}`;
+  if (!endValue) return `${from} · No end time`;
+  const end = new Date(endValue);
+  if (Number.isNaN(end.getTime())) return `${from} · End unknown`;
+  const endDate = date.format(end);
+  const until = endDate === date.format(start) ? time.format(end) : `${endDate}, ${time.format(end)}`;
+  return `${from} – ${until}`;
+}
+
+// Preserve the detected instant, including seconds and UTC offset, until edited.
+function proposedTime(value: string, draft: string | undefined, proposal: ProposedEvent) {
+  if (!draft || (proposal.event_update && draft === proposalWallClockValue(value, proposal.timezone))) {
+    return value;
+  }
+  return draft;
 }
 
 function placeLabel(proposal: ProposedEvent): string {
@@ -463,8 +478,8 @@ function ProposalList() {
                   proposal.suggested_title ||
                   'Untitled event',
                 summary: draftSummaryById[proposal.proposal_id] ?? proposal.suggested_summary ?? '',
-                startAt: draftStartById[proposal.proposal_id] || proposal.start_at,
-                endAt: draftEndById[proposal.proposal_id] || proposal.end_at,
+                startAt: proposedTime(proposal.start_at, draftStartById[proposal.proposal_id], proposal),
+                endAt: proposedTime(proposal.end_at, draftEndById[proposal.proposal_id], proposal),
                 contactIds: draftContactIdsById[proposal.proposal_id] || [],
                 placeId: draftPlaceIdById[proposal.proposal_id] || '',
                 placeName: draftPlaceTextById[proposal.proposal_id] || '',
@@ -774,12 +789,19 @@ function ProposalList() {
                     <Text style={styles.proposalTitle}>
                       {proposal.suggested_title || placeLabel(proposal)}
                     </Text>
-                    <Text style={styles.proposalMeta}>
-                      {formatTimeRange(proposal.start_at, proposal.end_at)}
-                    </Text>
-                    {proposal.event_update ? (
-                      <Text style={styles.proposalMeta}>Suggested event update</Text>
+                    {proposal.event_update?.start_at ? (
+                      <Text style={styles.proposalMeta}>
+                        Original · {formatTimeRange(
+                          proposal.event_update.start_at,
+                          proposal.event_update.end_at,
+                          proposal.timezone,
+                        )}
+                      </Text>
                     ) : null}
+                    <Text style={styles.proposalMeta}>
+                      {proposal.event_update ? 'Proposed · ' : ''}
+                      {formatTimeRange(proposal.start_at, proposal.end_at, proposal.timezone)}
+                    </Text>
                     <Text style={styles.proposalMeta}>
                       {proposal.duration_label || `${proposal.duration_minutes} min`} ·{' '}
                       {proposal.confidence} confidence
@@ -794,16 +816,9 @@ function ProposalList() {
 
                 {isActive ? (
                   <View style={styles.editor}>
-                    {proposal.event_update?.start_at ? (
+                    {proposal.event_update ? (
                       <Text style={styles.helperText}>
-                        Current event:{' '}
-                        {formatTimeRange(
-                          proposal.event_update.start_at,
-                          proposal.event_update.end_at || proposal.event_update.start_at,
-                        )}
-                        {proposal.event_update.place_name
-                          ? ` · ${proposal.event_update.place_name}`
-                          : ' · No place'}
+                        Original place · {proposal.event_update.place_name || 'No place'}
                       </Text>
                     ) : null}
                     <Text style={styles.fieldLabel}>When</Text>
@@ -1122,6 +1137,7 @@ function ProposalList() {
                   proposal.kind,
                 );
                 const graph = proposal.payload?.contact_changes;
+                const changes = proposal.payload?.contact_plan?.changes;
                 const action = proposalAction(proposal, contactResolutions[proposal.proposal_id]);
                 const choices = proposal.payload?.contact_plan?.choices || [];
                 const pendingChoices = pendingContactChoices(
@@ -1239,7 +1255,15 @@ function ProposalList() {
                         ) : null}
                       </View>
                     ) : null}
-                    {isContactChange && graph ? (
+                    {isContactChange && graph && changes?.length ? (
+                      <View style={{ gap: 8 }}>
+                        {changes.map((change, index) => (
+                          <Text key={index} style={styles.reasonText}>
+                            {describeChange(graph, change, formatBirthday)}
+                          </Text>
+                        ))}
+                      </View>
+                    ) : isContactChange && graph ? (
                       <View style={{ gap: 8 }}>
                         {graph.people.map((person) => (
                           <Text key={person.ref} style={styles.reasonText}>

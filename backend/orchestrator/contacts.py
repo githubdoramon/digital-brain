@@ -88,6 +88,8 @@ def _upsert_contact_relationships(cur, contact_id: str, relationships: Sequence[
         if not to_id or not relationship_type:
             continue
 
+        if graph_contacts.duplicate(cur, relationship_id, from_id, to_id, relationship_type, reciprocal_type):
+            continue
         if graph_contacts.enabled():
             graph_contacts.write(cur,relationship_id,from_id,to_id,relationship_type,reciprocal_type,proof)
             continue
@@ -177,6 +179,15 @@ def ingest_contact(contact: ContactIn) -> None:
                     relationship.from_contact_id = contact.contact_id
                 if relationship.to_contact_id == submitted_id:
                     relationship.to_contact_id = contact.contact_id
+        if graph_contacts.enabled() and contact.relationships:
+            # Lock every graph endpoint in order before locking the edited contact.
+            endpoints = {contact.contact_id}
+            for rel in contact.relationships:
+                endpoints.update((rel.from_contact_id, rel.to_contact_id))
+            cur.execute(
+                "SELECT contact_id FROM contacts WHERE contact_id=ANY(%s) ORDER BY contact_id FOR UPDATE",
+                (sorted(endpoints),),
+            )
         # Serialize saves without blocking relationship foreign-key checks.
         existing = _fetch_contact_row(cur, contact.contact_id, for_update=True)
         effective_comments = contact.comments
@@ -1253,35 +1264,7 @@ def delete_contact(contact_id: str) -> bool:
 
 def upsert_contact_relationship(rel: ContactRelationshipIn) -> None:
     with get_conn() as conn, conn.cursor() as cur:
-        if graph_contacts.enabled():
-            graph_contacts.write(cur,rel.relationship_id,rel.from_contact_id,rel.to_contact_id,rel.relationship_type,rel.reciprocal_type)
-            conn.commit()
-            return
-        cur.execute(
-            """
-            INSERT INTO contact_relationships (
-              relationship_id,
-              from_contact_id,
-              to_contact_id,
-              relationship_type,
-              reciprocal_type
-            )
-            VALUES (%s, %s, %s, %s, %s)
-            ON CONFLICT (relationship_id) DO UPDATE
-              SET from_contact_id = EXCLUDED.from_contact_id,
-                  to_contact_id = EXCLUDED.to_contact_id,
-                  relationship_type = EXCLUDED.relationship_type,
-                  reciprocal_type = EXCLUDED.reciprocal_type,
-                  updated_at = NOW()
-            """,
-            (
-                rel.relationship_id,
-                rel.from_contact_id,
-                rel.to_contact_id,
-                rel.relationship_type,
-                rel.reciprocal_type,
-            ),
-        )
+        _upsert_contact_relationships(cur, rel.from_contact_id, [rel])
         conn.commit()
 
 
@@ -2173,7 +2156,12 @@ def _collect_contact_relationships(
         rows = [dict(row) for row in cur.fetchall()]
 
     relationships_map: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    seen = set()
     for row in rows:
+        key = graph_contacts.edge_key(row["from_contact_id"], row["to_contact_id"], row["relationship_type"], row["reciprocal_type"])
+        if key in seen:
+            continue
+        seen.add(key)
         created_at = row["created_at"].isoformat() if row["created_at"] else None
         updated_at = row["updated_at"].isoformat() if row["updated_at"] else None
 

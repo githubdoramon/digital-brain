@@ -11,6 +11,44 @@ def enabled():
     return bool(db.GRAPH_TASK_SCHEMA)
 
 
+def labels(forward, reverse):
+    # The contact UI uses the forward label in both directions when reverse is absent.
+    return tuple("".join(label.casefold().replace("-", " ").split()) for label in (forward, reverse or forward))
+
+
+def edge_key(source, target, forward, reverse):
+    pair = labels(forward, reverse)
+    return (source, target, *pair) if source < target else (target, source, *reversed(pair))
+
+
+def lock_pair(cur, source, target):
+    if enabled():
+        # Match the endpoint locks in graph_contact_relationship.
+        cur.execute(
+            "SELECT contact_id FROM contacts WHERE contact_id=ANY(%s) ORDER BY contact_id FOR UPDATE",
+            ([source, target],),
+        )
+    else:
+        # Legacy full contact saves already hold NO KEY UPDATE on opposite endpoints.
+        # A pair lock allows both transactions to check their foreign keys.
+        cur.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+            ("contact-pair:" + repr(sorted((source, target))),),
+        )
+
+
+def duplicate(cur, ident, source, target, forward, reverse):
+    lock_pair(cur, source, target)
+    cur.execute(f"""SELECT relationship_id,from_contact_id,to_contact_id,relationship_type,reciprocal_type
+                    FROM {RELATIONSHIPS}
+                    WHERE (from_contact_id=%s AND to_contact_id=%s)
+                       OR (from_contact_id=%s AND to_contact_id=%s)""", (source,target,target,source))
+    key = edge_key(source,target,forward,reverse)
+    return any(row["relationship_id"] != ident and edge_key(
+        row["from_contact_id"], row["to_contact_id"], row["relationship_type"], row["reciprocal_type"]
+    ) == key for row in cur.fetchall())
+
+
 def write(cur, ident, source, target, forward, reverse, proof=()):
     ident = db.personal_record_key(cur, "contact_relationships", ident)
     cur.execute(

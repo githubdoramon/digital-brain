@@ -273,22 +273,50 @@ def test_timeline_segment_does_not_mark_short_stay_as_overlap(monkeypatch):
     assert result["overlapping_events"] == []
 
 
-def test_overlap_update_suggests_extended_time_and_place():
+@pytest.mark.parametrize(("start_offset", "end_offset"), [
+    (-10, 15), (-10, 60), (0, 60), (10, 60), (10, 30), (0, 15),
+])
+def test_overlap_update_uses_stay_and_preserves_original_times(start_offset, end_offset):
     segment = _segment(minutes=45)
     event = {
         "id": "event:lunch",
         "title": "Lunch",
-        "start_at": (segment.start_at - timedelta(minutes=10)).isoformat(),
-        "end_at": (segment.start_at + timedelta(minutes=15)).isoformat(),
-        "place_id": None,
+        "start_at": (segment.start_at + timedelta(minutes=start_offset)).isoformat(),
+        "end_at": (segment.start_at + timedelta(minutes=end_offset)).isoformat(),
+        "place_id": "same-place",
         "overlap_decision": {"blocks_proposal": True, "confidence": "low"},
     }
     candidate = proposed_events._candidate_for_event_update({"evidence": {}}, segment, event)
-    assert candidate["start_at"] == segment.start_at - timedelta(minutes=10)
+    assert candidate["start_at"] == segment.start_at
+    assert candidate["duration_minutes"] == 45
+    assert candidate["evidence"]["event_update"]["start_at"] == event["start_at"]
+    assert candidate["evidence"]["event_update"]["end_at"] == event["end_at"]
     assert candidate["end_at"] == segment.end_at
     assert candidate["suggested_title"] == "Lunch"
     assert candidate["evidence"]["event_update"]["id"] == "event:lunch"
     assert candidate["evidence"]["event_update"]["match"]["confidence"] == "low"
+
+
+def test_same_times_and_place_do_not_generate_update():
+    segment = _segment(minutes=45)
+    event = {"id": "lunch", "start_at": segment.start_at, "end_at": segment.end_at,
+             "place_id": "same-place"}
+    assert proposed_events._candidate_for_event_update({"evidence": {}}, segment, event) is None
+
+
+def test_pending_update_from_earlier_scan_shows_shorter_stay_and_original():
+    segment = _segment(minutes=45)
+    original = {"id": "lunch", "start_at": (segment.start_at - timedelta(minutes=15)).isoformat(),
+                "end_at": (segment.end_at + timedelta(minutes=30)).isoformat()}
+    row = {"status": "pending", "start_at": original["start_at"], "end_at": original["end_at"],
+           "duration_minutes": 90, "evidence": json.dumps({"event_update": original,
+               "time_context": proposed_events._build_time_context(segment.start_at, segment.end_at, "UTC")})}
+    result = proposed_events._serialize_proposal(row)
+    assert result["event_update"] == original
+    assert result["start_at"] == segment.start_at.isoformat()
+    assert result["end_at"] == segment.end_at.isoformat()
+    assert result["duration_minutes"] == 45
+    assert proposed_events._serialize_proposal({**row, "status": "accepted"})["duration_minutes"] == 90
 
 
 def test_accept_update_rejects_event_changed_since_scan(monkeypatch):
@@ -317,15 +345,18 @@ def test_timeline_offers_review_for_single_uncertain_overlap(monkeypatch):
     assert result["skip_reason"] == "event_update_candidate"
 
 
-def test_accept_update_changes_existing_event_without_replacing_other_fields(monkeypatch):
+@pytest.mark.parametrize("manual_end", [None, 35])
+def test_accept_update_changes_existing_event_without_replacing_other_fields(monkeypatch, manual_end):
     segment = _segment(minutes=45)
-    snapshot = {"id": "event:lunch", "start_at": segment.start_at.isoformat(),
-                "end_at": (segment.start_at + timedelta(minutes=15)).isoformat(), "place_id": None}
-    proposal = {"status": "pending", "evidence": {"event_update": snapshot},
-                "start_at": segment.start_at, "end_at": segment.end_at, "timezone": "UTC"}
+    start = segment.start_at - timedelta(minutes=15)
+    end = segment.end_at + timedelta(minutes=30)
+    snapshot = {"id": "event:lunch", "start_at": start.isoformat(), "end_at": end.isoformat(), "place_id": None}
+    proposal = {"status": "pending", "evidence": {"event_update": snapshot,
+                "time_context": proposed_events._build_time_context(segment.start_at, segment.end_at, "UTC")},
+                "start_at": start, "end_at": end, "timezone": "UTC"}
     monkeypatch.setattr(proposed_events, "_get_owned_proposal", lambda *_: proposal)
     monkeypatch.setattr(proposed_events.events_service, "get_event_by_id", lambda _: {
-        "start_date": segment.start_at, "end_date": segment.start_at + timedelta(minutes=15), "place_id": None,
+        "start_date": start, "end_date": end, "place_id": None,
     })
     monkeypatch.setattr(proposed_events, "_materialize_selected_place", lambda *_: "place:home")
     update = MagicMock()
@@ -335,10 +366,12 @@ def test_accept_update_changes_existing_event_without_replacing_other_fields(mon
     cursor.fetchone.return_value = {"proposal_id": "proposal:1", "evidence": proposal["evidence"]}
     monkeypatch.setattr(proposed_events, "get_conn", lambda: connection)
     monkeypatch.setattr(proposed_events.event_media_suggestions, "list_proposal_media", lambda _: [])
-    result = proposed_events.accept_proposal("user@example.test", "proposal:1")
+    edited = segment.start_at + timedelta(minutes=manual_end) if manual_end else None
+    result = proposed_events.accept_proposal("user@example.test", "proposal:1", end_at=edited)
     assert result["event_id"] == "event:lunch"
     patch = update.call_args.args[1]
-    assert patch["end_date"] == segment.end_at
+    assert patch["start_date"] == segment.start_at
+    assert patch["end_date"] == (edited or segment.end_at)
     assert patch["place_id"] == "place:home"
     assert "people" not in patch and "title" not in patch and "summary" not in patch
 

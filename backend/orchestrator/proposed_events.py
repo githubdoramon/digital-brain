@@ -206,8 +206,7 @@ def _candidate_for_event_update(candidate: dict[str, Any], segment: StaySegment,
     end = _parse_datetime(event.get("end_at"))
     if not event.get("id") or not start:
         return None
-    suggested_start = min(start, segment.start_at)
-    suggested_end = max(end or start, segment.end_at)
+    suggested_start, suggested_end = segment.start_at, segment.end_at
     place_changed = bool(segment.place_id and segment.place_id != event.get("place_id")) or bool(
         not event.get("place_id") and segment.place_name
     )
@@ -439,6 +438,16 @@ def ignore_proposal(user_email: str, proposal_id: str) -> dict[str, Any]:
     return _serialize_proposal(dict(row))
 
 
+def _stay_window(evidence: dict[str, Any]) -> tuple[datetime, datetime] | None:
+    """Older pending updates stored the union of the event and stay in the time columns."""
+    context = evidence.get("time_context")
+    if not isinstance(context, dict):
+        return None
+    start = _parse_datetime(context.get("local_start"))
+    end = _parse_datetime(context.get("local_end"))
+    return (start, end) if start and end and start < end else None
+
+
 def accept_proposal(
     user_email: str,
     proposal_id: str,
@@ -469,8 +478,9 @@ def accept_proposal(
         ) or (existing.get("place_id") or None) != (update.get("place_id") or None):
             raise ValueError("This event has changed since the suggestion was made. Review the event directly instead.")
         tz = str(proposal.get("timezone") or "UTC")
-        resolved_start = _coerce_proposal_datetime(start_at or proposal["start_at"], timezone_name=tz)
-        resolved_end = _coerce_proposal_datetime(end_at if end_at is not None else proposal.get("end_at"), timezone_name=tz)
+        arrival, departure = _stay_window(evidence) or (proposal["start_at"], proposal.get("end_at"))
+        resolved_start = _coerce_proposal_datetime(start_at or arrival, timezone_name=tz)
+        resolved_end = _coerce_proposal_datetime(end_at or departure, timezone_name=tz)
         if resolved_end is not None and resolved_end < resolved_start:
             raise ValueError("Event end must be after its start")
         selected_place = _materialize_selected_place(proposal, place_candidate_id, place_id, place_name)
@@ -997,11 +1007,13 @@ def _insert_proposal(candidate: dict[str, Any]) -> dict[str, Any] | None:
             WHERE user_email = %(user_email)s
               AND status <> 'expired'
               AND local_date = %(local_date)s
-              AND start_at = %(start_at)s
+              AND (start_at = %(start_at)s OR (
+                  evidence ? 'event_update' AND evidence #>> '{time_context,local_start}' = %(stay_start)s
+              ))
               AND COALESCE(ignored_signature, '') = COALESCE(%(ignored_signature)s, '')
             LIMIT 1
             """,
-            candidate,
+            {**candidate, "stay_start": candidate["evidence"].get("time_context", {}).get("local_start")},
         )
         if cur.fetchone():
             logger.info(
@@ -2505,6 +2517,17 @@ def _serialize_proposal(row: dict[str, Any]) -> dict[str, Any]:
             output[key] = value.isoformat()
     if output.get("canonical_place_name") and not output.get("place_name"):
         output["place_name"] = output["canonical_place_name"]
+    evidence = output.get("evidence")
+    if isinstance(evidence, str):
+        try:
+            evidence = json.loads(evidence)
+        except json.JSONDecodeError:
+            evidence = {}
+    if output.get("status") == "pending" and isinstance(evidence, dict) and isinstance(evidence.get("event_update"), dict):
+        if window := _stay_window(evidence):
+            arrival, departure = window
+            output.update(start_at=arrival.isoformat(), end_at=departure.isoformat(),
+                          duration_minutes=int((departure - arrival).total_seconds() // 60))
     duration_minutes = output.get("duration_minutes")
     if duration_minutes is not None:
         output["duration_label"] = _humanize_duration_minutes(int(duration_minutes))
@@ -2513,12 +2536,6 @@ def _serialize_proposal(row: dict[str, Any]) -> dict[str, Any]:
                 output.get("suggested_summary"),
                 duration_minutes=duration_minutes,
             )
-    evidence = output.get("evidence")
-    if isinstance(evidence, str):
-        try:
-            evidence = json.loads(evidence)
-        except json.JSONDecodeError:
-            evidence = {}
     if isinstance(evidence, dict):
         if isinstance(evidence.get("event_update"), dict):
             output["event_update"] = evidence["event_update"]

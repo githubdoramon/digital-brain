@@ -1942,9 +1942,8 @@ def _generate_markdown(
         core_sections = _build_event_sections_deterministic(context)
 
     birthdays_section = _render_birthdays_section(context.get("upcoming_birthdays") or [])
-    todos_section = _render_outstanding_todos_section(context.get("all_todos") or [])
 
-    sections = [header, core_sections, birthdays_section, todos_section]
+    sections = [header, core_sections, birthdays_section]
     digest = context.get("intelligence") or {}
     if digest.get("knowledge") or digest.get("completed"):
         lines = ["## From your archive"]
@@ -2152,21 +2151,6 @@ def _render_birthdays_section(upcoming_birthdays: list[dict[str, Any]]) -> str:
             lines.append(f"- {name} - TODAY ({date_label})")
         else:
             lines.append(f"- {name} - {date_label} ({days_away} day(s) away)")
-    return "\n".join(lines)
-
-
-def _render_outstanding_todos_section(all_todos: list[dict[str, Any]]) -> str:
-    lines = ["## Outstanding Todos"]
-    if not all_todos:
-        lines.append("- No pending todos for today.")
-        return "\n".join(lines)
-    for todo in all_todos:
-        desc = str(todo.get("description") or "").strip()
-        if not desc:
-            continue
-        lines.append(f"- {desc}")
-    if len(lines) == 1:
-        lines.append("- No pending todos for today.")
     return "\n".join(lines)
 
 
@@ -2705,8 +2689,7 @@ def _build_briefing_prompt(context: dict[str, Any]) -> str:
     )
     news_note = (
         (
-            "\nIf there are news articles, include the News & Topics section after "
-            "Outstanding Todos.\n"
+            "\nIf there are news articles, include the News & Topics section last.\n"
         )
         if has_news
         else ""
@@ -2748,12 +2731,10 @@ def _build_briefing_prompt(context: dict[str, Any]) -> str:
         "- Action items and pending todos\n"
         "- Suggested prep focus\n"
         f"{birthdays_section}"
-        "## Outstanding Todos\n"
-        "- List pending todos only.\n"
+        "Do not include a standalone todo list.\n"
         f"{news_section}"
         "\n"
         "If there are no events, say so in Day Overview and skip Schedule/Event Prep sections.\n"
-        "If there are no relevant todos, still include Outstanding Todos with a short note.\n"
         f"{birthdays_note}"
         f"{news_note}"
         "\n"

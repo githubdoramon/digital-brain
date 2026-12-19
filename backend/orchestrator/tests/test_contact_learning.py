@@ -527,3 +527,111 @@ def test_reviewed_contact_creation_wakes_deferred_source(database):
         assert (
             conn.execute("SELECT status FROM knowledge_learning").fetchone()["status"] == "pending"
         )
+
+
+def test_reversed_coworker_with_new_id_does_not_duplicate(database):
+    import contacts
+    from schemas import ContactRelationshipIn
+
+    with database() as conn, conn.cursor() as cur:
+        cur.execute("INSERT INTO contacts(contact_id,display_name) VALUES('mia','Mia Brooks')")
+        cur.execute("""INSERT INTO contact_relationships VALUES
+                    ('first','alex','mia','Co-worker',NULL)""")
+        rel = ContactRelationshipIn(relationship_id="second", from_contact_id="mia",
+                                    to_contact_id="alex", relationship_type="Coworker",
+                                    reciprocal_type="Co-Worker")
+        contacts._upsert_contact_relationships(cur, "mia", [rel])
+        assert conn.execute("SELECT COUNT(*) AS n FROM contact_relationships").fetchone()["n"] == 1
+        rel.relationship_type = rel.reciprocal_type = "Friend"
+        contacts._upsert_contact_relationships(cur, "mia", [rel])
+        assert conn.execute("SELECT COUNT(*) AS n FROM contact_relationships").fetchone()["n"] == 2
+
+
+@pytest.mark.parametrize("already_saved", [True, False])
+def test_review_only_shows_real_birthday_change(database, already_saved):
+    with database() as conn:
+        conn.execute(
+            "INSERT INTO contacts(contact_id,display_name,birthday) VALUES('mia','Mia Brooks',%s)",
+            (date(2011, 5, 12 if already_saved else 11),),
+        )
+        conn.execute("""INSERT INTO contact_relationships VALUES
+                     ('family','alex','mia','parent','DAUGHTER')""")
+    result = apply(database, confidence="medium")
+    assert result["proposals_created"] == int(not already_saved)
+    if not already_saved:
+        proposal, = intelligence.list_proposals(OWNER)
+        assert proposal["payload"]["contact_plan"]["changes"] == [
+            {"kind": "birthday", "ref": "new:mia", "before": "2011-05-11"}
+        ]
+        with database() as conn:
+            conn.execute("UPDATE contacts SET birthday='2011-05-12' WHERE contact_id='mia'")
+    assert intelligence.list_proposals(OWNER) == []
+
+
+def apply_full_name(database, confidence="high"):
+    setup_owner(database)
+    ingest(database, body="Alex Carter's daughter Mia Brooks has her birthday on May 12.")
+    batch = intelligence.next_batch(OWNER, intelligence.utcnow() + timedelta(days=36500))
+    context = intelligence.context_for(OWNER, batch)
+    f = candidate(batch[0], confidence=confidence)
+    f["contact_changes"]["people"][1]["display_name"] = "Mia Brooks"
+    fs = intelligence.validate_findings({"findings": [f]}, batch, context, knowledge_only=True)
+    return intelligence.apply_batch(OWNER, run(database), batch, context, fs)
+
+
+@pytest.mark.parametrize("name,aliases", [("MIA  Brooks", []), ("Maria Brown", ["Mia Brooks"])])
+def test_one_exact_name_reuses_existing_person(database, name, aliases):
+    with database() as conn:
+        conn.execute("INSERT INTO contacts(contact_id,display_name,aliases) VALUES('mia',%s,%s)", (name, aliases))
+        conn.execute("INSERT INTO contacts(contact_id,display_name) VALUES('other','Mia Lake')")
+    assert apply_full_name(database)["contact_changes_applied"] == 1
+    assert not intelligence.list_proposals(OWNER)
+    with database() as conn:
+        assert birthday_value(conn.execute("SELECT * FROM contacts WHERE contact_id='mia'").fetchone()) == "--05-12"
+        assert conn.execute("SELECT from_contact_id FROM contact_relationships").fetchone()["from_contact_id"] == "mia"
+        assert conn.execute("SELECT count(*) AS n FROM contacts").fetchone()["n"] == 3
+
+
+@pytest.mark.parametrize("conflict", ["alias", "name", "relationship", "different_name"])
+def test_full_name_conflict_keeps_identity_question(database, conflict):
+    with database() as conn:
+        conn.execute("INSERT INTO contacts(contact_id,display_name) VALUES('mia','Mia Brooks')")
+        conn.execute("INSERT INTO contacts(contact_id,display_name,aliases) VALUES('other',%s,%s)",
+                     ("Mia Brooks" if conflict == "name" else "Mia Lake",
+                      ["Mia Brooks"] if conflict == "alias" else []))
+        if conflict == "different_name":
+            conn.execute("DELETE FROM contacts WHERE contact_id='mia'")
+        if conflict in {"relationship", "different_name"}:
+            conn.execute("INSERT INTO contact_relationships VALUES('family','other','alex','Daughter','Parent')")
+    assert apply_full_name(database)["proposals_created"] == 1
+    proposal, = intelligence.list_proposals(OWNER)
+    assert proposal["payload"]["contact_plan"]["choices"][0]["ref"] == "new:mia"
+    assert not intelligence.resolve_proposal(OWNER, proposal["proposal_id"], accept=True)["accepted"]
+
+
+def test_pending_exact_name_skips_question_but_keeps_birthday_review(database, monkeypatch):
+    with database() as conn:
+        conn.execute("INSERT INTO contacts(contact_id,display_name,birthday) VALUES('mia','Mia Brooks','2000-06-11')")
+    with monkeypatch.context() as legacy:
+        exact = contact_learning._exact_contacts
+        legacy.setattr(contact_learning, "_exact_contacts",
+                       lambda contacts, name: set() if name == "Mia Brooks" else exact(contacts, name))
+        assert apply_full_name(database)["proposals_created"] == 1
+        assert intelligence.list_proposals(OWNER)[0]["payload"]["contact_plan"]["choices"]
+    proposal, = intelligence.list_proposals(OWNER)
+    plan = proposal["payload"]["contact_plan"]
+    assert not plan["choices"] and plan["resolved"]["new:mia"] == "mia"
+    assert plan["changes"][0]["before"] == "2000-06-11"
+    assert intelligence.resolve_proposal(OWNER, proposal["proposal_id"], accept=True)["accepted"]
+
+
+def test_exact_name_cannot_silently_switch_between_review_and_acceptance(database):
+    with database() as conn:
+        conn.execute("INSERT INTO contacts(contact_id,display_name) VALUES('mia','Mia Brooks'),('other','Mia Lake')")
+    apply_full_name(database, "medium")
+    proposal, = intelligence.list_proposals(OWNER)
+    assert not proposal["payload"]["contact_plan"]["choices"]
+    with database() as conn:
+        conn.execute("UPDATE contacts SET display_name=CASE WHEN contact_id='mia' THEN 'Mia Lake' ELSE 'Mia Brooks' END WHERE contact_id IN ('mia','other')")
+    result = intelligence.resolve_proposal(OWNER, proposal["proposal_id"], accept=True)
+    assert result == {"accepted": False, "reason": "contact_changed"}

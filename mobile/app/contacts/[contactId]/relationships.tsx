@@ -189,6 +189,15 @@ export default function RelationshipManagementScreen() {
       }
       return;
     }
+    const label = (value: string) => value.toLowerCase().replace(/[-\s]/g, '');
+    if (relationships.some((rel) =>
+      rel.to_contact_id === selectedContactId &&
+      label(rel.relationship_type) === label(newType) &&
+      label(rel.reciprocal_type || rel.relationship_type) === label(newReciprocal || newType)
+    )) {
+      Alert.alert('Already linked', 'This relationship is already on the contact.');
+      return;
+    }
     const relationshipId = buildRelationshipId(contact.contact_id, selectedContactId);
     const updated = [
       ...relationships,

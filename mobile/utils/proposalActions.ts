@@ -8,6 +8,30 @@ export type ContactChangeGraph = {
   }[];
 };
 
+export type ContactChange =
+  | { kind: 'create'; ref: string }
+  | { kind: 'birthday'; ref: string; before: string | null }
+  | { kind: 'relationship'; index: number; before: [string, string | null] | null };
+
+export function describeChange(
+  graph: ContactChangeGraph,
+  change: ContactChange,
+  formatBirthday: (value: string) => string,
+) {
+  const name = (ref: string) => graph.people.find((p) => p.ref === ref)?.display_name;
+  if (change.kind === 'create') return `Create contact · ${name(change.ref)}`;
+  if (change.kind === 'birthday') {
+    const birthday = graph.people.find((p) => p.ref === change.ref)?.birthday;
+    const before = change.before ? formatBirthday(change.before) : 'Not set';
+    return `${name(change.ref)} · Birthday\n${before} → ${formatBirthday(birthday || '')}`;
+  }
+  const rel = graph.relationships[change.index];
+  const pair = (first: string, second?: string | null) =>
+    !second || second === first ? first : `${first} / ${second}`;
+  const before = change.before ? pair(...change.before) : 'Not linked';
+  return `${name(rel.from_ref)} & ${name(rel.to_ref)}\n${before} → ${pair(rel.relationship_type, rel.reciprocal_type)}`;
+}
+
 export type ContactChoice = {
   ref: string;
   display_name: string;
@@ -19,7 +43,7 @@ type ProposalActionInput = {
   kind: string;
   payload?: {
     contact_changes?: ContactChangeGraph;
-    contact_plan?: { choices: ContactChoice[] };
+    contact_plan?: { choices: ContactChoice[]; changes?: ContactChange[] };
     requested_status?: string;
     target_status?: string;
   };
@@ -81,6 +105,13 @@ export function proposalAction(
         ...supported(label),
         title: graph.people.map((person) => person.display_name).join(' · '),
       });
+      const changes = proposal.payload?.contact_plan?.changes;
+      if (changes?.length) {
+        if (changes.length > 1) return contactAction('Apply contact changes');
+        const change = changes[0];
+        if (change.kind === 'create') return contactAction('Create contact');
+        return contactAction(`${change.before ? 'Update' : 'Add'} ${change.kind}`);
+      }
       const creates = graph.people.filter(
         (person) =>
           person.ref.startsWith('new:') &&

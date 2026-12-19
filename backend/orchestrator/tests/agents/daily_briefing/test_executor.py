@@ -40,6 +40,7 @@ from agents.daily_briefing.news_curation import (
 def test_briefing_omits_proposals_but_keeps_other_archive_items():
     context = {
         "date": "2026-11-06",
+        "all_todos": [{"description": "Check invoices"}],
         "timezone": "Europe/Lisbon",
         "intelligence": {
             "proposals": [{"statement": "Review this suggestion"}],
@@ -54,6 +55,7 @@ def test_briefing_omits_proposals_but_keeps_other_archive_items():
         context["intelligence"] = {"proposals": [{"statement": "Review this suggestion"}]}
         proposals_only = _generate_markdown(context)
 
+    assert "Outstanding Todos" not in result and "Check invoices" not in result
     assert "Suggestions to review" not in result
     assert "Review this suggestion" not in result
     assert "Recently learned" in result and "A recent fact" in result

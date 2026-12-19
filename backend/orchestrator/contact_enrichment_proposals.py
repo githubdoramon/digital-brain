@@ -126,10 +126,17 @@ def create_relationship_proposal(
     )
 
 
+VISIBLE_CHANGE = f"""AND (p.kind <> 'relationship' OR NOT EXISTS (
+    SELECT 1 FROM {graph_contacts.RELATIONSHIPS} r
+    WHERE (r.from_contact_id=p.contact_id AND r.to_contact_id=p.related_contact_id)
+       OR (r.to_contact_id=p.contact_id AND r.from_contact_id=p.related_contact_id)
+))"""
+
+
 def list_proposals(user_email: str) -> list[dict[str, Any]]:
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """
+            f"""
             SELECT
                 p.proposal_id, p.kind, p.status, p.contact_id,
                 c.display_name AS contact_name,
@@ -142,6 +149,7 @@ def list_proposals(user_email: str) -> list[dict[str, Any]]:
             LEFT JOIN contacts related ON related.contact_id = p.related_contact_id
             LEFT JOIN events e ON e.id = p.source_event_id
             WHERE p.user_email = %s AND p.status = 'pending' AND p.expires_at > NOW()
+            {VISIBLE_CHANGE}
             ORDER BY p.created_at DESC
             LIMIT 100
             """,
@@ -188,6 +196,7 @@ def accept_proposal(user_email: str, proposal_id: str) -> dict[str, Any] | None:
             return {"accepted": False, "reason": "already_resolved"}
 
         if proposal["kind"] == "relationship":
+            graph_contacts.lock_pair(cur, proposal["contact_id"], proposal["related_contact_id"])
             cur.execute(
                 f"""
                 SELECT relationship_id

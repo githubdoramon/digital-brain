@@ -148,3 +148,19 @@ test('superseded reads and malformed lists do not return empty results', async (
   parent.abort();
   await assert.rejects(read);
 });
+
+test('review shows only the changed value and names updates correctly', () => {
+  const proposal = contactProposal(
+    [person('a', 'Alex', '--05-12'), person('b', 'Mia')],
+    [{ from_ref: 'a', to_ref: 'b', relationship_type: 'Parent', reciprocal_type: 'Daughter' }],
+  );
+  const change = { kind: 'birthday', ref: 'a', before: '--05-11' };
+  proposal.payload.contact_plan = { choices: [], changes: [change] };
+  assert.equal(proposalAction(proposal).label, 'Update birthday');
+  const graph = proposal.payload.contact_changes;
+  assert.equal(helpers.describeChange(graph, change, String), 'Alex · Birthday\n--05-11 → --05-12');
+  const relation = { kind: 'relationship', index: 0, before: ['Friend', 'Friend'] };
+  proposal.payload.contact_plan.changes = [relation];
+  assert.equal(proposalAction(proposal).label, 'Update relationship');
+  assert.equal(helpers.describeChange(graph, relation, String), 'Alex & Mia\nFriend → Parent / Daughter');
+});

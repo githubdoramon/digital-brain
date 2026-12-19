@@ -74,7 +74,7 @@ def test_stale_contact_reconciles_using_current_evidence(case, monkeypatch, outc
     monkeypatch.setattr(reanalysis.intelligence_model, "analyze", analyze)
     monkeypatch.setattr(reanalysis, "call_llm_json", lambda *_args, **_kwargs: {"candidate": 0})
     monkeypatch.setattr(contact_learning, "_dedupe", lambda _: "updated" if outcome == "changed" else "same")
-    monkeypatch.setattr(contact_learning, "_plan", lambda *_: {"review_reasons": []})
+    monkeypatch.setattr(contact_learning, "_plan", lambda *_: {"review_reasons": [], "has_changes": True})
     monkeypatch.setattr(contact_learning, "_apply", lambda *_: pytest.fail("replacement must require review"))
     assert reanalysis.review_next(active)
     assert not reanalysis.review_next(active)

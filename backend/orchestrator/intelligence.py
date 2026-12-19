@@ -1572,33 +1572,6 @@ def _complete_task(cur, owner, f, task, batch, _context):
 def list_proposals(owner):
     with get_conn() as conn, conn.cursor() as cur:
         graph_projects.bind(cur, owner)
-        # Decode decisions only for pending keys. Keep visibility checks inside
-        # the limit so revoked proposals cannot crowd out readable ones.
-        identity_guard = """AND EXISTS (
-            SELECT FROM graph_node_origins o WHERE o.relation='messaging_identities'
-              AND o.row_key=jsonb_build_array(i.identity_id)
-              AND graph_can_read_nodes(ARRAY[o.node_id]) OFFSET 0
-        )""" if graph_projects.enabled() else ""
-        cur.execute(
-            f"""WITH visible AS MATERIALIZED (
-                SELECT v.* FROM intelligence_proposals k CROSS JOIN LATERAL (
-                    SELECT * FROM {graph_projects.PROPOSALS} p
-                    WHERE p.proposal_id=k.proposal_id AND p.user_email=k.user_email OFFSET 0
-                ) v
-                WHERE k.user_email=%s AND k.status='pending'
-                ORDER BY k.created_at DESC LIMIT 100
-            )
-            SELECT p.*, CASE p.payload->>'assignee_kind'
-                WHEN 'contact' THEN (SELECT c.display_name FROM contacts c
-                    WHERE c.contact_id=p.payload->>'assignee_ref')
-                WHEN 'identity' THEN (SELECT i.display_name FROM messaging_identities i
-                    JOIN messaging_accounts a USING(account_id)
-                    WHERE i.identity_id=p.payload->>'assignee_ref' AND a.user_email=p.user_email
-                    {identity_guard})
-                END AS assignee_name
-            FROM visible p ORDER BY p.created_at DESC""",
-            (owner,),
-        )
         return [
             {
                 **dict(r),
@@ -1609,8 +1582,51 @@ def list_proposals(owner):
                 "evidence": r["reason"],
                 "source_evidence": r["evidence"],
             }
-            for r in cur.fetchall()
+            for r in pending_reviews(cur, owner)
         ]
+
+
+def pending_reviews(cur, owner, *, count_only=False):
+    import contact_learning
+
+    # Decode decisions only for pending keys. Keep visibility checks inside
+    # the limit so revoked proposals cannot crowd out readable ones.
+    identity_guard = """AND EXISTS (
+        SELECT FROM graph_node_origins o WHERE o.relation='messaging_identities'
+          AND o.row_key=jsonb_build_array(i.identity_id)
+          AND graph_can_read_nodes(ARRAY[o.node_id]) OFFSET 0
+    )""" if graph_projects.enabled() else ""
+    select = f"""p.*, CASE p.payload->>'assignee_kind'
+            WHEN 'contact' THEN (SELECT c.display_name FROM contacts c
+                WHERE c.contact_id=p.payload->>'assignee_ref')
+            WHEN 'identity' THEN (SELECT i.display_name FROM messaging_identities i
+                JOIN messaging_accounts a USING(account_id)
+                WHERE i.identity_id=p.payload->>'assignee_ref' AND a.user_email=p.user_email
+                {identity_guard})
+            END AS assignee_name"""
+    if count_only:
+        select = "p.kind, CASE WHEN p.kind='contact_change' THEN p.payload END AS payload"
+    reviews = []
+    offset = 0
+    while len(reviews) < 100:
+        cur.execute(
+            f"""WITH visible AS MATERIALIZED (
+            SELECT v.* FROM intelligence_proposals k CROSS JOIN LATERAL (
+                SELECT * FROM {graph_projects.PROPOSALS} p
+                WHERE p.proposal_id=k.proposal_id AND p.user_email=k.user_email OFFSET 0
+            ) v
+            WHERE k.user_email=%s AND k.status='pending'
+            ORDER BY k.created_at DESC,k.proposal_id LIMIT 100 OFFSET %s
+        )
+        SELECT {select} FROM visible p ORDER BY p.created_at DESC,p.proposal_id""",
+            (owner, offset),
+        )
+        rows = cur.fetchall()
+        reviews.extend(contact_learning.visible_reviews(cur, rows))
+        if len(rows) < 100:
+            break
+        offset += len(rows)
+    return reviews[:100]
 
 
 def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None, event_edits=None, task_assignee=None):

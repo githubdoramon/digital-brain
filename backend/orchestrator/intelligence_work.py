@@ -266,7 +266,10 @@ vague acknowledgement or partial progress. Check competing tasks before interpre
 reply. For cancelled, cite a later explicit withdrawal by the requester or assignee first.
 Return uncertain when evidence is missing or contradictory. For every other decision select
 short, exact original excerpts and their supplied refs. Explain the decision in one sentence.
-For a task, title names the concrete deliverable with an action verb. Preserve its scope and assignee. Use null date/time for non-events."""
+For a task title, use a short instruction. Start with an imperative verb and name the concrete deliverable, recipient and scope.
+Write "Send Ana the revised budget" instead of "Alex said he would send Ana the revised budget".
+Keep attribution in reason. Preserve the source language and assigned actor.
+Use null date/time for non-events."""
 
 
 def review(finding, batch, context, *, now, owner):

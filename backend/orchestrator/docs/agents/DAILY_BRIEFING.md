@@ -6,7 +6,7 @@ This document captures behavior and quality rules for the daily briefing profile
 
 - Build a prep-oriented daily briefing for a specific local day/timezone.
 - Focus on upcoming events and actionable preparation.
-- Include birthdays, outstanding todos, and relevant news when available.
+- Include birthdays and relevant news when available.
 
 ## Generation Flow
 
@@ -22,7 +22,7 @@ This document captures behavior and quality rules for the daily briefing profile
 4. Aggregate news via `news_feeds.fetch_news()` (Tavily + NewsData + RSS), then story-cluster and persist mention history. Partition the collected set into one bounded editorial bucket per tracked topic plus a general-news bucket. Each bucket sends at most 28 candidates to the shared structured-output model, processed synchronously and sequentially with a 300-second per-request timeout. Multi-topic articles may be reviewed in more than one bucket but are merged by stable article identity before ranking, and only controller-approved configured labels survive. Same-story coverage is deduplicated within each bucket and the existing URL/cluster dedupe remains authoritative afterward. A failed tracked-topic bucket fails closed so keyword collisions cannot enter a topic; a failed general bucket retains only its bounded candidates because it has no topic-label collision, with normal deterministic ranking still applied.
 5. Generate final markdown in focused passes:
    - Build event-critical sections (`Day Overview`, `Schedule`, `Event Prep`) deterministically from the structured per-event prep payloads (no second event-summary rewrite pass).
-   - Build deterministic sections in code for birthdays and outstanding todos.
+   - Render birthdays in code. The Daily screen lists open tasks separately.
    - Build `## News & Topics` deterministically in code from the bounded news subset (topic grouping is code-owned), with per-article one-sentence LLM summaries generated after selection.
    - Assemble final markdown in code (no full-document rewrite pass).
 6. Build a deterministic plain-text summary that includes only meeting/todo counts and (when location is available) a weather outlook for the day.

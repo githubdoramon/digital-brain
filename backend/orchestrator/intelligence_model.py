@@ -327,6 +327,9 @@ progress, negations, quoted/forwarded speech and inference do not establish comp
 Only kind=complete with explicit_completion=true may request automatic completion.
 Pending task proposals also appear as tasks marked is_proposal: clear completion
 expires those suggestions instead of creating already-finished tasks.
+For a new task statement, use a short action title. Start with an imperative verb and name the concrete deliverable, recipient and scope.
+Write "Send Ana the revised budget" instead of "Alex said he would send Ana the revised budget".
+Keep the actor in the assignee fields and the context in reason. Preserve the source language.
 Keep cancellations and due-date/assignee changes as task_change proposals.
 For cancellations set requested_status=cancelled; otherwise use pending.
 If later evidence contradicts a completed task, propose reopening via task_change.

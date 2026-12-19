@@ -2,6 +2,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import React from 'react';
 import { useFocusEffect } from '@react-navigation/native';
 import {
+  AccessibilityInfo,
   Animated,
   FlatList,
   LayoutAnimation,
@@ -109,6 +110,31 @@ export default function DailyScreen() {
   const [pendingJobId, setPendingJobId] = React.useState<string | null>(null);
   const [todos, setTodos] = React.useState<TodoItem[]>([]);
   const [todosLoading, setTodosLoading] = React.useState(true);
+  const today = formatToday();
+  const dueCount = todos.filter((item) => item.due_date === today).length;
+  const showDue = !todosLoading && dueCount > 0;
+  const attention = React.useRef(new Animated.Value(1)).current;
+  useFocusEffect(
+    React.useCallback(() => {
+      if (!showDue) return;
+      let active = true;
+      AccessibilityInfo.isReduceMotionEnabled().then((reduced) => {
+        if (!active || reduced) return;
+        attention.setValue(0);
+        Animated.spring(attention, {
+          toValue: 1,
+          speed: 14,
+          bounciness: 8,
+          useNativeDriver: true,
+        }).start();
+      }).catch(() => {});
+      return () => {
+        active = false;
+        attention.stopAnimation();
+        attention.setValue(1);
+      };
+    }, [attention, showDue]),
+  );
   const [completingIds, setCompletingIds] = React.useState<Record<string, boolean>>({});
   const { showNotice } = useTopNotice();
   const todoAnimations = React.useRef<Record<string, Animated.Value>>({}).current;
@@ -338,6 +364,11 @@ export default function DailyScreen() {
       : 'No summary metrics yet';
   const formatEventTitle = (event: NonNullable<TodoItem['events']>[number]) =>
     event.title?.trim() || 'Linked event';
+  // Previously generated briefings can still have the old standalone list.
+  const briefingText = briefing?.markdown
+    ?.split(/(?=^## )/m)
+    .filter((section) => section.split('\n', 1)[0].trim() !== '## Outstanding Todos')
+    .join('');
   const profileName = name || email || 'You';
 
   return (
@@ -359,6 +390,18 @@ export default function DailyScreen() {
         ]}
         ListHeaderComponent={
           <View style={styles.headerSpacer} >
+            {showDue ? (
+              <Animated.View
+                style={[styles.dueBanner, {
+                  transform: [{ translateY: attention.interpolate({
+                    inputRange: [0, 1], outputRange: [-14, 0],
+                  }) }],
+                }]}
+              >
+                <Ionicons name="alarm-outline" size={20} color="#853018" />
+                <Text style={styles.dueLabel}>{dueCount} {dueCount === 1 ? 'todo' : 'todos'} due today</Text>
+              </Animated.View>
+            ) : null}
             <Card style={styles.summaryCard}>
               <Pressable
                 onPress={() => setExpanded((prev) => !prev)}
@@ -379,7 +422,7 @@ export default function DailyScreen() {
                 <View style={styles.briefingBlock}>
                   <Text style={styles.briefingLabel}>Full briefing</Text>
                   <View style={styles.markdownBlock}>
-                    {renderAssistantMarkdown(briefing?.markdown || 'No briefing yet.', 'briefing', {
+                    {renderAssistantMarkdown(briefingText || 'No briefing yet.', 'briefing', {
                       onLinkPress: handleBriefingLinkPress,
                     })}
                   </View>
@@ -409,6 +452,7 @@ export default function DailyScreen() {
             inputRange: [0, 1],
             outputRange: [0, 1],
           });
+          const dueToday = item.due_date === today;
           const primaryEvent = item.events?.[0];
           const eventCount = item.events?.length ?? 0;
           return (
@@ -416,6 +460,7 @@ export default function DailyScreen() {
               variant="elevated"
               style={[
                 styles.todoCard,
+                dueToday && styles.dueCard,
                 {
                   transform: [{ translateX }],
                   opacity,
@@ -454,7 +499,9 @@ export default function DailyScreen() {
                       ) : null}
                     </Pressable>
                   ) : null}
-                  {item.due_date ? <Text style={styles.todoMeta}>Due {item.due_date}</Text> : null}
+                  {dueToday ? (
+                    <Text style={styles.dueLabel}>Due today</Text>
+                  ) : item.due_date ? <Text style={styles.todoMeta}>Due {item.due_date}</Text> : null}
                 </View>
                 <View style={styles.todoActionRow}>
                   <Pressable
@@ -609,6 +656,18 @@ const styles = StyleSheet.create({
     fontSize: 11,
     color: theme.colors.mutedInk,
   },
+  dueBanner: {
+    marginTop: 10,
+    backgroundColor: '#FFE2CF',
+    borderRadius: theme.radius.lg,
+    paddingHorizontal: 18,
+    paddingVertical: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  dueLabel: { color: '#853018', fontWeight: '700', fontSize: 15 },
+  dueCard: { backgroundColor: '#FFF5EC', borderColor: '#D46A42', borderLeftWidth: 4 },
   todoCard: {
     marginTop: 12,
   },

@@ -233,7 +233,7 @@ def test_concurrent_identical_updates_only_generate_work_once(database, store):
     assert store["tag_jobs"] == ["contact:alex"]
 
 
-def test_concurrent_relationship_saves_allow_foreign_key_checks(database, store, monkeypatch):
+def test_concurrent_reciprocal_saves_finish_with_one_relationship(database, store, monkeypatch):
     contacts.ingest_contact(contact())
     contacts.ingest_contact(
         contact(
@@ -270,5 +270,5 @@ def test_concurrent_relationship_saves_allow_foreign_key_checks(database, store,
         list(pool.map(contacts.ingest_contact, updates))
 
     with database() as conn:
-        assert conn.execute("SELECT COUNT(*) AS n FROM contact_relationships").fetchone()["n"] == 2
+        assert conn.execute("SELECT COUNT(*) AS n FROM contact_relationships").fetchone()["n"] == 1
     assert store == {"embeddings": [], "tag_jobs": []}

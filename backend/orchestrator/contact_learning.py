@@ -147,16 +147,16 @@ def _dedupe(finding):
         "contact_change",
         sorted((names[p["ref"]], p.get("birthday") or "") for p in people.values()),
         sorted(
-            (names[r["from_ref"]], names[r["to_ref"]], r["relationship_type"], r["reciprocal_type"])
+            graph_contacts.edge_key(names[r["from_ref"]], names[r["to_ref"]], r["relationship_type"], r["reciprocal_type"])
             for r in graph["relationships"]
         ),
     )
 
 
-def _edges(cur, ids):
-    if graph_contacts.enabled():
+def _edges(cur, ids, *, lock=True):
+    if lock and graph_contacts.enabled():
         cur.execute("SELECT contact_id FROM contacts WHERE contact_id=ANY(%s) ORDER BY contact_id FOR UPDATE",(ids,))
-    row_lock="" if graph_contacts.enabled() else " FOR UPDATE"
+    row_lock="" if not lock or graph_contacts.enabled() else " FOR UPDATE"
     cur.execute(
         f"""SELECT relationship_id,from_contact_id,to_contact_id,relationship_type,reciprocal_type
         FROM {graph_contacts.RELATIONSHIPS} WHERE from_contact_id=ANY(%s) AND to_contact_id=ANY(%s)
@@ -170,12 +170,132 @@ def _pair(edge, source, target):
     if edge["from_contact_id"] == source and edge["to_contact_id"] == target:
         return edge["relationship_type"], edge.get("reciprocal_type")
     if edge["from_contact_id"] == target and edge["to_contact_id"] == source:
-        return edge.get("reciprocal_type"), edge["relationship_type"]
+        return edge.get("reciprocal_type") or edge["relationship_type"], edge["relationship_type"]
     return None
 
 
-def _plan(cur, owner, finding, resolutions=None):
-    if graph_contacts.enabled():
+def relationship_state(edges, resolved, rel):
+    source, target = resolved[rel["from_ref"]], resolved[rel["to_ref"]]
+    expected = graph_contacts.labels(rel["relationship_type"], rel["reciprocal_type"])
+    current = []
+    for edge in edges:
+        pair = _pair(edge, source, target)
+        if pair:
+            current.append(pair)
+            if graph_contacts.labels(*pair) == expected:
+                return current, edge
+    return current, None
+
+
+def birthday_changes(old, new):
+    return bool(new and new != old and not (old and new.startswith("--") and old.endswith(new[1:])))
+
+
+def _exact_contacts(contacts, name):
+    """Count people, not spellings. A shared full-name alias is ambiguous too."""
+    normalized = _name(name)
+    return {
+        ident for ident, contact in contacts.items()
+        if any(_name(value) == normalized for value in
+               (contact["display_name"], *(contact.get("aliases") or [])) if value)
+    }
+
+
+def _candidates(cur, ids, first_names, *, lock):
+    # A truncated search cannot prove uniqueness. Review pages share one read.
+    suffix = "FOR UPDATE" if lock else ""
+    cur.execute(
+        f"""SELECT contact_id,display_name,aliases,birthday,birthday_month,birthday_day
+        FROM contacts WHERE contact_id=ANY(%s) OR lower(split_part(trim(display_name),' ',1))=ANY(%s)
+            OR EXISTS(SELECT 1 FROM unnest(aliases) a WHERE lower(split_part(trim(a),' ',1))=ANY(%s))
+        ORDER BY (contact_id=ANY(%s)) DESC,contact_id LIMIT 200 {suffix}""",
+        (ids, first_names, first_names, ids),
+    )
+    return {r["contact_id"]: dict(r) for r in cur.fetchall()}
+
+
+def _refresh_name_choices(cur, rows):
+    """Recheck old questions without rewriting the stored approval snapshot."""
+    pending = [
+        row["payload"] for row in rows if row["kind"] == "contact_change"
+        and any(c["can_create"] and len(c["display_name"].split()) > 1
+                for c in row["payload"].get("contact_plan", {}).get("choices", []))
+    ]
+    if not pending:
+        return
+    people = [person for payload in pending for person in payload["contact_changes"]["people"]]
+    ids = {p["ref"].removeprefix("contact:") for p in people if p["ref"].startswith("contact:")}
+    first_names = {_name(p["display_name"]).split()[0] for p in people}
+    contacts = _candidates(cur, sorted(ids), sorted(first_names), lock=False)
+    if len(contacts) == 200:
+        return
+    edges = _edges(cur, list(contacts), lock=False)
+    for payload in pending:
+        plan = payload["contact_plan"]
+        try:
+            reviewed = _plan(cur, None, payload, candidates=(contacts, edges))
+        except ValueError:
+            continue
+        remaining = {choice["ref"] for choice in reviewed["choices"]}
+        for choice in list(plan["choices"]):
+            ref = choice["ref"]
+            ident = reviewed["resolved"][ref]
+            if (choice["can_create"] and ref not in remaining
+                    and len(choice["display_name"].split()) > 1
+                    and ident in {c["contact_id"] for c in choice["candidates"]}
+                    and _exact_contacts(contacts, choice["display_name"]) == {ident}):
+                plan["resolved"][ref] = ident
+                plan["choices"].remove(choice)
+        if not plan["choices"]:
+            plan["review_reasons"] = reviewed["review_reasons"]
+
+
+def visible_reviews(cur, rows):
+    """Compare pending contact cards with live values in batched reads."""
+    _refresh_name_choices(cur, rows)
+    plans = [
+        row["payload"]["contact_plan"] for row in rows
+        if row["kind"] == "contact_change" and row["payload"].get("contact_plan")
+    ]
+    if not plans:
+        return rows
+    # The graph projection encodes not-yet-created contacts as null.
+    ids = sorted({ident for plan in plans for ident in plan["resolved"].values() if ident})
+    cur.execute("SELECT contact_id,birthday,birthday_month,birthday_day FROM contacts WHERE contact_id=ANY(%s)", (ids,))
+    birthdays = {r["contact_id"]: birthday_value(r) for r in cur.fetchall()}
+    edges = _edges(cur, ids, lock=False)
+    visible = []
+    for row in rows:
+        if row["kind"] != "contact_change" or not row["payload"].get("contact_plan"):
+            visible.append(row)
+            continue
+        payload = row["payload"]
+        plan, graph = payload["contact_plan"], payload["contact_changes"]
+        resolved = plan["resolved"]
+        if plan["choices"]:
+            visible.append(row)
+            continue
+        changes = []
+        for person in graph["people"]:
+            ref = person["ref"]
+            ident = resolved[ref]
+            if ident not in birthdays:
+                changes.append({"kind": "create", "ref": ref})
+            old = birthdays.get(ident)
+            if birthday_changes(old, person.get("birthday")):
+                changes.append({"kind": "birthday", "ref": ref, "before": old})
+        for index, rel in enumerate(graph["relationships"]):
+            current, match = relationship_state(edges, resolved, rel)
+            if not match:
+                changes.append({"kind": "relationship", "index": index, "before": current[0] if current else None})
+        if changes:
+            plan["changes"] = changes
+            visible.append(row)
+    return visible
+
+
+def _plan(cur, owner, finding, resolutions=None, *, candidates=None):
+    if candidates is None and graph_contacts.enabled():
         cur.execute("SELECT set_config('brain.graph_viewer',%s,true)",(owner,))
     import intelligence
 
@@ -187,25 +307,24 @@ def _plan(cur, owner, finding, resolutions=None):
     selected_ids = [v for v in resolutions.values() if v != "create"]
     ids = [r.removeprefix("contact:") for r in people if r.startswith("contact:")]
     first_names = list({_name(p["display_name"]).split()[0] for p in people.values()})
-    cur.execute(
-        """SELECT contact_id,display_name,aliases,birthday,birthday_month,birthday_day
-        FROM contacts WHERE contact_id=ANY(%s) OR lower(split_part(display_name,' ',1))=ANY(%s)
-            OR EXISTS(SELECT 1 FROM unnest(aliases) a WHERE lower(split_part(a,' ',1))=ANY(%s))
-        ORDER BY (contact_id=ANY(%s)) DESC,contact_id LIMIT 200 FOR UPDATE""",
-        (ids + selected_ids, first_names, first_names, ids + selected_ids),
-    )
-    contacts = {r["contact_id"]: dict(r) for r in cur.fetchall()}
+    if candidates is None:
+        contacts = _candidates(cur, ids + selected_ids, first_names, lock=True)
+        edges = _edges(cur, list(contacts))
+    else:
+        contacts, edges = candidates
+    exact = {ref: _exact_contacts(contacts, person["display_name"]) for ref, person in people.items()}
     strong_existing = {
-        ref
-        for ref, person in people.items()
+        ref for ref in people
         if ref in finding.get("anchored_contacts", [])
-        or (
-            ref in finding["confirmed_contacts"]
-            and sum(
-                _name(c["display_name"]) == _name(person["display_name"]) for c in contacts.values()
-            )
-            == 1
-        )
+        or (ref in finding["confirmed_contacts"] and len(contacts) < 200
+            and exact[ref] == {ref.removeprefix("contact:")})
+    }
+    # New refs have source-quoted names. Existing refs carry the saved display
+    # name even when only a first name was spoken, so still require evidence.
+    by_name = {
+        ref: next(iter(exact[ref])) for ref, person in people.items()
+        if ref.startswith("new:") and len(person["display_name"].split()) > 1
+        and len(contacts) < 200 and len(exact[ref]) == 1
     }
     new_anchors = {
         ref
@@ -217,7 +336,6 @@ def _plan(cur, owner, finding, resolutions=None):
             for c in contacts.values()
         )
     }
-    edges = _edges(cur, list(contacts))
     resolved, choices, reasons = {}, [], []
     has_changes = False
     if len(contacts) == 200:
@@ -258,18 +376,22 @@ def _plan(cur, owner, finding, resolutions=None):
             related.update(
                 c["contact_id"]
                 for c in matches
-                if any(_pair(e, c["contact_id"], other_id) == expected for e in edges)
+                if any(
+                    graph_contacts.labels(*pair) == graph_contacts.labels(*expected)
+                    for e in edges if (pair := _pair(e, c["contact_id"], other_id))
+                )
             )
-        exact_matches = [
-            c for c in matches if _name(c["display_name"]) == _name(person["display_name"])
-        ]
-        identity_clear = (
-            (ref in finding["confirmed_contacts"] and len(exact_matches) == 1)
-            or ref in finding.get("anchored_contacts", [])
-            or (original in related and len(related) == 1)
-        )
+        inferred = next(iter(related)) if len(related) == 1 else None
+        if ref.startswith("new:") and len(person["display_name"].split()) > 1:
+            # A matching relationship cannot override a different full name.
+            inferred = by_name.get(ref)
+            if related and inferred not in related:
+                inferred = None
+        if inferred and (inferred in ids or list(by_name.values()).count(inferred) > 1):
+            inferred = None
+        identity_clear = ref in strong_existing or (original in related and len(related) == 1)
         needs_choice = (original is not None and not identity_clear) or (
-            original is None and bool(matches) and len(related) != 1
+            original is None and bool(matches) and not inferred
         )
         if selection:
             if selection == "create":
@@ -279,7 +401,7 @@ def _plan(cur, owner, finding, resolutions=None):
                 raise ValueError("invalid_contact_resolution")
             target = selection if selection != "create" else None
         else:
-            target = original or (next(iter(related)) if len(related) == 1 else None)
+            target = original or inferred
         if needs_choice and not selection:
             choices.append(
                 {
@@ -311,9 +433,7 @@ def _plan(cur, owner, finding, resolutions=None):
         )
         old = birthday_value(contacts.get(resolved[ref], {}))
         new = person.get("birthday")
-        has_changes |= resolved[ref] not in contacts or bool(
-            new and new != old and not (old and new.startswith("--") and old.endswith(new[1:]))
-        )
+        has_changes |= resolved[ref] not in contacts or birthday_changes(old, new)
         compatible = (
             old
             and new
@@ -328,12 +448,10 @@ def _plan(cur, owner, finding, resolutions=None):
     if len(set(resolved.values())) != len(resolved):
         raise ValueError("invalid_contact_resolution")
     for rel in graph["relationships"]:
-        pairs = [_pair(edge, resolved[rel["from_ref"]], resolved[rel["to_ref"]]) for edge in edges]
-        expected_pair = (rel["relationship_type"], rel["reciprocal_type"])
-        has_changes |= expected_pair not in pairs
-        for edge in edges:
-            pair = _pair(edge, resolved[rel["from_ref"]], resolved[rel["to_ref"]])
-            if pair and pair != (rel["relationship_type"], rel["reciprocal_type"]):
+        current, match = relationship_state(edges, resolved, rel)
+        if not match:
+            has_changes = True
+            if current:
                 reasons.append("relationship_conflict")
     if finding.get("confidence") != "high" or finding.get("status") != "current":
         reasons.append("evidence_uncertain")
@@ -365,7 +483,7 @@ def _apply(cur, owner, finding, plan, *, wake_deferred=True):
         )
         value = person.get("birthday")
         old = plan["snapshot"]["birthdays"].get(ident)
-        if value and not (old and value.startswith("--") and old.endswith(value[1:])):
+        if birthday_changes(old, value):
             cur.execute(
                 "UPDATE contacts SET birthday=%s,birthday_month=%s,birthday_day=%s WHERE contact_id=%s",
                 (*birthday_parts(value), ident),
@@ -389,7 +507,8 @@ def _apply(cur, owner, finding, plan, *, wake_deferred=True):
             )
     for rel in graph["relationships"]:
         source, target = mapping[rel["from_ref"]], mapping[rel["to_ref"]]
-        existing = next(
+        _, match = relationship_state(plan["snapshot"]["relationships"], mapping, rel)
+        existing = match or next(
             (e for e in plan["snapshot"]["relationships"] if _pair(e, source, target)), None
         )
         rel_id = (
@@ -397,20 +516,22 @@ def _apply(cur, owner, finding, plan, *, wake_deferred=True):
             if existing
             else "rel_learned_" + intelligence.key(*( ([owner] if graph_contacts.enabled() else []) + sorted([source,target])))[:32]
         )
-        contacts._upsert_contact_relationships(
-            cur,
-            source,
-            [
-                ContactRelationshipIn(
-                    relationship_id=rel_id,
-                    from_contact_id=source,
-                    to_contact_id=target,
-                    relationship_type=rel["relationship_type"],
-                    reciprocal_type=rel["reciprocal_type"],
-                )
-            ],
-            proof=finding.get("evidence",()),
-        )
+        # Keep the original direction, spelling and citations for a known link.
+        if not match:
+            contacts._upsert_contact_relationships(
+                cur,
+                source,
+                [
+                    ContactRelationshipIn(
+                        relationship_id=rel_id,
+                        from_contact_id=source,
+                        to_contact_id=target,
+                        relationship_type=rel["relationship_type"],
+                        reciprocal_type=rel["reciprocal_type"],
+                    )
+                ],
+                proof=finding.get("evidence",()),
+            )
         names = {p["ref"]: p["display_name"] for p in graph["people"]}
         intelligence._save_knowledge(
             cur,
@@ -466,6 +587,8 @@ def save(cur, owner, finding, *, replaces=None):
         from intelligence_reanalysis import has_pending_contact_review
 
         automatic = not has_pending_contact_review(cur, owner, finding["evidence"])
+    if not automatic and not plan["has_changes"] and not plan["choices"]:
+        return None
     payload = {**finding, "contact_plan": plan}
     result = (
         _apply(cur, owner, finding, plan, wake_deferred=plan["has_changes"]) if automatic else None
@@ -512,6 +635,17 @@ def accept(cur, owner, row, resolutions=None):
     if plan["choices"]:
         return {"accepted": False, "reason": "contact_resolution_required"}
     previous = finding["contact_plan"]["snapshot"]
+    for ref, ident in plan["resolved"].items():
+        if not ref.startswith("new:") or ref in (resolutions or {}):
+            continue
+        if ref in allowed:
+            if ident not in allowed[ref]:
+                return {"accepted": False, "reason": "contact_resolution_required"}
+        elif finding["contact_plan"]["resolved"].get(ref) != ident and (
+            ident in plan["snapshot"]["birthdays"]
+            or finding["contact_plan"]["resolved"].get(ref) in previous["birthdays"]
+        ):
+            return {"accepted": False, "reason": "contact_changed"}
     for ident in plan["resolved"].values():
         if (
             ident in previous["birthdays"]

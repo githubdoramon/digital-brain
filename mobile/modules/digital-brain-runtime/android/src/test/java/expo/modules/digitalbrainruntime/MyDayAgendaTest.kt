@@ -1,12 +1,25 @@
 package expo.modules.digitalbrainruntime
 
+import java.time.LocalDate
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MyDayAgendaTest {
+  @Test fun highlightsOnlyTasksDueOnTheBrowsedDate() {
+    val day = LocalDate.of(2026, 12, 31)
+    val row = JSONObject().put("kind", "task")
+    assertFalse(dueOnSelectedDay(row, day))
+    row.put("due_date", "2026-12-31")
+    assertTrue(dueOnSelectedDay(row, day))
+    assertFalse(dueOnSelectedDay(row, day.plusDays(1)))
+    row.put("kind", "event")
+    assertFalse(dueOnSelectedDay(row, day))
+  }
+
   private fun page(start: Int, count: Int, more: Boolean) = JSONObject().apply {
     put("items", JSONArray().apply {
       for (i in start until start + count) put(JSONObject().put("kind", "task").put("id", i.toString()))
