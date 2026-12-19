@@ -16,6 +16,7 @@ import graph_projects
 from birthdays import birthday_label, birthday_parts, birthday_value, parse_birthday
 from knowledge_references import contact_ref, normalize_finding
 from learning_validation import reject
+from search_normalization import normalize_search_text
 
 
 class PersonChange(BaseModel):
@@ -193,12 +194,62 @@ def birthday_changes(old, new):
 
 def _exact_contacts(contacts, name):
     """Count people, not spellings. A shared full-name alias is ambiguous too."""
-    normalized = _name(name)
+    normalized = normalize_search_text(name)
     return {
         ident for ident, contact in contacts.items()
-        if any(_name(value) == normalized for value in
+        if any(normalize_search_text(value) == normalized for value in
                (contact["display_name"], *(contact.get("aliases") or [])) if value)
     }
+
+
+def _short_name_matches(saved_name, source_name):
+    """Match an ordered shortened name only inside an existing relationship."""
+    saved = normalize_search_text(saved_name).split()
+    source = normalize_search_text(source_name).split()
+    if not 2 <= len(saved) < len(source) or saved[0] != source[0]:
+        return False
+    remaining = iter(source[1:])
+    return all(token in remaining for token in saved[1:])
+
+
+def _saved_pair_matches(graph, people, contacts, edges, exact, resolutions):
+    """Resolve both ends only when the quoted name and saved edge identify one pair."""
+    matches = {ref: set() for ref in people}
+    for rel in graph["relationships"]:
+        refs = rel["from_ref"], rel["to_ref"]
+        if refs[0].startswith("new:") == refs[1].startswith("new:") or any(ref in resolutions for ref in refs):
+            continue
+        new_ref, typed_ref = refs if refs[0].startswith("new:") else refs[::-1]
+        name = people[new_ref]["display_name"]
+        typed_name = people[typed_ref]["display_name"]
+        typed_id = typed_ref.removeprefix("contact:")
+        if min(len(name.split()), len(typed_name.split())) < 2 or exact[typed_ref] != {typed_id}:
+            continue
+        relatives = exact[new_ref] or {
+            ident for ident, contact in contacts.items()
+            if any(_short_name_matches(value, name) for value in
+                   (contact["display_name"], *(contact.get("aliases") or [])) if value)
+        }
+        typed_first = normalize_search_text(typed_name).split()[0]
+        typed_candidates = {
+            ident for ident, contact in contacts.items()
+            if normalize_search_text(contact["display_name"]).split()[:1] == [typed_first]
+        }
+        expected = graph_contacts.labels(rel["relationship_type"], rel["reciprocal_type"])
+        pairs = set()
+        for edge in edges:
+            left, right = edge["from_contact_id"], edge["to_contact_id"]
+            for source, target in ((left, right), (right, left)):
+                new_id, existing_id = (source, target) if refs[0] == new_ref else (target, source)
+                if new_id in relatives and existing_id in typed_candidates:
+                    if graph_contacts.labels(*_pair(edge, source, target)) == expected:
+                        pairs.add((new_id, existing_id))
+        if len(pairs) == 1:
+            new_id, existing_id = next(iter(pairs))
+            if existing_id == typed_id and len(exact[new_ref]) <= 1:
+                matches[new_ref].add(new_id)
+                matches[typed_ref].add(typed_id)
+    return {ref: next(iter(ids)) for ref, ids in matches.items() if len(ids) == 1}
 
 
 def _candidates(cur, ids, first_names, *, lock):
@@ -218,7 +269,7 @@ def _refresh_name_choices(cur, rows):
     """Recheck old questions without rewriting the stored approval snapshot."""
     pending = [
         row["payload"] for row in rows if row["kind"] == "contact_change"
-        and any(c["can_create"] and len(c["display_name"].split()) > 1
+        and any(len(c["display_name"].split()) > 1
                 for c in row["payload"].get("contact_plan", {}).get("choices", []))
     ]
     if not pending:
@@ -240,10 +291,9 @@ def _refresh_name_choices(cur, rows):
         for choice in list(plan["choices"]):
             ref = choice["ref"]
             ident = reviewed["resolved"][ref]
-            if (choice["can_create"] and ref not in remaining
+            if (ref not in remaining
                     and len(choice["display_name"].split()) > 1
-                    and ident in {c["contact_id"] for c in choice["candidates"]}
-                    and _exact_contacts(contacts, choice["display_name"]) == {ident}):
+                    and ident in {c["contact_id"] for c in choice["candidates"]}):
                 plan["resolved"][ref] = ident
                 plan["choices"].remove(choice)
         if not plan["choices"]:
@@ -313,6 +363,10 @@ def _plan(cur, owner, finding, resolutions=None, *, candidates=None):
     else:
         contacts, edges = candidates
     exact = {ref: _exact_contacts(contacts, person["display_name"]) for ref, person in people.items()}
+    saved_pairs = (
+        _saved_pair_matches(graph, people, contacts, edges, exact, resolutions)
+        if len(contacts) < 200 else {}
+    )
     strong_existing = {
         ref for ref in people
         if ref in finding.get("anchored_contacts", [])
@@ -387,9 +441,12 @@ def _plan(cur, owner, finding, resolutions=None, *, candidates=None):
             inferred = by_name.get(ref)
             if related and inferred not in related:
                 inferred = None
+            inferred = inferred or saved_pairs.get(ref)
         if inferred and (inferred in ids or list(by_name.values()).count(inferred) > 1):
             inferred = None
-        identity_clear = ref in strong_existing or (original in related and len(related) == 1)
+        identity_clear = (
+            ref in strong_existing or ref in saved_pairs or (original in related and len(related) == 1)
+        )
         needs_choice = (original is not None and not identity_clear) or (
             original is None and bool(matches) and not inferred
         )

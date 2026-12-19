@@ -248,6 +248,9 @@ referenced person in people. New names must be literal source text. Check existi
 contacts and their relationships before declaring anyone new. Use subject_ref=general,
 assignee_kind=user, null existing_id/project_id, and a readable statement describing
 all proposed changes. Do not put birthday/relationship facts only into free-text knowledge.
+Compare proposed changes with saved birthdays and relationships, including the reciprocal direction.
+Omit a contact change that would only repeat saved information. In mixed findings,
+propose only the changes still needed and reuse the saved contacts involved.
 Set confidence=high only when identity and details are unambiguous and directly supported;
 otherwise medium/low. Uncertain changes become Proposed items. For known ambiguous
 names propose the candidate people without choosing a contact arbitrarily; unresolved
@@ -507,7 +510,8 @@ def _ask(payload, *, phase):
                     ]
                     + finding.get("related_subjects", [])
                     if value
-                } | set(payload.get("pending_claim", {}).get("candidate_refs", [])),
+                } | _candidate_contact_refs(payload.get("candidates", []))
+                | set(payload.get("pending_claim", {}).get("candidate_refs", [])),
             ),
         }
     try:
@@ -991,6 +995,14 @@ class _AnalysisSnapshot:
         return deepcopy(self.contexts[key])
 
 
+def _candidate_contact_refs(candidates):
+    return {
+        person["ref"] for finding in candidates
+        for person in (finding.get("contact_changes") or {}).get("people", [])
+        if person["ref"].startswith("contact:")
+    }
+
+
 def _reconcile(owner, batch, payload, candidates, context, *, snapshot=None):
     refs = {e["ref"] for finding in candidates for e in finding["evidence"]}
     cited_batch = [row for row in batch if row["ref"] in refs]
@@ -1012,6 +1024,17 @@ def _reconcile(owner, batch, payload, candidates, context, *, snapshot=None):
         if ref
     }
     anchors.update("project:" + f["project_id"] for f in candidates if f.get("project_id"))
+    contact_anchors = _candidate_contact_refs(candidates)
+    loaded_edges = {row["relationship_id"] for row in related.get("contact_relationships", [])}
+    matching_edges = [
+        row for row in context.get("contact_relationships", [])
+        if any(contact_ref(row[key]) in contact_anchors for key in ("from_contact_id", "to_contact_id"))
+    ]
+    _merge_context(related, {"contact_relationships": [
+        row for row in matching_edges if row["relationship_id"] not in loaded_edges
+    ]})
+    anchors.update(contact_anchors)
+    anchors.update(contact_ref(row[key]) for row in matching_edges for key in ("from_contact_id", "to_contact_id"))
     for section, field, prefix in (
         ("projects", "project_id", "project:"),
         ("people", "identity_id", "identity:"),

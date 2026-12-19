@@ -163,6 +163,22 @@ def compact_context(context, *, extraction=False, query="", anchors=(), work_gra
         context.get("contact_relationships", []),
     ) | set(anchors)
     pinned |= {ref.partition(":")[2] for ref in tuple(pinned) if isinstance(ref, str)}
+    # Relationship rows use opaque endpoint IDs. A named contact can match
+    # the source even when neither ID nor the relationship label appears in it.
+    named_contacts = {
+        row["contact_id"] for row in context.get("contacts", [])
+        if any(name_words & set(re.findall(r"[^\W_]+", str(name).casefold()))
+               for name in (row.get("display_name", ""), *(row.get("aliases") or [])))
+    }
+    related_contacts = {
+        endpoint
+        for row in context.get("contact_relationships", [])
+        for endpoint, other in (
+            (row["from_contact_id"], row["to_contact_id"]),
+            (row["to_contact_id"], row["from_contact_id"]),
+        )
+        if other in named_contacts
+    }
 
     def compact(value):
         if isinstance(value, str):
@@ -207,6 +223,13 @@ def compact_context(context, *, extraction=False, query="", anchors=(), work_gra
                     }
                 }
             score = len(words & set(re.findall(r"[^\W_]{3,}", json_for(item).casefold())))
+            if section == "contact_relationships":
+                score += 10 * len(named_contacts.intersection(
+                    (row["from_contact_id"], row["to_contact_id"])
+                ))
+            if section == "contacts":
+                score += 20 * (row["contact_id"] in named_contacts)
+                score += 10 * (row["contact_id"] in related_contacts)
             if row.get("graph_link") or row.get("is_proposal") or (section == "projects" and row.get("linked_source")):
                 score += 100
             if section in {"contacts", "people"}:
@@ -252,6 +275,9 @@ def fit_payload(payload, budget, system, response_format):
         for field in ("existing_id", "project_id", "assignee_ref", "subject_ref"):
             if value := candidate.get(field):
                 pinned.update((value, value.partition(":")[2]))
+        for person in (candidate.get("contact_changes") or {}).get("people", []):
+            if person["ref"].startswith("contact:"):
+                pinned.add(person["ref"].removeprefix("contact:"))
     # Names present in evidence retain all matching candidates, including ambiguous
     # first names. Removing unrelated group members must not select an identity.
     source_words = set(re.findall(r"[^\W_]{3,}", json_for(payload.get("sources", [])).casefold()))

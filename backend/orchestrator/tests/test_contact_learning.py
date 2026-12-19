@@ -635,3 +635,80 @@ def test_exact_name_cannot_silently_switch_between_review_and_acceptance(databas
         conn.execute("UPDATE contacts SET display_name=CASE WHEN contact_id='mia' THEN 'Mia Lake' ELSE 'Mia Brooks' END WHERE contact_id IN ('mia','other')")
     result = intelligence.resolve_proposal(OWNER, proposal["proposal_id"], accept=True)
     assert result == {"accepted": False, "reason": "contact_changed"}
+
+
+def test_saved_relationship_resolves_full_and_short_names_in_new_and_queued_reviews(database, monkeypatch):
+    setup_owner(database)
+    with database() as conn:
+        conn.execute("""UPDATE contacts SET display_name='Mia Hart Brook' WHERE contact_id='alex';
+            INSERT INTO contacts(contact_id,display_name) VALUES
+                ('parent','Alina Perez'),('other','Mia Lake'),('other-parent','Alina Ross');
+            INSERT INTO contact_relationships VALUES ('family','parent','alex','Mother','Daughter')
+        """)
+    ingest(database, body="The parents field lists ALINA DA COSTA PÉREZ BROOK.")
+    batch = intelligence.next_batch(OWNER, intelligence.utcnow() + timedelta(days=36500))
+    context = intelligence.context_for(OWNER, batch)
+    f = candidate(batch[0], confidence="medium")
+    f["contact_changes"] = {
+        "people": [
+            {"ref": "new:parent", "display_name": "ALINA DA COSTA PÉREZ BROOK", "birthday": None},
+            {"ref": "contact:alex", "display_name": "Mia Hart Brook", "birthday": None},
+        ],
+        "relationships": [
+            {"from_ref": "new:parent", "to_ref": "contact:alex",
+             "relationship_type": "Mother", "reciprocal_type": "Daughter"},
+        ],
+    }
+    # Reproduce the extractor receiving the correct typed reference even though
+    # the quoted field only names the parent.
+    context["contacts"].append({"contact_id": "alex", "display_name": "Mia Hart Brook"})
+    findings = intelligence.validate_findings({"findings": [f]}, batch, context, knowledge_only=True)
+    assert findings[0]["confirmed_contacts"] == []
+    assert intelligence.apply_batch(OWNER, run(database), batch, context, findings)["proposals_created"] == 0
+    with monkeypatch.context() as legacy:
+        legacy.setattr(contact_learning, "_saved_pair_matches", lambda *_: {})
+        result = intelligence.apply_batch(OWNER, run(database), batch, context, findings)
+        assert result["proposals_created"] == 1
+        [proposal] = intelligence.list_proposals(OWNER)
+        assert len(proposal["payload"]["contact_plan"]["choices"]) == 2
+
+    assert intelligence.list_proposals(OWNER) == []
+    with database() as conn, conn.cursor() as cur:
+        plan = contact_learning._plan(cur, OWNER, findings[0])
+        assert plan["resolved"] == {"new:parent": "parent", "contact:alex": "alex"}
+        assert not plan["choices"] and not plan["has_changes"]
+        cur.execute("""INSERT INTO contact_relationships VALUES
+                    ('alternative','parent','other','Mother','Daughter')""")
+        assert contact_learning._plan(cur, OWNER, findings[0])["choices"]
+
+
+def test_extractor_sees_saved_relationship_when_source_only_names_the_contact(monkeypatch):
+    context = {
+        "contacts": [
+            {"contact_id": "opaque-a", "display_name": "Alina Perez"},
+            {"contact_id": "opaque-b", "display_name": "Mia Hart Finch"},
+            {"contact_id": "opaque-c", "display_name": "Other Person"},
+        ],
+        "contact_relationships": [
+            {"relationship_id": "existing", "from_contact_id": "opaque-a", "to_contact_id": "opaque-b",
+             "relationship_type": "Mother", "reciprocal_type": "Daughter"},
+            {"relationship_id": "unrelated", "from_contact_id": "opaque-b", "to_contact_id": "opaque-c",
+             "relationship_type": "Mentor", "reciprocal_type": "Mentee"},
+        ],
+    }
+
+    def capture(payload, *, phase):
+        edges = payload["context"]["contact_relationships"]
+        assert [edge["relationship_id"] for edge in edges] == ["existing"]
+        assert edges[0]["to_ref"] == "contact:opaque-b"
+        assert [row["display_name"] for row in payload["context"]["contacts"]] == [
+            "Alina Perez", "Mia Hart Finch",
+        ]
+        return {"findings": []}
+
+    monkeypatch.setattr(intelligence_model, "_ask_validated", capture)
+    intelligence_model._ask({
+        "context": context,
+        "sources": [{"text_spans": ["Alina da Costa Pérez Brook"]}],
+        "knowledge_only": True,
+    }, phase="Extract contact changes")
