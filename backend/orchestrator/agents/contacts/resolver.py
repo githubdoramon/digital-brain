@@ -505,7 +505,7 @@ def _get_hard_rule_rows(request_context: dict[str, Any] | None) -> list[dict[str
                 str(request_context.get("user_email") or ""),
                 scope=RuleScope.CONTACT_RESOLUTION,
                 rule_type=RuleType.ENTITY_ALIAS,
-                limit=25,
+                limit=None,
             )
         except Exception:
             logger.exception(
@@ -2792,7 +2792,7 @@ def _resolve_contact_via_hard_rules(
                 user_email,
                 scope=RuleScope.CONTACT_RESOLUTION,
                 rule_type=RuleType.ENTITY_ALIAS,
-                limit=25,
+                limit=None,
             )
         except Exception:
             logger.exception(

@@ -279,6 +279,12 @@ def build_read_synthesis_messages(
             "A prior request for a recap or a previous assistant's claim does not establish what was discussed. "
             "If discussion notes or a transcript are unavailable, say so and summarize only what the sources confirm."
         )
+    if owner:
+        from prompts.context import get_user_context
+
+        preferences = get_user_context(owner, question)
+        if preferences:
+            instructions += "\nFor presentation only, never as evidence:\n" + preferences
     if spoken:
         instructions += " Answer in brief spoken English, without Markdown or raw URLs."
     context = f"Selected meeting ID: {meeting['id']}\n" if meeting else ""

@@ -26,6 +26,7 @@ def graph_rows(monkeypatch):
             cur.execute(sql.SQL("SET LOCAL search_path TO {}, pg_catalog").format(schema))
             cur.execute("""
                 CREATE TABLE graph_scopes(scope_id bigint PRIMARY KEY,owner_email text);
+                CREATE TABLE graph_instructions(knowledge_id text PRIMARY KEY);
                 CREATE TABLE graph_claim_keys(knowledge_id text PRIMARY KEY,assertion_id bigint UNIQUE,
                     embedding double precision[],embedding_version int);
                 CREATE TABLE graph_assertion_versions(assertion_id bigint,version int,scope_id bigint,
@@ -119,3 +120,117 @@ def test_summary_inputs_keep_authorized_version_pins_without_citations(graph_row
     (row,) = rows
     assert (row["assertion_id"], row["graph_version"], row["graph_manifest"]) == (9997, 1, [9997])
     assert "evidence" not in row and "embedding" not in row
+    graph_rows.execute("INSERT INTO graph_instructions VALUES ('9997')")
+    assert not knowledge.list_items("owner",subject="self",include_manifest=True,include_evidence=False)
+
+
+def test_summary_union_locks_shared_inputs_and_pins_exact_versions(graph_rows):
+    cur = graph_rows
+    graph_knowledge.bind(cur, "owner")
+    cur.execute("""
+        CREATE TABLE graph_summary_pins(user_email text, subject_node bigint, summary_version bigint,
+            assertion_id bigint, version integer);
+        CREATE TABLE graph_nodes(node_id bigint PRIMARY KEY,access_generation bigint);
+        INSERT INTO graph_nodes VALUES(8,1),(9,2),(12,4);
+        CREATE FUNCTION graph_inputs_for(bigint) RETURNS TABLE(input_id bigint)
+            LANGUAGE SQL AS 'SELECT 12::bigint WHERE $1 IN (8,9)';
+    """)
+    migrations = Path(__file__).parents[1] / "db_migrations"
+    manifest = (migrations / "0105_graph_packet_manifest_reads.sql").read_text()
+    cur.execute(
+        manifest[manifest.index("CREATE OR REPLACE FUNCTION") : manifest.rindex("SET LOCAL")]
+    )
+    validate = (migrations / "0102_graph_authority.sql").read_text()
+    start = validate.index("CREATE OR REPLACE FUNCTION graph_validate_packet")
+    cur.execute(validate[start : validate.index("END $$;", start) + len("END $$;")])
+    row = {"user_email": "owner", "subject_node": 22, "version": 4}
+    pins = [("9", 9, 1, [[9, 2], [12, 4]]), ("8", 8, 1, [[8, 1], [12, 4]])]
+    graph_knowledge.validate_summary_basis(cur, pins)
+    graph_knowledge.pin_summary(cur, row, pins)
+    assert cur.execute("SELECT count(*) n FROM graph_summary_pins").fetchone()["n"] == 2
+    for invalid in [("8", 8, 2), ("8", 9, 1), ("9999", 9999, 1), ("9998", 9998, 1)]:
+        with pytest.raises(graph_knowledge.SummaryBasisChanged):
+            graph_knowledge.pin_summary(cur, row, [(*invalid, [])])
+    cur.execute("UPDATE graph_nodes SET access_generation=5 WHERE node_id=12")
+    with pytest.raises(graph_knowledge.SummaryBasisChanged):
+        graph_knowledge.validate_summary_basis(cur, pins)
+    pins[0][3][1][1] = 5
+    with pytest.raises(graph_knowledge.SummaryBasisChanged):
+        graph_knowledge.validate_summary_basis(cur, pins)
+
+
+def test_summary_delivery_counts_real_invalidations_by_kind(graph_rows, monkeypatch, caplog):
+    import logging
+    from types import SimpleNamespace
+
+    cur = graph_rows
+    cur.execute("""
+        CREATE TABLE graph_changes(change_id bigint, change_kind text, changed_at timestamptz,
+            assertion_id bigint,subject_id bigint,transaction_id xid8);
+        INSERT INTO graph_changes VALUES
+            (1,'claim_changed',now()-interval '2 minutes',101,123,pg_current_xact_id()),
+            (2,'access_changed',now(),NULL,123,pg_current_xact_id());
+        CREATE TABLE graph_change_deliveries(change_id bigint,consumer text,lease_token uuid,
+            lease_until timestamptz, acknowledged_at timestamptz);
+        INSERT INTO graph_change_deliveries(change_id,consumer)
+            SELECT change_id,'summary_invalidation' FROM graph_changes;
+        CREATE FUNCTION graph_claim_deliveries(text,int,uuid,int) RETURNS TABLE(change_id bigint)
+            LANGUAGE SQL AS 'UPDATE graph_change_deliveries SET lease_token=$3,lease_until=now()+interval ''2 minutes''
+            WHERE consumer=$1 RETURNING change_id';
+        CREATE FUNCTION graph_finish_delivery(text,bigint,uuid,boolean) RETURNS boolean
+            LANGUAGE SQL AS 'UPDATE graph_change_deliveries SET acknowledged_at=now() WHERE change_id=$2 RETURNING true';
+        CREATE FUNCTION graph_dependents_for(bigint) RETURNS TABLE(dependent_id bigint)
+            LANGUAGE SQL AS 'SELECT 102::bigint WHERE $1=123';
+        CREATE TABLE knowledge_summaries(user_email text,subject_node bigint,version int,
+            rendered_version int,basis_snapshot pg_snapshot,summary text,next_attempt_at timestamptz);
+        CREATE TABLE graph_summary_pins(user_email text,subject_node bigint,summary_version int,assertion_id bigint);
+        INSERT INTO knowledge_summaries VALUES
+            ('owner',1,1,1,NULL,'first',now()), ('owner',2,1,1,NULL,'second',now()),
+            ('owner',3,2,1,NULL,NULL,now()), ('owner',4,1,1,NULL,'unrelated',now());
+        INSERT INTO graph_summary_pins VALUES ('owner',1,1,101),('owner',2,1,102),('owner',3,2,102),('owner',4,1,103);
+    """)
+    migration = (Path(__file__).parents[1] / "db_migrations/0124_learning_recovery.sql").read_text()
+    start = migration.index("CREATE FUNCTION graph_apply_summary_change")
+    cur.execute(migration[start : migration.index("END $$;", start) + len("END $$;")])
+    # Keep the synthetic schema entirely inside the fixture transaction.
+    conn = SimpleNamespace(cursor=cur.connection.cursor, commit=lambda: None)
+    monkeypatch.setattr(graph_knowledge.db, "get_conn", lambda: nullcontext(conn))
+    caplog.set_level(logging.INFO)
+    assert graph_knowledge.dispatch_invalidation()
+    assert "kind=claim_changed deliveries=1 dirtied=1 dirtied_after_60s=1" in caplog.text
+    assert "kind=access_changed deliveries=1 dirtied=1 dirtied_after_60s=0" in caplog.text
+    assert [
+        r["version"]
+        for r in cur.execute("SELECT version FROM knowledge_summaries ORDER BY subject_node")
+    ] == [2, 2, 2, 1]
+
+
+def test_event_name_option_requires_visible_graph_link_and_owner(graph_rows, monkeypatch):
+    import graph_associations
+    import knowledge_naming
+
+    monkeypatch.setattr(graph_associations, "ENABLED", True)
+    cur = graph_rows
+    cur.execute("""
+        CREATE TABLE events(id text,owner_email text,is_cancelled boolean,raw jsonb);
+        INSERT INTO events VALUES ('trip','owner',false,'{"source":"proposed_events"}');
+        CREATE TABLE contacts(contact_id text,display_name text);
+        INSERT INTO contacts VALUES ('one','Alex Carter'),('two','Alex Smith');
+        CREATE TABLE graph_node_origins(relation text,node_id bigint,row_key jsonb);
+        INSERT INTO graph_node_origins VALUES
+            ('events',4,'["trip"]'),('contacts',5,'["one"]'),('contacts',6,'["two"]');
+        CREATE TABLE graph_binary_heads(assertion_id bigint,version integer,subject_id bigint,
+            object_id bigint,predicate text);
+        INSERT INTO graph_binary_heads VALUES
+            (7,1,4,5,'EVENT_CONTACT'),(8,1,4,6,'EVENT_CONTACT');
+        CREATE FUNCTION graph_readable_roots(bigint[]) RETURNS TABLE(node_id bigint)
+            LANGUAGE SQL AS 'SELECT id FROM unnest($1) id WHERE id<>8';
+    """)
+    row = {"kind": "event", "entity_id": "trip", "text": "Alex joined our hike."}
+    contacts = cur.execute("SELECT * FROM contacts").fetchall()
+    assert knowledge_naming.choices(cur, "owner", row, contacts) == [
+        {"name": "alex", "contact_ref": "contact:one", "origin": "event_participant"}
+    ]
+    assert not knowledge_naming.choices(cur, "other", row, contacts)
+    cur.execute("UPDATE graph_binary_heads SET assertion_id=9998 WHERE assertion_id=7")
+    assert not knowledge_naming.choices(cur, "owner", row, contacts)

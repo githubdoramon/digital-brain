@@ -1,5 +1,6 @@
 """Owner-scoped concept labels share the same identity as graph assertion subjects."""
 
+from collections import Counter
 from time import perf_counter
 
 from psycopg import Error
@@ -92,6 +93,8 @@ def save(cur, owner, finding):
         (owner, [key for key in (existing, intelligence.key(owner, ref, predicate)) if key]),
     )
     if cur.fetchone():
+        return "facts_protected"
+    if old and is_instruction(cur,old["knowledge_id"]):
         return "facts_protected"
     confirmed = bool(finding.get("user_confirmed"))
     evidence = finding["evidence"]
@@ -186,10 +189,18 @@ def save(cur, owner, finding):
     return "facts_updated" if old else "facts_created"
 
 
-def change(cur, owner, ident, *, statement=None, category=None, importance=None, delete=False):
+def is_instruction(cur,ident):
+    cur.execute("SELECT 1 FROM graph_instructions WHERE knowledge_id=%s",(ident,))
+    return bool(cur.fetchone())
+
+
+def change(cur, owner, ident, *, statement=None, category=None, importance=None, delete=False, allow_instruction=False):
     from datetime import datetime, timezone
 
     bind(cur, owner)
+    cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", ("knowledge:" + owner,))
+    if not allow_instruction and is_instruction(cur,ident):
+        return None
     cur.execute(
         "SELECT * FROM graph_knowledge_items WHERE knowledge_id=%s AND deleted_at IS NULL", (ident,)
     )
@@ -286,6 +297,55 @@ def index_result(cur, row, vector):
     return cur.rowcount == 1
 
 
+class SummaryBasisChanged(Exception):
+    """The graph changed between reading the summary inputs and publication."""
+
+
+def validate_summary_basis(cur, pins):
+    """Lock the union of input nodes once, in graph_validate_packet's canonical order."""
+    from psycopg.types.json import Jsonb
+
+    if not pins:
+        return
+    generations = {}
+    roots = []
+    for _, aid, _, manifest in pins:
+        if not manifest:
+            raise SummaryBasisChanged
+        roots.append(aid)
+        for node, generation in manifest:
+            if generations.setdefault(node, generation) != generation:
+                raise SummaryBasisChanged
+    valid = learning_activity.execute(
+        cur, "summary_validate_basis",
+        "SELECT graph_validate_packet(%s::bigint[],%s) AS valid",
+        (roots, Jsonb(sorted(generations.items()))),
+    ).fetchone()
+    if not valid["valid"]:
+        raise SummaryBasisChanged
+
+
+def pin_summary(cur, row, pins):
+    if not pins:
+        return
+    # Probe the same protected claim view by its indexed key for each input.
+    learning_activity.execute(
+        cur, "summary_pin_inputs",
+        """INSERT INTO graph_summary_pins(user_email,subject_node,summary_version,assertion_id,version)
+           SELECT %s,%s,%s,k.assertion_id,k.graph_version
+           FROM unnest(%s::text[],%s::bigint[],%s::integer[]) p(ident,aid,ver)
+           CROSS JOIN LATERAL (
+              SELECT assertion_id,graph_version FROM graph_knowledge_items
+              WHERE knowledge_id=p.ident AND user_email=%s AND assertion_id=p.aid
+                AND graph_version=p.ver AND deleted_at IS NULL OFFSET 0
+           ) k""",
+        (row["user_email"], row["subject_node"], row["version"],
+         [p[0] for p in pins], [p[1] for p in pins], [p[2] for p in pins], row["user_email"]),
+    )
+    if cur.rowcount != len(pins):
+        raise SummaryBasisChanged
+
+
 def dispatch_invalidation():
     if not db.GRAPH_TASK_SCHEMA:
         return False
@@ -294,10 +354,14 @@ def dispatch_invalidation():
     token = uuid4()
     with db.bounded_graph_reads(), db.get_conn() as conn, conn.cursor() as cur:
         work = learning_activity.execute(
-            cur, "claim_invalidation", "SELECT change_id FROM graph_claim_deliveries('summary_invalidation',10,%s,120)", (token,),
+            cur, "claim_invalidation", """SELECT d.change_id,c.change_kind,
+                extract(epoch FROM now()-c.changed_at) AS age_s
+                FROM graph_claim_deliveries('summary_invalidation',10,%s,120) d
+                LEFT JOIN graph_changes c USING(change_id)""", (token,),
         ).fetchall()
         conn.commit()
         applied = invalidated = 0
+        deliveries, dirtied, delayed = Counter(), Counter(), Counter()
         for row in work:
             try:
                 result = learning_activity.execute(
@@ -307,11 +371,22 @@ def dispatch_invalidation():
                 if result["affected"] is not None:
                     applied += 1
                     invalidated += result["affected"]
+                    kind = row["change_kind"]
+                    if kind not in {"claim_changed", "source_changed", "access_changed",
+                                    "node_retired", "message_access", "message_withheld"}:
+                        kind = "other"
+                    deliveries[kind] += 1
+                    dirtied[kind] += result["affected"]
+                    if (row["age_s"] or 0) > 60:
+                        delayed[kind] += result["affected"]
             except Error as exc:
                 conn.rollback()
                 cur.execute("SELECT graph_finish_delivery('summary_invalidation',%s,%s,false)", (row["change_id"], token))
                 logger.warning("[knowledge] summary_invalidation_deferred sqlstate=%s", exc.sqlstate)
             conn.commit()
+        for kind, count in deliveries.items():
+            logger.info("[knowledge] invalidation_cause kind=%s deliveries=%d dirtied=%d dirtied_after_60s=%d",
+                        kind, count, dirtied[kind], delayed[kind])
         if work:
             logger.info("[knowledge] summary_invalidation claimed=%d applied=%d summaries_dirtied=%d",
                         len(work), applied, invalidated)

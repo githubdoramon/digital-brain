@@ -17,6 +17,7 @@ FIELDS = {
         "contact_id",
         "display_name",
         "aliases",
+        "is_owner",
         "birthday",
         "birthday_month",
         "birthday_day",
@@ -231,7 +232,7 @@ def compact_context(context, *, extraction=False, query="", anchors=(), work_gra
                 ))
             if section == "contacts":
                 # Explicit review candidates must survive the section byte budget.
-                score += 2000 * (item["subject_ref"] in anchors)
+                score += 2000 * (item["subject_ref"] in anchors or bool(item.get("is_owner")))
                 score += 20 * (row["contact_id"] in named_contacts)
                 score += 10 * (row["contact_id"] in related_contacts)
             if row.get("graph_link") or row.get("is_proposal") or (section == "projects" and row.get("linked_source")):

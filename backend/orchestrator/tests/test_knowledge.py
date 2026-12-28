@@ -207,7 +207,7 @@ def test_skipped_learning_drains_during_sustained_llm_contention(database, monke
         assert conn.execute("SELECT COUNT(*) AS n FROM intelligence_knowledge").fetchone()["n"] == 0
 
 
-def test_eligible_learning_defers_without_spending_attempts_when_llm_busy(database, monkeypatch):
+def test_eligible_learning_defers_without_spending_attempts_during_foreground_priority(database, monkeypatch):
     setup_owner(database)
     with database() as conn:
         conn.execute("INSERT INTO conversation_threads VALUES('active-thread',%s)", (OWNER,))
@@ -218,9 +218,9 @@ def test_eligible_learning_defers_without_spending_attempts_when_llm_busy(databa
         jobs.intelligence_model, "analyze",
         lambda *args, **kwargs: pytest.fail("Busy provider must not receive an analysis request"),
     )
-    with llm_admission.background_work("occupied"), llm_admission.request_slot(
-        "http://localhost:11434/v1"
-    ):
+    monkeypatch.setattr(llm_admission, "_STATES", {})
+    monkeypatch.setenv("LLM_BASE_URL", "http://localhost:11434/v1")
+    with llm_admission.foreground_work():
         assert jobs.process_once([OWNER])
     with database() as conn:
         row = conn.execute("SELECT * FROM knowledge_learning").fetchone()
@@ -997,18 +997,23 @@ def test_summary_takes_next_turn_without_waiting_for_indexing(database, monkeypa
 
     monkeypatch.setattr(jobs, "index_once", stalled_index)
     monkeypatch.setattr("llm_helpers.call_llm_json", summarize)
+    queued = threading.Event()
+    wait = llm_admission._AVAILABLE.wait
+
+    def observe(timeout):
+        queued.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(llm_admission._AVAILABLE, "wait", observe)
     with llm_admission.background_work("intelligence"):
         with llm_admission.request_slot(endpoint):
-            pass
-
-        def release(delay):
-            events.append((delay, llm_admission.status()[0]["waiting_order"]))
-            llm_admission.release_after_inference()
-            if len(events) > 1:
-                stop.set()
-            return stop.is_set()
-
-        monkeypatch.setattr(stop, "wait", release)
-        jobs._summary_loop()
-    assert events[:2] == [(0.25, ["summaries"]), "summaries"]
+            thread = threading.Thread(target=jobs._summary_loop)
+            thread.start()
+            assert queued.wait(5)
+            assert llm_admission.status()[0]["waiting_order"] == ["summaries"]
+        llm_admission.release_after_inference()
+        thread.join(5)
+        stop.set()
+        assert not thread.is_alive()
+    assert events == ["summaries"]
     assert knowledge.summary_for(OWNER, "self")["summary"] == "The quote was sent."

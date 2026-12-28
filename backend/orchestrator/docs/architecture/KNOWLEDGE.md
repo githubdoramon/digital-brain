@@ -30,12 +30,40 @@ Task assignees continue to store opaque IDs rather than typed subject references
 Facts preserve category, direct/inferred origin and inference explanation,
 importance, evidence, applicability, status, revisions and manual corrections.
 Inferred patterns may coexist with supporting experiences. A single disliked
-product does not establish a brand-wide preference. Knowledge never becomes an
-instruction. Explicit deterministic aliases use `user_rules.py`, with stable keys
-and runtime scopes. This service accesses only hard-rule rows in the historical
-`user_facts` table; migrated soft rows remain provenance and cannot be edited through
-it. The retired `fact_extraction.py`, `user_facts.py` and soft retrieval/ranking code
-have been removed. No LLM extraction or embeddings run on the instruction path.
+product does not establish a brand-wide preference.
+
+## Instruction authority
+
+Migration 0143 attaches standing instructions to versioned graph claims through
+`brain_graph.graph_instructions`. Claims without a grant are soft. Only explicit
+owner action or the existing explicit chat alias path can issue a grant. New
+instructions have a manual source. Promotion retains the original claim, provenance
+and related subjects. The controller checks the displayed text again under the
+owner's knowledge lock. Demotion removes the grant. Deletion also withdraws the
+claim. Both the normal fact editor and background learning reject changes to a
+protected claim. Subject summaries are refreshed on authority changes.
+
+The migration checks each owner's text and ID through the protected view before
+commit. It retains `brain.user_facts` as a frozen rollback snapshot. Stop legacy
+writers during deployment. A rollback after new edits requires reconciling those
+edits first. Legacy aliases without structured names can be completed in About me.
+Contradictory alias targets require review and cannot select a default contact.
+
+`prompts/context.py` gives applicable instructions priority independent of relevance.
+Ordinary graph requests rank current primary self claims by text and embedding
+similarity. Visibility and current premises are checked on up to 24 candidates.
+At most six whole excerpts fit in 600 estimated tokens. Missing vectors allow text
+matching. The personal SQL read has a 750 ms statement timeout. Archive searches
+and briefings can retrieve broader evidence within their separate budget.
+Extraction and reconciliation use global instructions and their existing
+source-specific context. A name convention applies only to owner speech.
+Instructions cannot supply evidence, grant permission or override tool validation.
+
+Run `scripts/graph_instruction_rehearsal.py` with the orchestrator and scripts on
+PYTHONPATH against a blank local release fixture, with graph schema brain_graph,
+native schema brain and the synthetic installation owner first@example.com.
+It exercises migration, both accounts, the authenticated route contract, editing,
+protection, both retrieval paths, demotion and deletion.
 
 ## Extraction and asynchronous execution
 
@@ -399,8 +427,11 @@ before yielding. Shared process-local admission also rotates waiting learning,
 intelligence and summary workflows, prioritizes foreground requests and reserves
 background opportunities during continuous foreground traffic.
 
-A blocked summary retains its queue position and checks admission every 250 ms.
-It rechecks availability before querying for another subject. Embedding indexing
+Knowledge and summary workers prepare the next request outside the admission
+queue. A prepared request can wait in memory for up to 60 seconds with a live
+job lease. A release wakes waiting requests. Every 250 ms they also check
+priority, expiring workers and shutdown. Deferrals clear the prepared turn.
+The local prepared_request event separates preparation from queue time. Embedding indexing
 runs on a separate worker so a slow graph scan or embedding request cannot hold
 up the next summary turn. The learning observer records `summary_candidate`
 and graph `index_candidate` timings separately.
@@ -479,8 +510,10 @@ failed-part budget and requeues retained intelligence/summary failures. Deferred
 identity work waits for new context; retrying does not invent an identity.
 
 Knowledge has one API: `/mobile/knowledge` (listing, correction, deletion and subject
-summaries). Explicit instructions use `GET /mobile/rules` and
-`DELETE /mobile/rules/{rule_id}`, with a rule-specific response schema. The app's
+summaries). About me can request `conflicts_only=true`. Instructions use
+`GET /mobile/rules`, `POST /mobile/rules` (create or promote a displayed fact),
+`PATCH /mobile/rules/{rule_id}`, `POST /mobile/rules/{rule_id}/demote` and
+`DELETE /mobile/rules/{rule_id}`. The app's
 instruction card uses this contract. The old `/user/facts`, `/mobile/user/facts`
 and duplicate `/mobile/intelligence/knowledge` endpoints are removed; there is no
 compatibility adapter. Web had no callers of the old fact API. Both clients continue
@@ -692,8 +725,8 @@ linked contact. The worker reports checks, application, receipt writes and
 database commit separately in `slow_commit` for batches taking at least a second.
 Look for `store_claim` and `claim_subject_label` when application dominates.
 
-Knowledge extraction requests low reasoning on the first attempt and disables
-reasoning for targeted claim reviews and retries. Scheduled work extraction
+Knowledge extraction requests low reasoning on the first attempt. The model
+policy maps the minimal setting for reviews and retries to low on Muse Glimmer. Scheduled work extraction
 keeps medium reasoning. The `output_limit` entry includes the requested budget,
 effort, visible and reasoning lengths and provider token counts when available.
 Partial output remains unusable.
@@ -734,3 +767,40 @@ Queued workers check admission every 250 ms in memory while waiting for a turn.
 Unqueued workers retain their usual polling interval. The idle.* counters break
 down idle time by held session, eligible queue head, foreground priority or
 cooldown, and empty queue. Queued seconds overlap requests and other queues.
+
+
+### Personal names and review outcomes
+
+A single primary source may use a saved account naming convention for an
+otherwise ambiguous first name. Eligible sources are user chat, original outgoing
+messages and local personal events. Calendar imports, meeting transcripts,
+incoming messages and forwarded messages cannot inherit the owner's defaults.
+Explicit answers take priority. A unique scoped entity alias can refer to a
+contact by first and last name even when the display name includes middle names.
+Current direct self preferences are supplied as untrusted context. Both stages
+must select the same convention and contact, cite the source and still pass
+controller checks. Reread the convention before accepting it. Relationships to
+a uniquely linked owner help interpret a mention but cannot resolve it alone.
+
+Only extraction returns a wait decision. Reconciliation checks the proposed
+knowledge and keeps supporting citations for existing facts. An empty result,
+renewed ambiguity, a controller rejection and a protected write are distinct
+outcomes. Never close a question merely because the model proposed resolution.
+
+### Summary graph checks
+
+Validate the union of the input manifests in canonical node order before the
+publication update. Check each exact visible assertion version when inserting
+the pins together in the publication transaction. A changed basis schedules a
+fresh read after ten seconds. Logs record the failure stage, exception class
+and SQLSTATE without evidence. The invalidation_cause counters separate graph
+changes delivered, actual dirty summaries and those dirtied after a delivery
+lag over 60 seconds. A late delivery can still be necessary. Synchronous claim
+writes also invalidate subjects and are outside the delivery counts.
+
+For a single personal event, including an accepted proposed event, review the
+current visible EVENT_CONTACT links separately from owner naming defaults.
+A unique same-name participant can disambiguate a cited action in that event
+when both model stages agree. A person merely discussed in the record need
+not be a participant. Recheck the link after inference. Unaccepted proposal
+suggestions and calendar attendee lists do not qualify as event links.

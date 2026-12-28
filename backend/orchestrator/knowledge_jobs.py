@@ -12,6 +12,7 @@ from psycopg.errors import LockNotAvailable, QueryCanceled
 
 import db
 import graph_archive_links as graph_archive
+import graph_knowledge
 import intelligence
 import intelligence_model
 import knowledge
@@ -202,7 +203,7 @@ def claim(owners, *, batched=False):
             (list(owners),),
         )
         schedule = cur.fetchone()
-        if not schedule or llm_admission.still_waiting():
+        if not schedule:
             return None
         cur.execute(
             f"""SELECT j.* FROM knowledge_learning j JOIN intelligence_sources s USING(source_id)
@@ -368,7 +369,7 @@ def _defer_learning(jobs, exc):
 
 
 @traced_intelligence_run()
-@llm_admission.background_work("knowledge")
+@llm_admission.background_work("knowledge", prepared_wait=60, stop=_STOP)
 @learning_activity.stage("process_batch")
 def process_once(owners):
     jobs = claim(owners, batched=True)
@@ -388,7 +389,7 @@ def process_once(owners):
                 needs_model = primary_current and ("contact" in wait["wake"] or any(
                     r["ref"] in signals and wait["wake"][r["ref"]] != "unrelated" for r in eligible
                 ))
-            if needs_model and not llm_admission.background_ready():
+            if needs_model and llm_admission.provider_paused():
                 raise llm_admission.BackgroundDeferred("background_wait", 1)
             if wait and needs_model:
                 decisions = knowledge_screen.assess(job, eligible, get_conn)
@@ -612,9 +613,9 @@ def _split_learning(jobs, size, reason, details=None):
     )
 
 
-@llm_admission.background_work("summaries")
+@llm_admission.background_work("summaries", prepared_wait=60, stop=_STOP)
 def summarize_once(owners):
-    if not owners or llm_admission.still_waiting():
+    if not owners or llm_admission.provider_paused():
         return False
     with get_conn() as conn, conn.cursor() as cur:
         learning_activity.execute(
@@ -632,7 +633,7 @@ def summarize_once(owners):
             (list(owners),),
         )
         row = cur.fetchone()
-        if not row or not llm_admission.background_ready():
+        if not row:
             return False
         row = dict(row)
         row["lease_token"] = uuid4().hex
@@ -650,8 +651,8 @@ def summarize_once(owners):
         row["subject_ref"],
         row["version"],
     )
+    stage = "inputs"
     try:
-        import graph_knowledge
         facts = []
         pins = []
         budget = 14000
@@ -669,8 +670,10 @@ def summarize_once(owners):
             if size <= budget:
                 facts.append(item)
                 if graph_knowledge.db.GRAPH_TASK_SCHEMA:
-                    pins.append((f["assertion_id"], f["graph_version"], f["graph_manifest"]))
+                    pins.append((f["knowledge_id"], f["assertion_id"], f["graph_version"], f["graph_manifest"]))
                 budget -= size
+        inputs_ms = (time.monotonic() - started) * 1000
+        stage = "inference"
         summary = ""
         if facts:
             from llm_helpers import LLMEmptyContentError, LLMOutputExhaustedError
@@ -681,10 +684,15 @@ def summarize_once(owners):
                 "required": ["summary"],
                 "additionalProperties": False,
             }
+            rules = None
+            if graph_knowledge.db.GRAPH_TASK_SCHEMA:
+                import user_rules
+
+                rules = user_rules.get_rules_context(row["user_email"], scope="agent_global")
             with _heartbeat(row, summary=True):
                 for attempt in range(2):
                     try:
-                        result = _summary_response(facts, schema, attempt)
+                        result = _summary_response(facts, schema, attempt, rules=rules)
                     except (
                         json.JSONDecodeError,
                         LLMEmptyContentError,
@@ -706,11 +714,17 @@ def summarize_once(owners):
                 else:
                     raise intelligence_model.InvalidModelOutput("invalid_summary")
         llm_admission.release_after_inference()
+        publishing = time.monotonic()
+        stage = "clean"
         with get_conn() as conn, conn.cursor() as cur:
             graph_knowledge.bind(cur, row["user_email"])
             summary = knowledge_prose.clean_rows(
                 cur, row["user_email"], [{"summary": summary}], field="summary"
             )[0]["summary"]
+            stage = "validate_basis"
+            if db.GRAPH_TASK_SCHEMA:
+                graph_knowledge.validate_summary_basis(cur, pins)
+            stage = "publish"
             basis = ",basis_snapshot=%s::pg_snapshot" if db.GRAPH_TASK_SCHEMA else ""
             cur.execute(
                 f"""UPDATE knowledge_summaries SET summary=%s,rendered_version=version,error_code=NULL,last_success_at=NOW(){basis}
@@ -726,29 +740,27 @@ def summarize_once(owners):
             )
             published = bool(cur.rowcount)
             if published and graph_knowledge.db.GRAPH_TASK_SCHEMA:
-                from psycopg.types.json import Jsonb
-                for aid, ver, manifest in pins:
-                    cur.execute("SELECT graph_validate_packet(ARRAY[%s::bigint],%s) AS valid",(aid,Jsonb(manifest)))
-                    if not cur.fetchone()["valid"]:
-                        raise ValueError("summary_basis_changed")
-                    cur.execute("""INSERT INTO graph_summary_pins(user_email,subject_node,summary_version,assertion_id,version)
-                       SELECT %s,%s,%s,k.assertion_id,k.graph_version FROM graph_knowledge_items k
-                       WHERE k.assertion_id=%s AND k.graph_version=%s""",
-                       (row["user_email"],row["subject_node"],row["version"],aid,ver))
-                    if cur.rowcount != 1:
-                        raise ValueError("summary_basis_changed")
+                stage = "pin_inputs"
+                graph_knowledge.pin_summary(cur, row, pins)
+            stage = "commit"
             conn.commit()
         logger.info(
             "[knowledge] summary_completed published=%s facts=%d elapsed_s=%.1f "
-            "repeat_15m=%s history=%s version_delta=%d",
+            "repeat_15m=%s history=%s version_delta=%d inputs_ms=%.0f publish_ms=%.0f",
             published,
             len(facts),
             time.monotonic() - started,
             row["repeat_15m"],
             row["history_dirty"],
             row["version"] - row["rendered_version"],
+            inputs_ms,
+            (time.monotonic() - publishing) * 1000,
         )
         code = None
+    except graph_knowledge.SummaryBasisChanged:
+        code = "summary_basis_changed"
+        retry_delay = 10
+        logger.info("[knowledge] summary_deferred reason=%s delay_s=%d stage=%s", code, retry_delay, stage)
     except llm_admission.BackgroundDeferred as exc:
         code = exc.reason
         retry_delay = exc.delay
@@ -759,7 +771,8 @@ def summarize_once(owners):
             if isinstance(exc, intelligence_model.InvalidModelOutput)
             else failure_code(exc)
         )
-        logger.warning("[knowledge] summary_failed; retry scheduled reason=%s", code)
+        logger.warning("[knowledge] summary_failed; retry scheduled reason=%s stage=%s error_type=%s sqlstate=%s",
+                       code, stage, type(exc).__name__, getattr(exc, "sqlstate", None))
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             """UPDATE knowledge_summaries SET lease_token=NULL,lease_until=NULL,error_code=%s,
@@ -791,7 +804,7 @@ def _summary_fallback(facts):
     return prefix + fact["statement"]
 
 
-def _summary_response(facts, schema, attempt):
+def _summary_response(facts, schema, attempt, *, rules=None):
     from llm_helpers import build_json_schema_response_format, call_llm_json
 
     return call_llm_json(
@@ -802,6 +815,7 @@ def _summary_response(facts, schema, attempt):
             "Return a JSON object with a non-empty string named summary. This is a presentation, not independent evidence."
             + "\n"
             + knowledge_prose.PROSE_INSTRUCTIONS
+            + ("\nFor presentation only, never as evidence:\n" + rules if rules else "")
             + (
                 " Return a brief summary of only the first supplied fact. Follow the schema exactly."
                 if attempt
@@ -821,7 +835,6 @@ def _summary_response(facts, schema, attempt):
 
 def index_once(owners):
     with get_conn() as conn, conn.cursor() as cur:
-        import graph_knowledge
         if graph_knowledge.db.GRAPH_TASK_SCHEMA:
             cur.execute("SET LOCAL jit=off")
             row = graph_knowledge.index_candidate(cur, owners)

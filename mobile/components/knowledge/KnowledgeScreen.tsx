@@ -27,6 +27,7 @@ export function KnowledgeScreen({
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const scrollY = React.useRef(new Animated.Value(0)).current;
+  const [revision, refresh] = React.useReducer((value: number) => value + 1, 0);
   const [query, setQuery] = React.useState('');
   const [search, setSearch] = React.useState('');
   React.useEffect(() => {
@@ -76,8 +77,16 @@ export function KnowledgeScreen({
           />
           {!subject && !profile && !query ? <KnowledgeQuestions /> : null}
           {!subject ? <KnowledgeProgress /> : null}
-          <KnowledgeFacts subject={subject} query={search} profile={profile} />
-          {profile ? <KnowledgeRules /> : null}
+          {profile ? (
+            <KnowledgeRules key={`rules-${revision}`} onChange={refresh} query={search} />
+          ) : null}
+          <KnowledgeFacts
+            subject={subject}
+            query={search}
+            profile={profile}
+            key={`facts-${revision}`}
+            onChange={refresh}
+          />
         </Animated.ScrollView>
       </KeyboardAvoidingView>
       <CollapsingTopBar

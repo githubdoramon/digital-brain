@@ -1,7 +1,7 @@
 """Process-local admission and provider cooldown shared by all LLM transports.
 
-Background calls fail fast into durable job deferral instead of sleeping with a
-worker occupied. Foreground calls retain normal transport retries. A bounded
+Prepared learning requests may wait briefly in memory for their first turn.
+Other background calls fail fast into durable job deferral. Foreground calls retain normal transport retries. A bounded
 background reservation prevents continuous foreground traffic from starving history.
 """
 
@@ -24,6 +24,7 @@ _BACKGROUND = ContextVar("llm_background", default=False)
 _SESSION = ContextVar("llm_background_session", default=None)
 _OPTIONAL_REQUESTS = ContextVar("llm_optional_requests", default=None)
 _LOCK = threading.RLock()
+_AVAILABLE = threading.Condition(_LOCK)
 _STATES = {}
 RESERVATION_SECONDS = 300
 
@@ -126,7 +127,7 @@ def interactive_request(function):
 
 
 @contextmanager
-def background_work(lane="background", *, poll_seconds=0, before_request=None):
+def background_work(lane="background", *, poll_seconds=0, before_request=None, prepared_wait=0, stop=None):
     token = _BACKGROUND.set(True)
     session = {
         "lane": lane,
@@ -140,6 +141,9 @@ def background_work(lane="background", *, poll_seconds=0, before_request=None):
         # jitter and one missed poll. Stopped workers must still expire.
         "waiter_seconds": max(60, 3 * poll_seconds),
         "before_request": before_request,
+        "prepared_wait": prepared_wait,
+        "stop": stop,
+        "started": time.monotonic(),
     }
     session_token = _SESSION.set(session)
     try:
@@ -151,12 +155,16 @@ def background_work(lane="background", *, poll_seconds=0, before_request=None):
                 session["held"].background = False
                 session["held"].holding_lane = None
                 session["held"].waiting.pop(lane, None)
-            elif session["ready"] is not False and not session["deferred"]:
+            elif session["prepared_wait"] or (session["ready"] is not False and not session["deferred"]):
                 state = _state(session["endpoint"])
                 state.account(time.monotonic())
                 state.waiting.pop(lane, None)
+            _AVAILABLE.notify_all()
         _SESSION.reset(session_token)
         _BACKGROUND.reset(token)
+        if timing := session.get("timing"):
+            logger.info("[learning] prepared_request lane=%s prepare_ms=%.0f queue_ms=%.0f",
+                        lane, timing[0] * 1000, timing[1] * 1000)
 
 
 def provider_paused():
@@ -208,6 +216,7 @@ def release_after_inference():
             state.background = False
             state.holding_lane = None
             session["held"] = None
+            _AVAILABLE.notify_all()
 
 
 def current_deferral():
@@ -287,6 +296,24 @@ def background_ready(*, raise_if_blocked=False):
         return session["ready"]
 
 
+def _prepared_turn(state, session, lane):
+    # The caller holds _LOCK. Wait only after building the physical request,
+    # releasing the lock during each wait. Recheck FIFO and priority atomically.
+    start = time.monotonic()
+    deadline = start + session["prepared_wait"]
+    while True:
+        now = time.monotonic()
+        if session["stop"] is not None and session["stop"].is_set():
+            return BackgroundDeferred("worker_stopping", 1)
+        _register(state, lane, now)
+        blocked = _blocked(state, now, lane)
+        remaining = deadline - now
+        if not blocked or blocked.reason not in {"background_busy", "background_turn"} or remaining <= 0:
+            session["timing"] = (start - session["started"], now - start)
+            return blocked
+        _AVAILABLE.wait(min(remaining, 0.25))
+
+
 @contextmanager
 def request_slot(endpoint):
     optional = _OPTIONAL_REQUESTS.get()
@@ -300,11 +327,15 @@ def request_slot(endpoint):
         state = _state(endpoint)
         if background and (session is None or session["held"] is not state):
             lane = session["lane"] if session else "background"
-            _register(state, lane, time.monotonic())
-            blocked = _blocked(state, time.monotonic(), lane)
+            if session and session["prepared_wait"] and optional is None:
+                session["endpoint"] = endpoint
+                blocked = _prepared_turn(state, session, lane)
+            else:
+                _register(state, lane, time.monotonic())
+                blocked = _blocked(state, time.monotonic(), lane)
             if blocked:
                 state.denials[(lane, blocked.reason)] += 1
-                if optional is not None:
+                if optional is not None or (session and session["prepared_wait"]):
                     state.waiting.pop(lane, None)
                 raise _record_deferral(blocked)
             if session is not None:

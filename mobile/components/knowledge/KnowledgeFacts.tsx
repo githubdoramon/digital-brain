@@ -20,14 +20,38 @@ type Fact = {
   evidence: ArchiveSource[];
 };
 
+async function readKnowledge<T>(
+  path: string,
+  token: string | null | undefined,
+  signal: AbortSignal,
+): Promise<T> {
+  const request = new AbortController();
+  const cancel = () => request.abort();
+  signal.addEventListener('abort', cancel);
+  const timeout = setTimeout(cancel, 30000);
+  try {
+    return await Promise.race([
+      apiFetch(path, { token, signal: request.signal }) as Promise<T>,
+      new Promise<never>((_, reject) => {
+        request.signal.addEventListener('abort', () => reject(new Error('Cancelled')));
+      }),
+    ]);
+  } finally {
+    clearTimeout(timeout);
+    signal.removeEventListener('abort', cancel);
+  }
+}
+
 export function KnowledgeFacts({
   subject,
   query = '',
   profile = false,
+  onChange,
 }: {
   subject?: string;
   query?: string;
   profile?: boolean;
+  onChange?: () => void;
 }) {
   const { token } = useAuth();
   const { showError, showSuccess } = useAppNotice();
@@ -38,49 +62,79 @@ export function KnowledgeFacts({
   const [editing, setEditing] = React.useState<string | null>(null);
   const [draft, setDraft] = React.useState('');
   const [saving, setSaving] = React.useState(false);
-  const generation = React.useRef(0);
+  const [conflicts, setConflicts] = React.useState(false);
+  const [failed, setFailed] = React.useState(false);
+  const factsRequest = React.useRef<AbortController | null>(null);
+  const summaryRequest = React.useRef<AbortController | null>(null);
   const PAGE_SIZE = 30;
-  const liveState = React.useRef({ editing, saving, count: facts.length });
-  liveState.current = { editing, saving, count: facts.length };
+  const liveState = React.useRef({ editing, saving, failed, count: facts.length });
+  liveState.current = { editing, saving, failed, count: facts.length };
 
   const load = React.useCallback(
     async (offset = 0, quiet = false) => {
-      const current = ++generation.current;
-      if (!quiet) setLoading(true);
+      if (quiet && factsRequest.current) return;
+      factsRequest.current?.abort();
+      const current = new AbortController();
+      factsRequest.current = current;
+      if (!quiet) {
+        setLoading(true);
+        setFailed(false);
+      }
+      if (subject && !query && !conflicts && !offset && !(quiet && summaryRequest.current)) {
+        summaryRequest.current?.abort();
+        const overview = new AbortController();
+        summaryRequest.current = overview;
+        void readKnowledge<{ summary: string | null }>(
+          `/mobile/knowledge/summary?subject=${encodeURIComponent(subject)}`,
+          token,
+          overview.signal,
+        )
+          .then((description) => {
+            if (!overview.signal.aborted) setSummary(description.summary);
+          })
+          .catch(() => {
+            // The overview is optional. Keep the last successful one until refresh.
+          })
+          .finally(() => {
+            if (summaryRequest.current === overview) summaryRequest.current = null;
+          });
+      }
       const params = new URLSearchParams({ limit: String(PAGE_SIZE), offset: String(offset) });
       if (subject) params.set('subject', subject);
+      if (conflicts) params.set('conflicts_only', 'true');
       if (profile) params.set('profile', 'true');
       if (query.trim()) params.set('query', query.trim());
       try {
-        const [result, description] = await Promise.all([
-          apiFetch(`/mobile/knowledge?${params}`, { token }) as Promise<{ knowledge: Fact[] }>,
-          subject
-            ? (apiFetch(`/mobile/knowledge/summary?subject=${encodeURIComponent(subject)}`, {
-                token,
-              }) as Promise<{ summary: string | null }>)
-            : Promise.resolve(null),
-        ]);
-        if (generation.current !== current) return;
+        const result = await readKnowledge<{ knowledge: Fact[] }>(
+          `/mobile/knowledge?${params}`,
+          token,
+          current.signal,
+        );
+        if (current.signal.aborted) return;
         setFacts((previous) => (offset ? [...previous, ...result.knowledge] : result.knowledge));
         setHasMore(result.knowledge.length === PAGE_SIZE);
-        setSummary(description?.summary ?? null);
       } catch {
-        if (generation.current === current && !quiet) showError('Could not load knowledge.');
+        if (!current.signal.aborted && !quiet) setFailed(true);
       } finally {
-        if (generation.current === current) setLoading(false);
+        if (factsRequest.current === current) {
+          factsRequest.current = null;
+          setLoading(false);
+        }
       }
     },
-    [profile, query, showError, subject, token],
+    [profile, query, subject, token, conflicts],
   );
 
   useFocusEffect(
     React.useCallback(() => {
       setFacts([]);
+      setHasMore(false);
       setSummary(null);
       setEditing(null);
       void load();
       const timer = setInterval(() => {
         if (
+          !liveState.current.failed &&
           !liveState.current.editing &&
           !liveState.current.saving &&
           liveState.current.count <= PAGE_SIZE
@@ -89,10 +143,37 @@ export function KnowledgeFacts({
       }, 10000);
       return () => {
         clearInterval(timer);
-        generation.current += 1;
+        factsRequest.current?.abort();
+        factsRequest.current = null;
+        summaryRequest.current?.abort();
+        summaryRequest.current = null;
       };
     }, [load]),
   );
+
+  const promote = (fact: Fact) =>
+    Alert.alert('Always follow this instruction?', fact.statement, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Make instruction',
+        onPress: async () => {
+          setSaving(true);
+          try {
+            await apiFetch('/mobile/rules', {
+              token,
+              method: 'POST',
+              body: JSON.stringify({ knowledge_id: fact.knowledge_id, content: fact.statement }),
+            });
+            onChange?.();
+            showSuccess('Added to your instructions.');
+          } catch {
+            showError('Could not make this an instruction. Refresh and review the fact.');
+          } finally {
+            setSaving(false);
+          }
+        },
+      },
+    ]);
 
   const remove = (fact: Fact) =>
     Alert.alert('Delete fact?', 'Remove this from what your Brain remembers.', [
@@ -142,7 +223,20 @@ export function KnowledgeFacts({
 
   return (
     <View style={{ gap: 14 }}>
-      {summary && !query ? (
+      {profile ? (
+        <Text style={{ color: theme.colors.ink, fontSize: 18, fontWeight: '600' }}>
+          Learned facts
+        </Text>
+      ) : null}
+      {profile ? (
+        <Button
+          variant="secondary"
+          disabled={saving || !!editing}
+          label={conflicts ? 'Show all facts' : 'Review conflicting facts'}
+          onPress={() => setConflicts((value) => !value)}
+        />
+      ) : null}
+      {summary && !query && !conflicts ? (
         <Card style={{ padding: 20, gap: 8 }}>
           <Text style={{ color: theme.colors.teal, fontSize: 13, fontWeight: '700' }}>
             OVERVIEW
@@ -151,11 +245,22 @@ export function KnowledgeFacts({
         </Card>
       ) : null}
       {loading ? <ActivityIndicator color={theme.colors.teal} /> : null}
-      {!loading && facts.length === 0 ? (
+      {failed ? (
+        <Text style={{ color: theme.colors.ink }}>
+          Could not load facts. Tap Refresh to try again.
+        </Text>
+      ) : null}
+      {!loading && !failed && facts.length === 0 ? (
         <Card style={{ padding: 22 }}>
-          <Text style={{ color: theme.colors.ink, fontSize: 17 }}>No facts here yet</Text>
+          <Text style={{ color: theme.colors.ink, fontSize: 17 }}>
+            {conflicts ? 'No conflicting facts found' : 'No facts here yet'}
+          </Text>
           <Text style={{ color: theme.colors.mutedInk, marginTop: 8 }}>
-            {query ? 'Try a different search.' : 'Things your Brain learns will appear here.'}
+            {query
+              ? 'Try a different search.'
+              : conflicts
+                ? 'Show all facts to see your other memories.'
+                : 'Things your Brain learns will appear here.'}
           </Text>
         </Card>
       ) : null}
@@ -227,6 +332,14 @@ export function KnowledgeFacts({
                 }}
               />
             )}
+            {profile && !editing && fact.status === 'current' ? (
+              <Button
+                label="Make instruction"
+                variant="secondary"
+                disabled={saving}
+                onPress={() => promote(fact)}
+              />
+            ) : null}
             <Button
               label="Delete"
               variant="secondary"

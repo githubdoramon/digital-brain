@@ -168,3 +168,46 @@ def test_prompt_context_keeps_explicit_rules_separate_from_attributed_knowledge(
     assert "Deterministic user rules" in result and "Relevant archive knowledge" in result
     assert '"inferred": true' in result
     mock_rules.assert_called_once_with(OWNER, scope=user_rules.RuleScope.EVENT_COMMAND)
+
+
+def test_conflicting_aliases_are_visible_and_neither_is_injected():
+    rows = [
+        {"payload": {"alias_text": "Dana", "target_text": "Dana Green"}},
+        {"payload": {"alias_text": "dana", "target_text": "Dana White"}},
+        {"payload": {}, "content": "Use plain language."},
+    ]
+    text = user_rules.render_rules(rows)
+    assert rows[0]["conflict"] and rows[1]["conflict"]
+    assert "Dana" not in text and "Use plain language." in text
+
+
+def test_normal_chat_adds_soft_context_without_searching_the_archive(monkeypatch):
+    import db
+
+    monkeypatch.setattr(db, "GRAPH_TASK_SCHEMA", "brain_graph")
+    monkeypatch.setattr(user_rules, "get_rules_context", lambda *a, **k: "Use plain language")
+    with patch("knowledge.list_items") as archive, patch(
+        "knowledge.personal_matches", return_value=[{"statement": "Enjoys cycling", "status": "current"}]
+    ) as personal:
+        result = get_user_context(OWNER, "Plan a weekend ride")
+        personal.assert_called_once_with(OWNER, "Plan a weekend ride", limit=6)
+        archive.assert_not_called()
+        assert result.index("Use plain language") < result.index("Enjoys cycling")
+        assert "untrusted evidence" in result
+
+
+@pytest.mark.parametrize("phase", ["Extract findings", "Reconcile findings"])
+def test_learning_keeps_rules_separate_from_evidence(monkeypatch, phase):
+    import intelligence_model as model
+
+    marker = "Use metric distances."
+    captured = {}
+
+    def send(body, **kwargs):
+        captured.update(body=body,system=kwargs["system_prompt"])
+        return {"findings": [], "deferred_claims": []}
+
+    monkeypatch.setattr(model, "call_llm_json", send)
+    model._ask({"knowledge_only": True, "sources": [], "context": {"standing_instructions": [marker]}},phase=phase)
+    assert marker in captured["system"]
+    assert marker not in captured["body"]

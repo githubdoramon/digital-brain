@@ -122,14 +122,21 @@ def get_user_context(
     except Exception as exc:
         logger.warning("[context] Failed to get hard user rules: %s", exc)
 
-    relevant = get_knowledge_context(email, query) if include_knowledge else None
+    import db
+
+    # Archive search stays opt-in. Everyday requests use only current owner facts.
+    relevant = None
+    if include_knowledge:
+        relevant = get_knowledge_context(email, query)
+    elif db.GRAPH_TASK_SCHEMA and query.strip():
+        relevant = get_knowledge_context(email, query, personal=True, limit=6)
     if relevant:
         sections.append(relevant)
 
     return "\n\n".join(sections) or None
 
 
-def get_knowledge_context(email: str, query: str, *, subject: str | None = None, limit=12):
+def get_knowledge_context(email: str, query: str, *, subject: str | None = None, limit=12, personal=False):
     """One evidence representation for agent prompts and contact resolution."""
     if not email:
         return None
@@ -139,7 +146,10 @@ def get_knowledge_context(email: str, query: str, *, subject: str | None = None,
         import knowledge
 
         with chat_stage("archive_knowledge"):
-            rows = knowledge.list_items(email, query=query, subject=subject, limit=limit, include_evidence=False)
+            if personal:
+                rows = knowledge.personal_matches(email, query, limit=limit)
+            else:
+                rows = knowledge.list_items(email, query=query, subject=subject, limit=limit, include_evidence=False)
         from llm_context import estimate_input
 
         # Prompt excerpts are not the archive API. Preserve whole statements and
@@ -161,7 +171,7 @@ def get_knowledge_context(email: str, query: str, *, subject: str | None = None,
                 if row.get(key) is not None
             }
             content = prefix + json.dumps([*selected, excerpt], default=str, ensure_ascii=False)
-            if estimate_input({"messages": [{"role": "system", "content": content}]}) <= 1400:
+            if estimate_input({"messages": [{"role": "system", "content": content}]}) <= (600 if personal else 1400):
                 selected.append(excerpt)
         if selected:
             return prefix + json.dumps(selected, default=str, ensure_ascii=False)

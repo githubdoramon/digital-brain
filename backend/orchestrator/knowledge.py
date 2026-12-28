@@ -217,7 +217,7 @@ def vector_for(text):
 
 def list_items(
     owner, *, query=None, subject=None, limit=40, offset=0, include_deleted=False, profile=False, include_manifest=False,
-    contact_only=False, include_evidence=True, sort_order="relevance",
+    contact_only=False, include_evidence=True, sort_order="relevance", conflicts_only=False,
 ):
     """One lexical/entity search with semantic fallback; all paths retain owner boundaries."""
     import intelligence
@@ -278,6 +278,7 @@ def list_items(
             SELECT FROM {candidate_subjects} s WHERE s.knowledge_id=k.knowledge_id
               AND (s.subject_ref LIKE 'contact:%%' OR s.subject_ref LIKE 'identity:%%')
         """
+        soft_only = "AND NOT EXISTS (SELECT FROM graph_instructions i WHERE i.knowledge_id=k.knowledge_id)" if graph else ""
         contact_scope = f"""
             AND k.status='current' AND (k.valid_until IS NULL OR k.valid_until >= NOW())
             AND EXISTS ({contact_subject})
@@ -306,8 +307,10 @@ def list_items(
                 SELECT k.knowledge_id,k.manual,k.importance,k.updated_at,k.embedding,k.search_text{graph_fields}
                 FROM {candidates} k
                 WHERE k.user_email=%(owner)s AND (%(include_deleted)s OR k.deleted_at IS NULL)
+                {soft_only}
                 {contact_scope}
-                AND (NOT %(profile)s OR k.category NOT IN ('experience','observation','compatibility','decision'))
+                AND (NOT %(conflicts_only)s OR k.status='conflicted')
+                AND (NOT %(profile)s OR %(conflicts_only)s OR k.category NOT IN ('experience','observation','compatibility','decision'))
                 AND (%(subject)s::text IS NULL OR k.knowledge_id IN (
                     SELECT s.knowledge_id FROM {candidate_subjects} s
                     WHERE s.subject_ref=%(subject)s OR s.subject_ref IN (SELECT 'identity:'||i.identity_id
@@ -354,6 +357,7 @@ def list_items(
                 "owner": owner,
                 "include_deleted": include_deleted,
                 "profile": profile,
+                "conflicts_only": conflicts_only,
                 "subject": subject,
                 "query": query,
                 "words": words,
@@ -571,6 +575,10 @@ def ambiguous_candidates(finding, context, evidence):
             and re.search(r"\b" + re.escape(first) + r"\b", text)
             and sum(c["display_name"].casefold().split()[:1] == [first] for c in people) > 1
         ):
+            import knowledge_naming
+
+            if knowledge_naming.applies(context.get("naming_binding"), ref, first, evidence, people):
+                continue
             return [contact_ref(c["contact_id"]) for c in people
                     if c["display_name"].casefold().split()[:1] == [first]]
     return []
@@ -715,3 +723,40 @@ def relink_contacts(cur, primary, duplicate):
     cur.execute(
         "UPDATE messaging_identities SET contact_id=%s WHERE contact_id=%s", (primary, duplicate)
     )
+
+
+def personal_matches(owner, query, *, limit=6):
+    """Rank current personal claims before the expensive visibility and premise checks."""
+    import intelligence
+
+    if not query.strip():
+        return []
+    vector = list(vector_for(query[:1500]) or [])
+    with get_conn(connect_timeout=2, options="-c statement_timeout=750 -c lock_timeout=150 -c jit=off") as conn, conn.cursor() as cur:
+        graph_knowledge.bind(cur, owner)
+        cur.execute("""
+            WITH candidates AS MATERIALIZED (
+                SELECT k.knowledge_id,v.assertion_id,v.version,v.qualifiers,
+                    to_tsvector('simple',v.qualifiers->>'statement') AS words,
+                    CASE WHEN k.embedding_version=v.version AND cardinality(k.embedding)=cardinality(%(vec)s::float8[])
+                      AND cardinality(k.embedding)>0 AND array_ndims(k.embedding)=1
+                      AND array_position(CASE WHEN array_ndims(k.embedding)=1 THEN k.embedding END,NULL) IS NULL
+                      THEN nullif(1-(k.embedding::vector <=> nullif(%(vec)s::float8[],'{}'::float8[])::vector),'NaN'::float8) END AS similarity
+                FROM graph_assertion_versions v JOIN graph_claim_keys k USING(assertion_id)
+                JOIN graph_scopes s ON s.scope_id=v.scope_id
+                WHERE s.owner_email=%(owner)s AND v.predicate='LEGACY_CLAIM'
+                  AND NOT v.archived_snapshot AND v.replaced_at IS NULL
+                  AND v.qualifiers->>'subject_ref'='self' AND v.qualifiers->>'status'='current'
+                  AND v.qualifiers->>'deleted_at' IS NULL AND (v.valid_during IS NULL OR v.valid_during @> now())
+                  AND NOT EXISTS(SELECT FROM graph_instructions i WHERE i.knowledge_id=k.knowledge_id)
+            ), ranked AS MATERIALIZED (
+                SELECT *, greatest(similarity,ts_rank(words,to_tsquery('simple',%(words)s))) AS score
+                FROM candidates WHERE similarity>=0.65 OR words @@ to_tsquery('simple',%(words)s)
+                ORDER BY score DESC, (qualifiers->>'importance')::int DESC NULLS LAST,assertion_id LIMIT 24
+            )
+            SELECT knowledge_id,qualifiers FROM ranked r
+            JOIN graph_readable_roots(ARRAY(SELECT assertion_id FROM ranked)) a ON a.node_id=r.assertion_id
+            WHERE graph_premises_current(r.assertion_id,r.version)
+            ORDER BY score DESC, (qualifiers->>'importance')::int DESC NULLS LAST,assertion_id LIMIT %(limit)s
+        """, {"owner": owner, "words": intelligence._query(query), "vec": vector, "limit": limit})
+        return [{**r["qualifiers"], "knowledge_id": r["knowledge_id"]} for r in cur.fetchall()]

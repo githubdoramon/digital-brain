@@ -514,6 +514,21 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
             contacts = list(
                 {c["contact_id"]: c for c in contacts + [dict(r) for r in cur.fetchall()]}.values()
             )
+        naming_options = []
+        primary = [r for r in batch if not r.get("supporting")]
+        if not extra_text and len(primary) == 1 and len(contacts) > 1:
+            import knowledge_naming
+
+            naming_options = knowledge_naming.choices(cur, owner, primary[0], contacts)
+            if naming_options or primary[0].get("pending_claim"):
+                cur.execute("""SELECT contact_id FROM contacts c WHERE contact_id=ANY(%s)
+                    AND EXISTS (SELECT FROM unnest(c.emails) a WHERE lower(a)=lower(%s))""",
+                    ([c["contact_id"] for c in contacts], owner))
+                own = {r["contact_id"] for r in cur.fetchall()}
+                if len(own) == 1:
+                    for c in contacts:
+                        if c["contact_id"] in own:
+                            c["is_owner"] = True
         subjects = ["identity:" + i for i in identities] + [contact_ref(c) for c in contact_ids] + ["self"]
         if graph_tasks.enabled():
             learning_activity.execute(
@@ -524,6 +539,7 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
                     FROM graph_assertion_versions v JOIN graph_claim_keys k USING(assertion_id)
                     JOIN graph_scopes scope ON scope.scope_id=v.scope_id
                     WHERE scope.owner_email=%s AND v.shape='claim' AND NOT v.archived_snapshot
+                      AND NOT EXISTS(SELECT FROM graph_instructions i WHERE i.knowledge_id=k.knowledge_id)
                       AND v.replaced_at IS NULL AND (v.qualifiers->>'subject_ref'=ANY(%s)
                         OR to_tsvector('simple',v.qualifiers->>'statement') @@ to_tsquery('simple',%s))
                 ), first_page AS MATERIALIZED (
@@ -557,6 +573,12 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
                 (owner, subjects, query),
             )
         knowledge = [dict(r) for r in cur.fetchall()]
+        instructions = []
+        if graph_tasks.enabled():
+            import user_rules
+
+            if rules := user_rules.learning_rules(cur, owner):
+                instructions.append(rules)
         if knowledge_only:
             tasks = []
         elif graph_tasks.enabled():
@@ -736,6 +758,8 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
     return {
         "entities": entities,
         "source_context": batch,
+        "naming_options": naming_options,
+        "standing_instructions": instructions,
         "people": people,
         "contacts": contacts,
         "contact_relationships": contact_relationships,
@@ -1865,6 +1889,7 @@ _GRAPH_BRIEFING_KNOWLEDGE = """
         WHERE k.user_email=%s AND k.deleted_at IS NULL
           AND k.updated_at >= now() - interval '1 day' AND k.status <> 'historical'
           AND (k.valid_until IS NULL OR k.valid_until >= now())
+          AND NOT EXISTS (SELECT FROM graph_instructions i WHERE i.knowledge_id=k.knowledge_id)
           AND NOT EXISTS (SELECT FROM graph_saved_waits w WHERE w.knowledge_id=k.knowledge_id)
     )
     SELECT statement,status,inferred,project_title FROM (

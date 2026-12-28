@@ -263,3 +263,132 @@ def test_pending_review_keeps_competing_contacts_and_reports_model_wait(database
     assert context["wait_review"] == {
         "decision": "waiting", "stage": "model", "visible_candidates": 2, "linked_sender": True,
     }
+
+
+@pytest.mark.parametrize("origin", ["explicit_alias", "preference", "disagree", "imported", "conflict", "other", "revoked",
+                                    "participant", "two_participants", "unlinked", "other_event", "discussed"])
+def test_shared_name_in_personal_event_uses_scoped_naming_context(database, monkeypatch, origin):
+    setup_owner(database)
+    with database() as conn:
+        conn.execute("ALTER TABLE events ADD COLUMN raw jsonb DEFAULT '{}'")
+        conn.execute("""INSERT INTO events(id,title,summary,start_date,is_cancelled)
+            VALUES('outing','Hike','Alex and I hiked up the hill.',now(),false)""")
+        if origin == "imported":
+            conn.execute("""UPDATE events SET raw='{"calendarProvider":"google"}'""")
+        conn.execute("UPDATE contacts SET display_name='Alex Robin Carter' WHERE contact_id='alex'")
+        conn.execute("""INSERT INTO contacts(contact_id,display_name) VALUES ('other','Alex Lake'),('me','Taylor')""")
+        conn.execute("UPDATE contacts SET emails=ARRAY[%s] WHERE contact_id='me'", (OWNER,))
+        conn.execute("INSERT INTO contact_relationships VALUES('marriage','alex','me','Spouse','Spouse')")
+        if origin in {"participant", "two_participants", "unlinked", "other_event", "discussed"}:
+            conn.execute("""UPDATE events SET raw='{"source":"proposed_events"}'""")
+            conn.execute("INSERT INTO event_contacts VALUES('outing','me')")
+            if origin == "other_event":
+                conn.execute("INSERT INTO events(id,title,start_date,is_cancelled) VALUES('elsewhere','Elsewhere',now(),false)")
+                conn.execute("INSERT INTO event_contacts VALUES('elsewhere','alex')")
+            else:
+                conn.execute("INSERT INTO event_contacts VALUES('outing','alex')")
+            if origin == "two_participants":
+                conn.execute("INSERT INTO event_contacts VALUES('outing','other')")
+        elif origin == "preference":
+            conn.execute("""INSERT INTO intelligence_knowledge
+                (knowledge_id,user_email,subject_ref,predicate,statement,status,context,evidence,category)
+                VALUES('pref',%s,'self','nickname','By Alex I mean Alex Carter.','current','personal','[]','preference')""",
+                         (OWNER,))
+        else:
+            conn.execute("""INSERT INTO user_facts(fact_id,user_email,fact_mode,rule_type,rule_payload)
+                VALUES('rule',%s,'hard_rule','entity_alias','{"alias_text":"Alex","target_text":"Alex Carter"}')""",
+                         (OTHER if origin == "other" else OWNER,))
+        if origin == "conflict":
+            conn.execute("""INSERT INTO user_facts(fact_id,user_email,fact_mode,rule_type,rule_payload)
+                VALUES('second',%s,'hard_rule','entity_alias','{"alias_text":"Alex","target_text":"Alex Lake"}')""",
+                         (OWNER,))
+    row = {"kind": "event", "entity_id": "outing", "source_id": 1, "part": 0, "ref": "1:0",
+           "text": "Alex and I hiked up the hill.", "payload": {}, "actionable": False}
+    if origin == "discussed":
+        row["text"] = "We discussed Alex who stayed home."
+    row["pending_claim"] = {**deferred(row["ref"])["deferred_claims"][0],
+                            "candidate_refs": ["contact:alex", "contact:other"]}
+    calls = []
+
+    def extract(body, **kwargs):
+        payload = json.loads(body)
+        checking = "candidates" in payload
+        calls.append(checking)
+        assert ("wait_outcome" in kwargs["system_prompt"]) == (not checking)
+        assert any(c.get("is_owner") for c in payload["context"]["contacts"])
+        assert payload["context"]["contact_relationships"]
+        result = {"findings": [{**finding(row), "subject_ref": "contact:alex",
+                                "statement": "Alex hiked up the hill.",
+                                "evidence": [{"ref": row["ref"], "span_index": 0, "quote": None}]}],
+                  "deferred_claims": []}
+        if not checking:
+            result["wait_outcome"] = "resolved"
+        if origin in ("imported", "conflict", "other", "two_participants", "other_event"):
+            assert "naming_options" not in payload
+        else:
+            option, = payload["naming_options"]
+            assert option["contact_ref"] == "contact:alex"
+            result["naming_choice"] = 0 if checking and origin == "disagree" else 1
+            if origin in {"participant", "unlinked", "discussed"}:
+                assert option["origin"] == "event_participant"
+            if origin == "discussed":
+                result["naming_choice"] = 0
+            if checking and origin == "unlinked":
+                with database() as conn:
+                    conn.execute("DELETE FROM event_contacts WHERE contact_id='alex'")
+            if checking and origin == "revoked":
+                with database() as conn:
+                    conn.execute("DELETE FROM user_facts WHERE fact_id='rule'")
+        return result
+
+    monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
+    context, items = intelligence_model.analyze(OWNER, [row], knowledge_only=True)
+    assert calls == [False, True]
+    assert bool(items) == (origin in ("explicit_alias", "preference", "participant"))
+    assert context["wait_outcome"] == ("resolved" if items else "waiting")
+
+
+@pytest.mark.parametrize("second_stage", ["retained", "empty", "deferred"])
+def test_repair_reextracts_invalid_wait_decision_before_reconciliation(database, monkeypatch, second_stage):
+    import intelligence
+    from tests.test_intelligence import FUTURE, ingest
+
+    setup_owner(database)
+    ingest(database, body="Alex Carter received the quote.")
+    row = intelligence.next_batch(OWNER, FUTURE)[0]
+    row["pending_claim"] = deferred(row["ref"])["deferred_claims"][0]
+    calls = []
+
+    def extract(body, **kwargs):
+        payload = json.loads(body)
+        calls.append("candidates" in payload)
+        if len(calls) == 1:
+            return {"findings": [finding(row)]}
+        if "candidates" not in payload:
+            assert payload["validation_feedback"]["details"]["reason"] == "missing_wait_decision"
+            return {"findings": [finding(row)], "wait_outcome": "resolved"}
+        if second_stage == "deferred":
+            return deferred(row["ref"]) | {"findings": []}
+        return {"findings": [finding(row)] if second_stage == "retained" else []}
+
+    monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
+    ctx, items = intelligence_model.analyze(OWNER, [row], knowledge_only=True)
+    assert calls == [False, False, True]
+    assert bool(items) == (second_stage == "retained")
+    assert ctx["wait_review"]["stage"] == ("validated" if items else "reconciliation_" + second_stage)
+
+
+def test_saved_naming_default_does_not_transfer_to_other_speakers_or_competing_names():
+    import knowledge_naming
+
+    contacts = [{"contact_id": "a", "display_name": "Alex Carter"},
+                {"contact_id": "b", "display_name": "Alex Lake"}]
+    for outgoing, forwarded in [(True, True), (False, False), (True, None)]:
+        row = {"kind": "message", "text": "Alex called today.",
+               "payload": {"outgoing": outgoing, "forwarded": forwarded}}
+        assert not knowledge_naming.choices(None, OWNER, row, contacts)
+    binding = {"name": "alex", "contact_ref": "contact:a", "source_ref": "1:0"}
+    evidence = [{"source_id": 1, "part": 0, "quote": "Alex Lake called today."}]
+    assert not knowledge_naming.applies(binding, "contact:a", "Alex", evidence, contacts)
+    evidence = [{"source_id": 2, "part": 0, "quote": "Alex called today."}]
+    assert not knowledge_naming.applies(binding, "contact:a", "Alex", evidence, contacts)

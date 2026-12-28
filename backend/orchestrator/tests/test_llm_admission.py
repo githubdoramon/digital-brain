@@ -373,28 +373,51 @@ def test_queued_worker_wakes_on_release_before_database_poll(monkeypatch):
     assert calls == [0.25]
 
 
-def test_waiting_summary_refreshes_position_without_reclaiming(monkeypatch):
-    import knowledge_jobs
-
-    clock = [0]
-    monkeypatch.setattr(gate.time, "monotonic", lambda: clock[0])
+def test_preparation_does_not_reserve_fifo_and_ready_request_wakes(monkeypatch):
     monkeypatch.setattr(gate, "_STATES", {})
-    db = MagicMock()
-    monkeypatch.setattr(knowledge_jobs, "get_conn", db)
-    with gate.background_work("intelligence"):
+    prepared = threading.Event()
+    queued = threading.Event()
+    completed = threading.Event()
+    wait = gate._AVAILABLE.wait
+
+    def observe(timeout):
+        queued.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(gate._AVAILABLE, "wait", observe)
+
+    def prepare():
+        with gate.background_work("summaries", prepared_wait=5):
+            prepared.set()
+            assert start.wait(2)
+            with gate.request_slot(ENDPOINT):
+                completed.set()
+
+    start = threading.Event()
+    thread = threading.Thread(target=prepare)
+    thread.start()
+    assert prepared.wait(2)
+    with gate.background_work("knowledge"):
         with gate.request_slot(ENDPOINT):
-            pass
-        for now in range(0, 91, 10):
-            clock[0] = now
-            assert not knowledge_jobs.summarize_once(["owner@example.test"])
-            with gate.background_work("knowledge"):
-                assert not gate.background_ready()
-        db.assert_called_once()
+            start.set()
+            assert queued.wait(2)
+            assert gate.status()[0]["waiting_order"] == ["summaries"]
+            assert not completed.is_set()
         gate.release_after_inference()
-        with gate.background_work("knowledge"):
-            assert not gate.background_ready()
-        with gate.background_work("summaries"):
-            assert gate.background_ready()
+        assert completed.wait(2)
+    thread.join(2)
+    assert not thread.is_alive()
+    assert not gate.status()[0]["waiting_order"]
+
+
+def test_prepared_timeout_leaves_no_queue_entry(monkeypatch):
+    monkeypatch.setattr(gate, "_STATES", {})
+    with gate.background_work("other"), gate.request_slot(ENDPOINT):
+        with gate.background_work("knowledge", prepared_wait=0.01):
+            with pytest.raises(gate.BackgroundDeferred) as exc, gate.request_slot(ENDPOINT):
+                pytest.fail("busy provider")
+            assert exc.value.reason == "background_busy"
+            assert not gate.status()[0]["waiting_order"]
 
 
 def test_idle_time_distinguishes_workflow_gaps_and_queue_handoff(monkeypatch):

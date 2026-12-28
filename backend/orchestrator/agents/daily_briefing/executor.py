@@ -114,7 +114,7 @@ def _get_daily_briefing_user_context(user_email: str | None, query: str) -> str:
     if self_ctx:
         parts.append(self_ctx)
 
-    facts_ctx = get_user_context(user_email, query, include_knowledge=True)
+    facts_ctx = get_user_context(user_email, query, scope="daily_briefing", include_knowledge=True)
     if facts_ctx:
         parts.append(facts_ctx)
 

@@ -46,6 +46,7 @@ def create_knowledge_router():
         limit: int = Query(40, ge=1, le=100),
         offset: int = Query(0, ge=0),
         profile: bool = False,
+        conflicts_only: bool = False,
         user=Depends(get_current_user),
     ):
         return {
@@ -56,6 +57,7 @@ def create_knowledge_router():
                 limit=limit,
                 offset=offset,
                 profile=profile,
+                conflicts_only=conflicts_only,
             )
         }
 
