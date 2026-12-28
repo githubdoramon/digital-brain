@@ -6,6 +6,7 @@ from typing import Any
 
 import async_jobs
 import contacts as contacts_service
+import llm_admission
 from db import record_job_owner
 from graph_request_context import as_viewer
 from observability.logger import get_runtime_logger
@@ -152,4 +153,4 @@ def _worker_loop() -> None:
         if processed:
             time.sleep(0)
         else:
-            _STOP_EVENT.wait(POLL_SECONDS)
+            llm_admission.wait_for_poll(_STOP_EVENT, "contact_tag_jobs", POLL_SECONDS)

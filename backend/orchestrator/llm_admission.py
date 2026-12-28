@@ -55,6 +55,23 @@ class _State:
         elapsed = max(0, now - self.measured_at)
         if not self.active_requests:
             self.seconds["idle"] += elapsed
+            # Partition idle seconds by what the admission gate was doing.
+            # Queue totals themselves overlap both idle and active requests.
+            start = self.measured_at
+            if self.holding_lane:
+                self.seconds["idle.held." + self.holding_lane] += elapsed
+            else:
+                until = max(self.cooldown_until, self.last_background + RESERVATION_SECONDS
+                            if self.foreground_turns else 0)
+                blocked = min(elapsed, max(0, until - start))
+                self.seconds["idle.priority_or_cooldown"] += blocked
+                start += blocked
+                for lane, deadline in self.waiting.items():
+                    duration = max(0, min(deadline, now) - start)
+                    if duration:
+                        self.seconds["idle.head." + lane] += duration
+                        start += duration
+                self.seconds["idle.no_queue"] += max(0, now - start)
         for lane, count in self.active_requests.items():
             self.seconds["request." + lane] += count * elapsed
         for lane, deadline in self.waiting.items():
@@ -78,11 +95,13 @@ def foreground_work(endpoint=None):
         return
     with _LOCK:
         state = _state(endpoint or os.getenv("LLM_BASE_URL", ""))
+        state.account(time.monotonic())
         state.foreground_turns += 1
     try:
         yield
     finally:
         with _LOCK:
+            state.account(time.monotonic())
             state.foreground_turns -= 1
 
 
@@ -128,6 +147,7 @@ def background_work(lane="background", *, poll_seconds=0, before_request=None):
     finally:
         with _LOCK:
             if session["held"] is not None:
+                session["held"].account(time.monotonic())
                 session["held"].background = False
                 session["held"].holding_lane = None
                 session["held"].waiting.pop(lane, None)
@@ -160,8 +180,11 @@ def wait_for_poll(stop, lane, interval):
     while (remaining := deadline - time.monotonic()) > 0:
         with _LOCK:
             state = _STATES.get(endpoint)
+            now = time.monotonic()
+            if state is not None:
+                _expire_waiters(state, now)
             queued = state is not None and lane in state.waiting
-            if queued and not _blocked(state, time.monotonic(), lane):
+            if queued and not _blocked(state, now, lane):
                 return
         if stop.wait(min(remaining, 0.25) if queued else remaining):
             return
@@ -181,6 +204,7 @@ def release_after_inference():
     session = _SESSION.get()
     with _LOCK:
         if session and (state := session["held"]) is not None:
+            state.account(time.monotonic())
             state.background = False
             state.holding_lane = None
             session["held"] = None
@@ -217,10 +241,17 @@ def _state(endpoint):
     return _STATES.setdefault(endpoint.rstrip("/"), _State())
 
 
+def _expire_waiters(state, now):
+    stale = [name for name, deadline in state.waiting.items() if deadline <= now]
+    if stale:
+        state.account(now)
+        for name in stale:
+            state.waiting.pop(name)
+
+
 def _register(state, lane, now):
     state.account(now)
-    for stale in [name for name, deadline in state.waiting.items() if deadline <= now]:
-        state.waiting.pop(stale, None)
+    _expire_waiters(state, now)
     session = _SESSION.get()
     lifetime = session["waiter_seconds"] if session else 60
     # Replacing a value retains insertion order: refreshing must not requeue it.

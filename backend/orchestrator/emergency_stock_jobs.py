@@ -7,6 +7,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import async_jobs
+import llm_admission
 from agents.emergency_stock.executor import handle_emergency_stock_request
 from observability.logger import get_runtime_logger
 from scheduled_jobs import EMERGENCY_STOCK
@@ -151,7 +152,7 @@ def _worker_loop() -> None:
         if processed:
             time.sleep(0)
         else:
-            _STOP_EVENT.wait(POLL_SECONDS)
+            llm_admission.wait_for_poll(_STOP_EVENT, "emergency_stock_jobs", POLL_SECONDS)
 
 
 def _as_utc(value: datetime) -> datetime:

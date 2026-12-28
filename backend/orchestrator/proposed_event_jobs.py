@@ -6,6 +6,7 @@ from datetime import date, datetime, timezone
 from typing import Any
 
 import async_jobs
+import llm_admission
 import proposed_events
 from notifications import PROPOSED_EVENTS_READY_NOTIFICATION_TYPE, send_notification_to_user
 from observability.logger import get_runtime_logger
@@ -246,7 +247,7 @@ def _worker_loop() -> None:
         if processed:
             time.sleep(0)
         else:
-            _STOP_EVENT.wait(POLL_SECONDS)
+            llm_admission.wait_for_poll(_STOP_EVENT, "proposed_event_jobs", POLL_SECONDS)
 
 
 def _send_ready_notification(user_email: str, result: dict[str, Any]) -> None:

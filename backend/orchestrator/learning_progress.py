@@ -177,12 +177,13 @@ def _learning(cur, owner):
 
 def _summaries(cur, owner):
     cur.execute(
-        """WITH subjects AS (
+        f"""WITH subjects AS (
             SELECT *, CASE WHEN version=rendered_version THEN 'processed'
                 WHEN lease_until>NOW() THEN 'running'
                 WHEN history_dirty AND dirty_since>NOW()-INTERVAL '15 minutes' THEN 'delayed'
                 WHEN next_attempt_at>NOW() AND error_code IS NOT NULL THEN 'retrying'
-                WHEN next_attempt_at>NOW() THEN 'delayed' ELSE 'ready' END AS phase
+                WHEN {learning_ownership.SUMMARY_REPEAT_DELAY_SQL} THEN 'delayed'
+                WHEN NOT history_dirty AND next_attempt_at>NOW() THEN 'delayed' ELSE 'ready' END AS phase
             FROM knowledge_summaries WHERE user_email=%s
         ) SELECT phase,error_code,COUNT(*) AS count,MAX(last_success_at) AS last_success_at,
             MIN(next_attempt_at) FILTER (WHERE phase='retrying') AS next_retry_at

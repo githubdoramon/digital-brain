@@ -293,7 +293,7 @@ def list_items(
             "valid_until,inferred,inference_reason,category,context,revision,updated_at"
         )
         if manifest and not include_evidence:
-            columns += ",assertion_id"
+            columns += ",assertion_id,graph_version"
         rank_fields = {
             "oldest": ("updated_at ASC", "knowledge_id"),
             "newest": ("updated_at DESC", "knowledge_id"),

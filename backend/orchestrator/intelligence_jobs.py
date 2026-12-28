@@ -416,7 +416,7 @@ def _loop():
             logger.warning("[intelligence] worker_tick_failed error=%s sqlstate=%s",
                            type(exc).__name__, getattr(exc, "sqlstate", None))
             processed = False
-        _STOP.wait(1 if processed else POLL_SECONDS)
+        llm_admission.wait_for_poll(_STOP, "intelligence", 1 if processed else POLL_SECONDS)
 
 
 def start_worker():

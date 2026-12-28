@@ -230,6 +230,8 @@ def compact_context(context, *, extraction=False, query="", anchors=(), work_gra
                     (row["from_contact_id"], row["to_contact_id"])
                 ))
             if section == "contacts":
+                # Explicit review candidates must survive the section byte budget.
+                score += 2000 * (item["subject_ref"] in anchors)
                 score += 20 * (row["contact_id"] in named_contacts)
                 score += 10 * (row["contact_id"] in related_contacts)
             if row.get("graph_link") or row.get("is_proposal") or (section == "projects" and row.get("linked_source")):
@@ -273,6 +275,8 @@ def fit_payload(payload, budget, system, response_format):
         context.get("people", []),
         context.get("contact_relationships", []),
     )
+    pinned.update(ref.removeprefix("contact:") for ref in
+                  payload.get("pending_claim", {}).get("candidate_refs", []))
     if answer := payload.get("confirmed_wait_ref"):
         pinned.add(answer.removeprefix("contact:"))
     for candidate in payload.get("candidates", []):

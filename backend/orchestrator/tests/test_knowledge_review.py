@@ -173,6 +173,9 @@ def test_verified_author_supports_only_original_incoming_messages(
     expected = not (outgoing or forwarded)
     assert calls == (["contact:alex"] if expected else [None]) * 2
     assert bool(items) == expected
+    assert context["wait_review"]["decision"] == "resolved"
+    assert context["wait_review"]["linked_sender"] is expected
+    assert context["wait_review"]["stage"] == ("validated" if expected else "confirmed_contact")
     assert context["wait_outcome"] == ("resolved" if expected else "waiting")
 
 
@@ -229,3 +232,34 @@ def test_recheck_respects_archive_and_sweep_limit(review, database):
             ]
             is None
         )
+
+
+def test_pending_review_keeps_competing_contacts_and_reports_model_wait(database, monkeypatch):
+    import intelligence
+    from tests.test_intelligence import FUTURE, ingest
+
+    setup_owner(database)
+    ingest(database, body="They prefer quiet keyboards.", outgoing=False, forwarded=False)
+    with database() as conn:
+        conn.execute("""INSERT INTO contacts(contact_id, display_name)
+            SELECT 'a'||i, 'Participant '||i FROM generate_series(1,55) i""")
+        conn.execute("INSERT INTO contacts(contact_id,display_name) VALUES ('contact:z','Alex West')")
+        conn.execute("UPDATE messaging_identities SET contact_id='alex' WHERE NOT is_self")
+    batch = intelligence.next_batch(OWNER, FUTURE)
+    row = batch[0]
+    row["payload"]["confirmed_contact_ids"] = [f"a{i}" for i in range(1, 56)]
+    row["pending_claim"] = deferred(row["ref"])["deferred_claims"][0]
+    row["pending_claim"]["candidate_refs"] = ["contact:contact:z", "contact:a55"]
+
+    def extract(body, **kwargs):
+        payload = json.loads(body)
+        supplied = {c["subject_ref"] for c in payload["context"]["contacts"]}
+        assert {"contact:contact:z", "contact:a55", "contact:alex"} <= supplied
+        return {"findings": [], "deferred_claims": [], "wait_outcome": "waiting"}
+
+    monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
+    context, items = intelligence_model.analyze(OWNER, batch, knowledge_only=True)
+    assert not items
+    assert context["wait_review"] == {
+        "decision": "waiting", "stage": "model", "visible_candidates": 2, "linked_sender": True,
+    }

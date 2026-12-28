@@ -191,4 +191,4 @@ def _worker_loop() -> None:
         if processed:
             time.sleep(0)
         else:
-            _STOP_EVENT.wait(POLL_SECONDS)
+            llm_admission.wait_for_poll(_STOP_EVENT, "document_enhancement_jobs", POLL_SECONDS)

@@ -707,3 +707,30 @@ reevaluate permissions on every statement. The shared link query checks the
 assertion and both endpoints before returning a relationship. Claim writes
 disable JIT locally. For writes taking at least a second, `slow_claim_write`
 records the operation type and the number of related subjects and citations.
+
+### Pipeline timing and identity reviews
+
+For current changes arriving within a minute of successful summary publication,
+keep the existing invalidation immediate and combine writes until that minute
+ends. The deadline is relative to publication, so further writes cannot move it.
+History retains its first-dirty window and errors retain their retry schedules.
+Summary inputs omit citation bodies and vectors while keeping assertion versions
+and manifests for validation. The completion log records whether the subject was
+published within 15 minutes, history status and the number of version changes.
+
+Embedding selection orders missing or outdated owner keys before checking the
+protected graph view one key at a time. Both selection and publication require
+current visibility. Publication also requires the same graph version and a
+still-missing vector. Compare index_candidate and index_result separately.
+
+For pending questions, prioritize confirmed contacts, competing candidates and
+source speakers in bounded retrieval. A sender link establishes authorship only.
+The local wait_decision event records the model decision, validation stage and
+committed outcome without question text or identifiers. A waiting model decision
+differs from a proposed resolution rejected during reconciliation, validation,
+citation checks or persistence.
+
+Queued workers check admission every 250 ms in memory while waiting for a turn.
+Unqueued workers retain their usual polling interval. The idle.* counters break
+down idle time by held session, eligible queue head, foreground priority or
+cooldown, and empty queue. Queued seconds overlap requests and other queues.

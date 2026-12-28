@@ -469,6 +469,7 @@ def process_once(owners):
                 deferred = {c["ref"] for c in claims}
                 seen = [r["ref"] for r in eligible if r["source_id"] in current]
                 statuses = []
+                reviews = []
                 for item in jobs:
                     ref = f"{item['source_id']}:{item['part']}"
                     if item.get("wait"):
@@ -479,6 +480,11 @@ def process_once(owners):
                             "facts_created", "facts_updated", "facts_supported"
                         )):
                             outcome = "waiting"
+                        if review := context.get("wait_review"):
+                            stage = review["stage"]
+                            if stage == "validated" and outcome == "waiting":
+                                stage = "no_fact_written"
+                            reviews.append((review, stage, outcome))
                         knowledge_waits.finish(cur, item, outcome, seen, claims)
                         status = knowledge_waits.status(cur, item)
                     elif ref in deferred and ref in seen:
@@ -504,6 +510,11 @@ def process_once(owners):
                 receipted = time.monotonic()
                 conn.commit()
                 end = time.monotonic()
+                for review, stage, outcome in reviews:
+                    logger.info(
+                        "[learning] wait_decision model=%s stage=%s outcome=%s visible_candidates=%d linked_sender=%s",
+                        review["decision"], stage, outcome, review["visible_candidates"], review["linked_sender"],
+                    )
                 if end - commit_started >= 1:
                     logger.info(
                         "[learning] slow_commit parts=%d findings=%d check_ms=%.0f apply_ms=%.0f "
@@ -608,7 +619,10 @@ def summarize_once(owners):
     with get_conn() as conn, conn.cursor() as cur:
         learning_activity.execute(
             cur, "summary_candidate",
-            """SELECT *,pg_current_snapshot()::text AS read_snapshot FROM knowledge_summaries WHERE user_email=ANY(%s)
+            f"""SELECT *,pg_current_snapshot()::text AS read_snapshot,
+                coalesce(last_success_at>NOW()-INTERVAL '15 minutes',false) AS repeat_15m
+            FROM knowledge_summaries WHERE user_email=ANY(%s)
+            AND NOT {learning_ownership.SUMMARY_REPEAT_DELAY_SQL}
             AND version<>rendered_version
             AND ((NOT history_dirty AND next_attempt_at<=NOW()) OR
                 (history_dirty AND dirty_since<=NOW()-INTERVAL '15 minutes'
@@ -641,7 +655,9 @@ def summarize_once(owners):
         facts = []
         pins = []
         budget = 14000
-        for f in knowledge.list_items(row["user_email"], subject=row["subject_ref"], limit=80, include_manifest=True):
+        for f in knowledge.list_items(
+            row["user_email"], subject=row["subject_ref"], limit=80, include_manifest=True, include_evidence=False
+        ):
             if f["status"] == "historical":
                 continue
             item = {
@@ -723,10 +739,14 @@ def summarize_once(owners):
                         raise ValueError("summary_basis_changed")
             conn.commit()
         logger.info(
-            "[knowledge] summary_completed published=%s facts=%d elapsed_s=%.1f",
+            "[knowledge] summary_completed published=%s facts=%d elapsed_s=%.1f "
+            "repeat_15m=%s history=%s version_delta=%d",
             published,
             len(facts),
             time.monotonic() - started,
+            row["repeat_15m"],
+            row["history_dirty"],
+            row["version"] - row["rendered_version"],
         )
         code = None
     except llm_admission.BackgroundDeferred as exc:

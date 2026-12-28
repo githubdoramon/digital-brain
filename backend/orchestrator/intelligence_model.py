@@ -521,7 +521,8 @@ def _ask(payload, *, phase):
                     + finding.get("related_subjects", [])
                     if value
                 } | _candidate_contact_refs(payload.get("candidates", []))
-                | set(payload.get("pending_claim", {}).get("candidate_refs", [])),
+                | set(payload.get("pending_claim", {}).get("candidate_refs", []))
+                | ({payload["confirmed_wait_ref"]} if payload.get("confirmed_wait_ref") else set()),
             ),
         }
     try:
@@ -1043,6 +1044,9 @@ def _reconcile(owner, batch, payload, candidates, context, *, snapshot=None):
     _merge_context(related, {"contact_relationships": [
         row for row in matching_edges if row["relationship_id"] not in loaded_edges
     ]})
+    anchors.update(payload.get("pending_claim", {}).get("candidate_refs", []))
+    if answer := payload.get("confirmed_wait_ref"):
+        anchors.add(answer)
     anchors.update(contact_anchors)
     anchors.update(contact_ref(row[key]) for row in matching_edges for key in ("from_contact_id", "to_contact_id"))
     for section, field, prefix in (
@@ -1313,7 +1317,15 @@ status update about a different item, ambiguous reply, or partial delivery leave
 def _extract_candidates(payload, context, eligible):
     candidates = _ask(
         payload,
-        phase="Extract supported candidates from primary_refs. Every finding must cite a primary source; other sources only clarify it. Check supplied project goals first. For records directly about an existing project use kind=project_link with its project_id, existing_id=null and confidence=high. Empty findings is valid.",
+        phase=(
+            "Extract only the pending fact. Reassess the original text independently of the question. "
+            "Compare all visible candidates. Cite the span naming the person as well as the fact when "
+            "a full name disambiguates them. For an original first-person statement use the verified "
+            "speaker identity. A linked sender does not identify a third party, quoted or forwarded author. "
+            "Neither a single candidate nor attendance proves identity. Return waiting if still ambiguous."
+            if payload.get("pending_claim") else
+            "Extract supported candidates from primary_refs. Every finding must cite a primary source; other sources only clarify it. Check supplied project goals first. For records directly about an existing project use kind=project_link with its project_id, existing_id=null and confidence=high. Empty findings is valid."
+        ),
     )
     if (
         (len(candidates["findings"]) >= intelligence.MAX_FINDINGS or len(candidates.get("deferred_claims", [])) >= 64)
@@ -1498,6 +1510,7 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
         findings = intelligence.validate_findings(
             expand_citations(candidates, eligible), eligible, context, knowledge_only=knowledge_only
         )
+        controller_deferred = any(c["ref"] in primary_refs for c in context.get("deferred_claims", []))
         context.setdefault("deferred_claims", []).extend(candidates.get("deferred_claims", []))
     except ValueError as exc:
         # The controller has static rejection codes; dates can raise errors containing data.
@@ -1648,9 +1661,19 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
             f["document_review"] = True
     if pending:
         reviewed = [f for f in reviewed if f["kind"] == "knowledge"]
+        primary = next(s for s in sources if s["ref"] == pending["ref"])
+        stage = "model"
+        if context["wait_outcome"] == "resolved":
+            if controller_deferred:
+                stage = "controller_ambiguous"
+            elif context["deferred_claims"] or not candidates["findings"]:
+                stage = "reconciliation"
+            elif not reviewed:
+                stage = "primary_evidence"
+            else:
+                stage = "validated"
         if answer := pending.get("confirmed_wait_ref"):
             allowed = {answer}
-            primary = next(s for s in sources if s["ref"] == pending["ref"])
             if primary["metadata"].get("sender_contact_ref") == answer:
                 allowed.add("identity:" + primary["metadata"]["identity_id"])
             reviewed = [
@@ -1658,10 +1681,19 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
                 and allowed.intersection((f["subject_ref"], *f.get("related_subjects", [])))
                 and any(f"{e['source_id']}:{e['part']}" == pending["ref"] for e in f["evidence"])
             ]
+            if not reviewed and stage == "validated":
+                stage = "confirmed_contact"
         if required := set(payload.get("clarification_refs", [])):
             reviewed = [f for f in reviewed if required.intersection(
                 f"{e['source_id']}:{e['part']}" for e in f["evidence"]
             )]
+            if not reviewed and stage == "validated":
+                stage = "clarification_evidence"
+        context["wait_review"] = {
+            "decision": context["wait_outcome"], "stage": stage,
+            "visible_candidates": len(visible.intersection(payload["pending_claim"].get("candidate_refs", []))),
+            "linked_sender": bool(primary["metadata"].get("sender_contact_ref")),
+        }
         if context["deferred_claims"] or (context["wait_outcome"] == "resolved" and not reviewed):
             context["wait_outcome"] = "waiting"
             reviewed = []

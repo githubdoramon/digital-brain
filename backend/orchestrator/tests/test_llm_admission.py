@@ -395,3 +395,44 @@ def test_waiting_summary_refreshes_position_without_reclaiming(monkeypatch):
             assert not gate.background_ready()
         with gate.background_work("summaries"):
             assert gate.background_ready()
+
+
+def test_idle_time_distinguishes_workflow_gaps_and_queue_handoff(monkeypatch):
+    clock = [0]
+    monkeypatch.setattr(gate, "_STATES", {})
+    monkeypatch.setattr(gate.time, "monotonic", lambda: clock[0])
+    with gate.background_work("analysis"):
+        with gate.request_slot(ENDPOINT):
+            clock[0] = 4
+        with gate.background_work("summaries"):
+            assert not gate.background_ready()
+        clock[0] = 7
+        gate.release_after_inference()
+        clock[0] = 9
+        with gate.background_work("summaries"):
+            assert gate.background_ready()
+    clock[0] = 10
+    row, = gate.drain_utilization()
+    assert row["idle.held.analysis"] == 3
+    assert row["idle.head.summaries"] == 2
+    assert row["idle.no_queue"] == 1
+    assert sum(v for k, v in row.items() if k.startswith("idle.")) == row["idle"] == 6
+
+
+def test_wait_for_poll_unblocks_when_preceding_lane_expires(monkeypatch):
+    clock = [0]
+    monkeypatch.setattr(gate, "_STATES", {})
+    monkeypatch.setattr(gate.time, "monotonic", lambda: clock[0])
+    with gate.request_slot(ENDPOINT):
+        with gate.background_work("gone"):
+            assert not gate.background_ready()
+        clock[0] = 59.9
+        with gate.background_work("event_tag_jobs"):
+            assert not gate.background_ready()
+    stop = MagicMock()
+    def advance(delay):
+        clock[0] += delay
+        return False
+    stop.wait.side_effect = advance
+    gate.wait_for_poll(stop, "event_tag_jobs", 30)
+    stop.wait.assert_called_once_with(0.25)

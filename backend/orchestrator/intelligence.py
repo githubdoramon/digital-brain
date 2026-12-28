@@ -453,13 +453,19 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
         people = list(by_id.values())
         for person in people:
             person['mention_tokens'] = sorted(mentioned.get(person['identity_id'], ()))
+        # Keep the original speaker and competing candidates ahead of unrelated
+        # participants even when a group exceeds the contact window.
+        review_ids = {ref.removeprefix("contact:") for r in batch
+                      for ref in r.get("pending_claim", {}).get("candidate_refs", [])}
+        if any(r.get("pending_claim") for r in batch):
+            review_ids.update(p["contact_id"] for p in people
+                              if p["identity_id"] in identities and p["contact_id"])
         contact_ids = list(
             (
                 {r["contact_id"] for r in people}
                 | {r["payload"].get("contact_id") for r in batch}
                 | {ident for r in batch for ident in r["payload"].get("confirmed_contact_ids", [])}
-                | {ref.removeprefix("contact:") for r in batch
-                   for ref in r.get("pending_claim", {}).get("candidate_refs", [])}
+                | review_ids
             )
             - {None}
         )
@@ -468,8 +474,9 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
             cur, "context_contacts",
             """SELECT contact_id, display_name, aliases, birthday, birthday_month, birthday_day, tags, comments FROM contacts
             WHERE contact_id = ANY(%s) OR to_tsvector('simple', display_name) @@ to_tsquery('simple', %s)
-            ORDER BY (contact_id=ANY(%s)) DESC,(contact_id=ANY(%s)) DESC,contact_id LIMIT 40""",
-            (contact_ids, query, answers, contact_ids),
+            ORDER BY (contact_id=ANY(%s)) DESC,(contact_id=ANY(%s)) DESC,
+                (contact_id=ANY(%s)) DESC,contact_id LIMIT 40""",
+            (contact_ids, query, answers, list(review_ids), contact_ids),
         )
         contacts = [dict(r) for r in cur.fetchall()]
         relationships = f"""SELECT relationship_id,from_contact_id,to_contact_id,relationship_type,reciprocal_type

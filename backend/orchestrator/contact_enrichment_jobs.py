@@ -5,6 +5,7 @@ import time
 from typing import Any
 
 import async_jobs
+import llm_admission
 from observability.logger import get_runtime_logger
 from scheduled_jobs import CONTACT_ENRICHMENT
 
@@ -178,4 +179,4 @@ def _worker_loop() -> None:
         if processed:
             time.sleep(0)
         else:
-            _STOP_EVENT.wait(POLL_SECONDS)
+            llm_admission.wait_for_poll(_STOP_EVENT, "contact_enrichment_jobs", POLL_SECONDS)

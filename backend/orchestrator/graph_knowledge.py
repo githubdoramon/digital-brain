@@ -254,9 +254,18 @@ def index_candidate(cur, owners):
         bind(cur, owner)
         learning_activity.execute(
             cur, "index_candidate",
-            """SELECT knowledge_id,statement,user_email,graph_version,updated_at FROM graph_knowledge_items
-          WHERE user_email=%s AND deleted_at IS NULL AND embedding IS NULL ORDER BY updated_at DESC,knowledge_id LIMIT 1""",
-            (owner,),
+            # Sort just the owner's missing keys first. The protected view
+            # still authorizes each candidate, in order, until one is usable.
+            """SELECT visible.* FROM (
+                SELECT knowledge_id,updated_at FROM graph_claim_rows
+                WHERE user_email=%s AND deleted_at IS NULL AND embedding IS NULL
+                ORDER BY updated_at DESC,knowledge_id OFFSET 0
+            ) pending CROSS JOIN LATERAL (
+                SELECT knowledge_id,statement,user_email,graph_version,updated_at
+                FROM graph_knowledge_items WHERE knowledge_id=pending.knowledge_id AND user_email=%s
+                AND deleted_at IS NULL AND embedding IS NULL OFFSET 0
+            ) visible ORDER BY pending.updated_at DESC,pending.knowledge_id LIMIT 1""",
+            (owner, owner),
         )
         candidate = cur.fetchone()
         if candidate and (not selected or candidate["updated_at"] > selected["updated_at"]):
@@ -266,11 +275,15 @@ def index_candidate(cur, owners):
 
 def index_result(cur, row, vector):
     bind(cur, row["user_email"])
-    cur.execute(
-        """UPDATE graph_claim_keys k SET embedding=%s,embedding_version=%s FROM graph_knowledge_items v
-        WHERE v.assertion_id=k.assertion_id AND k.knowledge_id=%s AND v.graph_version=%s AND v.deleted_at IS NULL""",
-        (list(vector), row["graph_version"], row["knowledge_id"], row["graph_version"]),
+    learning_activity.execute(
+        cur, "index_result",
+        """UPDATE graph_claim_keys k SET embedding=%s,embedding_version=v.graph_version
+        FROM graph_knowledge_items v
+        WHERE v.knowledge_id=%s AND v.user_email=%s AND v.assertion_id=k.assertion_id
+          AND v.graph_version=%s AND v.deleted_at IS NULL AND v.embedding IS NULL""",
+        (list(vector), row["knowledge_id"], row["user_email"], row["graph_version"]),
     )
+    return cur.rowcount == 1
 
 
 def dispatch_invalidation():

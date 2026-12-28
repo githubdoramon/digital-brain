@@ -175,3 +175,23 @@ def test_current_change_overrides_history_summary_delay(database, monkeypatch):
         knowledge_jobs, "_summary_response", lambda *a: {"summary": "The quote arrived today."}
     )
     assert knowledge_jobs.summarize_once([OWNER])
+
+
+def test_repeat_summary_delay_is_bounded_by_publication(database, monkeypatch):
+    import learning_progress
+    from tests.test_knowledge import save
+
+    save(database)
+    monkeypatch.setattr(knowledge_jobs, "_summary_response", lambda *a: {"summary": "A quote arrived."})
+    with database() as conn:
+        conn.execute("UPDATE knowledge_summaries SET rendered_version=version,last_success_at=NOW()")
+        conn.execute("UPDATE intelligence_knowledge SET statement='A new quote arrived.'")
+        conn.execute("UPDATE knowledge_summaries SET next_attempt_at=NOW()")
+    assert not knowledge_jobs.summarize_once([OWNER])
+    with database() as conn, conn.cursor() as cur:
+        assert learning_progress._summaries(cur, OWNER)["delayed"] == 1
+        cur.execute("UPDATE knowledge_summaries SET last_success_at=NOW()-INTERVAL '61 seconds'")
+        cur.execute("UPDATE intelligence_knowledge SET statement='The complete quote arrived.'")
+        cur.execute("UPDATE knowledge_summaries SET next_attempt_at=NOW()")
+        assert learning_progress._summaries(cur, OWNER)["ready"] == 1
+    assert knowledge_jobs.summarize_once([OWNER])
