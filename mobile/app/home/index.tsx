@@ -112,7 +112,12 @@ export default function DailyScreen() {
   const [todosLoading, setTodosLoading] = React.useState(true);
   const today = formatToday();
   const dueCount = todos.filter((item) => item.due_date === today).length;
-  const showDue = !todosLoading && dueCount > 0;
+  const overdueCount = todos.filter((item) => item.due_date && item.due_date < today).length;
+  const dueSummary = [
+    dueCount > 0 ? `${dueCount} ${dueCount === 1 ? 'task' : 'tasks'} due today` : '',
+    overdueCount > 0 ? `${overdueCount} ${overdueCount === 1 ? 'task' : 'tasks'} overdue` : '',
+  ].filter(Boolean).join(' · ');
+  const showDue = !todosLoading && !!dueSummary;
   const attention = React.useRef(new Animated.Value(1)).current;
   useFocusEffect(
     React.useCallback(() => {
@@ -399,7 +404,7 @@ export default function DailyScreen() {
                 }]}
               >
                 <Ionicons name="alarm-outline" size={20} color="#853018" />
-                <Text style={styles.dueLabel}>{dueCount} {dueCount === 1 ? 'todo' : 'todos'} due today</Text>
+                <Text style={styles.dueLabel}>{dueSummary}</Text>
               </Animated.View>
             ) : null}
             <Card style={styles.summaryCard}>
@@ -453,6 +458,7 @@ export default function DailyScreen() {
             outputRange: [0, 1],
           });
           const dueToday = item.due_date === today;
+          const overdue = !!item.due_date && item.due_date < today;
           const primaryEvent = item.events?.[0];
           const eventCount = item.events?.length ?? 0;
           return (
@@ -460,7 +466,7 @@ export default function DailyScreen() {
               variant="elevated"
               style={[
                 styles.todoCard,
-                dueToday && styles.dueCard,
+                (dueToday || overdue) && styles.dueCard,
                 {
                   transform: [{ translateX }],
                   opacity,
@@ -499,8 +505,10 @@ export default function DailyScreen() {
                       ) : null}
                     </Pressable>
                   ) : null}
-                  {dueToday ? (
-                    <Text style={styles.dueLabel}>Due today</Text>
+                  {dueToday || overdue ? (
+                    <Text style={styles.dueLabel}>
+                      {dueToday ? 'Due today' : `Overdue · ${item.due_date}`}
+                    </Text>
                   ) : item.due_date ? <Text style={styles.todoMeta}>Due {item.due_date}</Text> : null}
                 </View>
                 <View style={styles.todoActionRow}>

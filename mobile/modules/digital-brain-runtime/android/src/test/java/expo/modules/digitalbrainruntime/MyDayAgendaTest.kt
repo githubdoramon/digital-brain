@@ -9,15 +9,21 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MyDayAgendaTest {
-  @Test fun highlightsOnlyTasksDueOnTheBrowsedDate() {
-    val day = LocalDate.of(2026, 12, 31)
+  @Test fun highlightsOverdueTasksAndTasksDueTodayOrOnTheBrowsedDate() {
+    val today = LocalDate.of(2026, 12, 31)
+    val tomorrow = today.plusDays(1)
     val row = JSONObject().put("kind", "task")
-    assertFalse(dueOnSelectedDay(row, day))
+    assertFalse(highlightDueTask(row, today, today))
+    row.put("due_date", "2026-12-30")
+    assertTrue(highlightDueTask(row, today, today))
+    assertTrue(highlightDueTask(row, tomorrow, today))
     row.put("due_date", "2026-12-31")
-    assertTrue(dueOnSelectedDay(row, day))
-    assertFalse(dueOnSelectedDay(row, day.plusDays(1)))
+    assertTrue(highlightDueTask(row, today, today))
+    row.put("due_date", "2027-01-01")
+    assertFalse(highlightDueTask(row, today, today))
+    assertTrue(highlightDueTask(row, tomorrow, today))
     row.put("kind", "event")
-    assertFalse(dueOnSelectedDay(row, day))
+    assertFalse(highlightDueTask(row, tomorrow, today))
   }
 
   private fun page(start: Int, count: Int, more: Boolean) = JSONObject().apply {

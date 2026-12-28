@@ -41,8 +41,17 @@ class MyDayAgendaService : RemoteViewsService() {
   }
 }
 
-internal fun dueOnSelectedDay(row: JSONObject, day: LocalDate): Boolean =
-  row.optString("kind") == "task" && row.optString("due_date") == day.toString()
+internal fun highlightDueTask(row: JSONObject, selectedDay: LocalDate, today: LocalDate): Boolean {
+  if (row.optString("kind") != "task") return false
+  val due = taskDueDate(row) ?: return false
+  return due == selectedDay || !due.isAfter(today)
+}
+
+private fun taskDueDate(row: JSONObject): LocalDate? = try {
+  LocalDate.parse(row.optString("due_date"))
+} catch (_: DateTimeParseException) {
+  null
+}
 
 private class AgendaRows(private val c: Context, private val intent: Intent) : RemoteViewsService.RemoteViewsFactory {
   private val id = intent.getIntExtra("widget", -1)
@@ -96,15 +105,16 @@ private class AgendaRows(private val c: Context, private val intent: Intent) : R
     item.setViewVisibility(R.id.my_day_check, if (task) View.VISIBLE else View.GONE)
     item.setViewVisibility(R.id.my_day_due, if (task) View.VISIBLE else View.GONE)
     item.setViewVisibility(R.id.my_day_time, if (task) View.GONE else View.VISIBLE)
-    val dueOnDay = dueOnSelectedDay(row, date)
+    val today = LocalDate.now()
+    val highlighted = highlightDueTask(row, date, today)
     // Reset both properties for recycled task and event views.
     item.setInt(R.id.my_day_row, "setBackgroundColor",
-      if (dueOnDay) 0xFFFFE2CF.toInt() else android.graphics.Color.TRANSPARENT)
-    item.setTextColor(R.id.my_day_due, if (dueOnDay) 0xFF853018.toInt() else 0xFF594B44.toInt())
+      if (highlighted) 0xFFFFE2CF.toInt() else android.graphics.Color.TRANSPARENT)
+    item.setTextColor(R.id.my_day_due, if (highlighted) 0xFF853018.toInt() else 0xFF594B44.toInt())
     if (task) {
       item.setTextViewText(R.id.my_day_check, if (saving == record) "…" else "☐")
       item.setContentDescription(R.id.my_day_check, if (saving == record) "Completing $title" else "Complete $title")
-      item.setTextViewText(R.id.my_day_due, (if (dueOnDay) "●  " else "") + taskDueLabel(row))
+      item.setTextViewText(R.id.my_day_due, (if (highlighted) "●  " else "") + taskDueLabel(row, today))
       item.setOnClickFillInIntent(R.id.my_day_check, action("done", record))
     } else {
       item.setTextViewText(R.id.my_day_time, if (row.optBoolean("all_day")) "All day" else eventTime(row.optString("starts")))
@@ -120,18 +130,14 @@ private class AgendaRows(private val c: Context, private val intent: Intent) : R
   }
 
   private fun action(op: String, record: String) = Intent().putExtra("rowOp", op).putExtra("record", record)
-  private fun taskDueLabel(row: JSONObject): String {
+  private fun taskDueLabel(row: JSONObject, today: LocalDate): String {
     if (row.isNull("due_date")) return "No due date"
-    val due = try {
-      LocalDate.parse(row.getString("due_date"))
-    } catch (_: DateTimeParseException) {
-      return "Date unavailable"
-    }
-    val today = LocalDate.now()
+    val due = taskDueDate(row) ?: return "Date unavailable"
     if (due == today) return "Due today"
     if (due == today.plusDays(1)) return "Due tomorrow"
     val pattern = if (due.year == today.year) "d MMM" else "d MMM yyyy"
-    return "Due " + due.format(DateTimeFormatter.ofPattern(pattern, Locale.getDefault()))
+    val label = if (due.isBefore(today)) "Overdue · " else "Due "
+    return label + due.format(DateTimeFormatter.ofPattern(pattern, Locale.getDefault()))
   }
 
   private fun eventTime(starts: String): String {
