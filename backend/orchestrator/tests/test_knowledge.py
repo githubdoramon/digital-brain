@@ -946,3 +946,26 @@ def test_backfill_enqueue_is_bounded_and_receipt_based(database):
         )
     jobs.initialize_owner(OWNER)
     assert sum(jobs.progress(OWNER).values()) == 551
+
+
+def test_deferred_checks_have_independent_savepoints(database, monkeypatch):
+    completed = []
+
+    def timeout(cur, owner):
+        cur.execute("SET LOCAL statement_timeout='15ms'")
+        cur.execute("SELECT pg_sleep(1)")
+
+    def succeed(cur, owner):
+        cur.execute("INSERT INTO checked VALUES (1)")
+        completed.append(owner)
+        return 1
+
+    with database() as conn, conn.cursor() as cur:
+        cur.execute("CREATE TEMP TABLE checked(n int)")
+        for source, identity in ((timeout, succeed), (succeed, timeout)):
+            monkeypatch.setattr(jobs.knowledge_waits, "revisit", source)
+            monkeypatch.setattr(jobs, "_revisit_identities", identity)
+            jobs.revisit_deferred(cur, OWNER)
+        cur.execute("SELECT count(*) AS n FROM checked")
+        assert cur.fetchone()["n"] == 2
+    assert completed == [OWNER, OWNER]

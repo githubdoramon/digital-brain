@@ -297,3 +297,41 @@ def test_knowledge_exhaustion_retry_reduces_reasoning_and_logs_counts(monkeypatc
         )
     assert efforts == ["low", "none"]
     assert "visible_chars=12" in caplog.text and "reasoning_tokens=973" in caplog.text
+
+
+def test_reply_probe_only_signals_new_visible_owner_revisions(database, monkeypatch):
+    setup_owner(database)
+    monkeypatch.setattr(knowledge_waits.archive, "ENABLED", True)
+    with database() as conn:
+        conn.execute("""
+            CREATE TEMP TABLE graph_node_origins(node_id int, relation text, row_key jsonb);
+            CREATE TEMP TABLE graph_structure(object_id int, predicate text, basis_id int);
+            INSERT INTO graph_node_origins VALUES (1,'messaging_messages','["root"]'),
+              (2,'messaging_messages','["reply"]'),(3,'messaging_messages','["hidden"]');
+            INSERT INTO graph_structure VALUES (1,'REPLY_TO',2),(1,'REPLY_TO',3);
+            CREATE FUNCTION graph_can_read_nodes(int[]) RETURNS boolean LANGUAGE sql AS
+              'SELECT $1 = ARRAY[1,2]';
+        """)
+
+        def message(key, fingerprint, owner=OWNER):
+            return conn.execute(
+                """INSERT INTO intelligence_sources(kind,entity_id,owner_email,fingerprint,payload)
+                   VALUES ('message',%s,%s,%s,'{"text":"Synthetic evidence"}') RETURNING source_id""",
+                (key, owner, fingerprint),
+            ).fetchone()["source_id"]
+
+        root = message("root", "first")
+        message("reply", "foreign", OTHER)
+        message("hidden", "private")
+        old = message("reply", "old")
+        conn.execute("UPDATE intelligence_sources SET observed_at=now()-interval '2 days' WHERE source_id=%s", (old,))
+        conn.execute("""INSERT INTO knowledge_learning(user_email,source_id,part,historical,status)
+                     VALUES (%s,%s,0,true,'deferred')""", (OWNER, root))
+        conn.execute("""INSERT INTO knowledge_waits(user_email,source_id,part,claim_key,claim,contacts,checked_at)
+                     VALUES (%s,%s,0,'claim','{}','{}',now()-interval '1 day')""", (OWNER, root))
+        assert knowledge_waits.revisit(conn.cursor(), OWNER) == 0
+        revisions = [message("reply", name) for name in ("answer", "edited")]
+        assert knowledge_waits.revisit(conn.cursor(), OWNER) == 1
+        assert conn.execute("SELECT wake FROM knowledge_waits").fetchone()["wake"] == {
+            f"{key}:0": "reply" for key in revisions
+        }

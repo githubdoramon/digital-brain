@@ -143,6 +143,10 @@ Never copy diagnostic content into tests or examples. See
 `backend/orchestrator/docs/architecture/SCHEDULED_INTELLIGENCE.md`.
 
 Learning diagnostics measure proposal-context lookup and deferred source/identity rechecks separately.
+Keep source and identity checks in independent savepoints. On fresh scheduling turns,
+prefer eligible extraction and then ordinary review before recovery. Saved-wait output
+exhaustion yields the run while preserving the item's retry delay. Verify graph-to-archive
+lookups under row security with the archive plan tests and scripts/learning-query-audit.py.
 WhatsApp history diagnostics correlate send receipts with waiting-chat observations using a per-attempt reference.
 
 **Slack message sync**. Connect one delegated, read-only Slack user grant per

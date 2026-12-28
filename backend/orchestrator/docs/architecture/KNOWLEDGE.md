@@ -618,9 +618,11 @@ Deferred reconsideration probes newer source versions by owner. Migration 0116 s
 the chat thread or messaging conversation key on each source so PostgreSQL can use
 its index under the owner policy.
 For identity changes it checks the transition timestamp before resolving the current graph
-assignment. The local `deferred_revisit` entry measures each query and counts parts
-reopened. A database timeout rolls back reconsideration and leaves already queued work
-available to the same worker tick.
+assignment. Source and identity checks use separate savepoints. A timeout rolls back
+only that check. The other check and already queued work can still commit.
+The local `deferred_revisit` entry reports elapsed time and parts reopened for each
+check, with `None` for a postponed check. Database timings distinguish
+`match_wait_evidence`, `queue_signalled_waits` and `revisit_deferred_identities`.
 
 ### Summary invalidation in 0124
 

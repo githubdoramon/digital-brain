@@ -224,3 +224,38 @@ def test_completed_newer_review_only_skips_covered_window(database):
         conn.execute("UPDATE intelligence_runs SET status='succeeded' WHERE user_email=%s", (OWNER,))
     assert intelligence.next_batch(OWNER, cutoff, review=True) == before[:1]
     assert len(intelligence.next_batch(OWNER, cutoff)) == 2
+
+
+def test_regular_reviews_progress_while_both_retry_queues_stay_busy(monkeypatch):
+    def select(owner, cutoff, *, review, retry_only, after_source, **kwargs):
+        assert after_source == (42 if review and not retry_only else 0)
+        return [{"review": review}] if review or retry_only else []
+
+    monkeypatch.setattr(intelligence, "next_batch", select)
+    run = {"user_email": OWNER, "cutoff": FUTURE, "knowledge_only": False,
+           "reviewed": False, "review_cursor": 42}
+    turns = [intelligence_jobs._select_work({**run, "recovery_turn": i}) for i in range(6)]
+    assert [(bool(batch), bool(review), retry) for batch, review, retry in turns] == [
+        (False, True, False), (True, False, False), (False, True, False),
+        (False, True, False), (False, True, True), (False, True, False),
+    ]
+
+
+def test_exhausted_saved_wait_yields_without_failing_run(monkeypatch, caplog):
+    jobs = intelligence_jobs
+    run = {"user_email": OWNER, "cutoff": FUTURE, "knowledge_only": False,
+           "reviewed": True, "run_id": "test"}
+    finished = []
+
+    def exhausted(owner):
+        raise intelligence_model.LLMOutputExhaustedError("private fixture")
+
+    monkeypatch.setattr(jobs.db, "GRAPH_TASK_SCHEMA", True)
+    monkeypatch.setattr(jobs.intelligence_reanalysis, "review_next", lambda run: False)
+    monkeypatch.setattr(jobs, "_select_work", lambda run: ([], [], False))
+    monkeypatch.setattr(jobs.graph_saved_waits, "review_next", exhausted)
+    monkeypatch.setattr(jobs, "finish_run", lambda run, **kwargs: finished.append(kwargs))
+    assert jobs._process_run(run)
+    assert finished == [{"more": True}]
+    assert "saved_wait_postponed" in caplog.text
+    assert "private fixture" not in caplog.text

@@ -49,23 +49,35 @@ def packet(cur, owner, ident):
         return None
     # Candidate selection is independent of the reviewer. Look near the question,
     # at the latest turns, and along explicit replies even across peer boundaries.
+    # Resolve JSON keys before probing the archive under row security. Keep
+    # candidate limits before visibility checks, including explicit replies.
     cur.execute(
         """WITH anchor AS MATERIALIZED (
-        SELECT m.message_id,m.sent_at FROM graph_node_origins o JOIN messaging_messages m ON m.message_id=o.row_key->>0
-        WHERE o.node_id=%(q)s AND o.relation='messaging_messages'),
+        SELECT m.message_id,m.sent_at FROM (
+          SELECT row_key->>0 AS id FROM graph_node_origins
+          WHERE node_id=%(q)s AND relation='messaging_messages' OFFSET 0
+        ) o CROSS JOIN LATERAL (
+          SELECT message_id,sent_at FROM messaging_messages WHERE message_id=o.id OFFSET 0
+        ) m),
         nearby AS (
           (SELECT m.message_id FROM messaging_messages m,anchor a WHERE m.conversation_id=%(conv)s AND m.sent_at>=a.sent_at
             ORDER BY m.sent_at,m.message_id LIMIT 16)
           UNION (SELECT m.message_id FROM messaging_messages m,anchor a WHERE m.conversation_id=%(conv)s AND m.sent_at>=a.sent_at
             ORDER BY m.sent_at DESC,m.message_id DESC LIMIT 16)),
         candidates AS (SELECT message_id FROM nearby UNION SELECT message_id FROM anchor UNION SELECT %(prior)s::text
-          UNION (SELECT o.row_key->>0 FROM graph_structure g JOIN graph_node_origins o ON o.node_id=g.subject_id AND o.relation='messaging_messages'
-                 JOIN messaging_messages m ON m.message_id=o.row_key->>0 WHERE g.object_id=%(q)s AND g.predicate='REPLY_TO'
-                 ORDER BY m.sent_at DESC,m.message_id LIMIT 16))
+          UNION (SELECT m.message_id FROM (
+                   SELECT o.row_key->>0 AS id FROM graph_structure g JOIN graph_node_origins o
+                     ON o.node_id=g.subject_id AND o.relation='messaging_messages'
+                   WHERE g.object_id=%(q)s AND g.predicate='REPLY_TO' OFFSET 0
+                 ) reply CROSS JOIN LATERAL (
+                   SELECT message_id,sent_at FROM messaging_messages WHERE message_id=reply.id OFFSET 0
+                 ) m ORDER BY m.sent_at DESC,m.message_id LIMIT 16))
         SELECT m.message_id,m.sent_at,m.effective_at,m.conversation_id,m.sender_identity_id,m.outgoing,m.forwarded,
           left(m.body,1201) AS body,m.reply_id IS NOT NULL AS quoted,m.resolved_reply,m.resolved_parent,c.kind,
           h.evidence_node,h.revision_node
-        FROM candidates t JOIN graph_context_messages m USING(message_id) JOIN messaging_conversations c USING(conversation_id)
+        FROM candidates t CROSS JOIN LATERAL (
+          SELECT * FROM graph_context_messages WHERE message_id=t.message_id OFFSET 0
+        ) m JOIN messaging_conversations c USING(conversation_id)
         JOIN graph_node_origins o ON o.relation='messaging_messages' AND o.row_key=jsonb_build_array(m.message_id)
         JOIN graph_message_heads h ON h.message_node=o.node_id
         WHERE h.evidence_node IS NOT NULL AND h.revision_node IS NOT NULL AND NOT h.withheld

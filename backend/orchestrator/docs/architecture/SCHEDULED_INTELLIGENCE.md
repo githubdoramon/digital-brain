@@ -385,7 +385,12 @@ only when there is no existing unfinished run for that owner.
 Migration 0122 keeps a six-turn counter on each owner's scheduling row. Each
 group of three turns favors fresh work, then recovery on the newest due cutoff,
 then fresh work on the least recently claimed run. Recovery alternates between
-initial failures and review failures. Empty queues yield immediately. Retry
+initial failures and review failures. On fresh turns, once extraction has no
+eligible work, normal review precedes either retry queue. Empty queues yield immediately.
+If a saved-wait decision exhausts model output, the saved wait keeps its existing
+five-minute delay and its unchecked generation. The run yields one turn and
+remains pending so other items can proceed. The worker logs `saved_wait_postponed`
+without evidence or model content. Retry
 limits apply only to the recovery batch. A blocked model poll does not advance
 the counter. The scheduler records the chosen queue, turn and batch size. A review
 clears only its own failure and never writes an extraction receipt. Manual
@@ -632,3 +637,35 @@ For scheduled extraction, ready parts include arrivals waiting for the next
 slot. The eligible count includes only ready parts covered by an unfinished
 run that is due. The stalled-work warning requires eligible parts in both
 samples with no processing progress between them.
+
+### Auditing repeated archive scans
+
+From the repository root, stream the audit into a separate process in the running
+orchestrator. Use a host with one account or set REPORT_OWNER in the container
+process to select the account explicitly.
+
+```sh
+ssh YOUR_SERVER 'docker exec -i -w /app mem-orchestrator python -' \
+  < scripts/learning-query-audit.py > learning-query-audit.jsonl
+```
+
+This samples the deployed code. It reads a saved wait, a proposal, contact links
+and context for up to six recent message sources. The database transaction is
+read-only. Validation uses unlocked reads. No model or queue worker is invoked.
+The script reports each named context operation and individual saved-wait and
+reanalysis statements. Each table's pair in `scans_and_rows` gives sequential
+scan count and tuples read in the current transaction, including nested function
+work. With PostgreSQL statistics enabled, this separates repeated small scans
+from one large scan without mixing concurrent workers into the totals.
+An operation taking at least 200 ms, scanning a table at least 100 times or
+reading at least 100,000 tuples sequentially triggers one more execution with
+a filtered plan. Each statement has a six-second timeout. Check for skipped
+probes and errors even when the script reaches `finished`. Sample coverage
+depends on available records. Background writes, triggers and invalidation
+workers remain outside the replay.
+
+For graph origins that supply a JSON key to an archive lookup, resolve the key
+before probing the indexed native table. Check actual row-security plans and
+compare visible records, ordering and limits. The disposable PostgreSQL test
+`tests/test_graph_archive_plans.py` exercises both saved questions and proposal
+citations as a non-owner. It checks plan shape instead of wall-clock time.

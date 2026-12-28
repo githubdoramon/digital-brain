@@ -243,7 +243,7 @@ def _select_work(run):
     recovery = ("review_retry", "retry") if turn >= 3 else ("retry", "review_retry")
     # When older cutoffs have no fresh work, share their unused turns
     # between both recovery queues instead of always draining extraction first.
-    order = (*recovery, "fresh", "review") if turn in (1, 4) else ("fresh", *recovery, "review")
+    order = (*recovery, "fresh", "review") if turn in (1, 4) else ("fresh", "review", *recovery)
     for lane in order:
         if lane == "review" and run["reviewed"]:
             continue
@@ -318,7 +318,13 @@ def _process_run(run):
             if not more and not run["knowledge_only"]:
                 if db.GRAPH_TASK_SCHEMA:
                     with learning_activity.stage("review_saved_waits"):
-                        more = graph_saved_waits.review_next(run["user_email"])
+                        try:
+                            more = graph_saved_waits.review_next(run["user_email"])
+                        except intelligence_model.LLMOutputExhaustedError as exc:
+                            # review_next already committed this item's five-minute
+                            # delay. Yield the model turn without delaying the run.
+                            logger.warning("[intelligence] saved_wait_postponed reason=%s", exc.code)
+                            more = True
                 if not more:
                     with learning_activity.stage("review_pending"):
                         more = intelligence_pending.review_next(run)

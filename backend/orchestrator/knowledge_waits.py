@@ -97,15 +97,26 @@ def revisit(cur, owner):
         SELECT x.source_id,o.node_id AS original,reply.node_id AS answer
         FROM graph_node_origins o
         JOIN graph_structure edge ON edge.object_id=o.node_id AND edge.predicate='REPLY_TO'
-        JOIN graph_node_origins reply ON reply.node_id=edge.basis_id AND reply.relation='messaging_messages'
-        JOIN intelligence_sources x ON x.kind='message' AND x.entity_id=reply.row_key->>0
+        -- Resolve the JSON key once per edge, then probe intelligence_sources_entity.
+        -- Keep both boundaries so the planner cannot move equality to a join
+        -- filter and scan all sources for each reply under row security.
+        CROSS JOIN LATERAL (
+          SELECT r.node_id,r.row_key->>0 AS entity_id FROM graph_node_origins r
+          WHERE r.node_id=edge.basis_id AND r.relation='messaging_messages' OFFSET 0
+        ) reply
+        CROSS JOIN LATERAL (
+          SELECT src.source_id FROM intelligence_sources src
+          WHERE src.kind='message' AND src.entity_id=reply.entity_id
+            AND src.owner_email=w.user_email AND src.observed_at>w.checked_at
+            AND src.duplicate_of_source_id IS NULL AND knowledge_source_learnable(src.payload) OFFSET 0
+        ) x
         WHERE s.kind='message' AND o.relation='messaging_messages' AND o.row_key=jsonb_build_array(s.entity_id)
-          AND x.owner_email=w.user_email AND x.observed_at>w.checked_at AND x.duplicate_of_source_id IS NULL
-          AND knowledge_source_learnable(x.payload) OFFSET 0
+        OFFSET 0
         ) candidate WHERE graph_can_read_nodes(ARRAY[candidate.original,candidate.answer])
     """
     )
-    cur.execute(
+    learning_activity.execute(
+        cur, "match_wait_evidence",
         f"""WITH matches AS MATERIALIZED (
           SELECT w.source_id,w.part,w.claim_key,n.ref,n.reason
           FROM knowledge_waits w JOIN intelligence_sources s USING(source_id)
@@ -128,7 +139,8 @@ def revisit(cur, owner):
           FROM grouped g WHERE w.user_email=%s AND (w.source_id,w.part,w.claim_key)=(g.source_id,g.part,g.claim_key)""",
         (owner, owner),
     )
-    cur.execute(
+    learning_activity.execute(
+        cur, "queue_signalled_waits",
         """UPDATE knowledge_learning j SET status='pending',attempts=0,next_attempt_at=now()
         WHERE user_email=%s AND status='deferred' AND EXISTS (
           SELECT FROM knowledge_waits w WHERE (w.user_email,w.source_id,w.part)=(j.user_email,j.source_id,j.part)

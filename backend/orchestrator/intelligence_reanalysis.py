@@ -84,10 +84,16 @@ def _current_sources(cur, owner, proposal_id, *, lock=False):
                    coalesce(graph_can_read_nodes(ARRAY[origin.node_id]),false) AS readable
             FROM graph_node_origins o
             CROSS JOIN LATERAL ({CITATIONS}) cited
-            LEFT JOIN graph_node_origins old_origin ON old_origin.node_id=cited.source_id
-                AND old_origin.relation='intelligence_sources'
-            LEFT JOIN intelligence_sources old
-                ON old.source_id=(old_origin.row_key->>0)::bigint AND old.owner_email=%s
+            -- Decode the cited key before probing the owner-scoped archive.
+            -- Missing origins must still reach the withdrawal checks below.
+            LEFT JOIN LATERAL (
+                SELECT (row_key->>0)::bigint AS id FROM graph_node_origins
+                WHERE node_id=cited.source_id AND relation='intelligence_sources' OFFSET 0
+            ) old_origin ON true
+            LEFT JOIN LATERAL (
+                SELECT source_id,owner_email,kind,entity_id FROM intelligence_sources
+                WHERE source_id=old_origin.id AND owner_email=%s OFFSET 0
+            ) old ON true
             LEFT JOIN graph_nodes old_node ON old_node.node_id=cited.source_id
             LEFT JOIN LATERAL (
                 SELECT s.* FROM intelligence_sources s

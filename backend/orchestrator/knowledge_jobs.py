@@ -130,11 +130,23 @@ def initialize_owner(owner):
 
 
 def revisit_deferred(cur, owner):
-    started = time.monotonic()
-    with learning_activity.stage("revisit_deferred_sources"):
-        source_count = knowledge_waits.revisit(cur, owner)
-    sources_ms = (time.monotonic()-started)*1000
-    started = time.monotonic()
+    def check(stage, operation):
+        started = time.monotonic()
+        try:
+            with cur.connection.transaction(), learning_activity.stage(stage):
+                count = operation(cur, owner)
+        except (LockNotAvailable, QueryCanceled) as exc:
+            logger.warning("[learning] deferred_revisit_postponed sqlstate=%s stage=%s", exc.sqlstate, stage)
+            count = None
+        return count, (time.monotonic() - started) * 1000
+
+    source_count, sources_ms = check("revisit_deferred_sources", knowledge_waits.revisit)
+    identity_count, identity_ms = check("revisit_identity_changes", _revisit_identities)
+    logger.info("[learning] deferred_revisit source_parts=%s source_ms=%.0f identity_parts=%s identity_ms=%.0f",
+                source_count, sources_ms, identity_count, identity_ms)
+
+
+def _revisit_identities(cur, owner):
     if graph_archive.ENABLED:
         # First find a newer transition for the exact identity. Only these
         # candidates need the current graph assignment and visibility checks.
@@ -166,8 +178,7 @@ def revisit_deferred(cur, owner):
                       WHERE i.identity_id=c.identity_id AND a.user_email=c.user_email OFFSET 0) {readable}""",
         (owner,),
     )
-    logger.info("[learning] deferred_revisit source_parts=%d source_ms=%.0f identity_parts=%d identity_ms=%.0f",
-                source_count, sources_ms, cur.rowcount, (time.monotonic()-started)*1000)
+    return cur.rowcount
 
 
 @learning_activity.stage("claim")
