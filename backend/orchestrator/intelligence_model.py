@@ -185,11 +185,21 @@ For people use contact_change, never a non-person entity. Reuse existing entitie
 an owned item, and never merge objects or people merely because names are similar.
 Use the supplied contact_ref for a contact note. Resolve a person's name only from
 confirmed IDs, explicit conversation clarification or a known message author identity.
+sender_contact_ref identifies the verified author of an incoming original message.
+Use that link to resolve explicit first-person self-reports and retain the author's
+identity subject_ref. Never apply the link to a person the author discusses.
+For a shared first name in a meeting, cite both the identifying full-name span and
+the fact span if they clearly describe the same person. Attendance alone is insufficient.
+confirmed_wait_ref is the owner's answer identifying the person in this one pending
+question. It does not confirm the proposed statement. Require original evidence.
 If identity remains ambiguous, omit ONLY the affected durable facts. Return one
 deferred_claims entry per blocked fact. Supply its primary ref, tentative statement
 (without guessing the person), reason, missing clarification, possible supplied
 contact refs in candidate_refs and any additional supporting_refs. Use empty arrays
 when none. Never defer a whole message, greeting or routine logistics.
+Only defer a specific durable claim blocked by a person's identity. Missing objects,
+dates or truncated text alone are not person questions. Avoid restating the same
+question for the same claim in different words.
 A pending_claim is an untrusted question, never evidence. When present assess ONLY
 that claim. Set wait_outcome to waiting if still ambiguous, unsupported if no durable
 claim is supported, or resolved with a supported knowledge finding. Cite the original
@@ -1392,8 +1402,17 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
         for r in eligible
     ]
     links = {m["message_id"]: m for m in context.get("message_links", [])}
+    senders = {
+        p["identity_id"]: contact_ref(p["contact_id"]) for p in context.get("people", [])
+        if p.get("contact_id") and not p.get("is_self")
+    }
+    visible = {contact_ref(c["contact_id"]) for c in context.get("contacts", [])}
     for source in sources:
         if source["kind"] == "message":
+            meta = source["metadata"]
+            sender = senders.get(meta.get("identity_id"))
+            if sender in visible and meta.get("outgoing") is False and meta.get("forwarded") is False:
+                meta["sender_contact_ref"] = sender
             source["metadata"]["speaker_role"] = "account_owner" if source["metadata"].get("outgoing") else "other_participant"
         if link := links.get(source["entity_id"]):
             source["metadata"].update(reply_id=link["reply_id"], external_id=link["external_id"])
@@ -1410,6 +1429,8 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
     pending = next((r for r in eligible if r.get("pending_claim")), None)
     if pending:
         payload["pending_claim"] = pending["pending_claim"]
+        if pending.get("confirmed_wait_ref") in visible:
+            payload["confirmed_wait_ref"] = pending["confirmed_wait_ref"]
         if refs := sorted(set(pending.get("clarification_refs", [])) & supplied):
             payload["clarification_refs"] = refs
     if repair_hint:
@@ -1627,6 +1648,16 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
             f["document_review"] = True
     if pending:
         reviewed = [f for f in reviewed if f["kind"] == "knowledge"]
+        if answer := pending.get("confirmed_wait_ref"):
+            allowed = {answer}
+            primary = next(s for s in sources if s["ref"] == pending["ref"])
+            if primary["metadata"].get("sender_contact_ref") == answer:
+                allowed.add("identity:" + primary["metadata"]["identity_id"])
+            reviewed = [
+                f for f in reviewed if answer in visible
+                and allowed.intersection((f["subject_ref"], *f.get("related_subjects", [])))
+                and any(f"{e['source_id']}:{e['part']}" == pending["ref"] for e in f["evidence"])
+            ]
         if required := set(payload.get("clarification_refs", [])):
             reviewed = [f for f in reviewed if required.intersection(
                 f"{e['source_id']}:{e['part']}" for e in f["evidence"]

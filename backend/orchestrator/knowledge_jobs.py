@@ -24,6 +24,7 @@ import learning_ownership
 import llm_admission
 from db import CHAT_MESSAGES, get_conn
 from job_leases import HEARTBEAT_SECONDS, LEASE_INTERVAL_SQL, LEASE_SECONDS, lease_heartbeat
+from knowledge_references import contact_ref
 from learning_failures import rejection_details
 from llm_policy import failure_code
 from observability import learning_activity
@@ -244,6 +245,12 @@ def source_batch(job):
         wait = job.get("wait")
         if wait:
             original["pending_claim"] = wait["claim"]
+            if answer := wait.get("answer_contact"):
+                original["confirmed_wait_ref"] = contact_ref(answer)
+                original["pending_claim"] = {
+                    **wait["claim"],
+                    "candidate_refs": list(dict.fromkeys([contact_ref(answer), *wait["claim"]["candidate_refs"]])),
+                }
             signals = knowledge_waits.selected_refs(wait)
             if "contact" not in wait["wake"]:
                 original["clarification_refs"] = signals

@@ -6,6 +6,7 @@ from psycopg.types.json import Jsonb
 
 import graph_archive_links as archive
 import intelligence
+import learning_ownership
 from observability import learning_activity
 from observability.diagnostics import diagnostic
 from observability.logger import get_runtime_logger
@@ -64,7 +65,7 @@ def signal(cur, owner, contacts, evidence):
         ref = f"{e['source_id']}:{e.get('part', 0)}"
         learning_activity.execute(
             cur, "claim_signal_matches", """UPDATE knowledge_waits SET wake=coalesce(wake,'{}') || jsonb_build_object(%s::text,'contact_evidence')
-            WHERE user_email=%s AND contacts && %s::text[] AND source_id<>%s
+            WHERE user_email=%s AND review_until>now() AND contacts && %s::text[] AND source_id<>%s
               AND NOT (%s=ANY(seen)) AND NOT coalesce(wake ? %s,false)""",
             (ref, owner, sorted(refs), e["source_id"], ref, ref),
         )
@@ -139,6 +140,23 @@ def revisit(cur, owner):
           FROM grouped g WHERE w.user_email=%s AND (w.source_id,w.part,w.claim_key)=(g.source_id,g.part,g.claim_key)""",
         (owner, owner),
     )
+    # Revisit old candidates gradually, once. Never reset failures, steal a
+    # lease or substitute a fresh model guess for a user's answer.
+    learning_activity.execute(
+        cur, "recheck_identity_candidates",
+        """WITH due AS (
+          SELECT w.source_id,w.part,w.claim_key FROM knowledge_waits w
+          JOIN knowledge_learning j USING(user_email,source_id,part)
+          JOIN intelligence_sources s USING(source_id)
+          WHERE w.user_email=%s AND w.recheck_identity AND w.review_until>now()
+            AND w.wake IS NULL AND j.status='deferred' AND s.owner_email=w.user_email
+            AND s.duplicate_of_source_id IS NULL AND knowledge_source_learnable(s.payload)
+            AND (j.on_demand OR """ + learning_ownership.automatic_source_sql() + """)
+          ORDER BY w.checked_at,w.source_id,w.part,w.claim_key LIMIT 4 FOR UPDATE OF w SKIP LOCKED
+        ) UPDATE knowledge_waits w SET recheck_identity=false,wake='{"contact":"identity_review"}'
+          FROM due d WHERE w.user_email=%s AND (w.source_id,w.part,w.claim_key)=(d.source_id,d.part,d.claim_key)""",
+        (owner, owner),
+    )
     learning_activity.execute(
         cur, "queue_signalled_waits",
         """UPDATE knowledge_learning j SET status='pending',attempts=0,next_attempt_at=now()
@@ -153,9 +171,9 @@ def revisit(cur, owner):
 def select(cur, job):
     # Direct identity changes and accepted contact edits already wake the receipt.
     cur.execute(
-        """SELECT claim_key,claim,wake FROM knowledge_waits
+        """SELECT claim_key,claim,wake,answer_contact FROM knowledge_waits
            WHERE (user_email,source_id,part)=(%s,%s,%s)
-           ORDER BY wake IS NULL,checked_at,claim_key LIMIT 1""",
+           ORDER BY wake IS NULL,answer_contact IS NULL,checked_at,claim_key LIMIT 1""",
         receipt(job),
     )
     row = cur.fetchone()
@@ -206,7 +224,8 @@ def finish(cur, job, outcome, seen, claims):
     else:
         cur.execute(
             """UPDATE knowledge_waits SET wake=nullif(wake-%s::text[],'{}'::jsonb),
-               seen=ARRAY(SELECT DISTINCT unnest(seen || %s::text[])),checked_at=%s,claim=%s,contacts=%s
+               seen=ARRAY(SELECT DISTINCT unnest(seen || %s::text[])),checked_at=%s,claim=%s,contacts=%s,
+               recheck_identity=CASE WHEN %s THEN false ELSE recheck_identity END
                WHERE (user_email,source_id,part,claim_key)=(%s,%s,%s,%s)""",
             (
                 handled,
@@ -214,6 +233,7 @@ def finish(cur, job, outcome, seen, claims):
                 job["started_at"],
                 Jsonb(updated),
                 updated["candidate_refs"],
+                outcome != "skipped",
                 *receipt(job),
                 wait["claim_key"],
             ),

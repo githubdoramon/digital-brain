@@ -28,6 +28,7 @@ def install_waits(conn):
     migration = (root / "0134_knowledge_waits.sql").read_text().split(";", 1)[1]
     conn.execute(migration[:migration.index("ALTER TABLE knowledge_waits ENABLE")] +
                  migration[migration.index("-- Index actual"):])
+    conn.execute((root / "0142_knowledge_clarifications.sql").read_text().replace("brain.", ""))
 
 
 def deferred(ref, reason="ambiguous_person"):

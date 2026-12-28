@@ -1,3 +1,4 @@
+import { KnowledgeQuestions } from '@/components/knowledge/KnowledgeQuestions';
 import { KnowledgeProgress } from '@/components/knowledge/KnowledgeProgress';
 import { KnowledgeRules } from '@/components/knowledge/KnowledgeRules';
 import React from 'react';
@@ -73,6 +74,7 @@ export function KnowledgeScreen({
               fontSize: 16,
             }}
           />
+          {!subject && !profile && !query ? <KnowledgeQuestions /> : null}
           {!subject ? <KnowledgeProgress /> : null}
           <KnowledgeFacts subject={subject} query={search} profile={profile} />
           {profile ? <KnowledgeRules /> : null}

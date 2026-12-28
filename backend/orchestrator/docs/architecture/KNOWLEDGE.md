@@ -291,6 +291,44 @@ signalled counts by reason in `knowledge_waits`. Worker logs report
 `claims_deferred`, `claim_matches` and `claim_review`. Detailed local learning
 diagnostics include the question and trigger refs when enabled.
 
+### Reviewing identity questions in the app
+
+Migration 0142 adds a review deadline, an optional answer and a one-time
+identity recheck flag to each saved question. Knowledge → Questions for you
+uses the authenticated mobile proxy at `/mobile/knowledge/questions`. The
+collapsed card requests counts only. Opening it retrieves one question and
+a source excerpt after a current-source check. The counts cover deferred
+receipts without outstanding signals. They can differ from progress, which
+includes questions being rechecked and archived questions. Consecutive
+questions from the same source part share navigation. An answer applies to
+one assertion only, even when sibling questions sound similar.
+
+POST locks the receipt and question, compares the displayed revision, rechecks
+access to the source and verifies the selected contact ID and displayed name
+under the same account. An answer queues a knowledge-only review with the
+original source. The chosen person is an identity constraint. A saved fact
+still needs independently validated evidence citing the primary revision,
+and must refer to the selected contact or their verified author identity.
+An incoming original message can identify its speaker but cannot identify a
+third party by itself. A meeting finding involving a shared first name should
+cite the identifying span alongside the fact. A weak contact match still
+passes through relevance screening.
+
+New questions move to Archived after 90 days. Existing questions use the last
+check recorded at migration because creation time was unavailable. Routine
+rechecks do not extend this deadline. Archive suppresses broad contact matches
+and the one-time recheck. Direct replies, identity changes and revisions
+remain eligible. Archive retains the evidence and deferred receipt. Restore
+or an explicit answer starts a fresh 90-day window.
+
+Existing ambiguous message and event questions with candidates receive
+one automatic reconsideration, up to four per owner per deferred sweep.
+Normal archive age limits, source visibility and lease guards apply. This
+does not reset failed work. To verify recovery, compare open and archived
+counts with claim review outcomes, especially identity_review and
+user_confirmation. Inspect unsupported and waiting outcomes separately
+from committed facts.
+
 ## Summaries, retrieval and deletion
 
 Summaries derive from active subject-linked knowledge. Changes invalidate summaries;

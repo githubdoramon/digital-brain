@@ -463,12 +463,13 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
             )
             - {None}
         )
+        answers = [r["confirmed_wait_ref"].removeprefix("contact:") for r in batch if r.get("confirmed_wait_ref")]
         learning_activity.execute(
             cur, "context_contacts",
             """SELECT contact_id, display_name, aliases, birthday, birthday_month, birthday_day, tags, comments FROM contacts
             WHERE contact_id = ANY(%s) OR to_tsvector('simple', display_name) @@ to_tsquery('simple', %s)
-            LIMIT 40""",
-            (contact_ids, query),
+            ORDER BY (contact_id=ANY(%s)) DESC,(contact_id=ANY(%s)) DESC,contact_id LIMIT 40""",
+            (contact_ids, query, answers, contact_ids),
         )
         contacts = [dict(r) for r in cur.fetchall()]
         relationships = f"""SELECT relationship_id,from_contact_id,to_contact_id,relationship_type,reciprocal_type

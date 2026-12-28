@@ -1,6 +1,7 @@
 """Shared knowledge API, through the existing authenticated mobile proxy."""
 
 from datetime import datetime
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from psycopg.errors import InsufficientPrivilege
@@ -10,8 +11,19 @@ import db
 import graph_saved_waits
 import knowledge
 import knowledge_jobs
+import knowledge_review
 import learning_progress
 from auth import get_current_user
+
+
+class ReviewDecision(BaseModel):
+    source_id: int = Field(gt=0, le=2**63 - 1)
+    part: int = Field(ge=0, le=2**31 - 1)
+    key: str = Field(min_length=1, max_length=128)
+    version: str = Field(min_length=64, max_length=64)
+    action: Literal["archive", "restore", "confirm"]
+    contact_id: str | None = Field(default=None, max_length=512)
+    display_name: str | None = Field(default=None, max_length=512)
 
 
 class Correction(BaseModel):
@@ -54,6 +66,21 @@ def create_knowledge_router():
     @router.get("/summary")
     def summary(subject: str, user=Depends(get_current_user)):
         return knowledge.summary_for(user["email"], subject)
+
+    @router.get("/questions")
+    def questions(
+        archived: bool = False, offset: int = Query(0, ge=0, le=2**31 - 1),
+        counts_only: bool = False, user=Depends(get_current_user),
+    ):
+        return knowledge_review.questions(user["email"], archived, offset, counts_only)
+
+    @router.post("/questions")
+    def decide(payload: ReviewDecision, user=Depends(get_current_user)):
+        if payload.action == "confirm" and not (payload.contact_id and payload.display_name):
+            raise HTTPException(422, "Choose a contact")
+        if not knowledge_review.decide(user["email"], payload):
+            raise HTTPException(409, "Question or contact changed. Refresh and try again.")
+        return {"ok": True}
 
     @router.get("/progress")
     def progress(user=Depends(get_current_user)):

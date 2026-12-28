@@ -141,6 +141,8 @@ def source_pins(sources, people, relationships):
             value for key in ("identity_id", "contact_id") if (value := metadata.get(key))
         )
         pinned.update(metadata.get("confirmed_contact_ids") or [])
+        if answer := source.get("confirmed_wait_ref"):
+            pinned.add(answer.removeprefix("contact:"))
     for person in people:
         if mentions.intersection(person.get("mention_tokens", [])):
             pinned.add(person["identity_id"])
@@ -271,6 +273,8 @@ def fit_payload(payload, budget, system, response_format):
         context.get("people", []),
         context.get("contact_relationships", []),
     )
+    if answer := payload.get("confirmed_wait_ref"):
+        pinned.add(answer.removeprefix("contact:"))
     for candidate in payload.get("candidates", []):
         for field in ("existing_id", "project_id", "assignee_ref", "subject_ref"):
             if value := candidate.get(field):

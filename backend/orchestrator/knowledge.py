@@ -553,6 +553,15 @@ def ambiguous_candidates(finding, context, evidence):
             for r in context.get("source_context", [])
         ):
             continue
+        # Owner confirmation is local to this question and its cited primary
+        # revision. A speaker link alone never disambiguates a third party.
+        if any(
+            row.get("pending_claim") and row.get("confirmed_wait_ref") == ref
+            and not row.get("supporting")
+            and any((e.get("source_id"), e.get("part")) == (row["source_id"], row["part"]) for e in evidence)
+            for row in context.get("source_context", [])
+        ):
+            continue
         full = target["display_name"].casefold()
         if full in text:
             continue
