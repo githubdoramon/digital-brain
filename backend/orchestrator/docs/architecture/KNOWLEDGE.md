@@ -361,6 +361,12 @@ before yielding. Shared process-local admission also rotates waiting learning,
 intelligence and summary workflows, prioritizes foreground requests and reserves
 background opportunities during continuous foreground traffic.
 
+A blocked summary retains its queue position and checks admission every 250 ms.
+It rechecks availability before querying for another subject. Embedding indexing
+runs on a separate worker so a slow graph scan or embedding request cannot hold
+up the next summary turn. The learning observer records `summary_candidate`
+and graph `index_candidate` timings separately.
+
 Migration `0086_learning_efficiency.sql` makes `knowledge_learning` the sole owner
 of the historical knowledge pass. Historical intelligence runs are retired and their
 lease tokens revoked. Successful archive receipts populate the canonical journal;

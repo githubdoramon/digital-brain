@@ -34,6 +34,7 @@ from observability.logger import get_runtime_logger
 _STOP = threading.Event()
 _THREAD = None
 _SUMMARY_THREAD = None
+_INDEX_THREAD = None
 _PROGRESS_THREAD = None
 _SAMPLE_THREAD = None
 _INVALIDATION_THREAD = None
@@ -594,10 +595,11 @@ def _split_learning(jobs, size, reason, details=None):
 
 @llm_admission.background_work("summaries")
 def summarize_once(owners):
-    if not owners:
+    if not owners or llm_admission.still_waiting():
         return False
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute(
+        learning_activity.execute(
+            cur, "summary_candidate",
             """SELECT *,pg_current_snapshot()::text AS read_snapshot FROM knowledge_summaries WHERE user_email=ANY(%s)
             AND version<>rendered_version
             AND ((NOT history_dirty AND next_attempt_at<=NOW()) OR
@@ -793,7 +795,8 @@ def index_once(owners):
     with get_conn() as conn, conn.cursor() as cur:
         import graph_knowledge
         if graph_knowledge.db.GRAPH_TASK_SCHEMA:
-            row = graph_knowledge.index_candidate(cur,owners)
+            cur.execute("SET LOCAL jit=off")
+            row = graph_knowledge.index_candidate(cur, owners)
         else:
             cur.execute(
                 "SELECT knowledge_id,statement FROM intelligence_knowledge WHERE user_email=ANY(%s) AND deleted_at IS NULL AND embedding IS NULL ORDER BY updated_at DESC LIMIT 1",
@@ -813,7 +816,7 @@ def index_once(owners):
                     (list(vector), row["knowledge_id"], row["statement"]),
                 )
             conn.commit()
-    return True
+    return bool(vector)
 
 
 def progress(owner):
@@ -878,18 +881,35 @@ def _loop():
         llm_admission.wait_for_poll(_STOP, "knowledge", 0.2 if processed else 10)
 
 
+@learning_activity.worker("summaries")
 def _summary_loop():
     from intelligence_jobs import _owners
 
     while not _STOP.is_set():
         try:
             owners = tuple(_owners())
-            worked = summarize_once(owners)
-            index_once(owners)
+            with learning_activity.stage("summary"):
+                worked = summarize_once(owners)
         except Exception:
             logger.warning("[knowledge] summary_worker_tick_failed")
             worked = False
         llm_admission.wait_for_poll(_STOP, "summaries", 0.5 if worked else 10)
+
+
+@learning_activity.worker("indexing")
+def _index_loop():
+    # A queued summary must be able to take its turn even during slow graph
+    # reads or embedding requests. Indexing has no place in the model FIFO.
+    from intelligence_jobs import _owners
+
+    while not _STOP.is_set():
+        try:
+            with learning_activity.stage("index_fact"):
+                indexed = index_once(tuple(_owners()))
+        except Exception as exc:
+            logger.warning("[knowledge] index_worker_tick_failed error=%s", type(exc).__name__)
+            indexed = False
+        _STOP.wait(0.5 if indexed else 10)
 
 
 @learning_activity.worker("graph_invalidation")
@@ -909,7 +929,7 @@ def _invalidation_loop():
 def start_worker():
     import learning_progress
 
-    global _THREAD, _SUMMARY_THREAD, _PROGRESS_THREAD, _SAMPLE_THREAD, _INVALIDATION_THREAD
+    global _THREAD, _SUMMARY_THREAD, _INDEX_THREAD, _PROGRESS_THREAD, _SAMPLE_THREAD, _INVALIDATION_THREAD
     _STOP.clear()
     if not _THREAD or not _THREAD.is_alive():
         _THREAD = threading.Thread(target=_loop, name="knowledge-learning", daemon=True)
@@ -919,6 +939,9 @@ def start_worker():
             target=_summary_loop, name="knowledge-summaries", daemon=True
         )
         _SUMMARY_THREAD.start()
+    if not _INDEX_THREAD or not _INDEX_THREAD.is_alive():
+        _INDEX_THREAD = threading.Thread(target=_index_loop, name="knowledge-indexing", daemon=True)
+        _INDEX_THREAD.start()
     if not _PROGRESS_THREAD or not _PROGRESS_THREAD.is_alive():
         _PROGRESS_THREAD = threading.Thread(
             target=learning_progress.log_loop, args=(_STOP,), name="knowledge-progress", daemon=True
@@ -936,7 +959,7 @@ def start_worker():
 
 def stop_worker(timeout=5):
     _STOP.set()
-    for thread in (_THREAD, _SUMMARY_THREAD, _PROGRESS_THREAD, _SAMPLE_THREAD, _INVALIDATION_THREAD):
+    for thread in (_THREAD, _SUMMARY_THREAD, _INDEX_THREAD, _PROGRESS_THREAD, _SAMPLE_THREAD, _INVALIDATION_THREAD):
         if thread:
             thread.join(timeout=timeout)
 

@@ -969,3 +969,46 @@ def test_deferred_checks_have_independent_savepoints(database, monkeypatch):
         cur.execute("SELECT count(*) AS n FROM checked")
         assert cur.fetchone()["n"] == 2
     assert completed == [OWNER, OWNER]
+
+
+def test_summary_takes_next_turn_without_waiting_for_indexing(database, monkeypatch):
+    import threading
+
+    save(database)
+    with database() as conn:
+        conn.execute("UPDATE knowledge_summaries SET next_attempt_at=NOW()")
+    endpoint = "https://example.test/summary"
+    monkeypatch.setenv("LLM_BASE_URL", endpoint)
+    monkeypatch.setattr(llm_admission, "_STATES", {})
+    monkeypatch.setattr("intelligence_jobs._owners", lambda: [OWNER])
+    stop = threading.Event()
+    monkeypatch.setattr(jobs, "_STOP", stop)
+    events = []
+
+    def stalled_index(owners):
+        events.append("index blocked")
+        stop.set()
+
+    def summarize(*args, **kwargs):
+        with llm_admission.request_slot(endpoint):
+            events.append(llm_admission.status()[0]["holding_lane"])
+            stop.set()
+            return {"summary": "The quote was sent."}
+
+    monkeypatch.setattr(jobs, "index_once", stalled_index)
+    monkeypatch.setattr("llm_helpers.call_llm_json", summarize)
+    with llm_admission.background_work("intelligence"):
+        with llm_admission.request_slot(endpoint):
+            pass
+
+        def release(delay):
+            events.append((delay, llm_admission.status()[0]["waiting_order"]))
+            llm_admission.release_after_inference()
+            if len(events) > 1:
+                stop.set()
+            return stop.is_set()
+
+        monkeypatch.setattr(stop, "wait", release)
+        jobs._summary_loop()
+    assert events[:2] == [(0.25, ["summaries"]), "summaries"]
+    assert knowledge.summary_for(OWNER, "self")["summary"] == "The quote was sent."

@@ -371,3 +371,27 @@ def test_queued_worker_wakes_on_release_before_database_poll(monkeypatch):
         assert not gate.background_ready()
     gate.wait_for_poll(stop, "analysis", 10)
     assert calls == [0.25]
+
+
+def test_waiting_summary_refreshes_position_without_reclaiming(monkeypatch):
+    import knowledge_jobs
+
+    clock = [0]
+    monkeypatch.setattr(gate.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(gate, "_STATES", {})
+    db = MagicMock()
+    monkeypatch.setattr(knowledge_jobs, "get_conn", db)
+    with gate.background_work("intelligence"):
+        with gate.request_slot(ENDPOINT):
+            pass
+        for now in range(0, 91, 10):
+            clock[0] = now
+            assert not knowledge_jobs.summarize_once(["owner@example.test"])
+            with gate.background_work("knowledge"):
+                assert not gate.background_ready()
+        db.assert_called_once()
+        gate.release_after_inference()
+        with gate.background_work("knowledge"):
+            assert not gate.background_ready()
+        with gate.background_work("summaries"):
+            assert gate.background_ready()

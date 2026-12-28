@@ -252,7 +252,8 @@ def index_candidate(cur, owners):
     selected = None
     for owner in owners:
         bind(cur, owner)
-        cur.execute(
+        learning_activity.execute(
+            cur, "index_candidate",
             """SELECT knowledge_id,statement,user_email,graph_version,updated_at FROM graph_knowledge_items
           WHERE user_email=%s AND deleted_at IS NULL AND embedding IS NULL ORDER BY updated_at DESC,knowledge_id LIMIT 1""",
             (owner,),
