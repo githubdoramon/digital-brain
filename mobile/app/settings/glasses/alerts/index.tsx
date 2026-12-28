@@ -338,7 +338,7 @@ export default function GlassesAlertsScreen() {
                 )}
                 {status.mediaMuted && (
                   <Text style={styles.error}>
-                    Bluetooth media volume is muted. Raise it to hear alerts.
+                    Android media audio is muted. Unmute it to hear alerts.
                   </Text>
                 )}
                 <Text style={styles.body}>

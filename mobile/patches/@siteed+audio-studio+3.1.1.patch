@@ -1,0 +1,62 @@
+diff --git a/node_modules/@siteed/audio-studio/android/src/main/java/net/siteed/audiostudio/AudioStudioModule.kt b/node_modules/@siteed/audio-studio/android/src/main/java/net/siteed/audiostudio/AudioStudioModule.kt
+index a12a12f..db9d9f1 100644
+--- a/node_modules/@siteed/audio-studio/android/src/main/java/net/siteed/audiostudio/AudioStudioModule.kt
++++ b/node_modules/@siteed/audio-studio/android/src/main/java/net/siteed/audiostudio/AudioStudioModule.kt
+@@ -68,8 +68,15 @@ class AudioStudioModule : Module(), EventSender {
+             // Check if background audio is enabled by looking for FOREGROUND_SERVICE_MICROPHONE permission
+             enableBackgroundAudio = packageInfo.requestedPermissions?.contains(Manifest.permission.FOREGROUND_SERVICE_MICROPHONE) ?: false
+             
+-            // Check if device detection is enabled by looking for BLUETOOTH_CONNECT permission
+-            enableDeviceDetection = packageInfo.requestedPermissions?.contains(Manifest.permission.BLUETOOTH_CONNECT) ?: false
++            // A different module can request BLUETOOTH_CONNECT in the shared manifest.
++            val appInfo = context.packageManager.getApplicationInfo(
++                context.packageName,
++                PackageManager.GET_META_DATA
++            )
++            val deviceDetectionAllowed = appInfo.metaData
++                ?.getBoolean("net.siteed.audiostudio.enable_device_detection", true) ?: true
++            enableDeviceDetection = deviceDetectionAllowed &&
++                packageInfo.requestedPermissions?.contains(Manifest.permission.BLUETOOTH_CONNECT) == true
+             
+             LogUtils.d(CLASS_NAME, "Phone state handling ${if (enablePhoneStateHandling) "enabled" else "disabled"} based on manifest permissions")
+             LogUtils.d(CLASS_NAME, "Notification handling ${if (enableNotificationHandling) "enabled" else "disabled"} based on manifest permissions")
+diff --git a/node_modules/@siteed/audio-studio/plugin/build/index.cjs b/node_modules/@siteed/audio-studio/plugin/build/index.cjs
+index 6cd683c..315bb7a 100644
+--- a/node_modules/@siteed/audio-studio/plugin/build/index.cjs
++++ b/node_modules/@siteed/audio-studio/plugin/build/index.cjs
+@@ -133,6 +133,7 @@ const withRecordingPermission = (config, props) => {
+         // Get the main application node
+         const mainApplication = config.modResults.manifest.application?.[0];
+         if (mainApplication) {
++            config_plugins_1.AndroidConfig.Manifest.addMetaDataItemToMainApplication(mainApplication, 'net.siteed.audiostudio.enable_device_detection', String(enableDeviceDetection));
+             debugLog('📱 Configuring Android application components...');
+             // Add RecordingActionReceiver
+             if (!mainApplication.receiver) {
+diff --git a/node_modules/@siteed/audio-studio/plugin/build/index.js b/node_modules/@siteed/audio-studio/plugin/build/index.js
+index 6cd683c..315bb7a 100644
+--- a/node_modules/@siteed/audio-studio/plugin/build/index.js
++++ b/node_modules/@siteed/audio-studio/plugin/build/index.js
+@@ -133,6 +133,7 @@ const withRecordingPermission = (config, props) => {
+         // Get the main application node
+         const mainApplication = config.modResults.manifest.application?.[0];
+         if (mainApplication) {
++            config_plugins_1.AndroidConfig.Manifest.addMetaDataItemToMainApplication(mainApplication, 'net.siteed.audiostudio.enable_device_detection', String(enableDeviceDetection));
+             debugLog('📱 Configuring Android application components...');
+             // Add RecordingActionReceiver
+             if (!mainApplication.receiver) {
+diff --git a/node_modules/@siteed/audio-studio/plugin/src/index.ts b/node_modules/@siteed/audio-studio/plugin/src/index.ts
+index 79c4cf4..b4433e0 100644
+--- a/node_modules/@siteed/audio-studio/plugin/src/index.ts
++++ b/node_modules/@siteed/audio-studio/plugin/src/index.ts
+@@ -206,6 +206,11 @@ const withRecordingPermission: ConfigPlugin<AudioStreamPluginOptions> = (
+         // Get the main application node
+         const mainApplication = config.modResults.manifest.application?.[0]
+         if (mainApplication) {
++            AndroidConfig.Manifest.addMetaDataItemToMainApplication(
++                mainApplication,
++                'net.siteed.audiostudio.enable_device_detection',
++                String(enableDeviceDetection)
++            )
+             debugLog('📱 Configuring Android application components...')
+ 
+             // Add RecordingActionReceiver

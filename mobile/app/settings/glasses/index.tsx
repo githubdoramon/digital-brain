@@ -8,6 +8,7 @@ import {
   Animated,
   AppState,
   KeyboardAvoidingView,
+  Linking,
   Platform,
   StyleSheet,
   Switch,
@@ -265,17 +266,21 @@ export default function GlassesSettingsScreen() {
                       ? 'Permission required'
                       : !status.bluetoothOn
                         ? 'Bluetooth is off'
-                        : connected
-                          ? 'Connected and ready'
-                          : status.connection === 'connected'
-                            ? 'Connected · preparing glasses'
-                            : status.connection === 'connecting'
-                              ? 'Connecting…'
-                              : status.nextRetryAtMs
-                                ? 'Waiting to reconnect'
-                                : status.running
-                                  ? 'Ready to pair'
-                                  : 'Runtime stopped'}
+                        : status.pairingState === 'pairing_rejected'
+                          ? 'Pairing required'
+                          : status.pairingState === 'pairing_mode'
+                            ? 'Glasses are in pairing mode'
+                            : connected
+                              ? 'Connected and ready'
+                              : status.connection === 'connected'
+                                ? 'Connected · preparing glasses'
+                                : status.connection === 'connecting'
+                                  ? 'Connecting…'
+                                  : status.running
+                                    ? status.savedName
+                                      ? 'Waiting for glasses'
+                                      : 'Ready to pair'
+                                    : 'Runtime stopped'}
                 </Text>
                 <Text style={styles.body}>{status.savedName ?? 'No saved glasses'}</Text>
                 <Text style={styles.body}>
@@ -286,10 +291,28 @@ export default function GlassesSettingsScreen() {
                 <Text style={styles.body}>
                   Glasses hotspot: {status.hotspotEnabled ? 'On' : 'Off'}
                 </Text>
-                {status.nextRetryAtMs && (
-                  <Text style={styles.body}>
-                    Next attempt around {new Date(status.nextRetryAtMs).toLocaleTimeString()}
-                  </Text>
+                {connected && status.audioSetup === 'connected' && (
+                  <Text style={styles.body}>Glasses audio connected</Text>
+                )}
+                {connected && status.audioSetup === 'connecting' && (
+                  <Text style={styles.body}>Connecting glasses audio…</Text>
+                )}
+                {connected && status.audioSetup === 'needs_user' && (
+                  <>
+                    <Text style={styles.body}>
+                      Connect your glasses for audio in Bluetooth settings.
+                    </Text>
+                    <Button
+                      label="Open Bluetooth settings"
+                      variant="secondary"
+                      disabled={busy}
+                      onPress={() =>
+                        void run(async () => {
+                          await Linking.sendIntent('android.settings.BLUETOOTH_SETTINGS');
+                        })
+                      }
+                    />
+                  </>
                 )}
                 {status.error && <Text style={styles.error}>{status.error}</Text>}
                 {status.enabled && !status.permitted && (
@@ -301,16 +324,23 @@ export default function GlassesSettingsScreen() {
                 {status.battery != null && connected && (
                   <Text style={styles.body}>Glasses battery: {status.battery}%</Text>
                 )}
-                {status.enabled && status.savedName && (
-                  <Button
-                    label={connected ? 'Disconnect' : 'Connect now'}
-                    variant="secondary"
-                    disabled={disabled || status.connection === 'connecting'}
-                    onPress={() =>
-                      connected ? enable(false) : void run(() => glassesNative().connectGlasses())
-                    }
-                  />
-                )}
+                {status.enabled &&
+                  status.savedName &&
+                  status.pairingState !== 'pairing_rejected' && (
+                    <Button
+                      label={connected ? 'Disconnect' : 'Connect now'}
+                      variant="secondary"
+                      disabled={
+                        disabled ||
+                        (!connected &&
+                          (status.connection === 'connecting' ||
+                            status.pairingState === 'pairing_mode'))
+                      }
+                      onPress={() =>
+                        connected ? enable(false) : void run(() => glassesNative().connectGlasses())
+                      }
+                    />
+                  )}
                 {status.savedName && (
                   <Button
                     label="Forget glasses"
@@ -326,7 +356,13 @@ export default function GlassesSettingsScreen() {
                   Put Mentra Live in pairing mode, then scan. Accept any Android pairing prompts.
                 </Text>
                 <Button
-                  label={status.scanning ? 'Scanning…' : 'Scan for glasses'}
+                  label={
+                    status.scanning
+                      ? 'Scanning…'
+                      : status.pairingState === 'pairing_rejected'
+                        ? 'Pair again'
+                        : 'Scan for glasses'
+                  }
                   loading={status.scanning}
                   disabled={disabled || !status.enabled || !status.running || !status.bluetoothOn}
                   onPress={() => void run(() => glassesNative().scanGlasses())}

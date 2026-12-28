@@ -25,6 +25,20 @@ import {
 import { glassesNative } from '@/glasses/runtime';
 import { theme } from '@/theme';
 
+const playbackErrors: Record<string, string> = {
+  playback_dnd: 'Do Not Disturb is blocking media audio.',
+  playback_output_unavailable: 'Connect your glasses for audio in Android Bluetooth settings.',
+  playback_media_muted: 'Unmute Android media audio and try again.',
+  playback_gain_zero: 'Raise the chime volume under Glasses → Alerts and try again.',
+  playback_focus_denied: 'Pause other audio and try again.',
+  playback_focus_lost: 'Another app interrupted the reply. Try again when it finishes.',
+  playback_route_rejected:
+    'Reconnect the glasses audio in Android Bluetooth settings and try again.',
+  playback_route_unverified:
+    'Reconnect the glasses audio in Android Bluetooth settings and try again.',
+  playback_route_lost: 'Glasses audio disconnected during playback. Reconnect and try again.',
+};
+
 export default function GlassesReplyTestScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
@@ -84,7 +98,8 @@ export default function GlassesReplyTestScreen() {
                   ? 'Could not create the spoken reply. Please try again.'
                   : result.audioError?.startsWith('reply_request_')
                     ? 'Could not get the spoken reply. Check your connection and try again.'
-                    : 'Could not play the spoken reply.',
+                    : (playbackErrors[result.audioError ?? ''] ??
+                      'Could not play the spoken reply.'),
       );
     } catch {
       if (active.current && generation.current === id) {

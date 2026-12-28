@@ -91,8 +91,8 @@ export type GlassesStatus = {
   appVersion: string | null;
   scanning: boolean;
   devices: { id: string; name: string }[];
-  retryAttempt: number;
-  nextRetryAtMs: number | null;
+  pairingState: 'normal' | 'pairing_mode' | 'pairing_rejected';
+  audioSetup: 'idle' | 'connecting' | 'connected' | 'needs_user';
   updateAvailable: boolean | null;
   updateActive: boolean;
   updateProgress: number;

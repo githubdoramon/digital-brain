@@ -128,12 +128,11 @@ for the bounded 300-second server turn, with a 320-second HTTP watchdog. These
 bounds accommodate regular chat latency; capture freshness and session inactivity
 limits remain unchanged.
 
-Android speech completion uses the end-of-audio playback marker and actual frame
-progress after resetting the muted primer, rather than elapsed duration. Restart
-return codes are checked; stalled playback fails with a safe reason. The existing
-glasses debug export includes bounded content-free playback metadata. A `spoken`
-result establishes Android playback progress on the verified route, not acoustic
-proof that the wearer heard it.
+Android streams silence until the glasses output is verified, then queues the
+reply on the same track. Completion requires playback-head progress through the
+entire reply after subtracting the priming frames. Stalls, route loss and audio
+setup failures produce content-free reasons in the glasses debug export. A
+`spoken` result establishes Android playback progress on the verified route.
 
 Remote WAV encoders may use explicit unknown-length RIFF/data size sentinels
 (`0xFFFFFFFF` or `0x7FFFFFFF`) for streaming output. After the bounded HTTP body

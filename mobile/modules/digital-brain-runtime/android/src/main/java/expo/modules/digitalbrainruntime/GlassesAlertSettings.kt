@@ -77,7 +77,7 @@ internal object GlassesAlertSettings {
       "notificationAccess" to access(c), "listenerConnected" to GlassesAlertNotificationListenerService.connected(),
       "phonePermission" to phonePermission(c), "glassesReady" to RuntimeGlasses.alertsReady(),
       "audioReady" to (audioDevice(c) != null), "phoneInUse" to phoneInUse(c),
-      "mediaMuted" to (manager.isStreamMute(AudioManager.STREAM_MUSIC) || manager.getStreamVolume(AudioManager.STREAM_MUSIC) == 0),
+      "mediaMuted" to manager.isStreamMute(AudioManager.STREAM_MUSIC),
       "dndActive" to (filter != NotificationManager.INTERRUPTION_FILTER_ALL && filter != NotificationManager.INTERRUPTION_FILTER_UNKNOWN),
       "dndBlocksMedia" to dndBlocksMedia(c), "playing" to GlassesAlertPlayback.playing(), "lastPlaybackError" to GlassesAlertPlayback.lastError)
   }

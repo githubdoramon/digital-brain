@@ -1,0 +1,262 @@
+diff --git a/node_modules/@mentra/bluetooth-sdk/android/src/main/java/com/mentra/bluetoothsdk/BluetoothSdkModule.kt b/node_modules/@mentra/bluetooth-sdk/android/src/main/java/com/mentra/bluetoothsdk/BluetoothSdkModule.kt
+index bbcc893..87a2680 100644
+--- a/node_modules/@mentra/bluetooth-sdk/android/src/main/java/com/mentra/bluetoothsdk/BluetoothSdkModule.kt
++++ b/node_modules/@mentra/bluetooth-sdk/android/src/main/java/com/mentra/bluetoothsdk/BluetoothSdkModule.kt
+@@ -427,6 +427,7 @@ class BluetoothSdkModule : Module() {
+                     appContext.reactContext
+                             ?: appContext.currentActivity
+                                     ?: throw IllegalStateException("No context available")
++            if (ExternalConnectionOwner.enabled(context)) return@OnCreate
+             BleTraceLogger.logLifecycle(context, "BluetoothSdkModule", "module_create")
+             sdk =
+                     MentraBluetoothSdk.create(
+diff --git a/node_modules/@mentra/bluetooth-sdk/android/src/main/java/com/mentra/bluetoothsdk/DeviceManager.kt b/node_modules/@mentra/bluetooth-sdk/android/src/main/java/com/mentra/bluetoothsdk/DeviceManager.kt
+index 3d059a9..27e99b9 100644
+--- a/node_modules/@mentra/bluetooth-sdk/android/src/main/java/com/mentra/bluetoothsdk/DeviceManager.kt
++++ b/node_modules/@mentra/bluetooth-sdk/android/src/main/java/com/mentra/bluetoothsdk/DeviceManager.kt
+@@ -328,6 +328,7 @@ class DeviceManager internal constructor(initializeHardware: Boolean) {
+         startForegroundService()
+         // setupPermissionMonitoring()
+         setupBluetoothStateMonitoring()
++        if (ExternalConnectionOwner.enabled(Bridge.getContext())) return
+         phoneMic = PhoneMic.getInstance()
+         // Sherpa is intentionally lazy. Initializing it during app startup
+         // competes with Cloud V2 captions even when cloud transcription is
+@@ -601,6 +602,7 @@ class DeviceManager internal constructor(initializeHardware: Boolean) {
+     }
+ 
+     private fun startForegroundService() {
++        if (ExternalConnectionOwner.enabled(Bridge.getContext())) return
+         val context = Bridge.getContext()
+ 
+         try {
+@@ -628,6 +630,7 @@ class DeviceManager internal constructor(initializeHardware: Boolean) {
+      * updates its type mask without tearing down the glasses connection.
+      */
+     fun refreshForegroundServiceTypes() {
++        if (ExternalConnectionOwner.enabled(Bridge.getContext())) return
+         val context = Bridge.getContext()
+ 
+         try {
+@@ -651,6 +654,7 @@ class DeviceManager internal constructor(initializeHardware: Boolean) {
+     }
+ 
+     private fun restartForegroundService() {
++        if (ExternalConnectionOwner.enabled(Bridge.getContext())) return
+         val context = Bridge.getContext()
+ 
+         try {
+@@ -2316,8 +2320,23 @@ class DeviceManager internal constructor(initializeHardware: Boolean) {
+         val nextEnabled = willSendPcm || willSendTranscript
+         // Load the recognizer while on-device transcription is in demand; release it when not.
+         transcription.setDemand(willSendTranscript)
++        val externalOwner = ExternalConnectionOwner.enabled(Bridge.getContext())
++        if (externalOwner && nextEnabled) {
++            synchronized(lc3Lock) {
++                if (lc3DecoderPtr == 0L) lc3DecoderPtr = Lc3Cpp.initDecoder()
++                check(lc3DecoderPtr != 0L) { "Glasses microphone decoder unavailable" }
++            }
++        }
+         micEnabled = nextEnabled
+         updateMicState()
++        if (externalOwner && !nextEnabled) {
++            synchronized(lc3Lock) {
++                if (lc3DecoderPtr != 0L) {
++                    Lc3Cpp.freeDecoder(lc3DecoderPtr)
++                    lc3DecoderPtr = 0L
++                }
++            }
++        }
+     }
+ 
+     fun uploadPhoto(request: PhotoRequest) {
+@@ -2374,7 +2393,8 @@ class DeviceManager internal constructor(initializeHardware: Boolean) {
+ 
+     /** Glasses the person disconnected in the app stay disconnected. */
+     internal fun shouldReconnectAfterBluetoothOn(): Boolean =
+-        defaultWearable.isNotEmpty() && deviceName.isNotEmpty() &&
++        !ExternalConnectionOwner.enabled(Bridge.getContext()) &&
++                defaultWearable.isNotEmpty() && deviceName.isNotEmpty() &&
+                 DeviceStore.store.get("bluetooth", "glasses_user_disconnected") != true
+ 
+     /**
+diff --git a/node_modules/@mentra/bluetooth-sdk/android/src/main/java/com/mentra/bluetoothsdk/ExternalConnectionOwner.kt b/node_modules/@mentra/bluetooth-sdk/android/src/main/java/com/mentra/bluetoothsdk/ExternalConnectionOwner.kt
+new file mode 100644
+index 0000000..843e2c9
+--- /dev/null
++++ b/node_modules/@mentra/bluetooth-sdk/android/src/main/java/com/mentra/bluetoothsdk/ExternalConnectionOwner.kt
+@@ -0,0 +1,11 @@
++package com.mentra.bluetoothsdk
++
++import android.content.Context
++import android.content.pm.PackageManager
++
++/** Opt-in host ownership prevents a second service and competing reconnect loops. */
++internal object ExternalConnectionOwner {
++    fun enabled(context: Context): Boolean = context.packageManager
++        .getApplicationInfo(context.packageName, PackageManager.GET_META_DATA)
++        .metaData?.getBoolean("com.mentra.bluetoothsdk.external_connection_owner", false) == true
++}
+diff --git a/node_modules/@mentra/bluetooth-sdk/android/src/main/java/com/mentra/bluetoothsdk/MentraBluetoothSdk.kt b/node_modules/@mentra/bluetooth-sdk/android/src/main/java/com/mentra/bluetoothsdk/MentraBluetoothSdk.kt
+index e563f00..78224c6 100644
+--- a/node_modules/@mentra/bluetooth-sdk/android/src/main/java/com/mentra/bluetoothsdk/MentraBluetoothSdk.kt
++++ b/node_modules/@mentra/bluetooth-sdk/android/src/main/java/com/mentra/bluetoothsdk/MentraBluetoothSdk.kt
+@@ -345,6 +345,10 @@ class MentraBluetoothSdk private constructor(
+     fun getScanState(): BluetoothScanState =
+         getState().scan
+ 
++    fun getPairingState(): String? = getRawGlassesStatus().pairingState?.get("state") as? String
++
++    fun getAudioSetupState(): String? = getRawGlassesStatus().audioSetup["state"] as? String
++
+     internal fun getRawGlassesStatus(): GlassesStatus =
+         GlassesStatus.fromMap(DeviceStore.store.getCategory("glasses"))
+ 
+@@ -1704,7 +1708,7 @@ class MentraBluetoothSdk private constructor(
+     internal suspend fun startOtaUpdate(otaVersionUrl: String): OtaStartAckEvent =
+         startOtaCommand(otaVersionUrl)
+ 
+-    internal suspend fun sendOtaQueryStatus(): OtaQueryResult = queryOtaStatus()
++    suspend fun sendOtaQueryStatus(): OtaQueryResult = queryOtaStatus()
+ 
+     fun startAr99OtaFromFile(path: String): Boolean {
+         requireGlassesConnected("start AR99 OTA")
+diff --git a/node_modules/@mentra/bluetooth-sdk/android/src/main/java/com/mentra/bluetoothsdk/sgcs/MentraLive.kt b/node_modules/@mentra/bluetooth-sdk/android/src/main/java/com/mentra/bluetoothsdk/sgcs/MentraLive.kt
+index 8069a4b..7159740 100644
+--- a/node_modules/@mentra/bluetooth-sdk/android/src/main/java/com/mentra/bluetoothsdk/sgcs/MentraLive.kt
++++ b/node_modules/@mentra/bluetooth-sdk/android/src/main/java/com/mentra/bluetoothsdk/sgcs/MentraLive.kt
+@@ -813,6 +813,7 @@ class MentraLive : SGCManager() {
+     // LC3 Mic suspend/resume state machine for A2DP conflict avoidance
+     // When phone plays audio via A2DP while LC3 mic is active, it overloads the MCU
+     // So we temporarily suspend the LC3 mic during phone audio playback
++    private val externalConnectionOwner by lazy { com.mentra.bluetoothsdk.ExternalConnectionOwner.enabled(Bridge.getContext()) }
+     private var micIntentEnabled = false // User/system WANTS mic enabled
+     private var micSuspendedForAudio = false // Mic temporarily suspended due to phone audio
+     override val isMicSuspendedForAudio: Boolean
+@@ -1291,54 +1292,56 @@ class MentraLive : SGCManager() {
+         // Initialize scheduler for keep-alive and reconnection
+         scheduler = Executors.newScheduledThreadPool(1)
+ 
+-        // Setup LC3 player for audio monitoring
+-        // Initialize with frame size matching MentraLive LC3_FRAME_SIZE
+-        lc3AudioPlayer = Lc3Player(context, LC3_FRAME_SIZE)
+-        lc3AudioPlayer!!.init()
++        if (!externalConnectionOwner) {
++            // Setup LC3 player for audio monitoring
++            // Initialize with frame size matching MentraLive LC3_FRAME_SIZE
++            lc3AudioPlayer = Lc3Player(context, LC3_FRAME_SIZE)
++            lc3AudioPlayer!!.init()
+ 
+-        // Enable rolling recording if configured
+-        if (rollingRecordingEnabled) {
+-            lc3AudioPlayer!!.enableRollingRecording(true)
+-            Bridge.log("LIVE: 🎙️ Rolling audio recording enabled (saves 20-sec files)")
+-        }
++            // Enable rolling recording if configured
++            if (rollingRecordingEnabled) {
++                lc3AudioPlayer!!.enableRollingRecording(true)
++                Bridge.log("LIVE: 🎙️ Rolling audio recording enabled (saves 20-sec files)")
++            }
+ 
+-        // Start playback only if audioPlaybackEnabled is true
+-        if (audioPlaybackEnabled) {
+-            lc3AudioPlayer!!.startPlay()
+-            Bridge.log(
+-                    "LIVE: 🔊 LC3 audio player started (frame size: " + LC3_FRAME_SIZE + " bytes)"
+-            )
+-        } else {
+-            Bridge.log(
+-                    "LIVE: 🔊 LC3 audio player initialized but playback disabled (frame size: " +
+-                            LC3_FRAME_SIZE +
+-                            " bytes)"
+-            )
+-        }
++            // Start playback only if audioPlaybackEnabled is true
++            if (audioPlaybackEnabled) {
++                lc3AudioPlayer!!.startPlay()
++                Bridge.log(
++                        "LIVE: 🔊 LC3 audio player started (frame size: " + LC3_FRAME_SIZE + " bytes)"
++                )
++            } else {
++                Bridge.log(
++                        "LIVE: 🔊 LC3 audio player initialized but playback disabled (frame size: " +
++                                LC3_FRAME_SIZE +
++                                " bytes)"
++                )
++            }
+ 
+-        // setup LC3 decoder for PCM conversion
+-        if (lc3DecoderPtr == 0L) {
+-            lc3DecoderPtr = Lc3Cpp.initDecoder()
+-            Bridge.log("LIVE: Initialized LC3 decoder for PCM conversion: " + lc3DecoderPtr)
+-        }
++            // setup LC3 decoder for PCM conversion
++            if (lc3DecoderPtr == 0L) {
++                lc3DecoderPtr = Lc3Cpp.initDecoder()
++                Bridge.log("LIVE: Initialized LC3 decoder for PCM conversion: " + lc3DecoderPtr)
++            }
+ 
+-        // Initialize phone audio monitor for LC3 mic suspend/resume (if enabled)
+-        // This detects when phone is playing audio and temporarily suspends LC3 mic
+-        // to avoid overloading the MCU when both A2DP output and LC3 mic input are active
+-        if (BLOCK_AUDIO_DUPLEX) {
+-            phoneAudioMonitor = PhoneAudioMonitor.getInstance(context!!)
+-            phoneAudioMonitor!!.startMonitoring(
+-                    object : PhoneAudioMonitor.Listener {
+-                        override fun onPhoneAudioStateChanged(isPlaying: Boolean) {
+-                            handlePhoneAudioStateChanged(isPlaying)
++            // Initialize phone audio monitor for LC3 mic suspend/resume (if enabled)
++            // This detects when phone is playing audio and temporarily suspends LC3 mic
++            // to avoid overloading the MCU when both A2DP output and LC3 mic input are active
++            if (BLOCK_AUDIO_DUPLEX) {
++                phoneAudioMonitor = PhoneAudioMonitor.getInstance(context!!)
++                phoneAudioMonitor!!.startMonitoring(
++                        object : PhoneAudioMonitor.Listener {
++                            override fun onPhoneAudioStateChanged(isPlaying: Boolean) {
++                                handlePhoneAudioStateChanged(isPlaying)
++                            }
+                         }
+-                    }
+-            )
+-            Bridge.log(
+-                    "LIVE: 🎵 Phone audio monitor started for LC3 mic suspend/resume (BLOCK_AUDIO_DUPLEX=true)"
+-            )
+-        } else {
+-            Bridge.log("LIVE: 🎵 Phone audio monitor disabled (BLOCK_AUDIO_DUPLEX=false)")
++                )
++                Bridge.log(
++                        "LIVE: 🎵 Phone audio monitor started for LC3 mic suspend/resume (BLOCK_AUDIO_DUPLEX=true)"
++                )
++            } else {
++                Bridge.log("LIVE: 🎵 Phone audio monitor disabled (BLOCK_AUDIO_DUPLEX=false)")
++            }
+         }
+ 
+         restorePairingState()
+@@ -5198,7 +5201,7 @@ class MentraLive : SGCManager() {
+ 
+                 // Restore mic state if it was enabled before reconnect
+                 try {
+-                    if (micIntentEnabled) {
++                    if (micIntentEnabled && !externalConnectionOwner) {
+                         if (BLOCK_AUDIO_DUPLEX &&
+                                         phoneAudioMonitor != null &&
+                                         phoneAudioMonitor!!.isPlaying()
+@@ -12897,7 +12900,7 @@ class MentraLive : SGCManager() {
+ 
+     /** Initialize LC3 audio logging and file saving */
+     private fun initializeLc3Logging() {
+-        if (!LC3_LOGGING_ENABLED) {
++        if (!LC3_LOGGING_ENABLED || externalConnectionOwner) {
+             return
+         }
+ 
+@@ -12988,7 +12991,7 @@ class MentraLive : SGCManager() {
+ 
+     /** Log detailed LC3 packet information */
+     private fun logLc3PacketDetails(data: ByteArray, sequenceNumber: Byte, receiveTime: Long) {
+-        if (!LC3_LOGGING_ENABLED) {
++        if (!LC3_LOGGING_ENABLED || externalConnectionOwner) {
+             return
+         }
+ 

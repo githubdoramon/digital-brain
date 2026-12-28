@@ -4,8 +4,11 @@ import kotlin.math.abs
 
 /** Content-free evidence of received PCM and actual Android playback progress. */
 internal object GlassesSpeechPlaybackPolicy {
-  fun complete(frames: Int, playedFrames: Long, routeVerified: Boolean) =
-    routeVerified && frames > 0 && playedFrames >= frames.toLong()
+  fun complete(frames: Long, playedFrames: Long, routeVerified: Boolean) =
+    routeVerified && frames > 0 && playedFrames >= frames
+
+  fun audibleFrames(headFrames: Long, primingFrames: Long, submittedFrames: Long) =
+    (headFrames - primingFrames).coerceIn(0, submittedFrames)
 
   fun peak(pcm: ByteArray): Int {
     var peak = 0

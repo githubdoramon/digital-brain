@@ -27,12 +27,9 @@ object RuntimeGlasses {
   private var receiver: BroadcastReceiver? = null
   private var state: MentraBluetoothState? = null
   private var devices = linkedMapOf<String, Device>()
-  private val retries = GlassesRetryPolicy()
-  private var retry: Runnable? = null
-  private var deadline: Runnable? = null
-  private var stable: Runnable? = null
-  private var nextRetryAt: Long? = null
-  private var attempting = false
+  private var pairDeadline: Runnable? = null
+  private var scanSession: ScanSession? = null
+  private var forgetting = false
   private var pendingPair: Device? = null
   private var discovery = false
   private var firmwareBusy = false
@@ -121,7 +118,7 @@ object RuntimeGlasses {
       record("photo_camera_warmup", if (prepared) "ready" else "unavailable")
       // Older firmware without warm-up still captures silently instead of introducing prep sounds.
       val response = withTimeout(10_000) {
-        owner.requestPhoto(PhotoRequest(requestId = requestId, size = PhotoSize.MAX,
+        owner.uploadPhoto(PhotoRequest(requestId = requestId, size = PhotoSize.MAX,
           webhookUrl = "", save = true, sound = prepared, compress = PhotoCompression.NONE,
           zsl = true, mfnr = true, transferMethod = "direct"))
       }
@@ -160,15 +157,17 @@ object RuntimeGlasses {
     sdk = MentraBluetoothSdk.create(c, MentraBluetoothSdkConfig(analytics = BluetoothSdkAnalyticsConfig.disabled()),
       object : MentraBluetoothSdkListener {
         override fun onStateChanged(value: MentraBluetoothState) { if (generation == sessionGeneration) onState(value) }
-        override fun onDeviceDiscovered(device: Device) {
+        override fun onError(value: BluetoothError) {
           if (generation != sessionGeneration) return
-          if (device.model == DeviceModel.MENTRA_LIVE) devices[device.id] = device
+          record("sdk_error", value.code)
+          val failedPair = pendingPair
+          if (value.code == "pair_failure" && failedPair != null) {
+            // Let the SDK finish handling the failure before replacing its connection.
+            handler.post {
+              if (generation == sessionGeneration && pendingPair === failedPair) failPair("Could not pair. Try pairing again.")
+            }
+          }
         }
-        override fun onScanStopped(reason: ScanStopReason) {
-          if (generation != sessionGeneration) return
-          if (discovery) { discovery = false; record("scan_finished"); scheduleRetry() }
-        }
-        override fun onError(value: BluetoothError) { if (generation == sessionGeneration) { error = value.code; record("sdk_error", value.code) } }
         override fun onMicPcm(event: MicPcmEvent) { if (generation == sessionGeneration) { GlassesRecording.pcm(event); GlassesListening.pcm(event) } }
         override fun onSpeakingStatus(event: SpeakingStatusEvent) { if (generation == sessionGeneration) GlassesListening.speaking(event.speaking) }
         override fun onVoiceActivityDetectionStatus(event: VoiceActivityDetectionStatusEvent) { if (generation == sessionGeneration) GlassesListening.vadStatus(event.voiceActivityDetectionEnabled) }
@@ -185,19 +184,22 @@ object RuntimeGlasses {
           if (!updateActive) {
             firmwareError = if (event.status == "failed") "Glasses reported an update failure" else null
             if (event.status == "complete") updateAvailable = false
-            scheduleRetry()
           }
         }
       })
     // Restore only our explicitly selected pair. SDK store defaults are session-local.
-    savedDevice(c)?.let { sdk?.setDefaultDevice(it) }
+    sdk?.setDefaultDevice(savedDevice(c))
     receiver = object : BroadcastReceiver() {
       override fun onReceive(c: Context, intent: Intent) {
         if (generation != sessionGeneration || sdk == null) return
         when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)) {
-          BluetoothAdapter.STATE_ON -> { cancelRetry(); connectNow() }
+          BluetoothAdapter.STATE_ON -> resumeSavedConnection()
           BluetoothAdapter.STATE_OFF -> {
-            cancelRetry(); cancelAttempt(); error = "Bluetooth is off"; record("bluetooth_off")
+            stopDiscovery()
+            clearPendingPair()
+            devices.clear()
+            error = null
+            record("bluetooth_off")
           }
         }
       }
@@ -206,7 +208,7 @@ object RuntimeGlasses {
       ContextCompat.registerReceiver(runtimeContext, it, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED), ContextCompat.RECEIVER_EXPORTED)
     }
     record("runtime_started")
-    connectNow()
+    resumeSavedConnection()
     GlassesAlertNotificationListenerService.refreshSettings()
   }
 
@@ -220,8 +222,8 @@ object RuntimeGlasses {
     val old = sdk
     generation++
     sdk = null // Ignore synchronous/late state callbacks from teardown.
-    cancelRetry(); cancelAttempt()
-    stable?.let(handler::removeCallbacks); stable = null
+    stopDiscovery()
+    clearPendingPair()
     scope.cancel()
     mediaDebounce?.let(handler::removeCallbacks); mediaDebounce = null
     val registeredReceiver = receiver
@@ -258,7 +260,7 @@ object RuntimeGlasses {
         }
       }
     } else { old?.stopScan(); old?.disconnect(); old?.close() }
-    state = null; pendingPair = null; discovery = false; firmwareBusy = false
+    state = null; firmwareBusy = false
     // Preserve an in-flight OTA marker across service restart; glasses own installation.
     context?.let { prefs(it).edit().putBoolean("update_active", updateActive).apply() }
     record("runtime_stopped")
@@ -276,23 +278,18 @@ object RuntimeGlasses {
     GlassesAlertNotificationListenerService.connectionChanged()
     context?.let { GlassesListening.reconcile(it) }
     if (value.glasses.ready && !wasReady) {
-      cancelRetry(); deadline?.let(handler::removeCallbacks); deadline = null; attempting = false
-      error = null; record("connected_ready")
-      context?.let { GlassesMediaWorker.enqueue(it) }
-      pendingPair?.let { pair ->
+      val pair = pendingPair
+      clearPendingPair()
+      if (pair != null) {
         context?.let { c -> check(prefs(c).edit().putString("name", pair.name).putString("address", pair.address).commit()) }
-        pendingPair = null
-        sdk?.setDefaultDevice(pair)
       }
-      stable?.let(handler::removeCallbacks)
-      stable = Runnable { retries.reset() }.also { handler.postDelayed(it, 60_000) }
+      error = null
+      record("connected_ready")
+      context?.let { GlassesMediaWorker.enqueue(it) }
       if (updateActive) reconcileUpdate() else checkFirmware()
-    } else if (!value.glasses.ready) {
-      stable?.let(handler::removeCallbacks); stable = null
-      if (!value.glasses.connected) {
-        if (wasReady) { updateAvailable = null; record("disconnected") }
-        scheduleRetry()
-      }
+    } else if (wasReady && !value.glasses.ready) {
+      updateAvailable = null
+      record("disconnected")
     }
   }
 
@@ -303,62 +300,114 @@ object RuntimeGlasses {
 
   fun scan() {
     check(!updateActive) { "Wait for the firmware update to finish" }
+    check(!forgetting && pendingPair == null && !discovery) { "Wait for the current glasses operation to finish" }
     check(requireNotNull(context).let(::bluetoothOn)) { "Turn on Bluetooth and grant Nearby devices access" }
-    discovery = true; cancelAttempt(); cancelRetry(); devices.clear()
+    val owner = checkNotNull(sdk) { "Enable Glasses first" }
+    discovery = true
+    devices.clear()
     record("scan_started")
-    try { sdk!!.scan(DeviceModel.MENTRA_LIVE, object : ScanCallback {}, 15_000L) }
-    catch (e: Exception) { discovery = false; scheduleRetry(); throw e }
+    try {
+      // The SDK treats discovery as a separate session. Resume the saved link after it ends.
+      owner.cancelConnectionAttempt()
+      scanSession = owner.scan(DeviceModel.MENTRA_LIVE, object : ScanCallback {
+        override fun onResults(devices: List<Device>) {
+          if (sdk !== owner || !discovery) return
+          devices.forEach { RuntimeGlasses.devices[it.id] = it }
+        }
+
+        override fun onComplete(devices: List<Device>) {
+          if (sdk !== owner || !discovery) return
+          discovery = false
+          scanSession = null
+          record("scan_finished")
+          resumeSavedConnection()
+        }
+      }, 15_000L)
+    } catch (e: Exception) {
+      discovery = false
+      resumeSavedConnection()
+      throw e
+    }
+  }
+
+  private fun stopDiscovery() {
+    discovery = false
+    val session = scanSession
+    scanSession = null
+    session?.stop()
   }
 
   fun select(id: String) {
-    check(!updateActive)
+    check(!updateActive) { "Wait for the firmware update to finish" }
+    check(!forgetting && pendingPair == null) { "Wait for the current glasses operation to finish" }
+    val owner = checkNotNull(sdk) { "Enable Glasses first" }
     val device = requireNotNull(devices[id]) { "Scan again to select these glasses" }
-    discovery = true; sdk?.stopScan(); cancelAttempt(); cancelRetry(); discovery = false
+    stopDiscovery()
+    devices.clear()
     pendingPair = device
-    retries.reset(); record("pair_selected"); connectNow()
+    error = null
+    record("pair_selected")
+    pairDeadline = Runnable {
+      if (sdk === owner && pendingPair === device) failPair("Pairing timed out. Try pairing again.")
+    }.also { handler.postDelayed(it, 45_000L) }
+    try {
+      owner.connect(device, ConnectOptions(saveAsDefault = false))
+    } catch (e: Exception) {
+      failPair("Could not pair. Try pairing again.")
+      throw e
+    }
   }
 
   fun connectNow() {
-    val c = context ?: return
-    if (sdk == null || !enabled(c) || !signedIn(c) || discovery || attempting || state?.glasses?.ready == true) return
-    if (!bluetoothOn(c)) { error = "Bluetooth or permissions unavailable"; return }
-    val device = pendingPair ?: savedDevice(c) ?: return
-    cancelRetry(); attempting = true; error = null; record("connection_attempt")
-    deadline = Runnable {
-      deadline = null
-      if (state?.glasses?.ready != true) {
-        attempting = false; sdk?.cancelConnectionAttempt()
-        error = "Connection timed out"; record("connection_timeout"); scheduleRetry()
-      }
-    }.also { handler.postDelayed(it, 45_000) }
-    try { sdk!!.connect(device, ConnectOptions(saveAsDefault = pendingPair == null)) }
-    catch (e: Exception) { cancelAttempt(); error = "Connection failed: ${e.javaClass.simpleName}"; scheduleRetry() }
+    if (state?.glasses?.connection == GlassesConnectionState.CONNECTING) return
+    resumeSavedConnection()
   }
 
-  private fun cancelAttempt() {
-    deadline?.let(handler::removeCallbacks); deadline = null; attempting = false
+  // Kick off a saved connection when the host becomes eligible. The SDK owns link-loss recovery.
+  private fun resumeSavedConnection() {
+    val c = context ?: return
+    val owner = sdk ?: return
+    if (!enabled(c) || !signedIn(c) || !bluetoothOn(c) || discovery || forgetting ||
+        pendingPair != null || state?.glasses?.ready == true || savedDevice(c) == null) return
+    try {
+      owner.connectDefault(ConnectOptions(cancelExistingConnectionAttempt = false))
+      record("saved_connection_started")
+    } catch (e: Exception) {
+      error = "Could not start the glasses connection."
+      record("connection_start_failed", e.javaClass.simpleName)
+    }
+  }
+
+  private fun clearPendingPair() {
+    pairDeadline?.let(handler::removeCallbacks)
+    pairDeadline = null
+    pendingPair = null
+  }
+
+  private fun failPair(message: String) {
+    clearPendingPair()
     sdk?.cancelConnectionAttempt()
-  }
-  private fun cancelRetry() {
-    retry?.let(handler::removeCallbacks); retry = null; nextRetryAt = null
-  }
-  private fun scheduleRetry() {
-    val c = context ?: return
-    if (sdk == null || retry != null || attempting || discovery || state?.glasses?.ready == true ||
-        (pendingPair == null && savedDevice(c) == null) || !bluetoothOn(c) || !enabled(c) || !signedIn(c)) return
-    val delay = retries.nextDelayMs()
-    nextRetryAt = System.currentTimeMillis() + delay
-    record("retry_scheduled", delay.toString())
-    retry = Runnable { retry = null; nextRetryAt = null; connectNow() }.also { handler.postDelayed(it, delay) }
+    error = message
+    record("pair_failed")
+    resumeSavedConnection()
   }
 
-  fun forget(c: Context) {
+  suspend fun forget(c: Context) {
     check(!updateActive) { "Wait for the firmware update to finish" }
-    prefs(c).edit().remove("name").remove("address").apply()
-    pendingPair = null; discovery = true
-    cancelAttempt(); sdk?.stopScan(); cancelRetry(); discovery = false
-    sdk?.forget(); sdk?.clearDefaultDevice()
-    devices.clear(); updateAvailable = null; error = null; retries.reset(); record("pair_forgotten")
+    check(!forgetting) { "Already forgetting glasses" }
+    forgetting = true
+    try {
+      check(prefs(c).edit().remove("name").remove("address").commit())
+      clearPendingPair()
+      stopDiscovery()
+      sdk?.unpair()
+      devices.clear()
+      updateAvailable = null
+      error = null
+      record("pair_forgotten")
+    } finally {
+      forgetting = false
+    }
   }
 
   fun checkFirmware() {
@@ -484,18 +533,27 @@ object RuntimeGlasses {
   fun snapshot(c: Context): Map<String, Any?> {
     val glasses = state?.glasses as? GlassesRuntimeState.Connected
     val wifi = glasses?.wifi as? WifiStatus.Connected
+    val audioSetup = when {
+      glasses?.ready != true || updateActive -> "idle"
+      GlassesAlertSettings.audioDevice(c) != null -> "connected"
+      else -> when (sdk?.getAudioSetupState()) {
+        "connecting" -> "connecting"
+        else -> "needs_user"
+      }
+    }
     return mapOf(
       "wifi" to mapOf("connected" to (wifi != null), "ssid" to wifi?.ssid, "address" to wifi?.localIp),
       "hotspotEnabled" to (glasses?.hotspot is HotspotStatus.Enabled),
       "media" to GlassesMediaStore.status(c),
       "enabled" to enabled(c), "signedIn" to signedIn(c), "running" to (sdk != null),
       "savedName" to prefs(c).getString("name", null),
-      "connection" to (if (attempting) "connecting" else state?.glasses?.connection?.value ?: "disconnected"),
+      "connection" to (if (pendingPair != null) "connecting" else state?.glasses?.connection?.value ?: "disconnected"),
       "ready" to (state?.glasses?.ready == true), "bluetoothOn" to bluetoothOn(c), "permitted" to permitted(c),
       "battery" to glasses?.battery?.level, "firmwareVersion" to glasses?.firmware?.version,
       "firmwareSource" to glasses?.firmware?.source?.name, "appVersion" to glasses?.firmware?.appVersion,
       "scanning" to discovery, "devices" to devices.values.map { mapOf("id" to it.id, "name" to it.name) },
-      "retryAttempt" to retries.attempt, "nextRetryAtMs" to nextRetryAt,
+      "pairingState" to (sdk?.getPairingState() ?: "normal"),
+      "audioSetup" to audioSetup,
       "updateAvailable" to updateAvailable, "updateActive" to updateActive, "updateProgress" to updateProgress,
       "updateStatus" to updateStatus, "firmwareBusy" to firmwareBusy,
       "error" to error, "firmwareError" to firmwareError,
@@ -504,6 +562,7 @@ object RuntimeGlasses {
   fun diagnostics(c: Context): Map<String, Any?> = snapshot(c).filterKeys { it !in setOf("savedName", "devices", "wifi") } +
     mapOf("ledFeedback" to GlassesLedDiagnostics.events(c), "listening" to GlassesListening.diagnostics(),
       "speechPlayback" to GlassesAlertPlayback.speechDiagnostics(),
+      "audioPlayback" to GlassesAlertPlayback.playbackDiagnostics(),
       "replyTest" to GlassesReplyTest.diagnostics(),
       "recording" to GlassesRecording.diagnostics(), "events" to trail.toList(), "energy" to RuntimeEnergyDiagnostics.sample(c),
       // UI status may contain SDK-provided error text. Export structured media events instead.
