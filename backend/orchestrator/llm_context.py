@@ -17,7 +17,7 @@ from functools import lru_cache
 from itertools import islice
 from typing import Any
 
-from llm_policy import LLMRequestRejected, model_constraints
+from llm_policy import LLMRequestRejected, model_constraints, normalize_reasoning_effort
 from observability.diagnostics import diagnostic
 from observability.logger import get_runtime_logger
 
@@ -457,7 +457,7 @@ def prepare_request(
         "model": payload["model"],
         "stream": False,
         "max_tokens": 512,
-        "reasoning_effort": "none",
+        "reasoning_effort": normalize_reasoning_effort(payload["model"], "none"),
     }
     try:
         compact_input_limit = request_budget(payload["model"], output=512).input_limit

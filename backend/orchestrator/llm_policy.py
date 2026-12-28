@@ -16,9 +16,16 @@ _QWEN4_MODEL = re.compile(r"^qwen4(?:$|[-_.:])")
 _QWEN4_EFFORT = {"minimal": "low", "medium": "high", "max": "xhigh"}
 
 
+def is_muse_glimmer(model: str | None) -> bool:
+    name = (model or "").rsplit("/", 1)[-1].strip().lower()
+    return name == "muse-glimmer" or name.startswith(("muse-glimmer-", "muse-glimmer:"))
+
+
 def normalize_reasoning_effort(model: str | None, effort: str | None) -> str:
     level = str(effort or "").strip().lower()
     model_name = (model or "").rsplit("/", 1)[-1].strip().lower()
+    if is_muse_glimmer(model_name):
+        return {"": "low", "none": "low", "minimal": "low", "max": "xhigh"}.get(level, level)
     if _QWEN4_MODEL.match(model_name):
         return _QWEN4_EFFORT.get(level, level)
     return level

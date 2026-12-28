@@ -10,7 +10,14 @@ import intelligence_jobs as scheduled
 import intelligence_model as model
 import knowledge_jobs
 from learning_failures import rejection_details
-from tests.test_intelligence import FUTURE, OWNER, database, ingest, setup_owner  # noqa: F401
+from tests.test_intelligence import (  # noqa: F401
+    FUTURE,
+    OTHER,
+    OWNER,
+    database,
+    ingest,
+    setup_owner,
+)
 from tests.test_learning_batches import queue, states
 
 
@@ -287,3 +294,69 @@ def test_provider_backlog_groups_both_lanes_without_resetting_failures(database,
         assert conn.execute("SELECT count(*) n FROM intelligence_failures WHERE attempts=2 AND batch_limit=8").fetchone()["n"] == 9
     rows = store.next_batch(OWNER, FUTURE, review=review, retry_only=True)
     assert [r["source_id"] for r in rows] == [r["source_id"] for r in batch[:8]]
+
+
+def test_glimmer_recovery_is_scoped_and_repeatable(database):
+    from datetime import datetime, timedelta, timezone
+
+    from scripts.recover_learning_failures import recover
+
+    setup_owner(database)
+    setup_owner(database, OTHER)
+    before = datetime.now(timezone.utc) - timedelta(minutes=5)
+    with database() as conn, conn.cursor() as cur:
+        cur.execute("""ALTER TABLE intelligence_processed ADD COLUMN IF NOT EXISTS skip_reason text;
+            CREATE TABLE intelligence_source_parts(owner_email text,source_id bigint,part int,
+                processed_at timestamptz,learnable bool,kind text,historical bool,observed_at timestamptz,sent_at text)""")
+        for i in range(10):
+            owner = OTHER if i == 8 else OWNER
+            cur.execute(
+                """INSERT INTO intelligence_sources(kind,entity_id,owner_email,fingerprint,payload)
+                VALUES ('message',%s,%s,%s,'{}') RETURNING source_id""",
+                (str(i), owner, str(i)),
+            )
+            key = cur.fetchone()["source_id"]
+            cur.execute(
+                """INSERT INTO intelligence_source_parts VALUES
+                (%s,%s,0,NULL,true,'message',false,'2026-04-02',NULL)""",
+                (owner, key),
+            )
+            if i in (0, 1, 2, 6, 8):
+                cur.execute(
+                    """INSERT INTO intelligence_processed(user_email,source_id,skip_reason)
+                    VALUES (%s,%s,%s)""",
+                    (owner, key, "cancelled" if i == 6 else None),
+                )
+            cur.execute(
+                """INSERT INTO intelligence_failures
+                (user_email,source_id,part,review,knowledge_only,error_code,attempts,next_attempt_at,failed_at)
+                VALUES (%s,%s,0,%s,%s,%s,3,CASE WHEN %s THEN now() END,
+                    CASE WHEN %s THEN now() ELSE now()-interval '1 day' END)""",
+                (
+                    owner,
+                    key,
+                    i == 2,
+                    i == 7,
+                    "invalid_request" if i in (0, 5) else "output_exhausted",
+                    i == 4,
+                    i == 9,
+                ),
+            )
+        expected = {
+            "obsolete": 2,
+            "retry_extraction": 1,
+            "retry_review": 1,
+            "already_scheduled": 1,
+            "excluded": 2,
+        }
+        assert recover(cur, OWNER, before) == expected
+        assert recover(cur, OWNER, before, apply=True) == expected
+        assert recover(cur, OWNER, before, apply=True) == {"already_scheduled": 3, "excluded": 2}
+        cur.execute(
+            "SELECT count(*) AS n FROM intelligence_failures WHERE attempts=2 AND batch_limit=1"
+        )
+        assert cur.fetchone()["n"] == 2
+        cur.execute("SELECT count(*) AS n FROM intelligence_failures")
+        assert cur.fetchone()["n"] == 8
+        cur.execute("SELECT count(*) AS n FROM intelligence_processed")
+        assert cur.fetchone()["n"] == 5

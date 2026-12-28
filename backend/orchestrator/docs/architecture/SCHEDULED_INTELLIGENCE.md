@@ -613,6 +613,21 @@ first twelve visible claims. Final results still come through the viewer's
 graph access and currentness checks. Scheduled assignee choices use the
 opaque IDs in the fitted model context.
 
+### Muse Glimmer verification calls
+
+The shared provider policy maps absent, none and minimal effort to low for Muse
+Glimmer and maps max to xhigh. Explicit low, medium, high and xhigh pass through.
+Short strict calls such as attendance, task completion and work review retain
+their first output budget. If the provider returns `finish_reason=length`,
+retry the same evidence and schema once with twice the allowance, targeting
+at least 4,096 and at most 8,192 tokens. The available context, prompt usage,
+margin and configured or learned provider caps can reduce this target. Skip the
+retry if no additional room remains. Both sends use normal model admission.
+Discard partial JSON even if it parses. The `length_retry` event identifies the
+operation, token limits and finish status. A stop still requires schema and
+controller validation. This policy excludes tool calls, deliberately truncated
+text, and the main scheduled intelligence schema with its own recovery policy.
+
 ### Bounded model recovery and graph reads
 
 Reconciliation uses low reasoning effort and balanced groups of up to eight
@@ -669,3 +684,16 @@ before probing the indexed native table. Check actual row-security plans and
 compare visible records, ordering and limits. The disposable PostgreSQL test
 `tests/test_graph_archive_plans.py` exercises both saved questions and proposal
 citations as a non-owner. It checks plan shape instead of wall-clock time.
+
+### Scoped recovery after changing generation budgets
+
+In the updated orchestrator, run `python -m scripts.recover_learning_failures
+--before <UTC-timestamp>` with a fixed cutoff from before the rollout. This
+previews counts in a read-only transaction. Set REPORT_OWNER explicitly if
+there are multiple accounts. Add `--apply` to execute the same checks with
+receipt locks. Only paused nonhistorical output or invalid-request failures
+with a matching successful extraction receipt are removed. A review has
+its own receipt and remains independent. Eligible paused output failures
+get one more single-part attempt through scheduled intelligence. Existing
+automatic retries, calendar skips and unrelated failures are left alone.
+Reuse the same cutoff when checking progress so later failures stay separate.

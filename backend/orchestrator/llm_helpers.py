@@ -25,10 +25,11 @@ from llm_config import (
     is_ollama_base_url,
     resolve_chat_model,
 )
-from llm_context import CompactionPolicy, prepare_request
+from llm_context import CompactionPolicy, estimate_input, prepare_request, request_budget
 from llm_policy import (
     LLMRequestRejected,
     apply_constraints,
+    is_muse_glimmer,
     normalize_reasoning_effort,
     remember_constraint,
     request_rejection,
@@ -369,7 +370,7 @@ def _chat_warmup_requests(payload):
                 "messages": [{"role": "user", "content": "ping"}],
                 "stream": False,
                 "max_tokens": 1,
-                "reasoning_effort": "none",
+                "reasoning_effort": normalize_reasoning_effort(payload["model"], "none"),
             },
         ),
     )
@@ -886,6 +887,52 @@ def _build_messages(prompt: str, system_prompt: Optional[str] = None) -> list[di
     return messages
 
 
+def _learning_operation(payload):
+    # Schema names can be caller-supplied. Only expose known internal operations.
+    schema = (payload.get("response_format") or {}).get("json_schema") or {}
+    name = schema.get("name") if isinstance(schema, dict) else None
+    if isinstance(name, str) and name in {
+        "open_work_completion", "attendance_review", "work_review", "saved_wait_review",
+        "dependency_stake", "direct_owner_request", "document_resolution", "claim_relevance",
+        "knowledge_summary", "completion_review", "conversation_completion_review", "scheduled_intelligence",
+    }:
+        return name
+    return "other"
+
+
+def _expanded_output(payload, response):
+    """Retry a short Glimmer generation only when the unchanged evidence still fits."""
+    model = payload["model"]
+    if not is_muse_glimmer(model) or payload.get("tools") or _learning_operation(payload) == "scheduled_intelligence":
+        return None
+    choices = response.get("choices") or []
+    if not choices or choices[0].get("finish_reason") != "length":
+        return None
+    keys = [k for k in ("max_tokens", "max_completion_tokens") if payload.get(k)]
+    if not keys:
+        return None
+    current = min(payload[k] for k in keys)
+    # Large extraction calls already split or compact at the caller.
+    if current >= 8192:
+        return None
+    target = min(8192, max(4096, current * 2))
+    usage = response.get("usage") or {}
+    prompt = usage.get("prompt_tokens")
+    try:
+        # Keep the configured margin even if actual usage exceeded our estimate.
+        candidate = {**payload, **dict.fromkeys(keys, target)}
+        required = max(estimate_input(candidate), prompt if type(prompt) is int else 0)
+        room = request_budget(model, output=1).input_limit + 1 - required
+        if room <= current:
+            return None
+        budget = request_budget(model, output=min(room, target))
+    except LLMRequestRejected:
+        return None
+    if budget.output_limit <= current or required > budget.input_limit:
+        return None
+    return {**payload, **dict.fromkeys(keys, budget.output_limit)}
+
+
 def _call_llm_raw(
     messages: list[dict[str, Any]],
     *,
@@ -902,6 +949,7 @@ def _call_llm_raw(
     tools: Optional[list[dict[str, Any]]] = None,
     tool_choice: Optional[str | dict[str, Any]] = None,
     sensitive_payload: bool = False,
+    retry_details: dict[str, Any] | None = None,
     context_policy: CompactionPolicy | None = None,
 ) -> dict[str, Any]:
     payload = build_chat_payload(
@@ -936,15 +984,33 @@ def _call_llm_raw(
             "[llm_helpers] LLM tool choice: %s", json.dumps(tool_choice, ensure_ascii=False)
         )
 
-    content = (
-        _post_chat_completion_stream(payload, timeout=timeout, sensitive_payload=sensitive_payload)
-        if stream
-        else _post_chat_completion(
-            payload,
-            timeout=timeout,
-            sensitive_payload=sensitive_payload,
+    send = _post_chat_completion_stream if stream else _post_chat_completion
+    content = send(payload, timeout=timeout, sensitive_payload=sensitive_payload)
+    expanded = _expanded_output(payload, content) if retry_details is not None else None
+    if expanded and retry_details is not None:
+        key = "max_tokens" if payload.get("max_tokens") else "max_completion_tokens"
+        operation = _learning_operation(payload)
+        try:
+            content = send(expanded, timeout=timeout, sensitive_payload=sensitive_payload)
+        except LLMRequestRejected as exc:
+            # A rejected expansion cannot justify replaying the exhausted smaller request.
+            if exc.code not in {"context_length_exceeded", "output_limit_exceeded"}:
+                raise
+            outcome = "rejected"
+        else:
+            retry_details.update(initial_output_budget=payload[key], output_budget=expanded[key])
+            choices = content.get("choices") or []
+            finish = choices[0].get("finish_reason") if choices else None
+            outcome = finish if finish in ("length", "stop") else "other"
+        logger.info(
+            "[llm_helpers] length_retry operation=%s initial=%d expanded=%d outcome=%s",
+            operation, payload[key], expanded[key], outcome,
         )
-    )
+    if retry_details is not None and is_muse_glimmer(payload["model"]):
+        retry_details["operation"] = _learning_operation(payload)
+        if payload.get("reasoning_effort") in ("low", "medium", "high", "xhigh"):
+            retry_details["reasoning_effort"] = payload["reasoning_effort"]
+        retry_details.setdefault("output_budget", payload.get("max_tokens") or payload.get("max_completion_tokens"))
 
     if sensitive_payload:
         logger.info("[llm_helpers] Sensitive LLM response received model=%s", payload.get("model"))
@@ -1232,6 +1298,7 @@ def call_llm(
         RuntimeError: If the response format is unexpected
     """
     messages = _build_messages(prompt, system_prompt=system_prompt)
+    retry_details = {} if reject_truncated else None
     data = _call_llm_raw(
         messages,
         model=model,
@@ -1244,6 +1311,7 @@ def call_llm(
         reasoning_effort=reasoning_effort,
         response_format=response_format,
         extra_body=extra_body,
+        retry_details=retry_details,
         sensitive_payload=sensitive_payload,
     )
     choice = data.get("choices", [{}])[0]
@@ -1267,6 +1335,8 @@ def call_llm(
         ):
             if type(count) is int and count >= 0:
                 stats[name] = count
+        if retry_details:
+            stats.update(retry_details)
         logger.debug("[llm_helpers] output_exhausted %s", stats)
         raise LLMOutputExhaustedError(details=stats)
 
