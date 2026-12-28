@@ -539,7 +539,8 @@ def process_once(owners):
             _defer_learning(jobs, llm_admission.BackgroundDeferred("provider_unavailable", 30))
             return True
         if len(jobs) > 1 and code in {
-            "invalid_evidence", "invalid_schema", "invalid_contact_change", "output_exhausted", "invalid_request",
+            "invalid_evidence", "invalid_schema", "invalid_contact_change", "invalid_subject",
+            "output_exhausted", "invalid_request",
         }:
             _split_learning(jobs, max(1, len(jobs) // 2), code, rejection_details(exc, jobs))
             return True

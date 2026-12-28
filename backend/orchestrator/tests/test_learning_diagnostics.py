@@ -69,8 +69,17 @@ def test_quote_cannot_belong_to_a_different_span():
     assert error.value.details["expected_span"] == "x" * 1000
 
 
-@pytest.mark.parametrize("changed", [False, True])
-def test_reconciliation_keeps_resolved_people_and_new_entity_bindings(monkeypatch, changed):
+@pytest.mark.parametrize(
+    "override, rejected",
+    [
+        (None, False),
+        ({"label": "  slate LAPTOP "}, False),
+        ({"kind": "product"}, True),
+        ({"label": "Other laptop"}, True),
+        ({"label": "Slate  laptop"}, True),
+    ],
+)
+def test_reconciliation_keeps_resolved_people_and_new_entity_bindings(monkeypatch, override, rejected):
     row = source()
     context = {name: [] for name in intelligence_context.FIELDS}
     context["contacts"] = [{"contact_id": "contact-1", "display_name": "Alex Carter"}]
@@ -84,7 +93,7 @@ def test_reconciliation_keeps_resolved_people_and_new_entity_bindings(monkeypatc
     }
     result = {
         **deepcopy(candidate),
-        "entities": [{**original, "kind": "product"}] if changed else [],
+        "entities": [{**original, **override}] if override else [],
     }
     monkeypatch.setattr(
         intelligence,
@@ -101,7 +110,7 @@ def test_reconciliation_keeps_resolved_people_and_new_entity_bindings(monkeypatc
         "sources": [{"ref": row["ref"], "text_spans": [row["text"]]}],
         "primary_refs": [row["ref"]],
     }
-    if changed:
+    if rejected:
         with pytest.raises(model.InvalidModelOutput) as error:
             model._reconcile("learner@example.com", [row], payload, [candidate], context)
         assert error.value.details["reason"] == "entity_binding_changed"

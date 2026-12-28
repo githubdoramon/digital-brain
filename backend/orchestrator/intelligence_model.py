@@ -1102,17 +1102,27 @@ def _reconcile(owner, batch, payload, candidates, context, *, snapshot=None):
             if len(choices) != 1:
                 continue
             original = next(iter(choices.values()))
-            if ref in present and present[ref] != original:
-                raise InvalidModelOutput(
-                    "invalid_subject",
-                    {
-                        "reason": "entity_binding_changed",
-                        "received": present[ref],
-                        "expected": original,
-                    },
-                )
-            if ref not in present:
+            received = present.get(ref)
+            if received is None:
                 finding.setdefault("entities", []).append(original)
+                continue
+            if received == original:
+                continue
+            # Match knowledge.validate_entities identity semantics, retaining
+            # the extracted spelling and requiring every other field verbatim.
+            label = received.get("label")
+            expected = original.get("label")
+            if (
+                isinstance(label, str) and isinstance(expected, str)
+                and label.strip().casefold() == expected.strip().casefold()
+                and {**received, "label": expected} == original
+            ):
+                received["label"] = expected
+                continue
+            raise InvalidModelOutput(
+                "invalid_subject",
+                {"reason": "entity_binding_changed", "received": received, "expected": original},
+            )
     return result
 
 

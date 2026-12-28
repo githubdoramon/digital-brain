@@ -59,7 +59,7 @@ def test_scheduled_bad_source_isolated_without_pausing_healthy_sources(database,
     assert any(len(call) > 1 for call in calls) and [bad] in calls
 
 
-@pytest.mark.parametrize("code", ["invalid_schema", "invalid_contact_change"])
+@pytest.mark.parametrize("code", ["invalid_schema", "invalid_contact_change", "invalid_subject"])
 def test_knowledge_split_preserves_rejection_details(database, monkeypatch, code):
     ids = queue(database, 2)
 
@@ -360,3 +360,26 @@ def test_glimmer_recovery_is_scoped_and_repeatable(database):
         assert cur.fetchone()["n"] == 8
         cur.execute("SELECT count(*) AS n FROM intelligence_processed")
         assert cur.fetchone()["n"] == 5
+
+
+def test_invalid_subject_isolates_one_historical_message(database, monkeypatch):
+    monkeypatch.setenv("KNOWLEDGE_MAX_BATCH_PARTS", "48")
+    monkeypatch.setattr(store, "_current", lambda *args, **kwargs: True)
+    ids = queue(database, 17, kind="message")
+    bad = ids[3]
+
+    def analyze(owner, batch, **kwargs):
+        if any(r["source_id"] == bad and not r["supporting"] for r in batch):
+            raise model.InvalidModelOutput("invalid_subject", {"reason": "entity_binding_changed"})
+        return {}, []
+
+    monkeypatch.setattr(model, "analyze", analyze)
+    assert knowledge_jobs.process_once([OWNER])
+    assert all(r["attempts"] == 0 and r["batch_limit"] == 8 for r in states(database).values())
+    for _ in range(34):
+        if not knowledge_jobs.process_once([OWNER]):
+            break
+    rows = states(database)
+    assert all(rows[i]["status"] == "done" for i in ids if i != bad)
+    assert rows[bad]["attempts"] == 1 and rows[bad]["status"] == "failed"
+    assert rows[bad]["error_details"]["source_refs"] == [f"{bad}:0"]
