@@ -20,9 +20,14 @@ def test_migration_reuses_receipts_preserves_waits_and_recovers_provider_failure
 ):
     setup_owner(database)
     ids = [source(database, f"legacy-{i}", kind="message") for i in range(6)]
-    knowledge_jobs.initialize_owner(OWNER)
     with database() as conn:
-        conn.execute("UPDATE knowledge_learning SET next_attempt_at=NOW()-INTERVAL '1 hour'")
+        # Seed the pre-0086 journal directly. Today's worker also runs identity
+        # rechecks, which require the on_demand column introduced in 0089.
+        conn.execute(
+            """INSERT INTO knowledge_learning(user_email,source_id,part,historical,next_attempt_at)
+            SELECT %s,id,0,TRUE,NOW()-INTERVAL '1 hour' FROM unnest(%s::bigint[]) AS id""",
+            (OWNER, ids),
+        )
         conn.execute(
             "UPDATE knowledge_learning SET status='deferred' WHERE source_id=%s", (ids[1],)
         )
