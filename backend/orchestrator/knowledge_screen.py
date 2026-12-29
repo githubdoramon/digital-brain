@@ -42,6 +42,7 @@ def candidates(cur, job, refs):
         FROM knowledge_waits w JOIN knowledge_learning j USING(user_email,source_id,part)
         JOIN intelligence_sources s USING(source_id)
         WHERE w.user_email=%s AND w.wake IS NOT NULL AND w.wake ?| %s::text[]
+          AND w.review_until>now()
           AND j.status IN ('pending','deferred') AND s.owner_email=w.user_email
           AND s.duplicate_of_source_id IS NULL AND knowledge_source_learnable(s.payload)
         ORDER BY w.checked_at,w.source_id,w.part,w.claim_key LIMIT 15""",

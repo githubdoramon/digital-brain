@@ -23,6 +23,7 @@ import knowledge_waits
 import learning_fairness
 import learning_ownership
 import llm_admission
+import summary_reuse
 from db import CHAT_MESSAGES, get_conn
 from job_leases import HEARTBEAT_SECONDS, LEASE_INTERVAL_SQL, LEASE_SECONDS, lease_heartbeat
 from knowledge_references import contact_ref
@@ -171,6 +172,11 @@ def _revisit_identities(cur, owner):
             FROM knowledge_learning j JOIN intelligence_sources s USING(source_id)
             WHERE j.user_email=%s AND j.status='deferred' AND s.duplicate_of_source_id IS NULL
               AND s.payload->>'identity_id' IS NOT NULL
+              AND (NOT EXISTS (SELECT FROM knowledge_waits w WHERE
+                (w.user_email,w.source_id,w.part)=(j.user_email,j.source_id,j.part))
+                OR EXISTS (SELECT FROM knowledge_waits w WHERE
+                (w.user_email,w.source_id,w.part)=(j.user_email,j.source_id,j.part)
+                AND (w.review_until>now() OR w.answer_contact IS NOT NULL)))
         ), transitions AS MATERIALIZED ({transitions}), candidates AS MATERIALIZED (
             SELECT j.user_email,j.source_id,j.part,t.* FROM deferred j JOIN transitions t USING(identity_id)
             WHERE t.changed_at>j.next_attempt_at
@@ -217,7 +223,9 @@ def claim(owners, *, batched=False):
         if not row:
             return None
         row = dict(row)
-        knowledge_waits.select(cur, row)
+        if not knowledge_waits.select(cur, row):
+            conn.commit()
+            return None
         rows = knowledge_batching.select(cur, row) if batched and not row.get("wait") else [row]
         token = uuid4().hex
         for item in rows:
@@ -453,6 +461,19 @@ def process_once(owners):
                         knowledge_waits.signal(cur, job["user_email"], ["contact:" + c for c in linked], [r])
                 contacts_changed = False
                 effects = Counter()
+                if wait and findings and context.get("review_candidates"):
+                    import knowledge_naming
+
+                    graph_knowledge.bind(cur, job["user_email"])
+                    primary = next(r for r in eligible if not r.get("supporting"))
+                    candidates = knowledge_naming.review_contacts(cur, job["user_email"], primary)
+                    refreshed = {contact_ref(c["contact_id"]): c["reasons"] for c in candidates}
+                    proposed = {c["contact_ref"]: c["reasons"] for c in context["review_candidates"]}
+                    if refreshed != proposed:
+                        findings = []
+                        context["wait_outcome"] = "waiting"
+                        context["wait_review"]["stage"] = "identity_context_changed"
+                        context["review_contacts"] = []
                 for f in findings:
                     if all(e["source_id"] in current for e in f["evidence"]):
                         if f["kind"] == "knowledge":
@@ -486,15 +507,19 @@ def process_once(owners):
                             if stage == "validated" and outcome == "waiting":
                                 stage = "no_fact_written"
                             reviews.append((review, stage, outcome))
-                        if outcome == "waiting" and not claims and context.get("review_contacts"):
-                            # Persist suggestions for the app even if the model just returns waiting.
+                        if outcome == "waiting" and context.get("review_contacts"):
+                            # The app can show weaker suggestions from live reads.
+                            # Avoid waking on future evidence for every nearby speaker
+                            # or a name seen only in an unverified claim.
                             original = item["wait"]["claim"]
-                            refs = list(
-                                dict.fromkeys(
-                                    [*original["candidate_refs"], *context["review_contacts"]]
-                                )
-                            )
-                            claims = [{**original, "candidate_refs": refs[:8]}]
+                            updated = claims[0] if claims else original
+                            if not claims or not updated["candidate_refs"]:
+                                names = [
+                                    c["contact_ref"] for c in context["review_candidates"]
+                                    if {"claim_name", "source_name"}.issubset(c["reasons"])
+                                ]
+                                refs = dict.fromkeys([*original["candidate_refs"], *names])
+                                claims = [{**updated, "candidate_refs": list(refs)[:8]}]
                         knowledge_waits.finish(cur, item, outcome, seen, claims)
                         status = knowledge_waits.status(cur, item)
                     elif ref in deferred and ref in seen:
@@ -684,6 +709,8 @@ def summarize_once(owners):
         inputs_ms = (time.monotonic() - started) * 1000
         stage = "inference"
         summary = ""
+        reusable = digest = None
+        reused = False
         if facts:
             from llm_helpers import LLMEmptyContentError, LLMOutputExhaustedError
 
@@ -698,30 +725,39 @@ def summarize_once(owners):
                 import user_rules
 
                 rules = user_rules.get_rules_context(row["user_email"], scope="agent_global")
-            with _heartbeat(row, summary=True):
-                for attempt in range(2):
-                    try:
-                        result = _summary_response(facts, schema, attempt, rules=rules)
-                    except (
-                        json.JSONDecodeError,
-                        LLMEmptyContentError,
-                        LLMOutputExhaustedError,
-                    ) as exc:
-                        logger.info(
-                            "[knowledge] summary_response_retry attempt=%d reason=%s",
-                            attempt + 1,
-                            getattr(exc, "code", type(exc).__name__),
-                        )
-                        if attempt:
-                            summary = _summary_fallback(facts)
+                if row.get("subject_node"):
+                    digest = summary_reuse.fingerprint(facts, pins, rules)
+                    reusable = summary_reuse.lookup(row, digest)
+            if reusable:
+                summary = reusable
+                reused = True
+            else:
+                with _heartbeat(row, summary=True):
+                    for attempt in range(2):
+                        try:
+                            result = _summary_response(facts, schema, attempt, rules=rules)
+                        except (
+                            json.JSONDecodeError,
+                            LLMEmptyContentError,
+                            LLMOutputExhaustedError,
+                        ) as exc:
+                            logger.info(
+                                "[knowledge] summary_response_retry attempt=%d reason=%s",
+                                attempt + 1,
+                                getattr(exc, "code", type(exc).__name__),
+                            )
+                            if attempt:
+                                summary = _summary_fallback(facts)
+                                break
+                            continue
+                        value = result.get("summary") if isinstance(result, dict) else None
+                        if isinstance(value, str) and value.strip():
+                            summary = value.strip()[:2400]
+                            if attempt == 0:
+                                reusable = summary
                             break
-                        continue
-                    value = result.get("summary") if isinstance(result, dict) else None
-                    if isinstance(value, str) and value.strip():
-                        summary = value.strip()[:2400]
-                        break
-                else:
-                    raise intelligence_model.InvalidModelOutput("invalid_summary")
+                    else:
+                        raise intelligence_model.InvalidModelOutput("invalid_summary")
         llm_admission.release_after_inference()
         publishing = time.monotonic()
         stage = "clean"
@@ -753,9 +789,11 @@ def summarize_once(owners):
                 graph_knowledge.pin_summary(cur, row, pins)
             stage = "commit"
             conn.commit()
+        if published and row.get("subject_node"):
+            summary_reuse.published(row, digest, reusable, reused=reused)
         logger.info(
             "[knowledge] summary_completed published=%s facts=%d elapsed_s=%.1f "
-            "repeat_15m=%s history=%s version_delta=%d inputs_ms=%.0f publish_ms=%.0f",
+            "repeat_15m=%s history=%s version_delta=%d inputs_ms=%.0f publish_ms=%.0f reused=%s",
             published,
             len(facts),
             time.monotonic() - started,
@@ -764,6 +802,7 @@ def summarize_once(owners):
             row["version"] - row["rendered_version"],
             inputs_ms,
             (time.monotonic() - publishing) * 1000,
+            reused,
         )
         code = None
     except graph_knowledge.SummaryBasisChanged:

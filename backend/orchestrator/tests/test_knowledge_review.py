@@ -386,7 +386,7 @@ def test_repair_reextracts_invalid_wait_decision_before_reconciliation(database,
 
     monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
     ctx, items = intelligence_model.analyze(OWNER, [row], knowledge_only=True)
-    assert calls == [False, False, True]
+    assert calls == ([False, False, True, True] if second_stage == "empty" else [False, False, True])
     assert bool(items) == (second_stage == "retained")
     assert ctx["wait_review"]["stage"] == ("validated" if items else "reconciliation_" + second_stage)
 
@@ -501,3 +501,181 @@ def test_middle_name_can_identify_a_contact_but_a_shared_prefix_cannot():
     row["text"] = "Alex Robin Carter called."
     [option] = knowledge_naming.choices(None, OWNER, row, contacts)
     assert option["contact_ref"] == "contact:a" and option["spelling"] == "alex robin carter"
+
+
+@pytest.mark.parametrize("already_pending", [False, True])
+def test_review_survives_source_history_cutoff(review, database, already_pending):
+    import learning_progress
+
+    with database() as conn:
+        conn.execute("""UPDATE intelligence_sources SET payload=payload ||
+            jsonb_build_object('sent_at',now()-interval '7 months')""")
+        conn.execute("UPDATE knowledge_waits SET recheck_identity=true")
+        if already_pending:
+            conn.execute("UPDATE knowledge_learning SET status='pending'")
+            conn.execute("""UPDATE knowledge_waits SET wake='{"contact":"identity_change"}'""")
+        else:
+            assert knowledge_waits.revisit(conn.cursor(), OWNER) == 1
+    progress = learning_progress.snapshot(OWNER)["learning"]
+    assert sum(progress[lane]["ready"] for lane in ("ongoing", "history")) == 1
+    job = jobs.claim([OWNER])
+    assert job["wait"]["wake"] and not job["on_demand"]
+
+
+def test_expired_signal_returns_to_archive(review, database):
+    client, _, _ = review
+    with database() as conn:
+        conn.execute("UPDATE knowledge_learning SET status='pending'")
+        conn.execute("""UPDATE knowledge_waits SET wake='{"contact":"identity_review"}',
+            review_until=now()-interval '1 minute'""")
+        assert knowledge_waits.revisit(conn.cursor(), OWNER) == 0
+    assert jobs.claim([OWNER]) is None
+    assert client.get(URL + "?archived=true").json()["archived"] == 1
+
+
+@pytest.mark.parametrize("origin", ["claim", "source", "participant"])
+def test_discovery_does_not_require_a_shared_name_token(review, database, monkeypatch, origin):
+    import knowledge_naming
+
+    monkeypatch.setattr(db, "GRAPH_TASK_SCHEMA", "brain_graph")
+    with database() as conn:
+        conn.execute("CREATE FUNCTION unaccent(text) RETURNS text LANGUAGE sql AS 'SELECT $1'")
+        monkeypatch.setattr(
+            knowledge_naming,
+            "event_people",
+            lambda *_: [{"contact_id": "alex", "display_name": "Alex Carter"}],
+        )
+        row = {
+            "kind": "event" if origin == "participant" else "chat",
+            "text": "Alex prefers blue." if origin == "source" else "They prefer blue.",
+            "pending_claim": {
+                "reason": "ambiguous_person",
+                "statement": "Alex likes blue." if origin == "claim" else "Likes blue.",
+            },
+        }
+        people = knowledge_naming.review_contacts(conn.cursor(), OWNER, row)
+        assert {c["contact_id"] for c in people} == (
+            {"alex"} if origin == "participant" else {"alex", "two"}
+        )
+        assert people[0]["reasons"] == [
+            "event_participant" if origin == "participant" else origin + "_name"
+        ]
+
+
+@pytest.mark.parametrize(
+    "verdict", ["supported", "existing", "ambiguous", "unsupported", "different"]
+)
+def test_graph_roles_survive_both_passes_and_do_not_override_disagreement(
+    database, monkeypatch, verdict
+):
+    import intelligence
+    import knowledge_review_people
+    from tests.test_intelligence import FUTURE, ingest
+
+    setup_owner(database)
+    ingest(database, body="I enjoy puzzles.", outgoing=False, forwarded=False)
+    with database() as conn:
+        conn.execute("UPDATE messaging_identities SET contact_id='alex' WHERE NOT is_self")
+    monkeypatch.setattr(
+        knowledge_review_people,
+        "message_people",
+        lambda *_: [
+            {"contact_id": "alex", "display_name": "Alex Carter", "role": "sender"},
+        ],
+    )
+    batch = intelligence.next_batch(OWNER, FUTURE)
+    row = batch[0]
+    row["pending_claim"] = {
+        **deferred(row["ref"])["deferred_claims"][0],
+        "candidate_refs": [],
+        "statement": "Enjoys puzzles.",
+    }
+    calls = []
+
+    def extract(body, **kwargs):
+        payload = json.loads(body)
+        calls.append("candidates" in payload)
+        assert payload["candidate_context"] == [
+            {"contact_ref": "contact:alex", "reasons": ["sender"]}
+        ]
+        assert "contact:alex" in payload["pending_claim"]["candidate_refs"]
+        item = {
+            **finding(row),
+            "subject_ref": "contact:alex",
+            "statement": "The author enjoys puzzles.",
+            "evidence": [{"ref": row["ref"], "span_index": 0, "quote": None}],
+        }
+        if not calls[-1]:
+            return {"findings": [item], "wait_outcome": "resolved"}
+        if verdict == "different":
+            return {"findings": [{**item, "subject_ref": "self"}], "review_verdict": "supported"}
+        return {"findings": [item], "review_verdict": verdict}
+
+    monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
+    ctx, items = intelligence_model.analyze(OWNER, batch, knowledge_only=True)
+    assert calls == [False, True]
+    assert bool(items) == (verdict == "supported")
+    assert ctx["wait_outcome"] == ("resolved" if items else "waiting")
+    assert (
+        ctx["wait_review"]["stage"]
+        == {
+            "supported": "validated",
+            "existing": "reconciliation_missing_existing_id",
+            "different": "reconciliation_identity_changed",
+            "ambiguous": "reconciliation_ambiguous",
+            "unsupported": "reconciliation_unsupported",
+        }[verdict]
+    )
+
+
+def test_lost_candidate_at_commit_keeps_question_open(review, database, monkeypatch, caplog):
+    import knowledge_naming
+
+    client, _, ref = review
+    with database() as conn:
+        # Avoid an earlier, independent shared-first-name rejection.
+        conn.execute("UPDATE contacts SET display_name='Sam Grey' WHERE contact_id='two'")
+        conn.execute("UPDATE contacts SET display_name='Taylor Stone' WHERE contact_id='private'")
+        conn.execute("UPDATE knowledge_waits SET recheck_identity=true")
+        assert knowledge_waits.revisit(conn.cursor(), OWNER) == 1
+    caplog.set_level("INFO")
+    candidates = [{"contact_id": "alex", "reasons": ["sender"]}]
+    monkeypatch.setattr(knowledge_naming, "review_contacts", lambda *_: list(candidates))
+
+    def extract(body, **kwargs):
+        payload = json.loads(body)
+        item = {
+            **finding({"ref": ref, "text": "fixture"}),
+            "subject_ref": "contact:alex",
+            "statement": "Alex likes quiet keyboards.",
+            "evidence": [{"ref": ref, "span_index": 0, "quote": None}],
+        }
+        if "candidates" not in payload:
+            return {"findings": [item], "wait_outcome": "resolved"}
+        candidates.clear()
+        return {"findings": [item], "review_verdict": "supported"}
+
+    monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
+    assert jobs.process_once([OWNER])
+    assert not candidates
+    assert "identity_context_changed" in caplog.text
+    assert not knowledge.list_items(OWNER)
+    assert client.get(URL).json()["active"] == 1
+    with database() as conn:
+        assert (
+            conn.execute("SELECT status FROM knowledge_learning").fetchone()["status"] == "deferred"
+        )
+
+
+def test_expiry_between_sweep_and_claim_prevents_fresh_extraction(review, database):
+    with database() as conn:
+        conn.execute("UPDATE knowledge_learning SET status='pending'")
+        conn.execute("""UPDATE knowledge_waits SET wake='{"contact":"identity_review"}',
+            review_until=now()-interval '1 minute'""")
+    assert jobs.claim([OWNER]) is None
+    with database() as conn:
+        assert (
+            conn.execute("SELECT status FROM knowledge_learning").fetchone()["status"] == "deferred"
+        )
+        assert knowledge_waits.revisit(conn.cursor(), OWNER) == 0
+    assert review[0].get(URL).json()["archived"] == 1

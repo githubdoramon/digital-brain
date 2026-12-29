@@ -344,15 +344,18 @@ passes through relevance screening.
 
 New questions move to Archived after 90 days. Existing questions use the last
 check recorded at migration because creation time was unavailable. Routine
-rechecks do not extend this deadline. Archive suppresses broad contact matches
-and the one-time recheck. Direct replies, identity changes and revisions
-remain eligible. Archive retains the evidence and deferred receipt. Restore
-or an explicit answer starts a fresh 90-day window.
+rechecks do not extend this deadline. Archive pauses automatic reviews and
+retains the evidence and deferred receipt. Restore or an explicit answer
+starts a fresh 90-day window. An already submitted answer remains actionable.
 
-Existing ambiguous message and event questions with candidates receive
-one automatic reconsideration, up to four per owner per deferred sweep.
-Normal archive age limits, source visibility and lease guards apply. This
-does not reset failed work. To verify recovery, compare open and archived
+The age of an open question is independent of the age of its evidence.
+A signalled receipt can run after the source passes the history horizon.
+This exception is scoped to the owner, source and part. Ordinary ingestion
+and neighboring parts keep the normal horizon. Progress uses the same rule.
+Migration 0145 nominates open, unanswered ambiguous message and event questions
+and other ambiguous questions with empty candidate lists for one recheck.
+The worker schedules up to four per owner per sweep. Source visibility,
+existing signals, leases and paused failures remain protected. To verify recovery, compare open and archived
 counts with claim review outcomes, especially identity_review and
 user_confirmation. Inspect unsupported and waiting outcomes separately
 from committed facts.
@@ -793,16 +796,29 @@ contact and cites the same primary source. A conflicting choice blocks it.
 Reread the convention and event links before accepting the result. Relationships to
 a uniquely linked owner help interpret a mention but cannot resolve it alone.
 
-For an open identity question, names shared by the saved statement and
-the primary evidence can bring in contacts even when the saved candidate
-list was empty. These suggestions appear in the review screen and the
-next recheck. They cannot establish a fact or override a user answer.
+For an open identity question, discover contacts from names in either the
+saved statement or primary evidence, visible event participants, original
+message authors, reply and thread authors and up to three neighboring
+messages on each side within two days. Require the same account and
+conversation, current readable messages and live identity assignments.
+Outgoing and forwarded messages cannot establish an incoming speaker.
+A question uses the bounded evidence speakers and explicit mentions
+instead of looking up everyone who ever spoke in the group.
+
+Both model passes get the suggestion roles and relevant contact relationships.
+A graph role alone cannot establish who a statement concerns. Keep these
+suggestions live on the review screen. Recheck candidate links before writing
+a resolution and keep the question open if the supporting context changed.
 
 Only extraction returns a wait decision. Reconciliation checks the proposed
 knowledge and keeps supporting citations for existing facts. An empty result,
 renewed ambiguity, a controller rejection and a protected write are distinct
-outcomes. An empty reconciliation gets one more check against the same
-evidence for a confirmed answer or an alias corroborated by a participant.
+outcomes. Reconciliation distinguishes supported, existing, ambiguous and
+unsupported results. Require an existing ID for a duplicate and preserve
+the proposed subject and related people across both passes. Allow a verified
+sender identity and its linked contact to represent the same speaker.
+An unexplained empty reconciliation gets one more check against the same
+evidence. Explicit disagreement leaves the question open without a retry.
 A renewed deferral keeps the question open. Migration 0144 retries paused
 missing_wait_decision failures once when the unanswered question is still
 active, signalled and outside a live lease.
@@ -817,7 +833,9 @@ an empty search. The owner-scoped graph_profile_search table keeps words
 and vectors for current primary self claims. The existing claim and embedding
 writers refresh it and erasure clears its terms. Personalization ranks
 up to 24 candidates, excludes standing instructions and checks live access,
-version and premises before returning any text.
+version and premises before returning any text. Slow or failed personal_lookup
+calls report embedding, connection, owner binding, query and fetch durations,
+row count, vector dimensions and SQLSTATE without identifiers or content.
 
 ### Summary graph checks
 
@@ -829,6 +847,15 @@ and SQLSTATE without evidence. The invalidation_cause counters separate graph
 changes delivered, actual dirty summaries and those dirtied after a delivery
 lag over 60 seconds. A late delivery can still be necessary. Synchronous claim
 writes also invalidate subjects and are outside the delivery counts.
+
+A worker can reuse a first-pass generation for up to 15 minutes, with a
+256-entry process-local limit. Require the same owner, subject, last published
+version, ordered model inputs, claim versions and presentation rules. Reuse
+does not extend the deadline. Always reload visible inputs, clean the text,
+revalidate current manifests, check the lease and revision and repin in the
+publication transaction. The completion log records reused separately from
+repeat_15m. A restart, changed input, fallback or missed publication can
+require fresh inference.
 
 For a single personal event, including an accepted proposed event, review the
 current visible EVENT_CONTACT links separately from owner naming defaults.

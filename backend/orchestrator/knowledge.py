@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from datetime import datetime
 from functools import lru_cache
 
@@ -15,6 +16,7 @@ from knowledge_references import contact_ref, normalize_finding
 from learning_validation import reject
 from observability import learning_activity
 from observability.chat_timing import chat_stage
+from observability.logger import get_runtime_logger
 from search_normalization import normalize_search_text
 
 KINDS = {
@@ -758,36 +760,94 @@ def personal_matches(owner, query, *, limit=6):
 
     if not query.strip():
         return []
-    vector = list(vector_for(query[:1500]) or []) or None
-    with get_conn(connect_timeout=2, options="-c statement_timeout=750 -c lock_timeout=150 -c jit=off") as conn, conn.cursor() as cur:
-        graph_knowledge.bind(cur, owner)
-        cur.execute("""
-            WITH input AS MATERIALIZED (
-                SELECT graph_profile_vector(%(vec)s::float8[]) AS vec,
-                       to_tsquery('english',%(words)s) AS terms
-            ), ranked AS MATERIALIZED (
-                SELECT p.assertion_id,p.version,p.importance,
-                       greatest(score.similarity,ts_rank(p.words,q.terms)) AS score
-                FROM graph_profile_search p CROSS JOIN input q
-                CROSS JOIN LATERAL (
-                    SELECT CASE WHEN vector_dims(p.embedding)=vector_dims(q.vec)
-                      THEN nullif(1-(p.embedding <=> q.vec),'NaN'::float8) END AS similarity OFFSET 0
-                ) score
-                WHERE p.user_email=%(owner)s AND (p.valid_from IS NULL OR p.valid_from<=now())
-                  AND (p.valid_until IS NULL OR p.valid_until>now())
-                  AND (score.similarity>=0.65 OR p.words @@ q.terms)
-                  AND NOT EXISTS (SELECT FROM graph_instructions i JOIN graph_claim_keys k USING(knowledge_id)
-                                  WHERE k.assertion_id=p.assertion_id)
-                ORDER BY score DESC,p.importance DESC NULLS LAST,p.assertion_id LIMIT 24
+    started = time.perf_counter()
+    before = started
+    elapsed = {}
+    stage = "embedding"
+    rows = []
+    vector = None
+
+    def advance(next_stage):
+        nonlocal before, stage
+        now = time.perf_counter()
+        elapsed[stage] = (now - before) * 1000
+        before, stage = now, next_stage
+
+    status = "failed"
+    sqlstate = None
+    try:
+        vector = list(vector_for(query[:1500]) or []) or None
+        advance("connect")
+        with (
+            get_conn(
+                connect_timeout=2, options="-c statement_timeout=750 -c lock_timeout=150 -c jit=off"
+            ) as conn,
+            conn.cursor() as cur,
+        ):
+            advance("bind")
+            graph_knowledge.bind(cur, owner)
+            advance("query")
+            cur.execute(
+                """
+                WITH input AS MATERIALIZED (
+                    SELECT graph_profile_vector(%(vec)s::float8[]) AS vec,
+                           to_tsquery('english',%(words)s) AS terms
+                ), ranked AS MATERIALIZED (
+                    SELECT p.assertion_id,p.version,p.importance,
+                           greatest(score.similarity,ts_rank(p.words,q.terms)) AS score
+                    FROM graph_profile_search p CROSS JOIN input q
+                    CROSS JOIN LATERAL (
+                        SELECT CASE WHEN vector_dims(p.embedding)=vector_dims(q.vec)
+                          THEN nullif(1-(p.embedding <=> q.vec),'NaN'::float8) END AS similarity OFFSET 0
+                    ) score
+                    WHERE p.user_email=%(owner)s AND (p.valid_from IS NULL OR p.valid_from<=now())
+                      AND (p.valid_until IS NULL OR p.valid_until>now())
+                      AND (score.similarity>=0.65 OR p.words @@ q.terms)
+                      AND NOT EXISTS (SELECT FROM graph_instructions i JOIN graph_claim_keys k USING(knowledge_id)
+                                      WHERE k.assertion_id=p.assertion_id)
+                    ORDER BY score DESC,p.importance DESC NULLS LAST,p.assertion_id LIMIT 24
+                )
+                SELECT k.knowledge_id,v.qualifiers FROM ranked r
+                JOIN graph_readable_roots(ARRAY(SELECT assertion_id FROM ranked)) a ON a.node_id=r.assertion_id
+                JOIN graph_claim_keys k ON k.assertion_id=r.assertion_id
+                JOIN graph_assertion_versions v ON (v.assertion_id,v.version)=(r.assertion_id,r.version)
+                JOIN graph_scopes s ON s.scope_id=v.scope_id
+                WHERE s.owner_email=%(owner)s AND v.replaced_at IS NULL AND NOT v.archived_snapshot
+                  AND v.qualifiers->>'subject_ref'='self' AND v.qualifiers->>'status'='current'
+                  AND v.qualifiers->>'deleted_at' IS NULL AND graph_premises_current(r.assertion_id,r.version)
+                ORDER BY r.score DESC,r.importance DESC NULLS LAST,r.assertion_id LIMIT %(limit)s
+            """,
+                {
+                    "owner": owner,
+                    "words": intelligence._query(query),
+                    "vec": vector,
+                    "limit": limit,
+                },
             )
-            SELECT k.knowledge_id,v.qualifiers FROM ranked r
-            JOIN graph_readable_roots(ARRAY(SELECT assertion_id FROM ranked)) a ON a.node_id=r.assertion_id
-            JOIN graph_claim_keys k ON k.assertion_id=r.assertion_id
-            JOIN graph_assertion_versions v ON (v.assertion_id,v.version)=(r.assertion_id,r.version)
-            JOIN graph_scopes s ON s.scope_id=v.scope_id
-            WHERE s.owner_email=%(owner)s AND v.replaced_at IS NULL AND NOT v.archived_snapshot
-              AND v.qualifiers->>'subject_ref'='self' AND v.qualifiers->>'status'='current'
-              AND v.qualifiers->>'deleted_at' IS NULL AND graph_premises_current(r.assertion_id,r.version)
-            ORDER BY r.score DESC,r.importance DESC NULLS LAST,r.assertion_id LIMIT %(limit)s
-        """, {"owner": owner, "words": intelligence._query(query), "vec": vector, "limit": limit})
-        return [{**r["qualifiers"], "knowledge_id": r["knowledge_id"]} for r in cur.fetchall()]
+            advance("fetch")
+            rows = [{**r["qualifiers"], "knowledge_id": r["knowledge_id"]} for r in cur.fetchall()]
+        status = "ok"
+        return rows
+    except Exception as exc:
+        sqlstate = getattr(exc, "sqlstate", None)
+        raise
+    finally:
+        last_stage = stage
+        advance("done")
+        total = (before - started) * 1000
+        if status != "ok" or total >= 500 or total - elapsed["embedding"] >= 150:
+            get_runtime_logger(__name__).info(
+                "[knowledge] personal_lookup status=%s stage=%s sqlstate=%s total_ms=%.0f "
+                "embedding_ms=%.0f connect_ms=%.0f bind_ms=%.0f query_ms=%.0f fetch_ms=%.0f "
+                "rows=%d vector_dims=%d",
+                status,
+                last_stage,
+                sqlstate,
+                total,
+                *(
+                    elapsed.get(key, 0)
+                    for key in ("embedding", "connect", "bind", "query", "fetch")
+                ),
+                len(rows),
+                len(vector or []),
+            )

@@ -64,9 +64,30 @@ def run():
                 VALUES(%s,%s,0,'example','{"reason":"ambiguous_person"}','{}','{"contact":"identity_review"}')""",
                 (owner, sid),
             )
+        for expired in (False, True):
+            sid = conn.execute(
+                """INSERT INTO intelligence_sources(kind,entity_id,owner_email,fingerprint,payload)
+                VALUES('message',%s,%s,%s,'{"text":"Example"}') RETURNING source_id""",
+                (f"review-{expired}", owner, str(expired)),
+            ).fetchone()["source_id"]
+            conn.execute(
+                "INSERT INTO knowledge_learning(user_email,source_id,status) VALUES(%s,%s,'deferred')",
+                (owner, sid),
+            )
+            conn.execute(
+                """INSERT INTO knowledge_waits(user_email,source_id,part,claim_key,claim,contacts,review_until)
+                VALUES(%s,%s,0,'review','{"reason":"ambiguous_person"}','{}',now()+%s*interval '1 day')""",
+                (owner, sid, -1 if expired else 1),
+            )
         conn.commit()
     run_pending_migrations()
     with db.get_conn() as conn:
+        assert [
+            x["recheck_identity"]
+            for x in conn.execute(
+                "SELECT recheck_identity FROM knowledge_waits WHERE claim_key='review' ORDER BY source_id"
+            )
+        ] == [True, False]
         jobs = conn.execute(
             """SELECT status,attempts,lease_token FROM knowledge_learning
             WHERE user_email=%s AND error_code='invalid_evidence' ORDER BY source_id""",
@@ -180,6 +201,7 @@ def run():
             client.post(url, json={"knowledge_id": ident, "content": "Different text"}).status_code
             == 409
         )
+        _reuse_summary(owner)
         promoted = client.post(url, json={"knowledge_id": ident, **body}).json()
         with db.get_conn() as conn, conn.cursor() as cur:
             attempted = {
@@ -210,7 +232,133 @@ def run():
             ).fetchone()
         assert [x["rule_id"] for x in user_rules.list_rules(other)] == ["other"]
         assert "Sam Jones" in user_rules.get_rules_context(other, scope="contact_resolution")
+    _review_message_links(owner, other)
     print("Graph instruction rehearsal passed")
+
+
+def _reuse_summary(owner):
+    from unittest.mock import patch
+
+    import db
+    import knowledge_jobs
+
+    def dirty():
+        with db.get_conn() as conn:
+            conn.execute(
+                """UPDATE knowledge_summaries SET version=version+1,history_dirty=false,
+                summary=NULL,next_attempt_at=now(),last_success_at=now()-interval '6 minutes'
+                WHERE user_email=%s AND subject_ref='self'""",
+                (owner,),
+            )
+            conn.commit()
+
+    with patch.object(
+        knowledge_jobs, "_summary_response", return_value={"summary": "Example"}
+    ) as model:
+        for _ in range(2):
+            dirty()
+            assert knowledge_jobs.summarize_once([owner])
+            with db.get_conn() as conn:
+                assert (
+                    conn.execute(
+                        "SELECT summary FROM graph_visible_summaries WHERE subject_ref='self'"
+                    ).fetchone()["summary"]
+                    == "Example"
+                )
+        assert model.call_count == 1
+        with patch("user_rules.get_rules_context", return_value="A different instruction"):
+            dirty()
+            assert knowledge_jobs.summarize_once([owner])
+            assert model.call_count == 2
+
+
+def _review_message_links(owner, other):
+    import db
+    import intelligence
+    import knowledge_jobs
+    import knowledge_review_people as r
+    import messaging_archive as archive
+    from graph_request_context import as_viewer
+
+    a = archive.set_connection(owner, True)
+
+    def send(n, outgoing, reply=None, forwarded=False):
+        sender = "15555550100@s.whatsapp.net" if outgoing else "15555550101@s.whatsapp.net"
+        sent = f"2026-01-03T12:00:0{n}+00:00"
+        archive.stage_records(
+            a["account_id"],
+            a["generation"],
+            [
+                {
+                    "kind": "message",
+                    "origin": "live",
+                    "chat": "15555550101@s.whatsapp.net",
+                    "sender": sender,
+                    "self_jid": "15555550100@s.whatsapp.net",
+                    "id": str(n),
+                    "sent_at": sent,
+                    "effective_at": sent,
+                    "outgoing": outgoing,
+                    "name": "Jo Ellis",
+                    "title": "",
+                    "body": "A new keyboard arrived.",
+                    "attachments": [],
+                    "reply_id": reply,
+                    "forwarded": forwarded,
+                }
+            ],
+        )
+        archive.drain_once()
+
+    send(1, False)
+    send(2, True, "1")
+    send(3, False, forwarded=True)
+    with db.get_conn() as conn:
+        rows = conn.execute(
+            """SELECT m.external_id,m.sender_identity_id,s.source_id FROM messaging_messages m JOIN intelligence_sources s ON s.entity_id=m.message_id WHERE s.kind='message' AND m.external_id IN ('1','2','3') ORDER BY 1"""
+        ).fetchall()
+        assert len(rows) == 3
+    archive.link_identity(owner, rows[0]["sender_identity_id"], "jo1")
+    with as_viewer(owner), db.get_conn() as conn:
+        roles = [
+            {(c["contact_id"], c["role"]) for c in r.message_people(conn.cursor(), owner, row)}
+            for row in rows
+        ]
+        assert roles == [
+            {("jo1", "sender")},
+            {("jo1", "reply_author"), ("jo1", "nearby_speaker")},
+            {("jo1", "nearby_speaker")},
+        ]
+        claim = {
+            "reason": "ambiguous_person",
+            "candidate_refs": [],
+            "supporting_refs": [],
+            "statement": "They received a keyboard.",
+        }
+        batch = knowledge_jobs.source_batch(
+            {
+                "source_id": rows[1]["source_id"],
+                "part": 0,
+                "user_email": owner,
+                "wait": {"claim": claim, "wake": {"contact": "identity_review"}},
+            }
+        )
+        context = intelligence.context_for(owner, batch, knowledge_only=True)
+        assert context["review_candidates"] == [
+            {"contact_ref": "contact:jo1", "reasons": ["nearby_speaker", "reply_author"]}
+        ]
+        conn.execute("RESET ROLE")
+        conn.execute(
+            """DELETE FROM graph_read_grants WHERE node_id=(
+            SELECT node_id FROM graph_node_origins
+            WHERE relation='messaging_identities' AND row_key=jsonb_build_array(%s::text))""",
+            (rows[0]["sender_identity_id"],),
+        )
+        conn.execute("SET LOCAL ROLE brain_personal")
+        assert not r.message_people(conn.cursor(), owner, rows[1])
+        conn.rollback()
+    with as_viewer(other), db.get_conn() as conn:
+        assert not r.message_people(conn.cursor(), other, rows[0])
 
 
 if __name__ == "__main__":

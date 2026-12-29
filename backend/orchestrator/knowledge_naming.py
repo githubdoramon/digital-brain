@@ -6,6 +6,7 @@ from collections import defaultdict
 import contact_names
 import graph_associations
 import graph_knowledge
+import knowledge_review_people
 from knowledge_references import contact_ref
 from observability import learning_activity
 from search_normalization import normalize_search_text as normalized
@@ -304,19 +305,18 @@ def review_contacts(cur, owner, row):
     claim = row.get("pending_claim")
     if not claim or claim.get("reason") != "ambiguous_person" or row.get("supporting"):
         return []
-    people = event_people(cur, owner, row) if row["kind"] == "event" else []
-    # Names must occur in the actual primary text as well as the saved claim.
-    words = _words(row["text"]) & _words(claim.get("statement", ""))
-    if not words:
+    if row.get("confirmed_wait_ref"):
         return []
-    candidates = (
-        contact_names.cohort(cur, owner, words) if graph_knowledge.db.GRAPH_TASK_SCHEMA else []
-    )
-    result = {}
-    for c in [*people, *candidates]:
-        if any(
-            normalized(n).split()[:1] and normalized(n).split()[0] in words
-            for n in [c.get("display_name"), *(c.get("aliases") or [])]
-        ):
-            result[c["contact_id"]] = c
-    return list(result.values())[:20]
+    links = []
+    if row["kind"] == "event":
+        links = [
+            {**person, "role": "event_participant"} for person in event_people(cur, owner, row)
+        ]
+    elif row["kind"] == "message":
+        links = knowledge_review_people.message_people(cur, owner, row)
+    source_words = _words(row["text"])
+    claim_words = _words(claim.get("statement", ""))
+    names = []
+    if graph_knowledge.db.GRAPH_TASK_SCHEMA:
+        names = contact_names.cohort(cur, owner, claim_words | source_words)
+    return knowledge_review_people.ranked(links, names, source_words, claim_words)

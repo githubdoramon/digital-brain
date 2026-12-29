@@ -384,6 +384,7 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
     """Bound related retrieval, including dismissed proposals and completed tasks."""
     query = _query(extra_text or " ".join(r["text"] for r in batch))
     identities = list({r["payload"].get("identity_id") for r in batch} - {None})
+    reviewing = any(r.get("pending_claim") for r in batch)
     conversations = list({r["payload"].get("conversation_id") for r in batch} - {None})
     with get_conn() as conn, conn.cursor() as cur:
         graph_projects.bind(cur,owner)
@@ -440,7 +441,10 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
                 WHERE i.identity_id=w.id AND a.user_email=%s OFFSET 0
             ) person
             ORDER BY (person.identity_id=ANY(%s)) DESC LIMIT 150""",
-            (identities, conversations, owner, identities),
+            # For a saved claim, use speakers from the bounded evidence batch,
+            # explicit mentions and graph endpoints. Avoid scanning every past
+            # message in a group to discover unrelated participants.
+            (identities, [] if reviewing else conversations, owner, identities),
         )
         people = [dict(r) for r in cur.fetchall()]
         # Mention targets need not have sent a message in the conversation.
@@ -458,7 +462,7 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
         review_ids = {ref.removeprefix("contact:") for r in batch
                       for ref in r.get("pending_claim", {}).get("candidate_refs", [])}
         discovered = []
-        if any(r.get("pending_claim") for r in batch):
+        if not extra_text and reviewing:
             import knowledge_naming
 
             for source in batch:
@@ -762,11 +766,18 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
             for p in cur.fetchall()
         ]
 
+    visible_ids = {c["contact_id"] for c in contacts}
+    review_candidates = [
+        {"contact_ref": contact_ref(c["contact_id"]), "reasons": c["reasons"]}
+        for c in discovered
+        if c["contact_id"] in visible_ids
+    ]
     return {
         "entities": entities,
         "source_context": batch,
         "naming_options": naming_options,
-        "review_contacts": [contact_ref(c["contact_id"]) for c in discovered if c["contact_id"] in {p["contact_id"] for p in contacts}],
+        "review_contacts": [c["contact_ref"] for c in review_candidates],
+        "review_candidates": review_candidates,
         "standing_instructions": instructions,
         "people": people,
         "contacts": contacts,

@@ -18,7 +18,7 @@ MAX_GAP_SECONDS = 24 * 60 * 60
 
 
 def eligible_sql():
-    return f"""knowledge_source_learnable(s.payload) AND (j.on_demand OR {learning_ownership.automatic_source_sql()}) AND ((j.status IN ('pending','failed') AND j.attempts<3 AND j.next_attempt_at<=NOW())
+    return f"""knowledge_source_learnable(s.payload) AND {learning_ownership.learning_scope_sql()} AND ((j.status IN ('pending','failed') AND j.attempts<3 AND j.next_attempt_at<=NOW())
     OR (j.status='running' AND (j.lease_until IS NULL OR j.lease_until<NOW())))"""
 
 

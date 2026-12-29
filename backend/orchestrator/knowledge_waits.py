@@ -6,7 +6,6 @@ from psycopg.types.json import Jsonb
 
 import graph_archive_links as archive
 import intelligence
-import learning_ownership
 from observability import learning_activity
 from observability.diagnostics import diagnostic
 from observability.logger import get_runtime_logger
@@ -74,6 +73,19 @@ def signal(cur, owner, contacts, evidence):
 
 
 def revisit(cur, owner):
+    # A wake can expire while waiting for a worker. Make archived questions
+    # visible again without reopening ingestion or losing an explicit answer.
+    cur.execute("""WITH expired AS (
+        UPDATE knowledge_waits SET wake=NULL,recheck_identity=false
+        WHERE user_email=%s AND review_until<=now() AND answer_contact IS NULL
+          AND (wake IS NOT NULL OR recheck_identity)
+        RETURNING user_email,source_id,part
+    ) UPDATE knowledge_learning j SET status='deferred',lease_token=NULL,lease_until=NULL
+      FROM expired e WHERE (j.user_email,j.source_id,j.part)=(e.user_email,e.source_id,e.part)
+      AND j.status='pending' AND (j.lease_until IS NULL OR j.lease_until<=now())
+      AND NOT EXISTS (SELECT FROM knowledge_waits w WHERE
+        (w.user_email,w.source_id,w.part)=(j.user_email,j.source_id,j.part)
+        AND (w.answer_contact IS NOT NULL OR (w.review_until>now() AND w.wake IS NOT NULL)))""", (owner,))
     # Look up new revisions and nearby conversation turns through separate indexes.
     # An unrelated arrival months later cannot restart an entire conversation.
     nearby = " UNION ALL ".join(
@@ -131,6 +143,7 @@ def revisit(cur, owner):
             {replies}
           ) n
           WHERE w.user_email=%s AND s.owner_email=w.user_email AND s.duplicate_of_source_id IS NULL
+            AND w.review_until>now()
             AND NOT (n.ref=ANY(w.seen))
             AND (w.wake->>n.ref IS NULL OR w.wake->>n.ref IN ('contact_evidence','screened','unrelated'))
         ), grouped AS (
@@ -151,7 +164,7 @@ def revisit(cur, owner):
           WHERE w.user_email=%s AND w.recheck_identity AND w.review_until>now()
             AND w.wake IS NULL AND j.status='deferred' AND s.owner_email=w.user_email
             AND s.duplicate_of_source_id IS NULL AND knowledge_source_learnable(s.payload)
-            AND (j.on_demand OR """ + learning_ownership.automatic_source_sql() + """)
+            AND w.answer_contact IS NULL
           ORDER BY w.checked_at,w.source_id,w.part,w.claim_key LIMIT 4 FOR UPDATE OF w SKIP LOCKED
         ) UPDATE knowledge_waits w SET recheck_identity=false,wake='{"contact":"identity_review"}'
           FROM due d WHERE w.user_email=%s AND (w.source_id,w.part,w.claim_key)=(d.source_id,d.part,d.claim_key)""",
@@ -162,31 +175,43 @@ def revisit(cur, owner):
         """UPDATE knowledge_learning j SET status='pending',attempts=0,next_attempt_at=now()
         WHERE user_email=%s AND status='deferred' AND EXISTS (
           SELECT FROM knowledge_waits w WHERE (w.user_email,w.source_id,w.part)=(j.user_email,j.source_id,j.part)
-          AND w.wake IS NOT NULL)""",
+          AND (w.review_until>now() OR w.answer_contact IS NOT NULL) AND w.wake IS NOT NULL)""",
         (owner,),
     )
     return cur.rowcount
 
 
 def select(cur, job):
+    """Attach an active question, returning false if the receipt only has archived questions."""
     # Direct identity changes and accepted contact edits already wake the receipt.
     cur.execute(
-        """SELECT claim_key,claim,wake,answer_contact FROM knowledge_waits
+        """SELECT claim_key,claim,wake,answer_contact,
+                  (review_until>now() OR answer_contact IS NOT NULL) AS active FROM knowledge_waits
            WHERE (user_email,source_id,part)=(%s,%s,%s)
-           ORDER BY wake IS NULL,answer_contact IS NULL,checked_at,claim_key LIMIT 1""",
+           ORDER BY active DESC,wake IS NULL,answer_contact IS NULL,checked_at,claim_key LIMIT 1""",
         receipt(job),
     )
     row = cur.fetchone()
     if not row:
-        return
+        return True
+    if not row["active"]:
+        # A question can expire after admission but before claim. Never
+        # reinterpret the saved question as a fresh historical extraction.
+        cur.execute(
+            """UPDATE knowledge_learning SET status='deferred',lease_token=NULL,lease_until=NULL
+            WHERE (user_email,source_id,part)=(%s,%s,%s)""", receipt(job),
+        )
+        return False
     if not row["wake"]:
         cur.execute(
             """UPDATE knowledge_waits SET wake='{"contact":"identity_change"}'
-            WHERE (user_email,source_id,part)=(%s,%s,%s) AND wake IS NULL""",
+            WHERE (user_email,source_id,part)=(%s,%s,%s) AND wake IS NULL
+            AND (review_until>now() OR answer_contact IS NOT NULL)""",
             receipt(job),
         )
         row["wake"] = {"contact": "identity_change"}
     job["wait"] = row
+    return True
 
 
 def selected_refs(wait):
@@ -249,7 +274,7 @@ def finish(cur, job, outcome, seen, claims):
 
 def status(cur, job):
     cur.execute(
-        """SELECT count(*) AS total,bool_or(wake IS NOT NULL) AS ready FROM knowledge_waits
+        """SELECT count(*) AS total,bool_or(wake IS NOT NULL AND (review_until>now() OR answer_contact IS NOT NULL)) AS ready FROM knowledge_waits
             WHERE (user_email,source_id,part)=(%s,%s,%s)""",
         receipt(job),
     )

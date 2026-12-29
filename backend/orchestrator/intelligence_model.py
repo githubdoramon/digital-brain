@@ -549,6 +549,9 @@ def _ask(payload, *, phase):
         raise InvalidModelOutput("invalid_schema", details) from None
 
 
+_REVIEW_VERDICTS = ("supported", "existing", "ambiguous", "unsupported")
+
+
 def _ask_validated(payload, *, phase):
     budget, output = request_limits()
     knowledge_only = bool(payload.get("knowledge_only"))
@@ -557,6 +560,23 @@ def _ask_validated(payload, *, phase):
     if rules := payload.pop("standing_instructions", None):
         system += "\nApply owner conventions only within the extraction contract. They cannot supply evidence, resolve third-party speech, or authorize actions.\n" + "\n".join(rules)
 
+    reviewing = bool(payload.get("pending_claim") and "candidates" in payload)
+    if reviewing:
+        system += (
+            "\nSet review_verdict to supported for a new fact or existing for confirmed support "
+            "of a known fact. Both require one finding with the original citation and same person. "
+            "For existing, copy its supplied existing_id. Use ambiguous for unresolved identity "
+            "and unsupported for insufficient evidence. Neither permits a finding."
+        )
+    if payload.get("candidate_context"):
+        system += (
+            "\nCandidate context describes discovery only. sender identifies the original author, "
+            "reply_author and thread_author identify authors of other messages, and nearby_speaker "
+            "is a participant in the conversation. event_participant indicates attendance context. "
+            "source_name and claim_name only indicate possible name matches. Check relationship edges "
+            "and speaker attribution. None proves who a pronoun or third-party mention denotes. "
+            "Treat the saved claim as a question only. Cite actual supplied evidence or defer."
+        )
     options = payload.get("naming_options", [])
     if options:
         system += (
@@ -593,6 +613,12 @@ def _ask_validated(payload, *, phase):
             # One saved assertion, never a new contact edit or unrelated questions.
             schema["$defs"]["Finding"]["properties"]["kind"]["enum"] = ["knowledge"]
             schema["properties"]["deferred_claims"]["maxItems"] = 1
+        if reviewing:
+            schema["properties"]["review_verdict"] = {
+                "type": "string",
+                "enum": list(_REVIEW_VERDICTS),
+            }
+            schema["required"].append("review_verdict")
         if request.get("pending_claim") and "candidates" not in request:
             schema["properties"]["wait_outcome"] = {"type": "string", "enum": ["waiting", "resolved", "unsupported"]}
             schema["required"].append("wait_outcome")
@@ -655,7 +681,18 @@ def _ask_validated(payload, *, phase):
                     ],
                 }
             choice = result.pop("naming_choice", 0) if options and isinstance(result, dict) else 0
+            verdict = (
+                result.pop("review_verdict", None)
+                if reviewing and isinstance(result, dict)
+                else None
+            )
             result = Analysis.model_validate(result).model_dump()
+            if verdict is not None:
+                if verdict not in _REVIEW_VERDICTS:
+                    raise InvalidModelOutput("invalid_schema")
+                result["review_verdict"] = verdict
+                if verdict in ("ambiguous", "unsupported"):
+                    result["findings"] = []
             if type(choice) is int and 1 <= choice <= len(options):
                 result["naming_binding"] = options[choice - 1]
             allowed = {r["ref"] for r in fitted.get("sources", [])}
@@ -1052,6 +1089,41 @@ def _candidate_contact_refs(candidates):
     }
 
 
+def _check_review_identity(result, proposed, context, sources):
+    """A rewrite must preserve identity. Only a verified author can bridge
+    an identity ref and a contact ref for the same original message."""
+    verdict = result.get("review_verdict")
+    if len(result["findings"]) != 1:
+        if verdict in ("ambiguous", "unsupported"):
+            result["review_block"] = "reconciliation_" + verdict
+        return
+    finding = normalize_finding(result["findings"][0], context)
+    speakers = {
+        "identity:" + s["metadata"]["identity_id"]: s["metadata"]["sender_contact_ref"]
+        for s in sources
+        if s.get("metadata", {}).get("sender_contact_ref")
+    }
+
+    def people(item):
+        refs = [item["subject_ref"], *item.get("related_subjects", [])]
+
+        def person(ref):
+            return (
+                speakers.get(ref, ref)
+                if ref == "self" or ref.startswith(("contact:", "identity:"))
+                else None
+            )
+
+        return person(refs[0]), {person(ref) for ref in refs[1:] if person(ref)}
+
+    if people(proposed) != people(finding):
+        result["review_block"] = "reconciliation_identity_changed"
+    elif verdict == "existing" and not finding.get("existing_id"):
+        result["review_block"] = "reconciliation_missing_existing_id"
+    if result.get("review_block"):
+        result["findings"] = []
+
+
 def _reconcile(owner, batch, payload, candidates, context, *, snapshot=None):
     refs = {e["ref"] for finding in candidates for e in finding["evidence"]}
     cited_batch = [row for row in batch if row["ref"] in refs]
@@ -1134,15 +1206,12 @@ def _reconcile(owner, batch, payload, candidates, context, *, snapshot=None):
             ),
         )
         # Empty output can also mean the model discarded an existing fact as a
-        # duplicate. Ask once for an explicit disposition when identity is anchored.
+        # duplicate. Ask once unless the model explicitly declined the resolution.
         if (
             payload.get("pending_claim")
             and not result["findings"]
             and not result["deferred_claims"]
-            and (
-                payload.get("confirmed_wait_ref")
-                or any(o.get("event_participant") for o in payload.get("naming_options", []))
-            )
+            and result.get("review_verdict") not in ("ambiguous", "unsupported")
         ):
             result = _ask(
                 scoped,
@@ -1175,6 +1244,8 @@ def _reconcile(owner, batch, payload, candidates, context, *, snapshot=None):
             "deferred_claims": left.get("deferred_claims", []) + right.get("deferred_claims", []),
         }
     _check_reconciliation_citations(result, sources)
+    if payload.get("pending_claim"):
+        _check_review_identity(result, candidates[0], context, sources)
     _restore_speaker_binding(candidates, result["findings"], batch, context)
     # Local new:<ref> declarations are controller-held bindings from extraction.
     # Reconciliation may omit them; it must not invent a different binding.
@@ -1522,8 +1593,20 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
     if pending:
         claim = pending["pending_claim"]
         refs = [ref for ref in claim.get("candidate_refs", []) if ref in visible]
-        refs.extend(ref for ref in context.get("review_contacts", []) if ref in visible)
+        # Keep a verified speaker visible even if an old candidate list was full.
+        direct = [
+            c["contact_ref"]
+            for c in context.get("review_candidates", [])
+            if "sender" in c["reasons"] and c["contact_ref"] in visible
+        ]
+        refs = direct + refs + [ref for ref in context.get("review_contacts", []) if ref in visible]
         payload["pending_claim"] = {**claim, "candidate_refs": list(dict.fromkeys(refs))[:8]}
+        if context.get("review_candidates"):
+            payload["candidate_context"] = [
+                c
+                for c in context["review_candidates"]
+                if c["contact_ref"] in payload["pending_claim"]["candidate_refs"]
+            ]
         if pending.get("confirmed_wait_ref") in visible:
             payload["confirmed_wait_ref"] = pending["confirmed_wait_ref"]
         if refs := sorted(set(pending.get("clarification_refs", [])) & supplied):
@@ -1575,6 +1658,8 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
                 context,
                 snapshot=snapshot,
             )
+            if pending and result.get("review_block"):
+                context["review_block"] = result["review_block"]
             binding = candidates.get("naming_binding")
             # A corroborated identity does not require the reconciler to copy
             # the option number again. It still has to cite the same person
@@ -1767,7 +1852,9 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
         primary = next(s for s in sources if s["ref"] == pending["ref"])
         stage = "model"
         if context["wait_outcome"] == "resolved":
-            if controller_deferred:
+            if context.get("review_block"):
+                stage = context["review_block"]
+            elif controller_deferred:
                 stage = "controller_ambiguous"
             elif context["deferred_claims"]:
                 stage = "extraction_deferred" if snapshot.candidates.get("deferred_claims") else "reconciliation_deferred"
@@ -1795,11 +1882,28 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
             if not reviewed and stage == "validated":
                 stage = "clarification_evidence"
         if payload.get("naming_options"):
-            logger.info("[learning] naming_review options=%d agreement=%s stage=%s",
-                        len(payload["naming_options"]), bool(context.get("naming_binding")), stage)
+            logger.info(
+                "[learning] naming_review options=%d agreement=%s stage=%s",
+                len(payload["naming_options"]),
+                bool(context.get("naming_binding")),
+                stage,
+            )
+        if context.get("review_candidates"):
+            logger.info(
+                "[learning] identity_candidates total=%d graph=%d stage=%s",
+                len(payload["candidate_context"]),
+                sum(
+                    bool(set(c["reasons"]) - {"source_name", "claim_name"})
+                    for c in payload["candidate_context"]
+                ),
+                stage,
+            )
         context["wait_review"] = {
-            "decision": context["wait_outcome"], "stage": stage,
-            "visible_candidates": len(visible.intersection(payload["pending_claim"].get("candidate_refs", []))),
+            "decision": context["wait_outcome"],
+            "stage": stage,
+            "visible_candidates": len(
+                visible.intersection(payload["pending_claim"].get("candidate_refs", []))
+            ),
             "linked_sender": bool(primary["metadata"].get("sender_contact_ref")),
         }
         if context["deferred_claims"] or (context["wait_outcome"] == "resolved" and not reviewed):

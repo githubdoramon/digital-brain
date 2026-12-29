@@ -117,7 +117,7 @@ def _learning(cur, owner):
                 s.kind,j.status,j.error_code,j.last_success_at,s.observed_at,
                 {stamp}::timestamptz AS source_at,
                 CASE WHEN j.status='done' THEN 'processed'
-                    WHEN NOT (COALESCE(j.on_demand,FALSE) OR {learning_ownership.automatic_source_sql(stamp)})
+                    WHEN NOT {learning_ownership.learning_scope_sql(stamp)}
                         AND NOT COALESCE(j.status='running' AND j.lease_until>NOW(),FALSE) THEN 'available_on_demand'
                     WHEN j.source_id IS NULL THEN 'not_enqueued'
                     WHEN j.status='deferred' THEN 'deferred'
