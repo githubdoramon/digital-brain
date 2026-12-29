@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 import re
+from datetime import datetime, timezone
 
+import knowledge_review_context
 from knowledge_references import contact_ref
 from llm_config import get_smart_model
 from llm_context import estimate_input, request_budget
@@ -165,7 +167,8 @@ def compact_context(context, *, extraction=False, query="", anchors=(), work_gra
         context.get("people", []),
         context.get("contact_relationships", []),
     ) | set(anchors)
-    if any(s.get("pending_claim") for s in context.get("source_context", [])):
+    pending = any(s.get("pending_claim") for s in context.get("source_context", []))
+    if pending:
         # Keep the owner and the endpoints of direct owner relationships
         # through extraction even if the primary text uses a role only.
         owners = {c["contact_id"] for c in context.get("contacts", []) if c.get("is_owner")}
@@ -270,6 +273,10 @@ def compact_context(context, *, extraction=False, query="", anchors=(), work_gra
             if size <= budget:
                 result[section].append(item)
                 budget -= size
+    if pending and extraction:
+        hints = knowledge_review_context.background(context, anchors, result, words, datetime.now(timezone.utc))
+        if hints:
+            result["candidate_background"] = hints
     return result
 
 
@@ -278,7 +285,7 @@ def fit_payload(payload, budget, system, response_format):
     fitted = {**payload, "context": context}
     # Evidence stays intact. Primary sources are split before sacrificing the
     # identity map required to interpret them; optional background goes first.
-    removable = ("related", "lookback", "projects", "entities", "proposals", "tasks", "knowledge")
+    removable = ("candidate_background", "related", "lookback", "projects", "entities", "proposals", "tasks", "knowledge")
     pinned = source_pins(
         payload.get("sources", []),
         context.get("people", []),

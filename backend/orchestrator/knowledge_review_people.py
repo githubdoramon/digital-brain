@@ -146,6 +146,15 @@ def context_current(cur, owner, primary, context):
     """A changed link, revoked participant or newly competing contact requires a new review."""
     import knowledge_naming
 
+    if mentions := context.get("review_mentions"):
+        if mentions != slack_links(cur, owner, primary):
+            return False
+    if previous := context.get("review_background"):
+        refs = {item["subject_ref"] for item in previous}
+        fresh = candidate_history(cur, owner, refs)
+        versions = {(item["assertion_id"], item["graph_version"]) for item in fresh}
+        if any((item["assertion_id"], item["graph_version"]) not in versions for item in previous):
+            return False
     if context.get("review_name") and db.GRAPH_TASK_SCHEMA:
         spelling, expected = context["review_name"]
         match = contact_names.resolve_target(cur, owner, spelling)
@@ -161,3 +170,118 @@ def context_current(cur, owner, primary, context):
         if refreshed != proposed:
             return False
     return True
+
+
+def proposal_states(cur, owner, source_id):
+    """A proposal citing the same source need not concern the same person."""
+    learning_activity.execute(
+        cur,
+        "review_contact_proposals",
+        """SELECT DISTINCT p.status FROM intelligence_sources s
+        JOIN graph_node_origins src ON src.relation='intelligence_sources'
+          AND src.row_key=jsonb_build_array(s.source_id::text)
+        JOIN graph_record_citations c ON c.source_id=src.node_id
+        JOIN graph_proposal_decisions d ON d.decision_node=c.record_id
+          AND d.replaced_at IS NULL AND d.role='evidence'
+        JOIN graph_node_origins o ON o.node_id=d.proposal_node AND o.relation='intelligence_proposals'
+        JOIN intelligence_proposals p ON p.proposal_id=o.row_key->>0 AND p.user_email=s.owner_email
+        WHERE s.source_id=%s AND s.owner_email=%s AND p.kind='contact_change'
+          AND graph_can_read_nodes(ARRAY[src.node_id,d.decision_node,o.node_id])
+        ORDER BY p.status""",
+        (source_id, owner),
+    )
+    return [row["status"] for row in cur.fetchall()]
+
+
+def candidate_history(cur, owner, refs):
+    """Bound extraction by person, independently of recency of unrelated owner facts."""
+    if not refs:
+        return []
+    learning_activity.execute(
+        cur,
+        "review_candidate_history",
+        """WITH ranked AS MATERIALIZED (
+            SELECT k.knowledge_id,v.assertion_id,v.version,v.qualifiers->>'subject_ref' AS subject_ref,
+              row_number() OVER (PARTITION BY v.qualifiers->>'subject_ref'
+                ORDER BY (v.qualifiers->>'updated_at')::timestamptz DESC,v.assertion_id) AS rank
+            FROM graph_assertion_versions v JOIN graph_claim_keys k USING(assertion_id)
+            JOIN graph_scopes s USING(scope_id)
+            WHERE s.owner_email=%s AND v.shape='claim' AND NOT v.archived_snapshot
+              AND v.replaced_at IS NULL AND v.qualifiers->>'subject_ref'=ANY(%s::text[])
+              AND v.qualifiers->>'status'='current' AND v.qualifiers->>'deleted_at' IS NULL
+              AND NOT coalesce((v.qualifiers->>'inferred')::boolean,false)
+              AND coalesce((v.qualifiers->>'valid_from')::timestamptz<=now(),true)
+              AND coalesce((v.qualifiers->>'valid_until')::timestamptz>now(),true)
+              AND NOT EXISTS(SELECT FROM graph_instructions i WHERE i.knowledge_id=k.knowledge_id)
+        ), page AS MATERIALIZED (
+            SELECT * FROM ranked WHERE rank<=4 ORDER BY rank,assertion_id LIMIT 80
+        ), readable AS MATERIALIZED (
+            SELECT p.* FROM page p
+            JOIN graph_readable_roots(ARRAY(SELECT assertion_id FROM page)) v ON v.node_id=p.assertion_id
+            WHERE graph_premises_current(p.assertion_id,p.version)
+        )
+        SELECT k.* FROM readable p CROSS JOIN LATERAL (
+          SELECT assertion_id,graph_version,subject_ref,statement,status,inferred,deleted_at,valid_from,valid_until,evidence
+          FROM graph_claim_rows WHERE knowledge_id=p.knowledge_id AND user_email=%s OFFSET 0
+        ) k ORDER BY p.rank,p.assertion_id""",
+        (owner, sorted(refs), owner),
+    )
+    return cur.fetchall()
+
+
+def slack_links(cur, owner, row):
+    """Match literal Slack user tokens against this readable message's account only."""
+    from slack_api import identifier
+
+    if row["kind"] != "message" or row["payload"].get("forwarded") is not False:
+        return []
+    tokens = {}
+    for chunk in row["text"].split("<@")[1:]:
+        data, end, _ = chunk.partition(">")
+        actor = identifier(data.partition("|")[0])
+        if end and actor and actor.startswith(("U", "W")) and "<" not in data and len(data) <= 128:
+            tokens["<@" + data + ">"] = actor
+        if len(tokens) == 50:
+            break
+    if not tokens:
+        return []
+    messages = "graph_reader_messages" if graph_archive_links.ENABLED else "messaging_messages"
+    identities = (
+        f"({graph_archive_links.IDENTITY_LOOKUP})"
+        if graph_archive_links.ENABLED
+        else "messaging_identities"
+    )
+    learning_activity.execute(
+        cur,
+        "review_slack_mentions",
+        f"""SELECT actor.id,link.contact_id,link.is_self
+            FROM {messages} m JOIN messaging_accounts a USING(account_id)
+            CROSS JOIN unnest(%s::text[]) actor(id)
+            JOIN messaging_identities native ON native.account_id=m.account_id
+                AND native.external_id=a.slack_workspace_id||'/'||actor.id||'@slack.user'
+            CROSS JOIN LATERAL (
+                SELECT contact_id,is_self FROM {identities} i
+                WHERE i.identity_id=native.identity_id AND i.account_id=m.account_id OFFSET 0
+            ) link
+            WHERE a.provider='slack' AND a.user_email=%s AND m.message_id=%s
+              AND m.conversation_id=%s AND m.forwarded IS FALSE
+              AND (link.is_self OR EXISTS (SELECT FROM contacts c
+                  WHERE c.contact_id=link.contact_id AND c.owner_email=%s))""",
+        (
+            sorted(set(tokens.values())),
+            owner,
+            row["entity_id"],
+            row["payload"].get("conversation_id"),
+            owner,
+        ),
+    )
+    matches = defaultdict(set)
+    for result in cur.fetchall():
+        matches[result["id"]].add(
+            "self" if result["is_self"] else contact_ref(result["contact_id"])
+        )
+    return [
+        {"token": token, "subject_ref": next(iter(matches[actor]))}
+        for token, actor in tokens.items()
+        if len(matches[actor]) == 1
+    ]

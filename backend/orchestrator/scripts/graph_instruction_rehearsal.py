@@ -249,6 +249,7 @@ def run():
         assert [x["rule_id"] for x in user_rules.list_rules(other)] == ["other"]
         assert "Sam Jones" in user_rules.get_rules_context(other, scope="contact_resolution")
     _review_message_links(owner, other)
+    _review_slack_links(owner, other)
     print("Graph instruction rehearsal passed")
 
 
@@ -369,7 +370,23 @@ def _review_message_links(owner, other):
             )
             == 1
         )
+        conn.execute(
+            """SELECT graph_store_claim('candidate-background',NULL,
+            '{"subject_ref":"contact:jo1","status":"current","predicate":"equipment",
+              "statement":"A keyboard arrived."}'::jsonb,'{}'::text[],
+            jsonb_build_array(jsonb_build_object('source_id',%s::bigint,'part',0,
+            'quote','A new keyboard arrived.')))""",
+            (rows[0]["source_id"],),
+        )
+        conn.commit()
         context = intelligence.context_for(owner, batch, knowledge_only=True)
+        assert [f["statement"] for f in context["review_background"]] == ["A keyboard arrived."]
+        assert "contact_proposals" not in context
+        primary["pending_claim"] = {**claim, "reason": "pending_contact"}
+        assert (
+            intelligence.context_for(owner, batch, knowledge_only=True)["contact_proposals"] == []
+        )
+        primary["pending_claim"] = claim
         assert context["review_candidates"] == [
             {"contact_ref": "contact:jo1", "reasons": ["nearby_speaker", "reply_author"]}
         ]
@@ -395,8 +412,84 @@ def _review_message_links(owner, other):
         assert not r.context_current(conn.cursor(), owner, primary, context)
         conn.rollback()
     with as_viewer(other), db.get_conn() as conn:
+        assert not r.candidate_history(conn.cursor(), other, {"contact:jo1"})
         assert not r.parent_sources(conn.cursor(), other, primary)
         assert not r.message_people(conn.cursor(), other, rows[0])
+
+
+def _review_slack_links(owner, other):
+    from datetime import datetime, timezone
+
+    import db
+    import knowledge_review_people as people
+    import messaging_archive as archive
+    from graph_request_context import as_viewer
+    from slack_api import actor_key, chat_key
+
+    sent = datetime.now(timezone.utc).isoformat()
+    for team in ("TONE", "TTWO"):
+        channel = chat_key(team, "CMAIN")
+        me = actor_key(team, "UOWNER")
+        with db.get_conn() as conn:
+            conn.execute(
+                """INSERT INTO messaging_accounts(account_id,user_email,provider,enabled,self_jid,slack_workspace_id)
+                VALUES (%s,%s,'slack',true,%s,%s)""",
+                (team, owner, me, team),
+            )
+            conn.execute(
+                """INSERT INTO messaging_sources(account_id,source_key,kind,title,selected,archive_chat,selection_version)
+                VALUES (%s,'CMAIN','channel','Synthetic',TRUE,%s,1)""",
+                (team, channel),
+            )
+            conn.commit()
+        assert (
+            archive.stage_records(
+                team,
+                0,
+                [
+                    {
+                        "kind": "message",
+                        "origin": "live",
+                        "chat": channel,
+                        "conversation_kind": "group",
+                        "id": "1900000000.000001",
+                        "sent_at": sent,
+                        "effective_at": sent,
+                        "sender": actor_key(team, "UEXAMPLE"),
+                        "self_jid": me,
+                        "outgoing": False,
+                        "name": "Jo",
+                        "title": "Synthetic",
+                        "body": "Ask <@UEXAMPLE> for the keyboard.",
+                        "attachments": [],
+                        "reply_id": None,
+                        "forwarded": False,
+                    }
+                ],
+                selection_version=1,
+            )
+            == 1
+        )
+        archive.drain_once()
+    with db.get_conn() as conn:
+        rows = conn.execute("""SELECT m.account_id,m.sender_identity_id,s.entity_id,s.kind,s.payload,m.body AS text
+            FROM messaging_messages m JOIN intelligence_sources s ON s.entity_id=m.message_id AND s.kind='message'
+            WHERE m.account_id IN ('TONE','TTWO') ORDER BY m.account_id""").fetchall()
+    assert len(rows) == 2
+    archive.link_identity(
+        owner, rows[0]["sender_identity_id"], "jo1", provider=archive.Provider.SLACK
+    )
+    with as_viewer(owner), db.get_conn() as conn:
+        cur = conn.cursor()
+        assert people.slack_links(cur, owner, rows[0]) == [
+            {"token": "<@UEXAMPLE>", "subject_ref": "contact:jo1"}
+        ]
+        assert not people.slack_links(cur, owner, rows[1])
+        assert not people.slack_links(
+            cur, owner, {**rows[0], "payload": {**rows[0]["payload"], "forwarded": True}}
+        )
+    with as_viewer(other), db.get_conn() as conn:
+        assert not people.slack_links(conn.cursor(), other, rows[0])
 
 
 if __name__ == "__main__":

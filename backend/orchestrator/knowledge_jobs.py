@@ -995,7 +995,10 @@ def _loop():
             logger.warning("[knowledge] worker_tick_failed error=%s sqlstate=%s",
                            type(exc).__name__, getattr(exc, "sqlstate", None))
             processed = False
-        llm_admission.wait_for_poll(_STOP, "knowledge", 0.2 if processed else 10)
+        # A completed receipt already consumed a bounded unit of work. Claim
+        # again immediately, retaining normal admission on every model call.
+        if not processed or llm_admission.provider_paused():
+            llm_admission.wait_for_poll(_STOP, "knowledge", 10)
 
 
 @learning_activity.worker("summaries")

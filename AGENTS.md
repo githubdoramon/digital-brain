@@ -155,7 +155,14 @@ knowledge worker can refill four reviews per owner under normal admission.
 Review only the saved fact. Use readable reply and thread evidence, check
 identity links again before saving and leave uncertain cases open until new
 evidence arrives. Distinguish the model's `identity_review` basis from the
-committed outcome. See [Knowledge](backend/orchestrator/docs/architecture/KNOWLEDGE.md).
+committed outcome. During extraction use only bounded, readable candidate
+history from independent sources as background. Recheck its versions before
+writing. A pending-contact label alone does not establish an active proposal.
+An abbreviated name needs the same unique, cited spelling in both passes
+to use an unnumbered source-name option. Resolve Slack user mentions only
+within the readable original message's account and workspace. Require both
+passes to cite the token and recheck the link at commit.
+See [Knowledge](backend/orchestrator/docs/architecture/KNOWLEDGE.md).
 
 **Slack message sync**. Connect one delegated, read-only Slack user grant per
 workspace through System → Messengers → Slack. Load one internal app per

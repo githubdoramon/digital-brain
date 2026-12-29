@@ -663,7 +663,10 @@ def _ask_validated(payload, *, phase):
             }
             schema["required"].append("review_verdict")
         if request.get("pending_claim") and "candidates" not in request:
-            schema["properties"]["identity_basis"] = {"type":"string","enum":list(knowledge_review_context.BASIS)}
+            schema["properties"]["identity_basis"] = {
+                "type": "string",
+                "enum": knowledge_review_context.available_bases(request),
+            }
             schema["required"].append("identity_basis")
             schema["properties"]["wait_outcome"] = {"type": "string", "enum": ["waiting", "resolved", "unsupported"]}
             schema["required"].append("wait_outcome")
@@ -695,8 +698,24 @@ def _ask_validated(payload, *, phase):
         try:
             stage = "extraction" if phase.startswith("Extract") else "reconciliation"
             effort = "low" if knowledge_only or stage == "reconciliation" else "medium"
-            if knowledge_only and (attempt or payload.get("pending_claim")):
+            if knowledge_only and attempt:
                 effort = "none"
+            elif stage == "extraction" and len(payload.get("pending_claim", {}).get("candidate_refs", [])) > 1:
+                effort = "medium"
+            if payload.get("pending_claim") and stage == "extraction":
+                hints = fitted["context"].get("candidate_background", [])
+                statuses = fitted.get("contact_proposals")
+                proposal = (
+                    "unchecked" if statuses is None else "pending" if "pending" in statuses
+                    else "other" if statuses else "absent"
+                )
+                logger.info(
+                    "[learning] identity_context candidates=%d background_people=%d facts=%d "
+                    "relationships=%d proposal=%s effort=%s",
+                    len(fitted["pending_claim"]["candidate_refs"]),
+                    len({h["contact_ref"] for h in hints}), len(hints),
+                    len(fitted["context"].get("contact_relationships", [])), proposal, effort,
+                )
             with learning_activity.stage(stage), diagnostic_scope(stage=stage):
                 diagnostic(
                     "intelligence_request",
@@ -1656,8 +1675,11 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
             if {"sender", "reply_author", "thread_author"}.intersection(c["reasons"])
             and c["contact_ref"] in visible
         ]
-        refs = direct + refs + [ref for ref in context.get("review_contacts", []) if ref in visible]
+        linked = [m["subject_ref"] for m in context.get("review_mentions", []) if m["subject_ref"] in visible]
+        refs = linked + direct + refs + [ref for ref in context.get("review_contacts", []) if ref in visible]
         payload["pending_claim"] = {**claim, "candidate_refs": list(dict.fromkeys(refs))[:8]}
+        if "contact_proposals" in context:
+            payload["contact_proposals"] = context["contact_proposals"]
         if context.get("review_candidates"):
             payload["candidate_context"] = [
                 c
@@ -1724,7 +1746,10 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
             # A corroborated identity does not require the reconciler to copy
             # the option number again. It still has to cite the same person
             # and primary source. A different selected contact always blocks.
-            if binding and (
+            if pending and context["identity_basis"] == "explicit_name":
+                if selected := result.get("naming_binding"):
+                    reconciled["naming_binding"] = selected
+            elif binding and (
                 binding == result.get("naming_binding")
                 or (
                     binding.get("event_participant")
@@ -1755,9 +1780,36 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
         checked = deepcopy(snapshot.completions[target_ids])
         candidates["findings"].extend(checked[:intelligence.MAX_FINDINGS-len(candidates["findings"])])
     try:
-        findings = intelligence.validate_findings(
-            expand_citations(candidates, eligible), eligible, context, knowledge_only=knowledge_only
-        )
+        expanded = expand_citations(candidates, eligible)
+        if pending and context["identity_basis"] == "direct_mention" and expanded["findings"]:
+            proposed = expand_citations(snapshot.candidates, eligible)["findings"][0]
+            links = context.get("review_mentions", [])
+            before = knowledge_review_context.cited_mentions(proposed, pending["ref"], links)
+            after = knowledge_review_context.cited_mentions(expanded["findings"][0], pending["ref"], links)
+            if not before or before != after:
+                context["review_block"] = "missing_cited_mention"
+                expanded["findings"] = []
+        if (
+            pending and context["identity_basis"] == "explicit_name"
+            and payload.get("naming_options") and expanded["findings"]
+        ):
+            # The two citations, person and live authorized spelling must all agree.
+            binding = knowledge_review_context.explicit_binding(
+                payload["naming_options"], expand_citations(snapshot.candidates, eligible),
+                expanded,
+                eligible, context["contacts"],
+            )
+            if binding:
+                import knowledge_naming
+
+                if knowledge_naming.verified(
+                    owner, binding, eligible, context["contacts"], snapshot.candidates["findings"], expanded["findings"]
+                ):
+                    context["naming_binding"] = binding
+            if (snapshot.candidates.get("naming_binding") or expanded.get("naming_binding")) and not context.get("naming_binding"):
+                context["review_block"] = "naming_disagreement"
+                expanded["findings"] = []
+        findings = intelligence.validate_findings(expanded, eligible, context, knowledge_only=knowledge_only)
         controller_deferred = any(c["ref"] in primary_refs for c in context.get("deferred_claims", []))
         context.setdefault("deferred_claims", []).extend(candidates.get("deferred_claims", []))
     except ValueError as exc:
@@ -1942,7 +1994,9 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
             if not reviewed and stage == "validated":
                 stage = "clarification_evidence"
         if reviewed and context.get("identity_basis") == "explicit_name":
-            match = knowledge_review_context.cited_person(reviewed[0], context["contacts"])
+            match = knowledge_review_context.cited_person(
+                reviewed[0], context["contacts"], context.get("naming_binding")
+            )
             if match:
                 context["review_name"] = match
             else:

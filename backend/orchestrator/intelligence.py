@@ -463,12 +463,23 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
                       for ref in r.get("pending_claim", {}).get("candidate_refs", [])}
         discovered = []
         owner_ids = None
+        contact_proposals = None
+        review_mentions = []
         if not extra_text and reviewing:
             import knowledge_naming
+            import knowledge_review_people
 
             for source in batch:
                 if source.get("pending_claim") and not source.get("confirmed_wait_ref"):
                     discovered.extend(knowledge_naming.review_contacts(cur, owner, source))
+                if source.get("pending_claim") and graph_tasks.enabled():
+                    review_mentions = knowledge_review_people.slack_links(cur, owner, source)
+                    review_ids.update(
+                        link["subject_ref"].removeprefix("contact:")
+                        for link in review_mentions if link["subject_ref"] != "self"
+                    )
+                    if source["pending_claim"].get("reason") == "pending_contact":
+                        contact_proposals = knowledge_review_people.proposal_states(cur, owner, source["source_id"])
             # Discover relationship edges from the owner even when the owner
             # is never named. Do not select one of several matching profiles.
             if graph_tasks.enabled():
@@ -553,7 +564,17 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
                         if c["contact_id"] in own:
                             c["is_owner"] = True
         subjects = ["identity:" + i for i in identities] + [contact_ref(c) for c in contact_ids] + ["self"]
-        if graph_tasks.enabled():
+        background = []
+        review_extraction = graph_tasks.enabled() and reviewing and not extra_text
+        if review_extraction:
+            import knowledge_review_people
+
+            # Extraction does not use a general knowledge search. Reconciliation
+            # still retrieves existing facts using the proposed statement.
+            refs = {contact_ref(c) for c in review_ids}
+            refs.update("identity:" + p["identity_id"] for p in people if p.get("contact_id") in review_ids)
+            background = knowledge_review_people.candidate_history(cur, owner, refs)
+        elif graph_tasks.enabled():
             learning_activity.execute(
                 cur, "context_graph_knowledge",
                 """WITH matched AS MATERIALIZED (
@@ -595,7 +616,7 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
                 ORDER BY updated_at DESC LIMIT 60""",
                 (owner, subjects, query),
             )
-        knowledge = [dict(r) for r in cur.fetchall()]
+        knowledge = [] if review_extraction else [dict(r) for r in cur.fetchall()]
         instructions = []
         if graph_tasks.enabled():
             import user_rules
@@ -788,8 +809,12 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
         "entities": entities,
         "source_context": batch,
         "naming_options": naming_options,
+        **({"contact_proposals": contact_proposals} if contact_proposals is not None else {}),
+        "review_mentions": [m for m in review_mentions if m["subject_ref"] == "self"
+                            or m["subject_ref"].removeprefix("contact:") in visible_ids],
         "review_contacts": [c["contact_ref"] for c in review_candidates],
         "review_candidates": review_candidates,
+        "review_background": background,
         "standing_instructions": instructions,
         "people": people,
         "contacts": contacts,

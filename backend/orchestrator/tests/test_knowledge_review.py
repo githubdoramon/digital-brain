@@ -915,3 +915,225 @@ def test_retained_reply_turn_is_required_to_resolve_a_clarification(
     assert context["wait_review"]["stage"] == (
         "validated" if cite_parent else "clarification_evidence"
     )
+
+
+@pytest.mark.parametrize(
+    "spelling,choice,accepted",
+    [
+        ("Alex Robin", 0, True),
+        ("Alex Carter", 0, True),
+        ("Alex Robin Carter", 1, True),
+        ("Alex", 0, False),
+        ("Alex, Robin", 0, False),
+        ("Alex Carter and Alex Grey", 0, False),
+    ],
+)
+def test_literal_name_without_option_number(
+    review, database, monkeypatch, spelling, choice, accepted
+):
+    with database() as conn:
+        conn.execute("UPDATE contacts SET display_name='Alex Robin Carter' WHERE contact_id='alex'")
+    row = {
+        "ref": "1:0",
+        "kind": "message",
+        "source_id": 1,
+        "entity_id": "test_message",
+        "part": 0,
+        "text": f"{spelling} likes dark chocolate.",
+        "actionable": False,
+        "payload": {"outgoing": False, "forwarded": False},
+        "pending_claim": {
+            **deferred("1:0")["deferred_claims"][0],
+            "candidate_refs": ["contact:alex", "contact:two"],
+        },
+    }
+
+    def extract(body, **kwargs):
+        request = json.loads(body)
+        item = {
+            **finding(row),
+            "subject_ref": "contact:alex",
+            "statement": "Alex likes dark chocolate.",
+            "evidence": [{"ref": row["ref"], "span_index": 0, "quote": None}],
+        }
+        result = {"findings": [item]}
+        if "naming_options" in request:
+            result["naming_choice"] = choice
+        if "candidates" not in request:
+            assert kwargs["reasoning_effort"] == "medium"
+            bases = kwargs["response_format"]["json_schema"]["schema"]["properties"][
+                "identity_basis"
+            ]["enum"]
+            assert not {
+                "confirmed_link",
+                "owner_answer",
+                "clarification",
+                "original_speaker",
+            }.intersection(bases)
+            return {**result, "wait_outcome": "resolved", "identity_basis": "explicit_name"}
+        return {**result, "review_verdict": "supported"}
+
+    monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
+    ctx, items = intelligence_model.analyze(OWNER, [row], knowledge_only=True)
+    assert bool(items) == accepted
+    assert ctx["wait_outcome"] == ("resolved" if accepted else "waiting")
+    if accepted:
+        assert ctx["review_name"] == (spelling.lower(), "alex")
+
+
+def test_review_only_independent_background_for_candidates():
+    from datetime import datetime, timedelta, timezone
+
+    from intelligence_context import compact_context
+
+    now = datetime.now(timezone.utc)
+    fact = {
+        "statement": "Enjoys painting.",
+        "subject_ref": "contact:a",
+        "status": "current",
+        "evidence": [{"source_id": 91}],
+    }
+    excluded = [
+        {"inferred": True},
+        {"deleted_at": now},
+        {"subject_ref": "contact:c"},
+        {"evidence": [{"source_id": 1}]},
+        {"evidence": []},
+        {"status": "historical"},
+        {"valid_until": now},
+        {"valid_from": now + timedelta(hours=1)},
+    ]
+    context = {
+        "contacts": [{"contact_id": k, "display_name": k} for k in ("a", "b", "c")],
+        "people": [{"identity_id": "speaker", "contact_id": "b"}],
+        "source_context": [
+            {
+                "source_id": 1,
+                "pending_claim": {"reason": "pending_contact"},
+                "payload": {"identity_id": "speaker"},
+            }
+        ],
+        "review_background": [{**fact, "statement": "Excluded.", **change} for change in excluded]
+        + [fact, {**fact, "subject_ref": "identity:speaker", "statement": "Collects maps."}],
+    }
+    opts = {"anchors": {"contact:a", "contact:b"}, "extraction": True, "query": "Painting"}
+    result = compact_context(context, **opts)
+    assert result["knowledge"] == []
+    assert result["candidate_background"] == [
+        {"contact_ref": "contact:a", "statement": "Enjoys painting."},
+        {"contact_ref": "contact:b", "statement": "Collects maps."},
+    ]
+    context["source_context"][0].pop("pending_claim")
+    assert "candidate_background" not in compact_context(context, **opts)
+
+
+def test_identity_history_change_prevents_commit(monkeypatch):
+    import knowledge_review_people as people
+
+    old = {"subject_ref": "contact:a", "assertion_id": 12, "graph_version": 1}
+    context = {"review_background": [old]}
+    current = [old]
+    monkeypatch.setattr(people, "candidate_history", lambda *args: current)
+    assert people.context_current(None, OWNER, {}, context)
+    current[0] = {**old, "graph_version": 2}
+    assert not people.context_current(None, OWNER, {}, context)
+    current.clear()
+    assert not people.context_current(None, OWNER, {}, context)
+
+
+@pytest.mark.parametrize("paused", [True, False])
+def test_poll_after_work_preserves_pause(monkeypatch, paused):
+    import threading
+
+    import intelligence_jobs
+
+    stop = threading.Event()
+    calls = []
+    polls = []
+    monkeypatch.setattr(jobs, "_STOP", stop)
+    monkeypatch.setattr(intelligence_jobs, "_owners", lambda: [OWNER])
+    monkeypatch.setattr(jobs, "initialize_owner", lambda owner: 0)
+    monkeypatch.setattr(jobs.db, "GRAPH_TASK_SCHEMA", "brain_graph")
+    monkeypatch.setattr(jobs.llm_admission, "provider_paused", lambda: paused)
+    monkeypatch.setattr(jobs, "_refill_reviews", lambda owners: False)
+
+    def work(owners):
+        calls.append(owners)
+        if len(calls) > 2:
+            stop.set()
+            pytest.fail("worker did not use an idle poll")
+        return len(calls) == 1
+
+    def poll(event, lane, interval):
+        polls.append((lane, interval))
+        event.set()
+
+    monkeypatch.setattr(jobs, "process_once", work)
+    monkeypatch.setattr(jobs.llm_admission, "wait_for_poll", poll)
+    jobs._loop()
+    assert len(calls) == (1 if paused else 2)
+    assert polls == [("knowledge", 10)]
+
+
+@pytest.mark.parametrize("cite_token", [True, False])
+def test_direct_mention_needs_cited_primary_span(review, database, monkeypatch, cite_token):
+    import intelligence
+    import knowledge_review_people
+
+    row = {
+        "ref": "1:0",
+        "kind": "message",
+        "source_id": 1,
+        "entity_id": "sample",
+        "part": 0,
+        "text": "The volunteer likes painting. <@UEXAMPLE> likes painting.",
+        "payload": {"outgoing": False, "forwarded": False},
+        "actionable": False,
+        "pending_claim": {
+            **deferred("1:0")["deferred_claims"][0],
+            "candidate_refs": ["contact:alex"],
+        },
+    }
+    link = {"token": "<@UEXAMPLE>", "subject_ref": "contact:alex"}
+    real = intelligence.context_for
+
+    def with_links(*args, **kwargs):
+        return {**real(*args, **kwargs), "review_mentions": [link]}
+
+    monkeypatch.setattr(intelligence, "context_for", with_links)
+
+    def extract(body, **kwargs):
+        request = json.loads(body)
+        assert request["sources"][0]["metadata"]["direct_mentions"] == [link]
+        item = {
+            **finding(row),
+            "subject_ref": "contact:alex",
+            "statement": "Alex likes painting.",
+            "evidence": [
+                {
+                    "ref": row["ref"],
+                    "span_index": 0,
+                    "quote": None if cite_token else "The volunteer likes painting.",
+                }
+            ],
+        }
+        if "candidates" not in request:
+            assert (
+                "direct_mention"
+                in kwargs["response_format"]["json_schema"]["schema"]["properties"][
+                    "identity_basis"
+                ]["enum"]
+            )
+            return {
+                "findings": [item],
+                "wait_outcome": "resolved",
+                "identity_basis": "direct_mention",
+            }
+        return {"findings": [item], "review_verdict": "supported"}
+
+    monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
+    ctx, items = intelligence_model.analyze(OWNER, [row], knowledge_only=True)
+    assert bool(items) == cite_token
+    assert ctx["wait_review"]["stage"] == ("validated" if cite_token else "missing_cited_mention")
+    monkeypatch.setattr(knowledge_review_people, "slack_links", lambda *_: [])
+    assert not knowledge_review_people.context_current(None, OWNER, row, ctx)

@@ -369,6 +369,8 @@ without waiting for another full archive sweep. A refill uses the same
 receipt, per-owner scheduling and foreground admission checks. A question
 that remains unresolved needs a new signal before another automatic review.
 A paused model or an empty refill retains the ordinary idle poll interval.
+After a successful turn the knowledge worker can immediately claim again.
+Every turn still goes through receipt selection, fairness and model admission.
 
 ## Summaries, retrieval and deletion
 
@@ -834,6 +836,38 @@ missing_wait_decision failures once when the unanswered question is still
 active, signalled and outside a live lease.
 
 ### What a saved question can establish
+
+For an open identity question the first pass retrieves a bounded set of
+current facts by candidate and linked speaker from the graph. The lookup
+checks the account, read grants and current premises. It considers at most
+four recent facts per subject and 80 total. The prompt includes up to two
+short statements per visible candidate and 12 overall, with one per candidate
+before a second. Exclude inferred, deleted, expired and unsupported history
+and any fact citing the supplied source set. These hints carry no citation
+handles. Reconciliation retains the normal existing-fact search. A changed
+or revoked background version invalidates the proposed write.
+
+The initial extraction uses medium effort for multiple candidate references.
+The response schema omits unavailable grounds such as an owner answer when
+none was supplied. For pending contacts, return the visible contact proposal
+statuses citing this exact source revision. An empty list means no visible
+proposal, and a proposal may concern another person on the same source.
+Neither establishes a person's identity. The identity_context log includes
+counts, proposal availability and requested effort without personal content.
+
+When both passes identify the same person through a literal multi-part
+name, an omitted option number can be recovered only for a unique source_name
+option. Require its exact spelling in each primary citation, check against
+the owner's contact cohort again and reject conflicting selections. This
+rule never supplies a missing alias, participant choice or family role.
+
+For saved questions about original Slack messages, match literal user mentions
+using the message account, workspace and exact provider user ID. Supply only
+the owner's identity or a readable linked contact. A direct_mention decision
+requires the same mentioned subjects in the primary citations of both passes.
+Recheck the current links at commit. A mention by itself cannot establish a
+role, authorship, assignment or a lasting fact. Forwarded messages, unlinked
+users and matches confined to another workspace supply no such link.
 
 The original source is mandatory. The previous classification and tentative
 statement describe what was missing at the time. Reconsider them against
