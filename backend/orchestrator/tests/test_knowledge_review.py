@@ -679,3 +679,239 @@ def test_expiry_between_sweep_and_claim_prevents_fresh_extraction(review, databa
         )
         assert knowledge_waits.revisit(conn.cursor(), OWNER) == 0
     assert review[0].get(URL).json()["archived"] == 1
+
+
+def test_idle_refill_bounded_across_reason_types_and_respects_pause(review, database, monkeypatch):
+    with database() as conn:
+        conn.execute("""INSERT INTO knowledge_waits(user_email,source_id,part,claim_key,claim,contacts,recheck_identity)
+            SELECT user_email,source_id,part,n::text,claim || jsonb_build_object(
+                'reason',case when n%2=0 then 'pending_contact' else 'missing_identity' end),'{}',true
+            FROM knowledge_waits CROSS JOIN generate_series(1,6) n""")
+    monkeypatch.setattr(jobs.llm_admission, "provider_paused", lambda: True)
+    assert not jobs._refill_reviews([OWNER])
+    monkeypatch.setattr(jobs.llm_admission, "provider_paused", lambda: False)
+    assert not jobs._refill_reviews([OTHER])
+    assert jobs._refill_reviews([OWNER])
+    assert not jobs._refill_reviews([OWNER])
+    with database() as conn:
+        assert (
+            conn.execute(
+                "SELECT count(*) n FROM knowledge_waits WHERE wake IS NOT NULL"
+            ).fetchone()["n"]
+            == 4
+        )
+        conn.execute("UPDATE knowledge_learning SET status='deferred'")
+        conn.execute("UPDATE knowledge_waits SET wake=NULL")
+    assert jobs._refill_reviews([OWNER])
+    with database() as conn:
+        assert (
+            conn.execute(
+                "SELECT count(*) n FROM knowledge_waits WHERE wake IS NOT NULL"
+            ).fetchone()["n"]
+            == 2
+        )
+        assert (
+            conn.execute(
+                "SELECT count(*) n FROM knowledge_waits WHERE recheck_identity"
+            ).fetchone()["n"]
+            == 0
+        )
+
+
+@pytest.mark.parametrize("reason", ["pending_contact", "missing_identity"])
+def test_open_contact_questions_get_live_candidates(review, database, monkeypatch, reason):
+    from psycopg.types.json import Jsonb
+
+    with database() as conn:
+        conn.execute("CREATE FUNCTION unaccent(text) RETURNS text LANGUAGE sql AS 'SELECT $1'")
+        conn.execute(
+            "UPDATE knowledge_waits SET contacts='{}', claim=claim || %s",
+            (Jsonb({"reason": reason, "candidate_refs": []}),),
+        )
+    monkeypatch.setattr(db, "GRAPH_TASK_SCHEMA", "brain_graph")
+    question = review[0].get(URL).json()["question"]
+    assert {c["contact_id"] for c in question["contacts"]} == {"alex", "two"}
+
+
+@pytest.mark.parametrize(
+    "reason,body,forwarded,basis,decision,expected",
+    [
+        (
+            "pending_contact",
+            "I prefer silent switches.",
+            False,
+            "original_speaker",
+            "resolved",
+            True,
+        ),
+        (
+            "missing_identity",
+            "My preference is a silent switch.",
+            False,
+            "original_speaker",
+            "resolved",
+            True,
+        ),
+        (
+            "missing_identity",
+            "I prefer silent switches.",
+            True,
+            "original_speaker",
+            "resolved",
+            False,
+        ),
+        (
+            "ambiguous_person",
+            "She said she prefers silent switches.",
+            False,
+            "unclear_referent",
+            "waiting",
+            False,
+        ),
+        (
+            "pending_contact",
+            "A colleague prefers silent switches.",
+            False,
+            "no_matching_person",
+            "unsupported",
+            False,
+        ),
+        (
+            "ambiguous_person",
+            "Two colleagues prefer silent switches.",
+            False,
+            "competing_people",
+            "resolved",
+            False,
+        ),
+    ],
+)
+def test_review_speaker_and_indecision(
+    database, monkeypatch, caplog, reason, body, forwarded, basis, decision, expected
+):
+    import intelligence
+    from tests.test_intelligence import FUTURE, ingest
+
+    setup_owner(database)
+    ingest(database, body=body, outgoing=False, forwarded=forwarded)
+    batch = intelligence.next_batch(OWNER, FUTURE)
+    row = batch[0]
+    row["pending_claim"] = deferred(row["ref"], reason)["deferred_claims"][0]
+    speaker = "identity:" + row["payload"]["identity_id"]
+    calls = []
+
+    def extract(text, **kwargs):
+        payload = json.loads(text)
+        second = "candidates" in payload
+        calls.append(second)
+        meta = payload["sources"][0]["metadata"]
+        assert meta.get("original_speaker_ref") == (None if forwarded else speaker)
+        assert "contact_change" not in kwargs["system_prompt"]
+        assert "at most one finding" in kwargs["system_prompt"]
+        item = {
+            **finding(row),
+            "subject_ref": speaker,
+            "statement": "The author prefers silent switches.",
+            "evidence": [{"ref": row["ref"], "span_index": 0, "quote": None}],
+        }
+        if second:
+            return {"findings": [item], "review_verdict": "supported"}
+        assert "identity_basis" in kwargs["response_format"]["json_schema"]["schema"]["required"]
+        return {
+            "findings": [item] if decision == "resolved" else [],
+            "wait_outcome": decision,
+            "identity_basis": basis,
+        }
+
+    caplog.set_level("INFO")
+    monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
+    context, items = intelligence_model.analyze(OWNER, batch, knowledge_only=True)
+    assert calls == ([False, True] if expected else [False])
+    assert bool(items) == expected
+    assert context["wait_outcome"] == ("resolved" if expected else "waiting")
+    assert f"reason={reason} kind=message basis={basis}" in caplog.text
+    assert all(
+        body not in line
+        for line in caplog.text.splitlines()
+        if "[learning] identity_review " in line
+    )
+
+
+def test_name_proof_requires_distinct_spelling_in_one_retained_span():
+    import knowledge_review_context as proof
+
+    people = [
+        {"contact_id": "1", "display_name": "Alex Morgan Grey"},
+        {"contact_id": "2", "display_name": "Alex Morgan Tan"},
+    ]
+    finding = {
+        "subject_ref": "contact:1",
+        "evidence": [{"quote": "Alex Morgan"}, {"quote": "Grey"}],
+    }
+    assert proof.cited_person(finding, people) is None
+    finding["evidence"] = [{"quote": "Alex Gréy came to visit."}]
+    assert proof.cited_person(finding, people) == ("alex grey", "1")
+
+
+@pytest.mark.parametrize(
+    "basis,expected",
+    [("no_matching_person", "waiting"), (None, "waiting"), ("no_durable_fact", "unsupported")],
+)
+def test_model_cannot_discard_claim_just_for_missing_identity(basis, expected):
+    import knowledge_review_context
+
+    result = {"wait_outcome": "unsupported", "findings": [], "identity_basis": basis}
+    knowledge_review_context.decision_basis(result, {})
+    assert result["wait_outcome"] == expected
+
+
+@pytest.mark.parametrize("cite_parent", [False, True])
+def test_retained_reply_turn_is_required_to_resolve_a_clarification(
+    database, monkeypatch, cite_parent
+):
+    import intelligence
+    from tests.test_intelligence import FUTURE, ingest
+
+    setup_owner(database)
+    ingest(
+        database, body="Alex Carter is the colleague I mentioned.", outgoing=False, forwarded=False
+    )
+    batch = intelligence.next_batch(OWNER, FUTURE)
+    parent = {**batch[0], "supporting": True}
+    primary = {
+        **parent,
+        "ref": "999900:0",
+        "source_id": 999900,
+        "entity_id": "later",
+        "supporting": False,
+        "text": "They collect maps from each city.",
+        "pending_claim": deferred("999900:0", "missing_identity")["deferred_claims"][0],
+        "review_links": {"reply_to_ref": parent["ref"]},
+    }
+    calls = []
+
+    def extract(text, **kwargs):
+        payload = json.loads(text)
+        second = "candidates" in payload
+        calls.append(second)
+        source = next(s for s in payload["sources"] if s["ref"] == primary["ref"])
+        assert source["metadata"]["reply_to_ref"] == parent["ref"]
+        assert {s["ref"] for s in payload["sources"]} == {primary["ref"], parent["ref"]}
+        cited = [primary] if second and not cite_parent else [primary, parent]
+        item = {
+            **finding(primary),
+            "subject_ref": "contact:alex",
+            "statement": "Alex Carter collects maps.",
+            "evidence": [{"ref": s["ref"], "span_index": 0, "quote": None} for s in cited],
+        }
+        if second:
+            return {"findings": [item], "review_verdict": "supported"}
+        return {"findings": [item], "wait_outcome": "resolved", "identity_basis": "clarification"}
+
+    monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
+    context, items = intelligence_model.analyze(OWNER, [parent, primary], knowledge_only=True)
+    assert calls == [False, True]
+    assert bool(items) == cite_parent
+    assert context["wait_review"]["stage"] == (
+        "validated" if cite_parent else "clarification_evidence"
+    )

@@ -360,6 +360,16 @@ counts with claim review outcomes, especially identity_review and
 user_confirmation. Inspect unsupported and waiting outcomes separately
 from committed facts.
 
+Migration 0146 schedules one review for all three kinds of open identity
+questions. A pending contact can already exist, and a known original speaker
+can support a first-person fact even without a contact. Preserve active
+leases, user answers, archived questions and outstanding signals. Once the
+worker drains ordinary work it can refill up to four reviews per owner
+without waiting for another full archive sweep. A refill uses the same
+receipt, per-owner scheduling and foreground admission checks. A question
+that remains unresolved needs a new signal before another automatic review.
+A paused model or an empty refill retains the ordinary idle poll interval.
+
 ## Summaries, retrieval and deletion
 
 Summaries derive from active subject-linked knowledge. Changes invalidate summaries;
@@ -823,6 +833,33 @@ A renewed deferral keeps the question open. Migration 0144 retries paused
 missing_wait_decision failures once when the unanswered question is still
 active, signalled and outside a live lease.
 
+### What a saved question can establish
+
+The original source is mandatory. The previous classification and tentative
+statement describe what was missing at the time. Reconsider them against
+current evidence. Ask for a single fact with a structured identity_basis.
+A request to review a fact never authorizes creating a contact or carrying
+out a task. A first-person self-report may use the original speaker reference.
+Forwarded messages have no such reference. A quotation or a person mentioned
+by that speaker requires independent identification.
+
+The source loader follows direct reply and thread parent edges in the same
+account and conversation, even beyond the nearest messages. Only current
+readable revisions may reach the model. Deduplicate supporting source parts,
+retain explicit link references and recheck the links before committing.
+A clarification needs a supporting citation as well as the original one.
+A named person needs an unambiguous spelling in a retained citation and
+a fresh check against the owner's address book. A unique owner profile
+anchors relationship edges when the evidence uses family roles. A relationship
+alone cannot establish that a specific person was involved.
+
+The identity_review log reports source kind, question category, model basis,
+validation stage and availability of speaker, parent and graph context.
+Use claim_review and the post-commit wait_decision to distinguish proposals
+from saved results. A missing contact, competing candidates, indirect speech,
+unclear referent, conflict or missing context can all justify waiting.
+Aggregate diagnostics exclude question text, names and identifiers.
+
 ### Profile reads
 
 Migration 0144 validates all overview pins as one set of graph inputs.
@@ -837,6 +874,11 @@ version and premises before returning any text. Slow or failed personal_lookup
 calls report embedding, connection, owner binding, query and fetch durations,
 row count, vector dimensions and SQLSTATE without identifiers or content.
 
+The naming preference lookup filters current self preferences using a partial
+index on graph assertion versions. It excludes active instructions and inferred,
+expired and deleted claims. Read each matching statement through the authorized
+knowledge view, including its current graph premises, before use.
+
 ### Summary graph checks
 
 Validate the union of the input manifests in canonical node order before the
@@ -847,6 +889,13 @@ and SQLSTATE without evidence. The invalidation_cause counters separate graph
 changes delivered, actual dirty summaries and those dirtied after a delivery
 lag over 60 seconds. A late delivery can still be necessary. Synchronous claim
 writes also invalidate subjects and are outside the delivery counts.
+
+For a batch of up to ten graph changes, group dependency traversal by root
+and update a matching published revision at most once. Retain the writer
+snapshot check for every individual change. Attribute the change to the
+earliest applicable delivery. Acknowledge only live leases in the same
+transaction. Roll back on lease loss, with individual retries on a batch
+error. Count deliveries separately from affected summaries.
 
 A worker can reuse a first-pass generation for up to 15 minutes, with a
 256-entry process-local limit. Require the same owner, subject, last published

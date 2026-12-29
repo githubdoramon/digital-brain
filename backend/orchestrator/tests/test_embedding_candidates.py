@@ -125,7 +125,9 @@ def test_summary_inputs_keep_authorized_version_pins_without_citations(graph_row
     assert (row["assertion_id"], row["graph_version"], row["graph_manifest"]) == (9997, 1, [9997])
     assert "evidence" not in row and "embedding" not in row
     graph_rows.execute("INSERT INTO graph_instructions VALUES ('9997')")
-    assert not knowledge.list_items("owner",subject="self",include_manifest=True,include_evidence=False)
+    assert not knowledge.list_items(
+        "owner", subject="self", include_manifest=True, include_evidence=False
+    )
 
 
 def test_summary_union_locks_shared_inputs_and_pins_exact_versions(graph_rows):
@@ -196,6 +198,40 @@ def test_summary_delivery_counts_real_invalidations_by_kind(graph_rows, monkeypa
     migration = (Path(__file__).parents[1] / "db_migrations/0124_learning_recovery.sql").read_text()
     start = migration.index("CREATE FUNCTION graph_apply_summary_change")
     cur.execute(migration[start : migration.index("END $$;", start) + len("END $$;")])
+    batch = (Path(__file__).parents[1] / "db_migrations/0146_identity_context.sql").read_text()
+    cur.execute(
+        batch[
+            batch.index("CREATE FUNCTION graph_apply_summary_batch") : batch.index("END $$;")
+            + len("END $$;")
+        ]
+    )
+    # A second access delivery hits the same subject. A stale token must
+    # never acknowledge or alter its summary. Roll back this independent probe.
+    cur.execute("SAVEPOINT batch_probe")
+    cur.execute("""
+        INSERT INTO graph_changes VALUES (3,'access_changed',now(),NULL,123,pg_current_xact_id());
+        INSERT INTO graph_change_deliveries(change_id,consumer) VALUES(3,'summary_invalidation');
+        UPDATE graph_change_deliveries SET lease_token='11111111-1111-1111-1111-111111111111',
+            lease_until=now()+interval '1 minute' WHERE change_id IN (2,3);
+        UPDATE graph_change_deliveries SET lease_token='11111111-1111-1111-1111-111111111111',
+            lease_until=now()-interval '1 minute' WHERE change_id=1;
+    """)
+    results = cur.execute("""SELECT * FROM graph_apply_summary_batch(ARRAY[3,2,1]::bigint[],
+        '11111111-1111-1111-1111-111111111111') ORDER BY delivery""").fetchall()
+    assert results == [{"delivery": 2, "affected": 1}, {"delivery": 3, "affected": 0}]
+    assert (
+        cur.execute("SELECT summary FROM knowledge_summaries WHERE subject_node=1").fetchone()[
+            "summary"
+        ]
+        == "first"
+    )
+    assert (
+        cur.execute(
+            "SELECT count(*) n FROM graph_change_deliveries WHERE acknowledged_at IS NULL"
+        ).fetchone()["n"]
+        == 1
+    )
+    cur.execute("ROLLBACK TO SAVEPOINT batch_probe")
     # Keep the synthetic schema entirely inside the fixture transaction.
     conn = SimpleNamespace(cursor=cur.connection.cursor, commit=lambda: None)
     monkeypatch.setattr(graph_knowledge.db, "get_conn", lambda: nullcontext(conn))
@@ -244,7 +280,48 @@ def test_event_name_option_requires_visible_graph_link_and_owner(graph_rows, mon
     cur.execute("""INSERT INTO fixture_rules VALUES
         ('owner','{"alias_text":"Alex","target_text":"Alex Carter"}','hard_rule','entity_alias','{}')""")
     assert knowledge_naming.choices(cur, "owner", row, contacts) == [
-        {"name": "alex", "contact_ref": "contact:one", "origin": "explicit_alias", "event_participant": True}
+        {
+            "name": "alex",
+            "contact_ref": "contact:one",
+            "origin": "explicit_alias",
+            "event_participant": True,
+        }
     ]
     cur.execute("UPDATE graph_binary_heads SET assertion_id=9998 WHERE assertion_id=7")
     assert not knowledge_naming.choices(cur, "owner", row, contacts)
+
+
+def test_naming_preferences_filter_before_authorization_and_recheck_visibility(
+    graph_rows, monkeypatch
+):
+    import knowledge_naming
+    import user_rules
+
+    cur = graph_rows
+    monkeypatch.setattr(user_rules, "RULES", "fixture_rules")
+    cur.execute("""
+        SELECT set_config('brain.graph_viewer','owner',true);
+        CREATE TABLE contacts(contact_id text,display_name text,owner_email text DEFAULT 'owner',aliases text[]);
+        INSERT INTO contacts(contact_id,display_name) VALUES ('one','Alex Carter'),('two','Alex Smith');
+        CREATE FUNCTION unaccent(text) RETURNS text LANGUAGE sql AS 'SELECT $1';
+        CREATE TABLE fixture_rules(user_email text,rule_payload jsonb,fact_mode text,rule_type text,rule_scope text[]);
+        UPDATE graph_assertion_versions SET qualifiers=qualifiers || jsonb_build_object(
+            'subject_ref','self','category','preference','status','current',
+            'statement',CASE WHEN assertion_id=1 THEN 'By Alex I mean Alex Carter.' ELSE 'By Alex I mean Alex Smith.' END)
+        WHERE assertion_id IN(1,2,3,4,5,6,9998,9999);
+        UPDATE graph_assertion_versions SET scope_id=2 WHERE assertion_id=2;
+        UPDATE graph_assertion_versions SET qualifiers=qualifiers || '{"inferred":true}' WHERE assertion_id=3;
+        UPDATE graph_assertion_versions SET qualifiers=qualifiers || '{"valid_until":"2000-01-01"}' WHERE assertion_id=4;
+        UPDATE graph_assertion_versions SET replaced_at=now() WHERE assertion_id=5;
+        INSERT INTO graph_instructions VALUES('6');
+    """)
+    migration = (Path(__file__).parents[1] / "db_migrations/0146_identity_context.sql").read_text()
+    cur.execute(
+        migration[migration.index("CREATE INDEX graph_naming_preferences") :].split(";", 1)[0]
+    )
+    contacts = cur.execute("SELECT * FROM contacts").fetchall()
+    [option] = knowledge_naming._defaults(cur, "owner", {"alex"}, contacts)
+    assert option["contact_ref"] == "contact:one"
+    assert cur.execute("SELECT last_value FROM probes").fetchone()["last_value"] <= 3
+    cur.execute("UPDATE graph_assertion_versions SET archived_snapshot=true WHERE assertion_id=1")
+    assert not knowledge_naming._defaults(cur, "owner", {"alex"}, contacts)

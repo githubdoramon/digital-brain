@@ -153,6 +153,11 @@ def revisit(cur, owner):
           FROM grouped g WHERE w.user_email=%s AND (w.source_id,w.part,w.claim_key)=(g.source_id,g.part,g.claim_key)""",
         (owner, owner),
     )
+    return refill(cur, owner, maintenance=True)
+
+
+def refill(cur, owner, *, maintenance=False):
+    """Refill a drained queue without repeating the archive and evidence scans."""
     # Revisit old candidates gradually, once. Never reset failures, steal a
     # lease or substitute a fresh model guess for a user's answer.
     learning_activity.execute(
@@ -163,6 +168,7 @@ def revisit(cur, owner):
           JOIN intelligence_sources s USING(source_id)
           WHERE w.user_email=%s AND w.recheck_identity AND w.review_until>now()
             AND w.wake IS NULL AND j.status='deferred' AND s.owner_email=w.user_email
+            AND (j.lease_until IS NULL OR j.lease_until<=now())
             AND s.duplicate_of_source_id IS NULL AND knowledge_source_learnable(s.payload)
             AND w.answer_contact IS NULL
           ORDER BY w.checked_at,w.source_id,w.part,w.claim_key LIMIT 4 FOR UPDATE OF w SKIP LOCKED
@@ -170,10 +176,12 @@ def revisit(cur, owner):
           FROM due d WHERE w.user_email=%s AND (w.source_id,w.part,w.claim_key)=(d.source_id,d.part,d.claim_key)""",
         (owner, owner),
     )
+    if not cur.rowcount and not maintenance:
+        return 0
     learning_activity.execute(
         cur, "queue_signalled_waits",
         """UPDATE knowledge_learning j SET status='pending',attempts=0,next_attempt_at=now()
-        WHERE user_email=%s AND status='deferred' AND EXISTS (
+        WHERE user_email=%s AND status='deferred' AND (lease_until IS NULL OR lease_until<=now()) AND EXISTS (
           SELECT FROM knowledge_waits w WHERE (w.user_email,w.source_id,w.part)=(j.user_email,j.source_id,j.part)
           AND (w.review_until>now() OR w.answer_contact IS NOT NULL) AND w.wake IS NOT NULL)""",
         (owner,),

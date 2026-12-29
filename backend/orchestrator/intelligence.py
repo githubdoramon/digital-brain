@@ -462,12 +462,22 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
         review_ids = {ref.removeprefix("contact:") for r in batch
                       for ref in r.get("pending_claim", {}).get("candidate_refs", [])}
         discovered = []
+        owner_ids = None
         if not extra_text and reviewing:
             import knowledge_naming
 
             for source in batch:
                 if source.get("pending_claim") and not source.get("confirmed_wait_ref"):
                     discovered.extend(knowledge_naming.review_contacts(cur, owner, source))
+            # Discover relationship edges from the owner even when the owner
+            # is never named. Do not select one of several matching profiles.
+            if graph_tasks.enabled():
+                cur.execute("""SELECT contact_id FROM contacts c WHERE owner_email=%s
+                    AND EXISTS (SELECT FROM unnest(c.emails) a WHERE lower(a)=lower(%s))
+                    LIMIT 2""", (owner, owner))
+                owner_ids = {r["contact_id"] for r in cur.fetchall()}
+                if len(owner_ids) == 1:
+                    review_ids.update(owner_ids)
             review_ids.update(c["contact_id"] for c in discovered)
             review_ids.update(p["contact_id"] for p in people
                               if p["identity_id"] in identities and p["contact_id"])
@@ -532,10 +542,12 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
 
             naming_options = knowledge_naming.choices(cur, owner, primary[0], contacts)
             if naming_options or primary[0].get("pending_claim"):
-                cur.execute("""SELECT contact_id FROM contacts c WHERE contact_id=ANY(%s)
-                    AND EXISTS (SELECT FROM unnest(c.emails) a WHERE lower(a)=lower(%s))""",
-                    ([c["contact_id"] for c in contacts], owner))
-                own = {r["contact_id"] for r in cur.fetchall()}
+                own = owner_ids
+                if own is None:
+                    cur.execute("""SELECT contact_id FROM contacts c WHERE contact_id=ANY(%s)
+                        AND EXISTS (SELECT FROM unnest(c.emails) a WHERE lower(a)=lower(%s))""",
+                        ([c["contact_id"] for c in contacts], owner))
+                    own = {r["contact_id"] for r in cur.fetchall()}
                 if len(own) == 1:
                     for c in contacts:
                         if c["contact_id"] in own:

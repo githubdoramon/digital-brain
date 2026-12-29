@@ -18,6 +18,7 @@ import intelligence_model
 import knowledge
 import knowledge_batching
 import knowledge_prose
+import knowledge_review_people
 import knowledge_screen
 import knowledge_waits
 import learning_fairness
@@ -260,6 +261,11 @@ def source_batch(job):
                     **wait["claim"],
                     "candidate_refs": list(dict.fromkeys([contact_ref(answer), *wait["claim"]["candidate_refs"]])),
                 }
+            if original["kind"] == "message" and graph_archive.ENABLED:
+                graph_archive.bind_owner(cur, job["user_email"])
+                parents = knowledge_review_people.parent_sources(cur, job["user_email"], original)
+                original["review_links"] = knowledge_review_people.link_refs(parents)
+                rows.extend({**r, "required_support": True} for r in parents)
             signals = knowledge_waits.selected_refs(wait)
             if "contact" not in wait["wake"]:
                 original["clarification_refs"] = signals
@@ -287,8 +293,12 @@ def source_batch(job):
                 )
                 rows.extend(dict(r) for r in cur.fetchall())
         batch = []
+        loaded = set()
         for row in rows:
             part = row.get("support_part", job["part"] if row is original else 0)
+            if (row["source_id"], part) in loaded:
+                continue
+            loaded.add((row["source_id"], part))
             supporting = row is not original
             text = row["payload"].get("text", "") or ""
             batch.append(
@@ -461,15 +471,10 @@ def process_once(owners):
                         knowledge_waits.signal(cur, job["user_email"], ["contact:" + c for c in linked], [r])
                 contacts_changed = False
                 effects = Counter()
-                if wait and findings and context.get("review_candidates"):
-                    import knowledge_naming
-
+                if wait and findings:
                     graph_knowledge.bind(cur, job["user_email"])
                     primary = next(r for r in eligible if not r.get("supporting"))
-                    candidates = knowledge_naming.review_contacts(cur, job["user_email"], primary)
-                    refreshed = {contact_ref(c["contact_id"]): c["reasons"] for c in candidates}
-                    proposed = {c["contact_ref"]: c["reasons"] for c in context["review_candidates"]}
-                    if refreshed != proposed:
+                    if not knowledge_review_people.context_current(cur, job["user_email"], primary, context):
                         findings = []
                         context["wait_outcome"] = "waiting"
                         context["wait_review"]["stage"] = "identity_context_changed"
@@ -940,6 +945,26 @@ def retry_failed(owner):
     return {"queued": queued, "historical_queued": historical, "summaries_queued": summaries}
 
 
+def _refill_reviews(owners):
+    """Only run after a missed claim. Preserve normal queue and model admission."""
+    if not owners or llm_admission.provider_paused():
+        return False
+    queued = 0
+    with get_conn() as conn, conn.cursor() as cur:
+        for owner in owners:
+            graph_archive.bind_owner(cur, owner)
+            cur.execute("SET LOCAL lock_timeout='250ms'")
+            cur.execute("SET LOCAL statement_timeout='2s'")
+            if db.GRAPH_TASK_SCHEMA:
+                cur.execute("SET LOCAL jit=off")
+            with learning_activity.stage("refill_reviews"):
+                queued += knowledge_waits.refill(cur, owner)
+            conn.commit()
+    if queued:
+        logger.info("[learning] identity_refill parts=%d", queued)
+    return bool(queued)
+
+
 @learning_activity.worker("knowledge")
 def _loop():
     from intelligence_jobs import _owners
@@ -955,6 +980,9 @@ def _loop():
                 # Continue bounded imports promptly, back off on drained archives.
                 next_refresh = time.monotonic() + (10 if any(seeded) else 60)
             processed = process_once(owners)
+            if not processed and _refill_reviews(owners):
+                # Yield to the same fairness and foreground controls on the next poll.
+                processed = True
             # Graph versions retain the recorded status and evaluate validity at read time.
             if not db.GRAPH_TASK_SCHEMA:
                 with get_conn() as conn, conn.cursor() as cur:

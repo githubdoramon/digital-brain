@@ -149,6 +149,14 @@ exhaustion yields the run while preserving the item's retry delay. Verify graph-
 lookups under row security with the archive plan tests and scripts/learning-query-audit.py.
 WhatsApp history diagnostics correlate send receipts with waiting-chat observations using a per-attempt reference.
 
+**Saved identity questions**. Migration 0146 schedules one review for eligible
+ambiguous-person, pending-contact and missing-identity questions. A drained
+knowledge worker can refill four reviews per owner under normal admission.
+Review only the saved fact. Use readable reply and thread evidence, check
+identity links again before saving and leave uncertain cases open until new
+evidence arrives. Distinguish the model's `identity_review` basis from the
+committed outcome. See [Knowledge](backend/orchestrator/docs/architecture/KNOWLEDGE.md).
+
 **Slack message sync**. Connect one delegated, read-only Slack user grant per
 workspace through System → Messengers → Slack. Load one internal app per
 workspace from a backend JSON secret or mounted file. Verify each event against

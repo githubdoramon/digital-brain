@@ -206,26 +206,36 @@ def _defaults(cur, owner, shared, contacts, *, personal=True, blocked=None):
     remaining = shared - rules.keys()
     if not personal or not remaining:
         return result[:8]
-    soft = (
-        "AND NOT EXISTS (SELECT FROM graph_instructions i WHERE i.knowledge_id=k.knowledge_id)"
-        if graph_knowledge.db.GRAPH_TASK_SCHEMA
-        else ""
-    )
-    table = "graph_claim_rows" if graph_knowledge.db.GRAPH_TASK_SCHEMA else graph_knowledge.ITEMS
-    learning_activity.execute(
-        cur,
-        "context_naming_preferences",
-        f"""SELECT visible.statement FROM (
-              SELECT knowledge_id FROM {table} k WHERE user_email=%s {soft} AND subject_ref='self'
-              AND category='preference' AND status='current' AND NOT inferred AND deleted_at IS NULL
+    if graph_knowledge.db.GRAPH_TASK_SCHEMA:
+        # Keep the candidate projection narrow. Recheck access and premises on
+        # exact keys in the same statement before exposing any text.
+        sql = """WITH candidates AS MATERIALIZED (
+            SELECT k.knowledge_id FROM graph_assertion_versions v
+            JOIN graph_claim_keys k USING(assertion_id) JOIN graph_scopes s USING(scope_id)
+            WHERE s.owner_email=%s AND v.replaced_at IS NULL AND NOT v.archived_snapshot
+              AND v.qualifiers->>'subject_ref'='self' AND v.qualifiers->>'category'='preference'
+              AND v.qualifiers->>'status'='current' AND v.qualifiers->>'deleted_at' IS NULL
+              AND NOT coalesce((v.qualifiers->>'inferred')::boolean,false)
+              AND coalesce((v.qualifiers->>'valid_from')::timestamptz<=now(),true)
+              AND coalesce((v.qualifiers->>'valid_until')::timestamptz>now(),true)
+              AND NOT EXISTS (SELECT FROM graph_instructions i WHERE i.knowledge_id=k.knowledge_id)
+              AND EXISTS (SELECT FROM unnest(%s::text[]) name
+                WHERE to_tsvector('simple',unaccent(v.qualifiers->>'statement')) @@ plainto_tsquery('simple',name))
+            ORDER BY (v.qualifiers->>'updated_at')::timestamptz DESC,k.knowledge_id LIMIT 12
+        ) SELECT visible.statement FROM candidates c CROSS JOIN LATERAL (
+            SELECT statement FROM graph_knowledge_items WHERE knowledge_id=c.knowledge_id AND user_email=%s OFFSET 0
+        ) visible"""
+        args = (owner, sorted(remaining), owner)
+    else:
+        sql = f"""SELECT statement FROM {graph_knowledge.ITEMS}
+            WHERE user_email=%s AND subject_ref='self' AND category='preference'
+              AND status='current' AND NOT inferred AND deleted_at IS NULL
               AND (valid_from IS NULL OR valid_from<=now()) AND (valid_until IS NULL OR valid_until>now())
-              AND EXISTS (SELECT FROM unnest(%s::text[]) name WHERE to_tsvector('simple',statement) @@ plainto_tsquery('simple',name))
-              ORDER BY updated_at DESC LIMIT 12
-            ) p CROSS JOIN LATERAL (
-              SELECT statement FROM {graph_knowledge.ITEMS} WHERE knowledge_id=p.knowledge_id AND user_email=%s OFFSET 0
-            ) visible""",
-        (owner, sorted(remaining), owner),
-    )
+              AND EXISTS (SELECT FROM unnest(%s::text[]) name
+                  WHERE to_tsvector('simple',statement) @@ plainto_tsquery('simple',name))
+            ORDER BY updated_at DESC LIMIT 12"""
+        args = (owner, sorted(remaining))
+    learning_activity.execute(cur, "context_naming_preferences", sql, args)
     preferences = [r["statement"] for r in cur.fetchall() if len(r["statement"]) <= 500]
     candidates = defaultdict(list)
     for statement in preferences:
@@ -303,7 +313,11 @@ def verified(owner, binding, rows, contacts, proposed, reconciled):
 def review_contacts(cur, owner, row):
     """Discover suggestions without treating the saved question as evidence."""
     claim = row.get("pending_claim")
-    if not claim or claim.get("reason") != "ambiguous_person" or row.get("supporting"):
+    if (
+        not claim
+        or claim.get("reason") not in {"ambiguous_person", "missing_identity", "pending_contact"}
+        or row.get("supporting")
+    ):
         return []
     if row.get("confirmed_wait_ref"):
         return []

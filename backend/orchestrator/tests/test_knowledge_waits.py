@@ -182,7 +182,10 @@ def test_replay_discards_only_explicitly_unsupported_claim(database, monkeypatch
 
     def extract(body, **kwargs):
         if "pending_claim" in json.loads(body):
-            return {"findings": [], "deferred_claims": [], "wait_outcome": "unsupported"}
+            return {
+                "findings": [], "deferred_claims": [], "wait_outcome": "unsupported",
+                "identity_basis": "no_durable_fact",
+            }
         return {"findings": [], "deferred_claims": [claim]}
 
     monkeypatch.setattr(intelligence_model, "call_llm_json", extract)

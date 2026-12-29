@@ -165,6 +165,14 @@ def compact_context(context, *, extraction=False, query="", anchors=(), work_gra
         context.get("people", []),
         context.get("contact_relationships", []),
     ) | set(anchors)
+    if any(s.get("pending_claim") for s in context.get("source_context", [])):
+        # Keep the owner and the endpoints of direct owner relationships
+        # through extraction even if the primary text uses a role only.
+        owners = {c["contact_id"] for c in context.get("contacts", []) if c.get("is_owner")}
+        for edge in context.get("contact_relationships", []):
+            pair = {edge["from_contact_id"], edge["to_contact_id"]}
+            if owners & pair:
+                pinned.update(pair)
     pinned |= {ref.partition(":")[2] for ref in tuple(pinned) if isinstance(ref, str)}
     # Relationship rows use opaque endpoint IDs. A named contact can match
     # the source even when neither ID nor the relationship label appears in it.

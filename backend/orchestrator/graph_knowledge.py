@@ -362,28 +362,47 @@ def dispatch_invalidation():
         conn.commit()
         applied = invalidated = 0
         deliveries, dirtied, delayed = Counter(), Counter(), Counter()
-        for row in work:
+        results = None
+        if len(work) > 1:
             try:
-                result = learning_activity.execute(
-                    cur, "apply_invalidation", "SELECT graph_apply_summary_change(%s,%s) AS affected",
-                    (row["change_id"], token),
-                ).fetchone()
-                if result["affected"] is not None:
-                    applied += 1
-                    invalidated += result["affected"]
-                    kind = row["change_kind"]
-                    if kind not in {"claim_changed", "source_changed", "access_changed",
-                                    "node_retired", "message_access", "message_withheld"}:
-                        kind = "other"
-                    deliveries[kind] += 1
-                    dirtied[kind] += result["affected"]
-                    if (row["age_s"] or 0) > 60:
-                        delayed[kind] += result["affected"]
+                rows = learning_activity.execute(
+                    cur, "apply_invalidation_batch",
+                    "SELECT delivery,affected FROM graph_apply_summary_batch(%s::bigint[],%s)",
+                    ([row["change_id"] for row in work], token),
+                ).fetchall()
+                conn.commit()
+                results = {r["delivery"]: r["affected"] for r in rows}
             except Error as exc:
+                # A contended or expired lease must not stall unrelated deliveries.
                 conn.rollback()
-                cur.execute("SELECT graph_finish_delivery('summary_invalidation',%s,%s,false)", (row["change_id"], token))
-                logger.warning("[knowledge] summary_invalidation_deferred sqlstate=%s", exc.sqlstate)
-            conn.commit()
+                logger.warning("[knowledge] invalidation_batch_retry sqlstate=%s", exc.sqlstate)
+        for row in work:
+            if results is not None:
+                affected = results.get(row["change_id"])
+            else:
+                try:
+                    affected = learning_activity.execute(
+                        cur, "apply_invalidation", "SELECT graph_apply_summary_change(%s,%s) AS affected",
+                        (row["change_id"], token),
+                    ).fetchone()["affected"]
+                except Error as exc:
+                    conn.rollback()
+                    cur.execute("SELECT graph_finish_delivery('summary_invalidation',%s,%s,false)", (row["change_id"], token))
+                    logger.warning("[knowledge] summary_invalidation_deferred sqlstate=%s", exc.sqlstate)
+                    affected = None
+                conn.commit()
+            if affected is None:
+                continue
+            applied += 1
+            invalidated += affected
+            kind = row["change_kind"]
+            if kind not in {"claim_changed", "source_changed", "access_changed",
+                            "node_retired", "message_access", "message_withheld"}:
+                kind = "other"
+            deliveries[kind] += 1
+            dirtied[kind] += affected
+            if (row["age_s"] or 0) > 60:
+                delayed[kind] += affected
         for kind, count in deliveries.items():
             logger.info("[knowledge] invalidation_cause kind=%s deliveries=%d dirtied=%d dirtied_after_60s=%d",
                         kind, count, dirtied[kind], delayed[kind])

@@ -2,7 +2,10 @@
 
 from collections import defaultdict
 
+import contact_names
+import db
 import graph_archive_links
+from knowledge_references import contact_ref
 from observability import learning_activity
 from search_normalization import normalize_search_text as normalize
 
@@ -100,3 +103,61 @@ def ranked(links, names, source_words, claim_words):
     return [
         {**people[i], "reasons": sorted(reasons[i])} for i in sorted(reasons, key=priority)[:20]
     ]
+
+
+def parent_sources(cur, owner, row):
+    """Fetch the evidence behind exact reply/thread edges, even outside the time neighborhood."""
+    if not graph_archive_links.ENABLED or row["kind"] != "message":
+        return []
+    learning_activity.execute(
+        cur,
+        "review_parent_sources",
+        """
+        WITH origin AS MATERIALIZED (
+          SELECT m.message_id,m.account_id,m.conversation_id,m.resolved_reply,m.resolved_parent
+          FROM graph_context_messages m JOIN messaging_accounts a USING(account_id)
+          WHERE m.message_id=%s AND a.user_email=%s
+        )
+        SELECT edge.role, source.* FROM origin o
+        CROSS JOIN LATERAL (VALUES ('reply_to_ref',o.resolved_reply),
+                                   ('thread_parent_ref',o.resolved_parent)) edge(role, target)
+        CROSS JOIN LATERAL (
+          SELECT message_id FROM graph_reader_messages
+          WHERE message_id=edge.target AND account_id=o.account_id
+            AND conversation_id=o.conversation_id AND message_id<>o.message_id OFFSET 0
+        ) m
+        CROSS JOIN LATERAL (
+          SELECT s.* FROM intelligence_sources s WHERE s.kind='message' AND s.entity_id=m.message_id
+            AND s.owner_email=%s ORDER BY s.source_id DESC LIMIT 1
+        ) source
+        WHERE edge.target IS NOT NULL AND source.duplicate_of_source_id IS NULL
+          AND knowledge_source_learnable(source.payload)
+        """,
+        (row["entity_id"], owner, owner),
+    )
+    return cur.fetchall()
+
+
+def link_refs(parents):
+    return {p["role"]: f"{p['source_id']}:0" for p in parents}
+
+
+def context_current(cur, owner, primary, context):
+    """A changed link, revoked participant or newly competing contact requires a new review."""
+    import knowledge_naming
+
+    if context.get("review_name") and db.GRAPH_TASK_SCHEMA:
+        spelling, expected = context["review_name"]
+        match = contact_names.resolve_target(cur, owner, spelling)
+        if not match or match["contact_id"] != expected:
+            return False
+    if primary.get("review_links"):
+        if link_refs(parent_sources(cur, owner, primary)) != primary["review_links"]:
+            return False
+    if context.get("review_candidates"):
+        candidates = knowledge_naming.review_contacts(cur, owner, primary)
+        refreshed = {contact_ref(c["contact_id"]): c["reasons"] for c in candidates}
+        proposed = {c["contact_ref"]: c["reasons"] for c in context["review_candidates"]}
+        if refreshed != proposed:
+            return False
+    return True

@@ -80,6 +80,13 @@ def run():
                 (owner, sid, -1 if expired else 1),
             )
         conn.commit()
+    run_pending_migrations(through="0145", graph_startup=lambda *_: None)
+    with db.get_conn() as conn:
+        conn.execute("""INSERT INTO knowledge_waits(user_email,source_id,part,claim_key,claim,contacts,review_until)
+            SELECT user_email,source_id,part,r, jsonb_build_object('reason',r), '{}', review_until
+            FROM knowledge_waits CROSS JOIN unnest(ARRAY['pending_contact','missing_identity']) r
+            WHERE claim_key='review'""")
+        conn.commit()
     run_pending_migrations()
     with db.get_conn() as conn:
         assert [
@@ -88,6 +95,15 @@ def run():
                 "SELECT recheck_identity FROM knowledge_waits WHERE claim_key='review' ORDER BY source_id"
             )
         ] == [True, False]
+        assert (
+            conn.execute("""SELECT count(*) n FROM knowledge_waits
+            WHERE claim_key IN ('pending_contact','missing_identity') AND recheck_identity
+            AND review_until>now()""").fetchone()["n"]
+            == 2
+        )
+        assert not conn.execute(
+            """SELECT FROM knowledge_waits WHERE review_until<=now() AND recheck_identity"""
+        ).fetchone()
         jobs = conn.execute(
             """SELECT status,attempts,lease_token FROM knowledge_learning
             WHERE user_email=%s AND error_code='invalid_evidence' ORDER BY source_id""",
@@ -343,6 +359,16 @@ def _review_message_links(owner, other):
                 "wait": {"claim": claim, "wake": {"contact": "identity_review"}},
             }
         )
+        primary = next(row for row in batch if not row["supporting"])
+        parent_ref = f"{rows[0]['source_id']}:0"
+        assert primary["review_links"] == {"reply_to_ref": parent_ref}
+        assert (
+            sum(
+                row["ref"] == parent_ref and row.get("required_support", False) and not row["skip"]
+                for row in batch
+            )
+            == 1
+        )
         context = intelligence.context_for(owner, batch, knowledge_only=True)
         assert context["review_candidates"] == [
             {"contact_ref": "contact:jo1", "reasons": ["nearby_speaker", "reply_author"]}
@@ -357,7 +383,19 @@ def _review_message_links(owner, other):
         conn.execute("SET LOCAL ROLE brain_personal")
         assert not r.message_people(conn.cursor(), owner, rows[1])
         conn.rollback()
+        assert r.context_current(conn.cursor(), owner, primary, context)
+        conn.execute("RESET ROLE")
+        conn.execute(
+            """DELETE FROM graph_read_grants WHERE node_id=(
+             SELECT node_id FROM graph_node_origins WHERE relation='messaging_messages'
+             AND row_key=jsonb_build_array((SELECT entity_id FROM intelligence_sources WHERE source_id=%s)))""",
+            (rows[0]["source_id"],),
+        )
+        conn.execute("SET LOCAL ROLE brain_personal")
+        assert not r.context_current(conn.cursor(), owner, primary, context)
+        conn.rollback()
     with as_viewer(other), db.get_conn() as conn:
+        assert not r.parent_sources(conn.cursor(), other, primary)
         assert not r.message_people(conn.cursor(), other, rows[0])
 
 
