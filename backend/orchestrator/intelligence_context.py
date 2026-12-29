@@ -144,6 +144,10 @@ def source_pins(sources, people, relationships):
             value for key in ("identity_id", "contact_id") if (value := metadata.get(key))
         )
         pinned.update(metadata.get("confirmed_contact_ids") or [])
+        pinned.update(m["subject_ref"].removeprefix("contact:")
+                      for m in metadata.get("direct_mentions", []) if m["subject_ref"] != "self")
+        pinned.update(c["contact_ref"].removeprefix("contact:")
+                      for c in metadata.get("participant_context", []))
         if answer := source.get("confirmed_wait_ref"):
             pinned.add(answer.removeprefix("contact:"))
     for person in people:
@@ -168,7 +172,16 @@ def compact_context(context, *, extraction=False, query="", anchors=(), work_gra
         context.get("contact_relationships", []),
     ) | set(anchors)
     pending = any(s.get("pending_claim") for s in context.get("source_context", []))
+    anchors = set(anchors)
+    for role in context.get("source_roles", []):
+        anchors.update(m["subject_ref"] for m in role["mentions"])
+        anchors.update(c["contact_ref"] for c in role["actors"])
+    focus = set()
     if pending:
+        # A participant and a relative of a participant are not equally relevant.
+        # Rank the actual contact endpoints before expanding the neighborhood.
+        focus = source_pins(context["source_context"], context.get("people", []), [])
+        focus.update(ref.removeprefix("contact:") for ref in anchors if ref.startswith("contact:"))
         # Keep the owner and the endpoints of direct owner relationships
         # through extraction even if the primary text uses a role only.
         owners = {c["contact_id"] for c in context.get("contacts", []) if c.get("is_owner")}
@@ -202,6 +215,7 @@ def compact_context(context, *, extraction=False, query="", anchors=(), work_gra
         return value
 
     result = {}
+    visible_contacts = set()
     for section, fields in FIELDS.items():
         result[section] = []
         if extraction and section not in IDENTITY_SECTIONS | {"lookback", "projects"} and not work_graph:
@@ -218,6 +232,8 @@ def compact_context(context, *, extraction=False, query="", anchors=(), work_gra
             elif section == "people":
                 item["subject_ref"] = "identity:" + row["identity_id"]
             elif section == "contact_relationships":
+                if pending and not {row["from_contact_id"], row["to_contact_id"]} <= visible_contacts:
+                    continue
                 item["from_ref"] = contact_ref(row["from_contact_id"])
                 item["to_ref"] = contact_ref(row["to_contact_id"])
             if section == "proposals" and isinstance(item.get("payload"), dict):
@@ -238,12 +254,15 @@ def compact_context(context, *, extraction=False, query="", anchors=(), work_gra
                 }
             score = len(words & set(re.findall(r"[^\W_]{3,}", json_for(item).casefold())))
             if section == "contact_relationships":
+                endpoints = {row["from_contact_id"], row["to_contact_id"]}
+                score += 2000 * len(focus & endpoints)
                 score += 10 * len(named_contacts.intersection(
                     (row["from_contact_id"], row["to_contact_id"])
                 ))
             if section == "contacts":
                 # Explicit review candidates must survive the section byte budget.
                 score += 2000 * (item["subject_ref"] in anchors or bool(item.get("is_owner")))
+                score += 500 * (row["contact_id"] in focus)
                 score += 20 * (row["contact_id"] in named_contacts)
                 score += 10 * (row["contact_id"] in related_contacts)
             if row.get("graph_link") or row.get("is_proposal") or (section == "projects" and row.get("linked_source")):
@@ -273,7 +292,13 @@ def compact_context(context, *, extraction=False, query="", anchors=(), work_gra
             if size <= budget:
                 result[section].append(item)
                 budget -= size
+                if section == "contacts":
+                    visible_contacts.add(item["contact_id"])
     if pending and extraction:
+        if earlier := context.get("review_prior_turns"):
+            import knowledge_investigation
+
+            result["earlier_in_same_conversation"] = knowledge_investigation.earlier_context(earlier)
         hints = knowledge_review_context.background(context, anchors, result, words, datetime.now(timezone.utc))
         if hints:
             result["candidate_background"] = hints
@@ -285,7 +310,7 @@ def fit_payload(payload, budget, system, response_format):
     fitted = {**payload, "context": context}
     # Evidence stays intact. Primary sources are split before sacrificing the
     # identity map required to interpret them; optional background goes first.
-    removable = ("candidate_background", "related", "lookback", "projects", "entities", "proposals", "tasks", "knowledge")
+    removable = ("earlier_in_same_conversation", "candidate_background", "related", "lookback", "projects", "entities", "proposals", "tasks", "knowledge")
     pinned = source_pins(
         payload.get("sources", []),
         context.get("people", []),
@@ -293,6 +318,7 @@ def fit_payload(payload, budget, system, response_format):
     )
     pinned.update(ref.removeprefix("contact:") for ref in
                   payload.get("pending_claim", {}).get("candidate_refs", []))
+    pinned.update(ref.removeprefix("contact:") for ref in payload.get("exchange_contacts", []))
     if answer := payload.get("confirmed_wait_ref"):
         pinned.add(answer.removeprefix("contact:"))
     for candidate in payload.get("candidates", []):
@@ -320,6 +346,11 @@ def fit_payload(payload, budget, system, response_format):
                 row = context[section][index]
                 if not any(row.get(key) in pinned for key in REFERENCE_FIELDS if row.get(key)):
                     context[section].pop(index)
+                    if section == "contacts" and payload.get("pending_claim"):
+                        context["contact_relationships"] = [
+                            edge for edge in context.get("contact_relationships", [])
+                            if row["contact_id"] not in (edge["from_contact_id"], edge["to_contact_id"])
+                        ]
                     removed = True
                     break
             if removed:

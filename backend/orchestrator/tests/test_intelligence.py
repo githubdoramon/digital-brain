@@ -29,6 +29,10 @@ def install_waits(conn):
     conn.execute(migration[:migration.index("ALTER TABLE knowledge_waits ENABLE")] +
                  migration[migration.index("-- Index actual"):])
     conn.execute((root / "0142_knowledge_clarifications.sql").read_text().replace("brain.", ""))
+    controls = (root / "0147_identity_controls.sql").read_text().split(";", 1)[1]
+    conn.execute(controls[:controls.index("ALTER TABLE knowledge_review_answers ENABLE")])
+    conn.execute(controls[controls.index("ALTER TABLE knowledge_waits ADD COLUMN evidence_only"):])
+    conn.execute((root / "0148_question_admission.sql").read_text().split(";", 1)[1])
 
 
 def deferred(ref, reason="ambiguous_person"):
@@ -80,6 +84,8 @@ def database(monkeypatch, request):
                 CREATE TABLE event_contacts(event_id TEXT REFERENCES events,contact_id TEXT REFERENCES contacts, PRIMARY KEY(event_id,contact_id));
                 INSERT INTO contacts(contact_id, display_name) VALUES ('alex', 'Alex Carter');
             """)
+            conn.execute(sql.SQL("ALTER TABLE contacts ADD COLUMN owner_email text NOT NULL DEFAULT {}")
+                         .format(sql.Literal(OWNER)))
             root = Path(__file__).resolve().parents[1] / "db_migrations"
             for name in (
                 "0073_messaging_archive.sql",

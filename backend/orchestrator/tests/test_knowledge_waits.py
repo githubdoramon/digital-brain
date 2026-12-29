@@ -20,6 +20,8 @@ from tests.test_intelligence import (  # noqa: F401
     setup_owner,
 )
 
+pytestmark = pytest.mark.usefixtures("unidentified_reference")
+
 
 def chat(conn, thread, text, when="now"):
     conn.execute(
@@ -31,6 +33,25 @@ def chat(conn, thread, text, when="now"):
         (thread, text, when),
     )
     return conn.execute("SELECT max(source_id) AS id FROM intelligence_sources").fetchone()["id"]
+
+
+def test_review_retains_only_current_support_for_the_same_question(database):
+    setup_owner(database)
+    with database() as conn:
+        original = chat(conn, "primary", "Alex likes quiet keyboards.")
+        support = f"{chat(conn, 'context', 'Alex works at the workshop.')}:0"
+        ref = f"{original}:0"
+        claim = deferred(ref)["deferred_claims"][0]
+        job = {"user_email": OWNER, "source_id": original, "part": 0, "started_at": "2026-01-03T11:00:00Z"}
+        cur = conn.cursor()
+        knowledge_waits.register(cur, job, [claim], [ref])
+        wait = conn.execute("SELECT claim_key,claim FROM knowledge_waits WHERE source_id=%s", (original,)).fetchone()
+        job["wait"] = {**wait, "wake": {"contact": "identity_review"}}
+        suggested = {**claim, "supporting_refs": [ref, support, support, "999:0"]}
+        for update, expected in (({**suggested, "statement": "Other fact."}, []), (suggested, [support])):
+            knowledge_waits.finish(cur, job, "waiting", [ref, support], [update])
+            saved = conn.execute("SELECT claim FROM knowledge_waits WHERE source_id=%s", (original,)).fetchone()
+            assert saved["claim"]["supporting_refs"] == expected
 
 
 @pytest.mark.parametrize("cite_trigger", [True, False])
@@ -174,6 +195,21 @@ def test_unbound_waits_rejected(change, monkeypatch):
 
 
 def test_replay_discards_only_explicitly_unsupported_claim(database, monkeypatch):
+    monkeypatch.setattr(
+        "knowledge_review_focus.locate",
+        lambda *args: {"role": "named_person", "expression": "Alex", "span_index": 0,
+                       "usage": "plain", "quality": "not_asserted"},
+    )
+    from knowledge_review_decisions import Proposition
+
+    monkeypatch.setattr(
+        "knowledge_review_decisions.assess",
+        lambda *args: Proposition("contradicted", "durable"),
+    )
+    monkeypatch.setattr(
+        "knowledge_review_focus.small_check",
+        lambda *args: {"assessment": "contradicted", "could_identity_help": False, "span_index": 0},
+    )
     setup_owner(database)
     with database() as conn:
         original = chat(conn, "one", "Alex likes quiet keyboards.")
@@ -338,3 +374,69 @@ def test_reply_probe_only_signals_new_visible_owner_revisions(database, monkeypa
         assert conn.execute("SELECT wake FROM knowledge_waits").fetchone()["wake"] == {
             f"{key}:0": "reply" for key in revisions
         }
+
+
+def test_missing_identity_removes_stale_suggestions(database):
+    setup_owner(database)
+    with database() as conn:
+        original = chat(conn, "primary", "Alex likes quiet keyboards.")
+        ref = f"{original}:0"
+        claim = {**deferred(ref)["deferred_claims"][0], "candidate_refs": ["contact:alex"]}
+        job = {
+            "user_email": OWNER,
+            "source_id": original,
+            "part": 0,
+            "started_at": "2026-01-03T11:00:00Z",
+        }
+        cur = conn.cursor()
+        knowledge_waits.register(cur, job, [claim], [ref])
+        wait = conn.execute(
+            "SELECT claim_key,claim FROM knowledge_waits WHERE source_id=%s", (original,)
+        ).fetchone()
+        job["wait"] = {**wait, "wake": {"contact": "identity_review"}, "clear_candidates": True}
+        unresolved = {**claim, "reason": "missing_identity", "candidate_refs": []}
+        knowledge_waits.finish(cur, job, "waiting", [ref], [unresolved])
+        saved = conn.execute(
+            "SELECT claim,contacts FROM knowledge_waits WHERE source_id=%s", (original,)
+        ).fetchone()
+        assert saved["claim"]["reason"] == "missing_identity"
+        assert not saved["claim"]["candidate_refs"] and not saved["contacts"]
+
+
+@pytest.mark.parametrize("agree", [True, False])
+def test_automatic_intake_review_runs_once_and_keeps_original_claim(database, monkeypatch, agree):
+    import knowledge_review_decisions as decisions
+
+    setup_owner(database)
+    monkeypatch.setenv("KNOWLEDGE_INTAKE_REVIEW", "true")
+    with database() as conn:
+        original = chat(conn, "one", "Can Alex bring a napkin?")
+    ref = f"{original}:0"
+    claim = {**deferred(ref)["deferred_claims"][0], "statement": "Alex was asked to bring a napkin.",
+             "candidate_refs": ["contact:alex"]}
+    calls = []
+
+    def extract(body, **kwargs):
+        p = json.loads(body)
+        calls.append("pending_claim" in p)
+        if "pending_claim" in p:
+            return {"findings": [], "deferred_claims": [], "wait_outcome": "waiting", "identity_basis": "missing_context"}
+        assert p["sources"][0]["metadata"]["original_speaker_ref"] == "self"
+        return {"findings": [], "deferred_claims": [claim]}
+
+    monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
+    monkeypatch.setattr(decisions, "assess", lambda *a: decisions.Proposition("partial", "routine"))
+    monkeypatch.setattr(decisions, "second_opinion", lambda *a: decisions.Proposition("supported", "routine" if agree else "durable"))
+    assert jobs.process_once([OWNER])
+    with database() as conn:
+        assert conn.execute("SELECT wake FROM knowledge_waits").fetchone()["wake"] == {"contact":"initial_review"}
+    assert jobs.process_once([OWNER])
+    with database() as conn:
+        saved = conn.execute("SELECT * FROM knowledge_waits").fetchone()
+        assert saved["wake"] is None and saved["claim"] == claim
+        assert saved["evidence_only"] == agree and saved["answer_contact"] is None
+        assert not conn.execute("SELECT FROM knowledge_review_answers").fetchall()
+        assert conn.execute("SELECT status FROM knowledge_learning WHERE source_id=%s", (original,)).fetchone()["status"] == "deferred"
+        knowledge_waits.register(conn.cursor(), {"user_email":OWNER,"source_id":original,"part":0}, [claim], [ref])
+        assert conn.execute("SELECT wake FROM knowledge_waits").fetchone()["wake"] is None
+    assert calls == ([False] if agree else [False, True])

@@ -11,7 +11,7 @@ from search_normalization import normalize_search_text as normalize
 
 
 def message_people(cur, owner, row):
-    """Follow current message, reply and nearby sender links, never a whole group."""
+    """Follow visible message endpoints and the exact peer of a direct exchange."""
     if not graph_archive_links.ENABLED:
         return []
     # Resolve exact graph endpoints. Keep both sides of the time index bounded
@@ -34,14 +34,24 @@ def message_people(cur, owner, row):
         f"""
         WITH original AS MATERIALIZED (
           SELECT s.source_id,s.owner_email,s.learning_context_id,s.learning_at,
-                 m.account_id,m.conversation_id,m.message_id,m.resolved_reply,m.resolved_parent
+                 m.account_id,m.conversation_id,m.message_id,m.resolved_reply,m.resolved_parent,
+                 m.outgoing,m.forwarded,a.provider
           FROM intelligence_sources s CROSS JOIN LATERAL (
-            SELECT account_id,conversation_id,message_id,resolved_reply,resolved_parent
+            SELECT account_id,conversation_id,message_id,resolved_reply,resolved_parent,outgoing,forwarded
             FROM graph_context_messages WHERE message_id=s.entity_id OFFSET 0
           ) m
           JOIN messaging_accounts a ON a.account_id=m.account_id AND a.user_email=s.owner_email
           WHERE s.owner_email=%s AND s.source_id=%s AND s.kind='message'
             AND s.duplicate_of_source_id IS NULL AND knowledge_source_learnable(s.payload)
+        ), peer_keys AS MATERIALIZED (
+          SELECT DISTINCT o.account_id,
+            CASE WHEN o.provider='slack' THEN
+                split_part(src.source_key,'/',1)||'/'||nullif(src.source_metadata->>'peer','')||'@slack.user'
+            ELSE c.external_id END AS external_id
+          FROM original o JOIN messaging_conversations c USING(account_id,conversation_id)
+          LEFT JOIN messaging_sources src ON o.provider='slack' AND src.account_id=o.account_id
+            AND src.archive_chat=c.external_id AND src.selected AND src.available
+          WHERE c.kind='direct' AND o.outgoing IS TRUE AND o.forwarded IS FALSE
         ), neighbors AS MATERIALIZED ({neighbors}), endpoints AS (
           SELECT message_id,'sender' AS role FROM original
           UNION ALL SELECT resolved_reply,'reply_author' FROM original
@@ -54,6 +64,12 @@ def message_people(cur, owner, row):
             WHERE message_id=e.message_id AND account_id=o.account_id AND conversation_id=o.conversation_id
               AND outgoing IS FALSE AND forwarded IS FALSE OFFSET 0
           ) m WHERE e.message_id IS NOT NULL
+          UNION ALL
+          SELECT i.identity_id,i.account_id,'direct_peer'
+          FROM peer_keys p JOIN messaging_identities i USING(account_id,external_id)
+          WHERE (SELECT count(*) FROM peer_keys)=1 AND NOT i.is_self
+            AND NOT EXISTS (SELECT FROM messaging_identity_mappings x
+              WHERE x.account_id=i.account_id AND x.conflicted AND i.external_id IN (x.lid,x.phone))
         )
         SELECT DISTINCT c.contact_id,c.display_name,c.aliases,s.role
         FROM senders s CROSS JOIN LATERAL (
@@ -90,6 +106,7 @@ def ranked(links, names, source_words, claim_words):
         why = reasons[ident]
         return (
             "sender" not in why,
+            "direct_peer" not in why,
             not ("source_name" in why and "claim_name" in why),
             not ("event_participant" in why and why & {"claim_name", "source_name"}),
             "reply_author" not in why,
@@ -142,16 +159,53 @@ def link_refs(parents):
     return {p["role"]: f"{p['source_id']}:0" for p in parents}
 
 
+def check_intake(cur, owner, batch, context):
+    """Revalidate graph links used for fresh extraction before either worker commits."""
+    import knowledge_naming
+    import llm_admission
+
+    roles = context.get("source_roles", [])
+    if not roles:
+        return
+    rows = {r["ref"]: r for r in batch}
+    for role in roles:
+        source = rows[role["ref"]]
+        if role["mentions"] and role["mentions"] != slack_links(cur, owner, source):
+            raise llm_admission.BackgroundDeferred("identity_context_changed", 5)
+        if source.get("review_links") and source["review_links"] != link_refs(
+            parent_sources(cur, owner, source)
+        ):
+            raise llm_admission.BackgroundDeferred("identity_context_changed", 5)
+        if role["actors"]:
+            refreshed = knowledge_naming.source_contacts(cur, owner, source)
+            if role["actors"] != [
+                {"contact_ref": contact_ref(c["contact_id"]), "reasons": c["reasons"]}
+                for c in refreshed
+            ]:
+                raise llm_admission.BackgroundDeferred("identity_context_changed", 5)
+
+
 def context_current(cur, owner, primary, context):
     """A changed link, revoked participant or newly competing contact requires a new review."""
     import knowledge_naming
 
+    if binding := context.get("naming_binding"):
+        options = knowledge_naming.choices(cur, owner, primary, context["contacts"])
+        if not any({**o, "source_ref": primary["ref"]} == binding for o in options):
+            return False
     if mentions := context.get("review_mentions"):
         if mentions != slack_links(cur, owner, primary):
+            return False
+    if turns := context.get("review_prior_turns"):
+        import intelligence
+
+        if not all(intelligence._current(cur, turn, owner) for turn in turns):
             return False
     if previous := context.get("review_background"):
         refs = {item["subject_ref"] for item in previous}
         fresh = candidate_history(cur, owner, refs)
+        if search := context.get("review_history_search"):
+            fresh += candidate_history(cur, owner, *search)
         versions = {(item["assertion_id"], item["graph_version"]) for item in fresh}
         if any((item["assertion_id"], item["graph_version"]) not in versions for item in previous):
             return False
@@ -193,17 +247,23 @@ def proposal_states(cur, owner, source_id):
     return [row["status"] for row in cur.fetchall()]
 
 
-def candidate_history(cur, owner, refs):
+def candidate_history(cur, owner, refs, query=None):
     """Bound extraction by person, independently of recency of unrelated owner facts."""
     if not refs:
         return []
+    # Keep the indexed subject restriction. Score only this cohort, never the owner's archive.
+    rank = ""
+    params = []
+    if query:
+        rank = "ts_rank(to_tsvector('simple',v.qualifiers->>'statement'),to_tsquery('simple',%s)) DESC NULLS LAST,"
+        params.append(query)
     learning_activity.execute(
         cur,
-        "review_candidate_history",
-        """WITH ranked AS MATERIALIZED (
+        "review_history_search" if query else "review_candidate_history",
+        f"""WITH ranked AS MATERIALIZED (
             SELECT k.knowledge_id,v.assertion_id,v.version,v.qualifiers->>'subject_ref' AS subject_ref,
               row_number() OVER (PARTITION BY v.qualifiers->>'subject_ref'
-                ORDER BY (v.qualifiers->>'updated_at')::timestamptz DESC,v.assertion_id) AS rank
+                ORDER BY {rank} (v.qualifiers->>'updated_at')::timestamptz DESC,v.assertion_id) AS rank
             FROM graph_assertion_versions v JOIN graph_claim_keys k USING(assertion_id)
             JOIN graph_scopes s USING(scope_id)
             WHERE s.owner_email=%s AND v.shape='claim' AND NOT v.archived_snapshot
@@ -224,7 +284,7 @@ def candidate_history(cur, owner, refs):
           SELECT assertion_id,graph_version,subject_ref,statement,status,inferred,deleted_at,valid_from,valid_until,evidence
           FROM graph_claim_rows WHERE knowledge_id=p.knowledge_id AND user_email=%s OFFSET 0
         ) k ORDER BY p.rank,p.assertion_id""",
-        (owner, sorted(refs), owner),
+        (*params, owner, sorted(refs), owner),
     )
     return cur.fetchall()
 

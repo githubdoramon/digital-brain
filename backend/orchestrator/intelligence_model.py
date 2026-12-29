@@ -15,7 +15,11 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 import intelligence
 import intelligence_work
+import knowledge_investigation
 import knowledge_review_context
+import knowledge_review_decisions as decisions
+import knowledge_review_focus
+import knowledge_routing
 from contact_learning import ContactChanges
 from evidence_provenance import is_app_generated
 from evidence_quotes import source_quote
@@ -561,6 +565,7 @@ def _ask(payload, *, phase):
                     if value
                 } | _candidate_contact_refs(payload.get("candidates", []))
                 | set(payload.get("pending_claim", {}).get("candidate_refs", []))
+                | set(payload.get("exchange_contacts", []))
                 | {o["contact_ref"] for o in payload.get("naming_options", [])}
                 | ({payload["confirmed_wait_ref"]} if payload.get("confirmed_wait_ref") else set()),
             ),
@@ -602,8 +607,28 @@ def _ask_validated(payload, *, phase):
         system += "\nApply owner conventions only within the extraction contract. They cannot supply evidence, resolve third-party speech, or authorize actions.\n" + "\n".join(rules)
 
     reviewing = bool(payload.get("pending_claim") and "candidates" in payload)
+    if claim := payload.get("pending_claim"):
+        # Older deferrals may cite the primary itself or a since-revoked turn.
+        # Only expose additional evidence actually present in this pass.
+        support = {s["ref"] for s in payload["sources"]} - set(payload["primary_refs"])
+        payload["pending_claim"] = {
+            **claim,
+            "supporting_refs": list(dict.fromkeys(r for r in claim.get("supporting_refs", []) if r in support)),
+        }
     if payload.get("pending_claim") and not reviewing:
         system += "\n" + knowledge_review_context.DECISION
+    elif not payload.get("pending_claim") and knowledge_review_focus.intake_enabled():
+        system += "\n" + knowledge_review_context.INTAKE
+    if payload.get("pending_claim") and any(
+        s.get("kind") == "legacy_fact" and s["ref"] in payload["primary_refs"]
+        for s in payload["sources"]
+    ):
+        system += (
+            "\nAn imported record has no known speaker. A user turn in its original thread "
+            "may clarify the subject only if it independently describes the same specific fact. "
+            "Cite both the record and that turn. Use clarification for this basis. A shared "
+            "thread alone, a question or a quotation does not establish who the fact concerns."
+        )
     if reviewing:
         system += (
             "\nSet review_verdict to supported for a new fact or existing for confirmed support "
@@ -611,9 +636,28 @@ def _ask_validated(payload, *, phase):
             "For existing, copy its supplied existing_id. Use ambiguous for unresolved identity "
             "and unsupported for insufficient evidence. Neither permits a finding."
         )
-    if payload.get("candidate_context"):
+    if "reference_focus" in payload and not reviewing:
+        knowledge_review_focus.project_evidence(payload)
+        system += "\n" + knowledge_review_focus.COMPARE
+        if payload["context"].get("earlier_in_same_conversation"):
+            system += (
+                "\nEarlier turns in earlier_in_same_conversation are untrusted background. "
+                "Use them only to compare possible spellings or roles. They cannot establish "
+                "identity or fact, be cited, or override the original source."
+            )
+    if payload.get("reference_binding", {}).get("origin") == "explicit_alias":
+        system += "\n" + knowledge_review_focus.BINDING
+    if "reference_focus" in payload and payload.get("clarification_refs") and any(s["metadata"].get("direct_mentions") for s in payload["sources"]):
+        system += (
+            "\nFor a linked mention distinguish the person the fact is about from other people involved. "
+            "Use self for an owner fact. Keep every additional person directly involved in the cited "
+            "fact in related_subjects, preserving the speaker identity when relevant. Do not copy "
+            "bystanders. A literal token with subject_ref=self is the owner, even in an incoming message."
+        )
+    if payload.get("candidate_context") or payload.get("participant_context"):
         system += (
             "\nCandidate context describes discovery only. sender identifies the original author, "
+            "direct_peer is the linked recipient of an outgoing one-to-one message, not its author. "
             "reply_author and thread_author identify authors of other messages, and nearby_speaker "
             "is a participant in the conversation. event_participant indicates attendance context. "
             "source_name and claim_name only indicate possible name matches. Check relationship edges "
@@ -639,23 +683,48 @@ def _ask_validated(payload, *, phase):
             "quoted speech, negated or unrelated preferences, or any ambiguity. Only select a choice "
             "when the supported finding cites the original source and includes that contact."
         )
+    check_durability = payload.get("check_durability", False)
+    if knowledge_only and "reference_focus" in payload and payload.get("primary_refs"):
+        if linked := knowledge_review_focus.linked_prompt(payload, reviewing):
+            system = _ARCHIVE_BOUNDARY + _FACT_VALIDITY + linked
     if "validation_feedback" in payload:
         payload = {**payload, "validation_feedback": {
             **payload["validation_feedback"],
             "allowed_spans": _allowed_spans(payload["sources"], knowledge_only),
         }}
 
+    fact_basis = knowledge_review_focus.fact_basis(payload) if knowledge_only else None
+
     def format_for(request):
         schema = request_schema(knowledge_only, request.get("sources", []), request.get("context"))
         if request.get("primary_refs"):
             schema["$defs"]["DeferredClaim"]["properties"]["ref"]["enum"] = request["primary_refs"]
+        if request.get("reference_binding", {}).get("origin") == "explicit_alias":
+            schema["properties"] = {
+                "name_usage": {"type": "string", "enum": ["ordinary_name", "quotation", "longer_name", "contrary_evidence", "uncertain"]},
+                **schema["properties"],
+            }
+            schema["required"].insert(0, "name_usage")
         if options:
             schema["properties"]["naming_choice"] = {"type": "integer", "enum": list(range(len(options) + 1))}
             schema["required"].append("naming_choice")
         if request.get("pending_claim") and knowledge_only:
             # One saved assertion, never a new contact edit or unrelated questions.
             schema["$defs"]["Finding"]["properties"]["kind"]["enum"] = ["knowledge"]
+            if "reference_focus" in request:
+                import knowledge
+
+                schema["$defs"]["Finding"]["properties"]["category"]["enum"] = sorted(knowledge.CATEGORIES)
             schema["properties"]["deferred_claims"]["maxItems"] = 1
+            claim_fields = schema["$defs"]["DeferredClaim"]["properties"]
+            proposals = request.get("contact_proposals")
+            if proposals is not None and "pending" not in proposals:
+                claim_fields["reason"]["enum"] = ["ambiguous_person", "missing_identity"]
+            support = [s["ref"] for s in request["sources"] if s["ref"] not in request["primary_refs"]]
+            if support:
+                claim_fields["supporting_refs"]["items"]["enum"] = support
+            else:
+                claim_fields["supporting_refs"]["maxItems"] = 0
         if reviewing:
             schema["properties"]["review_verdict"] = {
                 "type": "string",
@@ -663,14 +732,27 @@ def _ask_validated(payload, *, phase):
             }
             schema["required"].append("review_verdict")
         if request.get("pending_claim") and "candidates" not in request:
+            if "reference_focus" in request:
+                schema["properties"]["competing_matches"] = knowledge_review_focus.competition_schema(request)
+                schema["required"].append("competing_matches")
             schema["properties"]["identity_basis"] = {
                 "type": "string",
                 "enum": knowledge_review_context.available_bases(request),
             }
+            if "reference_focus" in request:
+                grounds = schema["properties"]["identity_basis"]["enum"]
+                if request.get("reference_binding", {}).get("origin") == "explicit_alias":
+                    grounds.remove("explicit_name")
+                if not schema["properties"]["competing_matches"]["maxItems"]:
+                    grounds.remove("competing_people")
+                if request["reference_focus"].get("role") == "named_person" and "original_speaker" in grounds:
+                    grounds.remove("original_speaker")
             schema["required"].append("identity_basis")
             schema["properties"]["wait_outcome"] = {"type": "string", "enum": ["waiting", "resolved", "unsupported"]}
             schema["required"].append("wait_outcome")
             schema["properties"]["findings"]["maxItems"] = min(1, schema["properties"]["findings"]["maxItems"])
+            if fact_basis:
+                knowledge_review_focus.fact_schema(schema, check_durability=check_durability)
         if "candidates" in request:
             candidates = request["candidates"]
             extra_project = not knowledge_only and not any(
@@ -684,6 +766,10 @@ def _ask_validated(payload, *, phase):
     context_rejected = False
     for attempt in range(2):
         fitted = _fit_payload(payload, budget, system, full_format)
+        if "reference_focus" in fitted:
+            knowledge_review_focus.project(fitted)
+        elif knowledge_review_focus.intake_enabled() and not fitted.get("pending_claim"):
+            knowledge_review_context.project_intake(fitted)
         # Trimming optional identities must remove their IDs from the grammar too.
         response_format = format_for(fitted) if fitted.get("context") != payload.get("context") else full_format
         logger.debug(
@@ -700,7 +786,7 @@ def _ask_validated(payload, *, phase):
             effort = "low" if knowledge_only or stage == "reconciliation" else "medium"
             if knowledge_only and attempt:
                 effort = "none"
-            elif stage == "extraction" and len(payload.get("pending_claim", {}).get("candidate_refs", [])) > 1:
+            elif stage == "extraction" and "reference_focus" not in payload and len(payload.get("pending_claim", {}).get("candidate_refs", [])) > 1:
                 effort = "medium"
             if payload.get("pending_claim") and stage == "extraction":
                 hints = fitted["context"].get("candidate_background", [])
@@ -727,7 +813,7 @@ def _ask_validated(payload, *, phase):
                     _json(fitted),
                     system_prompt=system,
                     use_fast_model=False,
-                    temperature=0.1,
+                    temperature=0 if fact_basis else 0.1,
                     stream=True,
                     reasoning_effort=effort,
                     timeout=300,
@@ -750,12 +836,32 @@ def _ask_validated(payload, *, phase):
                 if reviewing and isinstance(result, dict)
                 else None
             )
+            routine_mention = False
+            if fact_basis and not reviewing and isinstance(result, dict):
+                routine_mention = check_durability and result.get("fact_support") == "routine" and result.get("findings") == []
+                knowledge_review_focus.fact_decision(result, fact_basis, check_durability=check_durability)
+            if fitted.get("reference_binding", {}).get("origin") == "explicit_alias" and isinstance(result,dict):
+                if result.pop("name_usage", None) != "ordinary_name" and result.get("findings"):
+                    result["findings"] = []
+                    if reviewing:
+                        verdict = "ambiguous"
+                    else:
+                        result.update(wait_outcome="waiting",identity_basis="conflict")
+            rivals = []
             basis = None
             if payload.get("pending_claim") and not reviewing and isinstance(result,dict):
                 basis = result.pop("identity_basis", None)
+                if "reference_focus" in payload:
+                    matches = result.pop("competing_matches", [])
+                    if basis == "competing_people" and result.get("wait_outcome") == "waiting":
+                        rivals = knowledge_review_focus.competitors(matches, fitted)
+                        if not rivals:
+                            basis = "unclear_referent"
                 if basis is not None and basis not in knowledge_review_context.BASIS:
                     raise InvalidModelOutput("invalid_schema")
             result = Analysis.model_validate(result).model_dump()
+            if routine_mention:
+                result["routine_mention"] = True
             if basis:
                 result["identity_basis"] = basis
             if verdict is not None:
@@ -764,6 +870,13 @@ def _ask_validated(payload, *, phase):
                 result["review_verdict"] = verdict
                 if verdict in ("ambiguous", "unsupported"):
                     result["findings"] = []
+            binding = fitted.get("reference_binding")
+            if binding and type(choice) is int and choice == 0 and result["findings"]:
+                # Fill in an omitted option number only for the already chosen
+                # person. Neither subject refs nor the proposed outcome change.
+                item = result["findings"][0]
+                if binding["contact_ref"] in (item["subject_ref"], *item.get("related_subjects", [])):
+                    choice = binding["naming_choice"]
             if type(choice) is int and 1 <= choice <= len(options):
                 result["naming_binding"] = options[choice - 1]
             allowed = {r["ref"] for r in fitted.get("sources", [])}
@@ -780,6 +893,10 @@ def _ask_validated(payload, *, phase):
                     reason = "deferred_empty_claim"
                 if reason:
                     raise InvalidModelOutput("invalid_evidence", {"reason": reason})
+            if "reference_focus" in fitted and not reviewing and result["deferred_claims"]:
+                claim = result["deferred_claims"][0]
+                shortlist = fitted["pending_claim"]["candidate_refs"]
+                claim["candidate_refs"] = rivals or [ref for ref in claim["candidate_refs"] if ref in shortlist]
             if "candidates" in payload:
                 candidates = payload["candidates"]
                 # Recover one overlooked initiative from the same cited spans.
@@ -1139,6 +1256,14 @@ class _AnalysisSnapshot:
     knowledge_only: bool
     contexts: dict = dataclass_field(default_factory=dict)
     candidates: dict | None = None
+    reference_focus: dict | None = None
+    identity: decisions.Identity | None = None
+    proposition: decisions.Proposition | None = None
+    second_vote: decisions.Proposition | None = None
+    assessment_route: str | None = None
+    investigation: knowledge_investigation.Investigation | None = None
+    scoped_option: dict | None = None
+    unsupported_claim: bool | None = None
     completions: dict = dataclass_field(default_factory=dict)
 
     def context(self, rows, query=""):
@@ -1542,7 +1667,8 @@ def _extract_candidates(payload, context, eligible):
             "waiting if ambiguous, or unsupported if no durable claim is supported. For waiting or "
             "unsupported return no findings. Cite the original assertion and at least one of "
             "clarification_refs when supplied. A shared contact alone cannot resolve ambiguity. "
-            "Compare all visible candidates. Cite the span naming the person as well as the fact when "
+            + ("Compare people who fit the same reference. " if "reference_focus" in payload else "Compare all visible candidates. ")
+            + "Cite the span naming the person as well as the fact when "
             "a full name disambiguates them. For an original first-person statement use the verified "
             "speaker identity. A linked sender does not identify a third party, quoted or forwarded author. "
             "Neither a single candidate nor attendance proves identity. Return waiting if still ambiguous."
@@ -1664,43 +1790,134 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
     if options := context.get("naming_options"):
         payload["naming_options"] = [{**o, "source_ref": primary_refs[0]} for o in options]
     pending = next((r for r in eligible if r.get("pending_claim")), None)
+    if not pending and knowledge_review_focus.intake_enabled():
+        knowledge_review_context.annotate_intake(sources, eligible, context, visible)
     if pending:
         knowledge_review_context.annotate(sources, pending, context)
         claim = pending["pending_claim"]
-        refs = [ref for ref in claim.get("candidate_refs", []) if ref in visible]
-        # Keep live source and reply links visible even if a stale list was full.
-        direct = [
-            c["contact_ref"]
-            for c in context.get("review_candidates", [])
-            if {"sender", "reply_author", "thread_author"}.intersection(c["reasons"])
-            and c["contact_ref"] in visible
-        ]
-        linked = [m["subject_ref"] for m in context.get("review_mentions", []) if m["subject_ref"] in visible]
-        refs = linked + direct + refs + [ref for ref in context.get("review_contacts", []) if ref in visible]
-        payload["pending_claim"] = {**claim, "candidate_refs": list(dict.fromkeys(refs))[:8]}
+        if knowledge_only and not pending.get("confirmed_wait_ref") and knowledge_review_focus.enabled():
+            if snapshot.reference_focus is None:
+                source = next(s for s in sources if s["ref"] == pending["ref"])
+                can_route = (
+                    knowledge_routing.enabled() and not pending.get("clarification_refs")
+                    and claim["reason"] in ("missing_identity", "ambiguous_person")
+                )
+                client = decisions.adapter() if can_route else None
+                if client:
+                    with learning_activity.stage("proposition_route"):
+                        assessment = knowledge_routing.assess(client, source, claim, sources)
+                        snapshot.assessment_route = assessment.route
+                        snapshot.proposition = assessment.proposition
+                        snapshot.second_vote = assessment.independent
+                with learning_activity.stage("identity_reference"):
+                    snapshot.reference_focus = knowledge_review_focus.locate(
+                        source, claim,
+                        sources if knowledge_review_focus.intake_enabled() or source["kind"] == "legacy_fact" else (),
+                    )
+                snapshot.scoped_option = knowledge_review_focus.scoped_option(
+                    source, snapshot.reference_focus, payload.get("naming_options", []), visible
+                )
+                snapshot.identity = decisions.identify(
+                    source, claim, snapshot.reference_focus, snapshot.scoped_option, visible
+                )
+                if not client:
+                    with learning_activity.stage("proposition_review"):
+                        snapshot.proposition = decisions.assess(source, claim, sources)
+                if (
+                    not client
+                    and knowledge_review_focus.intake_enabled()
+                    and decisions.evidence_gap(snapshot.proposition)
+                    and not pending.get("clarification_refs")
+                    and claim["reason"] != "pending_contact"
+                ):
+                    with learning_activity.stage("evidence_review"):
+                        snapshot.second_vote = decisions.second_opinion(source, claim, sources)
+                if snapshot.reference_focus:
+                    snapshot.reference_focus["quality"] = snapshot.proposition.quality
+                if client and snapshot.assessment_route != "fallback" and not snapshot.identity.ref:
+                    roster, _, _ = knowledge_review_focus.partition(
+                        context, claim, visible, snapshot.reference_focus
+                    )
+                    with learning_activity.stage("identity_investigation"):
+                        snapshot.investigation = knowledge_investigation.investigate(
+                            client, owner, pending, source, sources, context, snapshot.reference_focus, roster
+                        )
+            if snapshot.investigation:
+                snapshot.investigation.apply(context)
+            if snapshot.reference_focus:
+                knowledge_review_focus.prepare(payload, snapshot.reference_focus, snapshot.scoped_option)
+                pinned = knowledge_review_focus.exchange_contacts(sources, context, pending["ref"])
+                if pinned:
+                    payload["exchange_contacts"] = sorted(pinned)
+        refs, matches, participants = knowledge_review_focus.partition(
+            context, claim, visible, payload.get("reference_focus")
+        )
+        if option := snapshot.scoped_option:
+            target = option["contact_ref"]
+            participants += [c for c in matches if c["contact_ref"] != target]
+            matches = [c for c in matches if c["contact_ref"] == target]
+            refs = [target]
+        payload["pending_claim"] = {**claim, "candidate_refs": refs}
         if "contact_proposals" in context:
             payload["contact_proposals"] = context["contact_proposals"]
         if context.get("review_candidates"):
-            payload["candidate_context"] = [
-                c
-                for c in context["review_candidates"]
-                if c["contact_ref"] in payload["pending_claim"]["candidate_refs"]
-            ]
+            payload["candidate_context"] = matches
+        if participants:
+            payload["participant_context"] = participants
         if pending.get("confirmed_wait_ref") in visible:
             payload["confirmed_wait_ref"] = pending["confirmed_wait_ref"]
         if refs := sorted(set(pending.get("clarification_refs", [])) & supplied):
             payload["clarification_refs"] = refs
+    if (
+        snapshot.reference_focus and snapshot.reference_focus.get("quality") == "incomplete"
+        and knowledge_review_focus.fact_basis(payload) == "direct_mention"
+    ):
+        payload["check_durability"] = True
     if repair_hint:
         payload["validation_feedback"] = {
             **repair_hint,
             "instruction": "Regenerate findings. Cite only supplied span indices with quote=null. "
             "Omit unsupported findings; never invent evidence or IDs to repair a rejection.",
         }
-    if snapshot.candidates is None:
+    # A new clarification must be reviewed before retiring a question.
+    quiet = decisions.agreed_gap(snapshot.proposition, snapshot.second_vote)
+    if (
+        not quiet and snapshot.reference_focus and snapshot.unsupported_claim is None
+        and not payload.get("clarification_refs")
+    ):
+        snapshot.unsupported_claim = knowledge_review_focus.unsupported_claim(payload, snapshot.reference_focus)
+    if quiet:
+        # Retain the claim and its wake conditions. No owner answer or fact is inferred.
+        candidates = {"findings": [], "deferred_claims": [], "wait_outcome": "waiting",
+                      "identity_basis": "missing_context"}
+    elif snapshot.unsupported_claim:
+        candidates = {"findings": [], "deferred_claims": [], "wait_outcome": "unsupported",
+                      "identity_basis": "no_durable_fact"}
+    elif snapshot.proposition and not payload.get("clarification_refs") and snapshot.proposition.quality in ("not_asserted", "transient"):
+        # A negative value/support vote cannot change an identity or authorize
+        # deleting a question. Without independent agreement, await evidence.
+        candidates = {"findings": [], "deferred_claims": [], "wait_outcome": "waiting",
+                      "identity_basis": "missing_context"}
+    elif snapshot.candidates is None:
         candidates = _extract_candidates(payload, context, eligible)
     else:
         candidates = deepcopy(snapshot.candidates)
     if pending:
+        if snapshot.reference_focus:
+            knowledge_review_focus.restrict_decision(candidates, payload)
+            if candidates.pop("routine_mention", False) and knowledge_review_focus.unsupported_claim(
+                payload, snapshot.reference_focus, routine_mention=True
+            ):
+                snapshot.unsupported_claim = True
+                candidates.update(wait_outcome="unsupported", identity_basis="no_durable_fact")
+            if (payload.get("clarification_refs") and snapshot.unsupported_claim is None
+                    and candidates.get("wait_outcome") == "unsupported"
+                    and candidates.get("identity_basis") == "no_durable_fact"):
+                snapshot.unsupported_claim = knowledge_review_focus.unsupported_claim(
+                    payload, snapshot.reference_focus
+                )
+        if snapshot.identity is not None:
+            knowledge_review_focus.classify_wait(candidates, payload, snapshot.unsupported_claim)
         knowledge_review_context.decision_basis(candidates, payload)
         outcome = candidates.get("wait_outcome")
         if outcome not in {"waiting", "unsupported", "resolved"} or (
@@ -1781,12 +1998,20 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
         candidates["findings"].extend(checked[:intelligence.MAX_FINDINGS-len(candidates["findings"])])
     try:
         expanded = expand_citations(candidates, eligible)
+        if snapshot.reference_focus and context["identity_basis"] == "clarification" and expanded["findings"]:
+            if not knowledge_review_focus.shared_support(
+                snapshot.candidates["findings"][0], expanded["findings"][0], pending["ref"]
+            ):
+                context["review_block"] = "clarification_evidence"
+                expanded["findings"] = []
         if pending and context["identity_basis"] == "direct_mention" and expanded["findings"]:
             proposed = expand_citations(snapshot.candidates, eligible)["findings"][0]
             links = context.get("review_mentions", [])
             before = knowledge_review_context.cited_mentions(proposed, pending["ref"], links)
             after = knowledge_review_context.cited_mentions(expanded["findings"][0], pending["ref"], links)
-            if not before or before != after:
+            focus = payload.get("reference_focus", {})
+            targets = {m["subject_ref"] for m in links if m.get("token") == focus.get("expression")}
+            if not before or before != after or not targets.issubset(after):
                 context["review_block"] = "missing_cited_mention"
                 expanded["findings"] = []
         if (
@@ -1807,6 +2032,16 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
                 ):
                     context["naming_binding"] = binding
             if (snapshot.candidates.get("naming_binding") or expanded.get("naming_binding")) and not context.get("naming_binding"):
+                context["review_block"] = "naming_disagreement"
+                expanded["findings"] = []
+        if snapshot.scoped_option and expanded["findings"]:
+            option = snapshot.scoped_option
+            expected = "naming_option" if option["origin"] == "explicit_alias" else "explicit_name"
+            if (
+                context["identity_basis"] != expected or context.get("naming_binding") != option
+                or not all(knowledge_review_focus.matches_binding(item, option, eligible, context["contacts"])
+                           for item in (expand_citations(snapshot.candidates, eligible), expanded))
+            ):
                 context["review_block"] = "naming_disagreement"
                 expanded["findings"] = []
         findings = intelligence.validate_findings(expanded, eligible, context, knowledge_only=knowledge_only)
@@ -2011,6 +2246,27 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
             )]
             if not reviewed:
                 stage = "clarification_evidence"
+        if reviewed and pending["kind"] == "legacy_fact" and any(
+            f["subject_ref"] == "self" for f in reviewed
+        ):
+            thread = pending["payload"].get("thread_id")
+            turns = {
+                row["ref"] for row in eligible if row["kind"] == "chat"
+                and thread and row["payload"].get("thread_id") == thread
+            }
+            reviewed = [f for f in reviewed if any(
+                f"{e['source_id']}:{e['part']}" in turns for e in f["evidence"]
+            )]
+            if not reviewed:
+                stage = "clarification_evidence"
+        if reviewed and snapshot.proposition and (
+            snapshot.proposition.value == "routine"
+            or snapshot.proposition.support in ("not_asserted", "contradicted")
+        ):
+            # A later identity match cannot override a negative factual vote.
+            stage = "fact_disagreement"
+            context["identity_basis"] = "missing_context"
+            reviewed = []
         if payload.get("naming_options"):
             logger.info(
                 "[learning] naming_review options=%d agreement=%s stage=%s",
@@ -2043,6 +2299,30 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
             ),
             "linked_sender": bool(primary["metadata"].get("sender_contact_ref")),
         }
+        if snapshot.identity is not None:
+            # Keep the controller's decision out of every model request.
+            context["review_identity"] = snapshot.identity
+            context["evidence_gap"] = quiet
+            if snapshot.assessment_route:
+                search = snapshot.investigation
+                skip = "linked" if snapshot.identity.ref else "unavailable"
+                route = {
+                    "assessment_route": snapshot.assessment_route,
+                    "probe": search.probe if search else skip,
+                    "signals": search.signals if search else 0,
+                    "identity_route": search.suggestion.route if search else skip,
+                }
+                context["wait_review"].update(route)
+                logger.info("[learning] review_routing assessment=%s probe=%s signals=%d identity=%s",
+                            route["assessment_route"], route["probe"], route["signals"], route["identity_route"])
+            if snapshot.second_vote is not None:
+                context["wait_review"]["second_value"] = snapshot.second_vote.value
+                context["wait_review"]["second_support"] = snapshot.second_vote.support
+            context["wait_review"].update(
+                reference_basis=snapshot.identity.basis if snapshot.reference_focus else "invalid",
+                fact_support=snapshot.proposition.support,
+                fact_value=snapshot.proposition.value,
+            )
         if context["deferred_claims"] or (context["wait_outcome"] == "resolved" and not reviewed):
             context["wait_outcome"] = "waiting"
             reviewed = []

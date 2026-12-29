@@ -105,7 +105,7 @@ def sources(jobs, load):
         stamp = timestamp(row)
         return min(abs((stamp - t).total_seconds()) for t in times) if stamp and times else 0
 
-    neighbors.sort(key=lambda r: (not r.get("required_support"), distance(r)))
+    neighbors.sort(key=lambda r: (not r.get("required_support"), not r.get("linked_parent"), distance(r)))
     limit = max(6, sum(bool(r.get("required_support")) for r in neighbors))
     return sorted(
         [*primary.values(), *neighbors[:limit]],

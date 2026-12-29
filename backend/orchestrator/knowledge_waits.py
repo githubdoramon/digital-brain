@@ -6,6 +6,7 @@ from psycopg.types.json import Jsonb
 
 import graph_archive_links as archive
 import intelligence
+import knowledge_review_focus
 from observability import learning_activity
 from observability.diagnostics import diagnostic
 from observability.logger import get_runtime_logger
@@ -24,6 +25,11 @@ def register(cur, job, claims, seen, *, changed=False):
         if claim["ref"] != f"{job['source_id']}:{job['part']}":
             continue
         key = intelligence.key(claim["statement"].casefold().strip())
+        wake = None
+        if changed and claim["reason"] == "pending_contact":
+            wake = "contact_created"
+        elif knowledge_review_focus.intake_enabled() and claim["reason"] in ("missing_identity", "ambiguous_person"):
+            wake = "initial_review"
         cur.execute(
             """INSERT INTO knowledge_waits(user_email,source_id,part,claim_key,claim,contacts,seen,wake,checked_at)
             VALUES(%s,%s,%s,%s,%s,%s,%s,%s,coalesce(%s,now()))
@@ -34,9 +40,7 @@ def register(cur, job, claims, seen, *, changed=False):
                 Jsonb(claim),
                 claim["candidate_refs"],
                 list(seen),
-                Jsonb({"contact": "contact_created"})
-                if changed and claim["reason"] == "pending_contact"
-                else None,
+                Jsonb({"contact": wake}) if wake else None,
                 job.get("started_at"),
             ),
         )
@@ -63,13 +67,34 @@ def signal(cur, owner, contacts, evidence):
     for e in evidence:
         ref = f"{e['source_id']}:{e.get('part', 0)}"
         learning_activity.execute(
-            cur, "claim_signal_matches", """UPDATE knowledge_waits SET wake=coalesce(wake,'{}') || jsonb_build_object(%s::text,'contact_evidence')
-            WHERE user_email=%s AND review_until>now() AND contacts && %s::text[] AND source_id<>%s
+            cur, "claim_signal_matches", """UPDATE knowledge_waits SET
+                wake=coalesce(wake,'{}') || jsonb_build_object(%s::text,'contact_evidence'),
+                review_until=CASE WHEN review_until<=now() THEN now()+interval '90 days' ELSE review_until END
+            WHERE user_email=%s AND (review_until>now() OR question_state='quiet')
+              AND (contacts && %s::text[] OR (question_state='quiet' AND question_refs && %s::text[]))
+              AND source_id<>%s
               AND NOT (%s=ANY(seen)) AND NOT coalesce(wake ? %s,false)""",
-            (ref, owner, sorted(refs), e["source_id"], ref, ref),
+            (ref, owner, sorted(refs), sorted(refs), e["source_id"], ref, ref),
         )
         if cur.rowcount:
             logger.info("[learning] claim_matches reason=contact_evidence count=%d", cur.rowcount)
+
+
+def accepted_work(cur, owner, finding, evidence, *, task_id):
+    """Revisit the cited parts and assignee's matching waits. Never infer identity from assignment."""
+    for item in evidence:
+        cur.execute(
+            """UPDATE knowledge_waits SET recheck_identity=true,question_task=%s,
+               admission_after=now(),admission_attempts=0,
+               question_state=CASE WHEN question_state='restored' THEN question_state ELSE 'pending' END,
+               review_until=CASE WHEN review_until<=now() THEN now()+interval '90 days' ELSE review_until END
+               WHERE (user_email,source_id,part)=(%s,%s,%s) AND answer_contact IS NULL
+                 AND (review_until>now() OR question_state IN ('quiet','ignored'))""",
+            (task_id, owner, item["source_id"], item.get("part", 0)),
+        )
+    kind, ref = finding.get("assignee_kind"), finding.get("assignee_ref")
+    if kind in {"contact", "identity"} and ref:
+        signal(cur, owner, [f"{kind}:{ref}"], evidence)
 
 
 def revisit(cur, owner):
@@ -193,7 +218,7 @@ def select(cur, job):
     """Attach an active question, returning false if the receipt only has archived questions."""
     # Direct identity changes and accepted contact edits already wake the receipt.
     cur.execute(
-        """SELECT claim_key,claim,wake,answer_contact,
+        """SELECT claim_key,claim,wake,answer_contact,question_context,
                   (review_until>now() OR answer_contact IS NOT NULL) AS active FROM knowledge_waits
            WHERE (user_email,source_id,part)=(%s,%s,%s)
            ORDER BY active DESC,wake IS NULL,answer_contact IS NULL,checked_at,claim_key LIMIT 1""",
@@ -238,11 +263,21 @@ def finish(cur, job, outcome, seen, claims):
     # or expand the supplied candidates before another source resolves it.
     updated = wait["claim"]
     if len(claims) == 1 and claims[0]["ref"] == updated["ref"]:
+        # A newly useful supporting turn can fall outside the next neighborhood.
+        # Retain only parts actually supplied and still current at commit. A
+        # sibling claim on the same part must not change this claim's support.
+        if outcome == "waiting" and claims[0]["statement"] == updated["statement"]:
+            support = dict.fromkeys(updated["supporting_refs"])
+            support.update(dict.fromkeys(r for r in claims[0]["supporting_refs"] if r in seen))
+            support.pop(updated["ref"], None)
+            updated = {**updated, "supporting_refs": list(support)[:5]}
         updated = {
             **updated,
             "missing": claims[0]["missing"],
             "reason": claims[0]["reason"],
-            "candidate_refs": claims[0]["candidate_refs"] or updated["candidate_refs"],
+            "candidate_refs": claims[0]["candidate_refs"] or (
+                [] if wait.get("clear_candidates") else updated["candidate_refs"]
+            ),
         }
     if outcome == "stale":
         cur.execute(
@@ -255,9 +290,22 @@ def finish(cur, job, outcome, seen, claims):
             (*receipt(job), wait["claim_key"]),
         )
     else:
+        # A screened-out contact match has no bearing on the previous decision.
+        # Retain exact new evidence references for the separate admission pass.
+        refresh = outcome == "waiting" and not wait.get("answer_contact")
+        context = [
+            ref for ref in selected_refs(wait)
+            if ref in seen and wait["wake"][ref] != "unrelated"
+        ]
+        context = list(dict.fromkeys(context + wait.get("question_context", [])))[:4]
         cur.execute(
             """UPDATE knowledge_waits SET wake=nullif(wake-%s::text[],'{}'::jsonb),
                seen=ARRAY(SELECT DISTINCT unnest(seen || %s::text[])),checked_at=%s,claim=%s,contacts=%s,
+               evidence_only=coalesce(%s,evidence_only),
+               question_state=CASE WHEN %s AND question_state<>'restored' THEN %s ELSE question_state END,
+               admission_after=CASE WHEN %s THEN now() ELSE admission_after END,
+               admission_attempts=CASE WHEN %s THEN 0 ELSE admission_attempts END,
+               question_context=CASE WHEN %s THEN %s::text[] ELSE question_context END,
                recheck_identity=CASE WHEN %s THEN false ELSE recheck_identity END
                WHERE (user_email,source_id,part,claim_key)=(%s,%s,%s,%s)""",
             (
@@ -266,6 +314,9 @@ def finish(cur, job, outcome, seen, claims):
                 job["started_at"],
                 Jsonb(updated),
                 updated["candidate_refs"],
+                None if outcome == "skipped" else bool(wait.get("evidence_only")),
+                refresh, "quiet" if wait.get("evidence_only") else "pending",
+                refresh, refresh, refresh, context,
                 outcome != "skipped",
                 *receipt(job),
                 wait["claim_key"],

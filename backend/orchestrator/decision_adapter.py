@@ -2,7 +2,7 @@
 
 import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, TypedDict
 
 import httpx
@@ -27,6 +27,8 @@ class DecisionResult:
     answers: dict[str, str | bool]
     provider: Literal["openchoice", "structured_chat"]
     confidence: float | None = None
+    # Selected class probability for choices, P(yes) for independent booleans.
+    scores: dict[str, float] = field(default_factory=dict)
 
 
 class InvalidDecision(ValueError):
@@ -71,13 +73,18 @@ def _parse_openchoice(
         else:
             answers[key] = value.get("choice")
     answers = _validate_answers(answers, questions)
-    confidence = None
-    if confidence_question is not None:
-        probabilities = raw[confidence_question].get("probabilities")
-        if not isinstance(probabilities, dict):
-            raise InvalidDecision("Missing OpenChoice probabilities")
-        confidence = _probability(probabilities.get(answers[confidence_question]))
-    return DecisionResult(answers, "openchoice", confidence)
+    scores = {}
+    for key, question in questions.items():
+        if question["type"] == "noul":
+            scores[key] = _probability(raw[key]["noul"])
+        elif "probabilities" in raw[key]:
+            distribution = raw[key]["probabilities"]
+            if not isinstance(distribution, dict):
+                raise InvalidDecision("Invalid OpenChoice probabilities")
+            scores[key] = _probability(distribution.get(answers[key]))
+    if confidence_question is not None and confidence_question not in scores:
+        raise InvalidDecision("Missing OpenChoice probabilities")
+    return DecisionResult(answers, "openchoice", scores.get(confidence_question), scores)
 
 
 def _chat_schema(questions: DecisionQuestions, confidence_question: str | None) -> dict[str, Any]:
@@ -108,6 +115,24 @@ class DecisionAdapter:
     timeout: float = 1.0
     api_key: str = ""
 
+    def openchoice(
+        self, state: str, questions: DecisionQuestions, confidence_question: str | None = None,
+        *, trust_env: bool = True,
+    ) -> DecisionResult:
+        """One typed decision, without substituting a chat model on failure."""
+        try:
+            response = httpx.post(
+                self.endpoint,
+                json={"model": self.model, "state": state, "questions": questions},
+                headers={"Authorization": f"Bearer {self.api_key}"} if self.api_key else None,
+                timeout=self.timeout,
+                trust_env=trust_env,
+            )
+            response.raise_for_status()
+            return _parse_openchoice(response.json(), questions, confidence_question)
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+            raise InvalidDecision("OpenChoice unavailable or invalid") from None
+
     def decide(
         self,
         evidence_messages: list[dict[str, str]],
@@ -124,15 +149,8 @@ class DecisionAdapter:
                 ensure_ascii=False,
             ) if len(evidence_messages) > 1 else question
             try:
-                response = httpx.post(
-                    self.endpoint,
-                    json={"model": self.model, "state": state, "questions": questions},
-                    headers={"Authorization": f"Bearer {self.api_key}"} if self.api_key else None,
-                    timeout=self.timeout,
-                )
-                response.raise_for_status()
-                return _parse_openchoice(response.json(), questions, confidence_question)
-            except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+                return self.openchoice(state, questions, confidence_question)
+            except InvalidDecision:
                 pass
 
         from llm_helpers import build_json_schema_response_format

@@ -817,12 +817,282 @@ Outgoing and forwarded messages cannot establish an incoming speaker.
 A question uses the bounded evidence speakers and explicit mentions
 instead of looking up everyone who ever spoke in the group.
 
-Both model passes get the suggestion roles and relevant contact relationships.
+#### Identity evidence at intake
+
+`KNOWLEDGE_INTAKE_REVIEW=true` opts both workers into graph-assisted
+extraction and enables focused review. It defaults to off. This setting
+does not enqueue older completed receipts. The independent
+`KNOWLEDGE_FOCUSED_REVIEW=true` experiment covers pending claims only.
+
+At intake, attach typed speaker and mention links to each source separately.
+Use bounded evidence speakers instead of scanning a group's message history.
+Use the same owner-visible contact discovery as review for a single source.
+In batches share one directory lookup and keep each message's literal links
+local to that part. Rank visible relationships connecting the candidate to
+other relevant contacts before applying the 100-row limit. Filter unavailable
+endpoints again after fitting each request. Prefer linked reply/thread parents within the knowledge
+worker's neighboring evidence budget. Recheck supplied graph links before
+committing a finding. If a link changed, defer the batch for fresh analysis.
+
+Insert new unresolved identity questions with a single initial review wake.
+The existing claim key prevents duplicate wakes. Keep questions off the
+mobile list while the worker is reviewing them. A review of a saved claim
+never registers another initial wake. Pending contact creation follows its
+own contact signal, and existing owner confirmations take precedence.
+
+#### Focused review
+
+By default the worker retains the existing set of up to eight suggestions and
+skips the extra calls. In the experiment, for an unanswered question, first
+locate the disputed reference using the
+original spans, message direction and the saved statement and missing field.
+The intake experiment also supplies up to four linked or neighboring turns
+in the same conversation, with at most 600 characters each. Only the primary
+can supply the disputed expression. This call receives no proposed contact
+list, address book or owner instructions. The saved question may contain a guess.
+Validate the returned expression against its exact span and reuse the result on
+repair. An ungrounded expression, unusable output or insufficient context budget
+leaves the saved suggestions in place. Owner-confirmed answers skip this call.
+
+The controller records a separate reference decision before judging the fact.
+It can use an exact linked mention, an owner rule, a source spelling or the
+original speaker. A clear first-person reading may have an implicit subject.
+The controller needs a known original speaker even then. Matching an expression
+or seeing only one candidate does not grant permission to write.
+
+An independent request gets the proposed statement, primary evidence and
+context spans. It sees neither the contact list nor the reference decision.
+Measure factual support and lasting value separately. A routine request
+can have a known recipient and a well-supported claim. A lasting preference
+can concern an unknown person. Neither score counts as a saved fact.
+Only a reconciled finding with validated citations can be written. A routine,
+contradicted or unasserted vote blocks a write even after reconciliation.
+
+Use this hint to prioritize the corresponding speaker, recipient, literal
+mention or name matches. Keep other discovered participants separate from
+the shortlist. Preserve visible alternatives for contradiction checks. For a
+focused review retain relationship edges incident to the candidates, owner
+or linked actors. Both extraction and reconciliation receive the role context
+and must still establish identity from the original evidence.
+
+For an exact mention or a verified owner naming rule, separate the identity
+of the person from support for the proposition. Both passes check that the
+person was directly involved and cite the primary assertion. For a literal
+token, retain the profiles of all linked participants. Require the exact
+disputed token to identify someone in both cited findings. A mere reporter
+or bystander does not become an additional subject. When a name is covered
+by a unique hard rule, check the author's own wording twice. Quotations,
+qualifications, conflicts and uncertainty leave the question open. Verify
+the rule against current contacts before writing. A name match alone never
+creates a fact.
+
+When a reply or thread provides the context, include direct graph neighbors
+of the owner or speakers whose names appear in the supporting turns.
+These contacts are context only. For resolutions based on clarification the
+two findings must share the original citation and a clarifying turn.
+Recheck visible parent links before saving. Keep the primary and any new
+clarification available across retries.
+
+For a tentative negative on support or lasting value,
+check the proposition again against the supplied exchange without showing
+the first vote or the suggested people. Only matching negative assessments
+can retire a question, and the second must identify a relevant primary span
+and rule out an identity gap. Retain the question if evidence is partial,
+either result is unavailable or the assessments disagree. A missing contact
+is a separate outcome. Clear stale suggestions for that identity and keep
+manual search available. Explicit answers follow the ordinary confirmation
+path.
+
+A competing_people decision must supply two different visible contacts, each
+with a source, span index and short explanation of the connection. Validate
+the references, distinctness and span bounds. These checks do not prove the
+model's interpretation. An incomplete comparison leaves the question open
+with an unclear reference. Only a validated pair can expand the shortlist
+through this extraction response. Other ordinary deferrals are limited to
+the offered candidates. None of these hints authorizes a resolution.
+
+Migration 0147 retains a private example when the owner confirms a contact
+in a question. The pre-answer question, source fingerprint and selected
+contact are saved transactionally with the decision. There is no backfill
+from model decisions. Row policies restrict reads and writes to the owner.
+Removing the learning receipt or contact deletes the corresponding example.
+For local evaluation, `knowledge_review.regression_examples` checks current
+source visibility and returns a replay job and a separate expected reference.
+Keep expected references outside inference. The confirmation identifies a
+person for one question and does not establish a fact or a global alias.
+Never export private examples, prompts or outputs to an evaluation service.
+
+Migration 0147 also distinguishes evidence-only waits from identity questions.
+For a literal, unambiguous linked token in both the question and original
+non-forwarded message, recheck the account's live mapping before hiding the
+question. Only a missing-context wait with no further deferrals qualifies.
+Preserve the claim and normal wake/expiry rules. A subsequent review must
+establish the link again. Never fill in a human answer from this path.
+
+With intake enabled, optionally set `KNOWLEDGE_DECISION_MODEL=openchoice`.
+Use only a trusted gateway. The typed request goes to `LLM_BASE_URL/systemone`
+using `LLM_API_KEY` with environment proxies and redirects disabled. It has a
+four-second timeout and a 12,000-byte state limit. For a fact vote only the proposition,
+primary spans and supporting text are supplied. No candidate profiles, prior
+votes or answer labels are included. An unavailable or invalid response
+provides no vote. Never substitute another model for this check.
+
+With routing disabled ask for a second opinion only when the primary assessment reports a routine
+claim with at least partial support, or insufficient context with uncertain
+value. Skip pending contacts, new clarification signals and confirmed answers.
+Agreement in the same category creates a reversible evidence-only wait. It
+cannot identify a person, create a fact or delete a question. Keep candidate
+signals intact unless a verified literal link narrows them. Otherwise the
+normal review applies. Reassess the decision on the next relevant signal.
+
+#### Decision routing and graph investigation
+
+The separate `KNOWLEDGE_DECISION_ROUTING=true` experiment requires intake
+review and a configured typed model. It runs on unanswered ambiguous or
+missing identity claims without new clarification. It does not rescan
+historical sources. A single repair reuses the investigation. The typed
+endpoint now also receives a compact comparison of up to eight visible
+profiles and bounded context. Use the same trusted private gateway for both
+models. The ordinary review runs when the typed endpoint is unconfigured.
+
+OpenChoice first scores factual support and lasting value separately.
+Only a supported, durable vote scoring at least 0.80 on both may go directly
+to extraction and reconciliation. All other outcomes require a blind Muse
+assessment. A missing score or failed request leaves Muse responsible and
+disables the extra probes. No negative vote alone can hide a question.
+These thresholds govern routing effort. They do not measure observed accuracy.
+
+When the independent primary reference check has no binding, OpenChoice
+chooses a relationship, a distinguishing fact, or earlier conversation
+evidence. Below 0.75 use the bounded combination. Retain the original
+speaker direction. Do not follow a quoted, conflicting or forwarded
+reference. Use only visible contact endpoints for the current owner.
+
+* For a role, follow the speaker's directed edges. Ask about at most 16
+  distinct relationship labels. A plain expression needs one visible match,
+  a score of at least 0.95 and a separate affirmative first-person check at
+  0.90 to make a shadow suggestion immediately. A full 100-edge window
+  cannot establish uniqueness.
+* Rank current claims for the candidate subjects by overlap with primary
+  text before the four-per-subject limit. Keep the existing visibility,
+  validity, independent evidence and premise checks.
+* For a name, check up to 48 previous messages in the same conversation.
+  At most two short, current, non-forwarded matching turns can inform
+  comparison. They have no citation handles. Refresh earlier messages and
+  graph claim versions before applying any effects.
+
+The contact comparator asks an independent yes/no question per candidate.
+A score of at least 0.95 must win in both list orders with every rival at
+most 0.10. A singleton still needs review. Escalations give Muse the
+evidence without the scores or first winner. A selection must cite a literal
+primary phrase. A separate conflict check at 0.90 can veto it. A Muse
+selection among multiple contacts must also survive a blind reversal. Missing
+profiles, excessive alternatives and invalid output cannot select a person.
+Only the route and counts go into review diagnostics. Experimental picks
+cannot remove alternatives, hide questions, write answers or authorize facts.
+Only corroborating background reaches the regular extraction path.
+
+#### Which questions reach the app
+
+Migration 0148 separates a retained claim from permission to show it. Active
+unanswered waits start pending. Archive and restore remain explicit controls.
+The knowledge worker checks one claim between learning batches, after at most
+three learning turns or when idle. Each attempt reserves its own deadline and
+releases the connection before inference. A changed receipt, wake, answer,
+expired question or superseded reservation invalidates the result. Provider
+deferrals delay evaluation without spending the three error attempts.
+
+The controller requires a single name shared by the question and original
+source and two matching live contacts among the saved choices. Forwarded or
+unattributed messages and imported records stay in background investigation.
+Verified links return to identity review. An unresolved contact proposal can
+block asking. Only eligible choices reach the model. A positive first assessment
+gets a second, more conservative check with the same evidence and no first vote.
+Both must find factual support, future usefulness, an unresolved person and a
+question the owner can answer by selecting a contact. Only two action votes
+give the question priority. This changes ordering and visibility only.
+
+Counts, pagination and answer checks share one visibility filter. Show one
+question at a time for the same source part, name and matching contact set.
+Every answer applies only to its own claim. An unrelated contact signal keeps
+the previous assessment. Relevant new evidence reopens review and up to four
+current supporting references inform the next visibility decision. A quiet
+wait can receive a new review window on a contact signal even after its original
+deadline. Accepting a task revisits its exact cited parts and can nominate
+related waits through the assignee. Only the existence of a still-visible
+pending task informs admission. An assignment never proves who the source
+meant. Explicitly archived questions stay archived.
+
+#### Measuring identity separately
+
+For a local snapshot, call `scripts.identity_controls.provider_controls(cur,
+owner, cutoff, limit=200)` inside an owner-bound read-only graph transaction.
+It checks recent non-forwarded Slack messages outside the wait queue against
+their account's visible actor links. The controller receives the exact span.
+Each positive has four counterfactual checks covering forwarding, quotation,
+loss of visibility and link removal. Report the distinct contact count and
+coverage alongside accuracy. These are provider-link checks. They do not
+test span location, the accuracy of the underlying contact mapping, or
+whether the claim should become knowledge.
+
+The offline `question_band` scorer keeps the decision to interrupt separate.
+Only consider optional review when both assessments find an established,
+useful claim and an answerable identity question. Check for one disputed
+name in both the question and the source, at least two matching suggestions,
+and no pending proposal, forwarding or verified resolution. Disagreement
+and missing context stay available for investigation. The scorer cannot
+delete a wait, apply a contact or change app visibility. Evaluate whether
+an active commitment depends on an answer separately from enduring value.
+
+An event participant's exact single-name alias can supply a scoped naming
+option. Conflicting participants block it. For imported records, review can
+consult up to four current, learnable user turns from the original owner's
+thread. Attribution to self requires a citation to a turn in that thread in
+addition to the original record. The import's default subject proves nothing.
+
+From the orchestrator directory, `python -m scripts.identity_benchmark` runs
+only fictional cases using the configured model. Keep the 20 development
+cases and 10 holdout cases separate. The runner uses the worker's two
+structured requests and controller, without database access, graph retrieval,
+reconciliation or persistence. It includes English and Portuguese contrast
+pairs, known links, ambiguous names, quoted and forwarded speech. Expected
+references, support and value labels are available only to the scorer.
+Use `python -m scripts.identity_benchmark --openchoice` to score the same
+synthetic evidence against the typed support and value questions only.
+Use `python -m scripts.identity_benchmark --routed` for the combined decision.
+`python -m scripts.identity_choice_benchmark` tests 60 contact comparisons
+with known answers or deliberate ambiguity. `python -m scripts.identity_graph_benchmark`
+tests the same 12 role expressions with and without a synthetic speaker
+graph. Run the latter with graph database settings unset. It supplies the
+located expression and tests the routing and graph walk, excluding locator
+accuracy, SQL retrieval, fact validation and persistence.
+
+Report correct references over known positives, false links over negatives,
+correct abstentions, invalid responses, support and value agreement. A wrong
+person and a missed match are separate errors. Keep open questions without
+labels as coverage only. Historical automatic findings test agreement with
+the previous system. Their subject might differ from the disputed person.
+Count only an independent answer as an accuracy label. Keep these measures
+separate from validated findings, retired questions and actual writes.
+
+A non-forwarded outgoing direct message can supply a `direct_peer` from its
+account's conversation or selected Slack peer and current readable identity
+link. The recipient is context only. A peer link never establishes the speaker
+or the subject of a third-party statement. Prioritize candidate relationships
+and show edges only when both endpoint profiles fit in the review context.
 A graph role alone cannot establish who a statement concerns. Keep these
 suggestions live on the review screen. Recheck candidate links before writing
 a resolution and keep the question open if the supporting context changed.
 
-Only extraction returns a wait decision. Reconciliation checks the proposed
+The extraction stage owns the initial wait decision. For an exact reference
+the controller derives the decision from the separate factual assessment.
+An incomplete primary with a linked token requires a supported lasting
+attribute, meaningful experience, decision or commitment. A routine-only
+assessment without a finding gets an independent exchange check. Require
+another routine-only result pointing at the same primary span and no
+remaining identity gap before retiring it.
+
+Reconciliation checks the proposed
 knowledge and keeps supporting citations for existing facts. An empty result,
 renewed ambiguity, a controller rejection and a protected write are distinct
 outcomes. Reconciliation distinguishes supported, existing, ambiguous and
@@ -837,7 +1107,7 @@ active, signalled and outside a live lease.
 
 ### What a saved question can establish
 
-For an open identity question the first pass retrieves a bounded set of
+For an open identity question extraction retrieves a bounded set of
 current facts by candidate and linked speaker from the graph. The lookup
 checks the account, read grants and current premises. It considers at most
 four recent facts per subject and 80 total. The prompt includes up to two
@@ -852,7 +1122,10 @@ The response schema omits unavailable grounds such as an owner answer when
 none was supplied. For pending contacts, return the visible contact proposal
 statuses citing this exact source revision. An empty list means no visible
 proposal, and a proposal may concern another person on the same source.
-Neither establishes a person's identity. The identity_context log includes
+Neither establishes a person's identity. When the check finds no pending
+proposal, the review schema excludes `pending_contact` from renewed deferrals.
+Only other supplied source parts can be listed as supporting references.
+The identity_context log includes
 counts, proposal availability and requested effort without personal content.
 
 When both passes identify the same person through a literal multi-part
@@ -871,7 +1144,11 @@ users and matches confined to another workspace supply no such link.
 
 The original source is mandatory. The previous classification and tentative
 statement describe what was missing at the time. Reconsider them against
-current evidence. Ask for a single fact with a structured identity_basis.
+current evidence. For messages, compare timestamp instants across UTC offsets
+while requiring unchanged text, authorship, forwarding and attachment state.
+For a renewed deferral of the same assertion, keep up to five distinct supporting
+parts, retaining earlier evidence first. New support must have been supplied to
+the review and remain current at commit. Ask for a single fact with a structured identity_basis.
 A request to review a fact never authorizes creating a contact or carrying
 out a task. A first-person self-report may use the original speaker reference.
 Forwarded messages have no such reference. A quotation or a person mentioned

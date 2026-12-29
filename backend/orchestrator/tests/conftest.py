@@ -201,3 +201,12 @@ def isolated_llm_admission():
     yield
     with llm_admission._LOCK:
         llm_admission._STATES.clear()
+
+
+@pytest.fixture
+def unidentified_reference(monkeypatch):
+    """Existing review fixtures start with no hint about the disputed person."""
+    monkeypatch.setattr(
+        "knowledge_review_focus.call_llm_json",
+        lambda *args, **kwargs: {"role": "unclear", "span_index": 0, "expression": ""},
+    )

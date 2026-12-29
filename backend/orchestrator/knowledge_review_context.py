@@ -31,11 +31,18 @@ may now identify the person. Do not propose contact edits or unrelated facts.
 A pending_contact label does not mean someone is creating a contact. The
 contact_proposals field describes visible proposals citing this source, if checked.
 Even an accepted proposal can concern somebody else. Recheck the named person.
+If you still need to defer, classify the remaining uncertainty from scratch.
+Use pending_contact only for a matching pending proposal. Use missing_identity
+when the person has no identifiable match, and ambiguous_person when the
+referent is unclear. Return only plausible candidates for this one reference.
+List useful supporting turns separately from the primary ref.
 Use candidate_background only to compare people against distinguishing details
 in this exchange. It is not evidence for the claim. Do not copy background
 facts into the finding. Do not count unrelated participants as competing people.
 Use competing_people only when at least two people genuinely fit the same
-reference. If deferring, describe the specific missing link in the deferred
+reference. Identify the distinguishing evidence still needed. A speaker,
+recipient and a person being discussed can be three different people.
+If deferring, describe the specific missing link in the deferred
 claim's missing field, without guessing or making up a question about a new fact.
 First check whether identifying a person would actually establish a durable
 fact. A missing topic, unresolved task reference, casual acknowledgment or
@@ -79,13 +86,28 @@ primary evidence itself does not support a durable fact. Never discard an otherw
 supported claim because identity remains open."""
 
 
+INTAKE = """Review identity and the proposed fact separately for each source. The original
+speaker, addressed recipient and person being discussed can be different. Only an exact
+direct_mentions token identifies its linked person. Use original_speaker_ref for clear
+first-person speech, including an implicit subject. Never transfer it to quoted speech.
+Read linked replies and thread parents before interpreting short answers. The source's
+participant_context describes graph roles, not proof of identity. direct_peer is the
+recipient of an outgoing direct message. Other speakers, attendance and name matches
+are clues, never permission to guess. An incomplete_roster may omit competing people.
+Check names against owner rules, conflicting
+spellings and relationships. Never apply one source's links to another source.
+Before deferring, assume the person were known. Would the cited statement establish
+a lasting fact? Only ask about identity when that would unlock a specific useful claim.
+Do not defer ordinary coordination, unasserted speculation or a missing topic."""
+
+
 def annotate(sources, primary, context):
     """Expose typed, authorized refs. Never identify forwarded or unknown authors."""
     people = {p["identity_id"]: p for p in context.get("people", [])}
     supplied = {s["ref"] for s in sources}
     for source in sources:
         meta = source["metadata"]
-        if source["ref"] == primary["ref"]:
+        if primary and source["ref"] == primary["ref"]:
             if links := context.get("review_mentions"):
                 meta["direct_mentions"] = links
             for key, ref in primary.get("review_links", {}).items():
@@ -101,6 +123,61 @@ def annotate(sources, primary, context):
             person = people.get(meta.get("identity_id"))
             if person and not person.get("is_self"):
                 meta["original_speaker_ref"] = "identity:" + person["identity_id"]
+
+
+def annotate_intake(sources, rows, context, visible):
+    """Scope verified links to the original source part even inside a mixed batch."""
+    annotate(sources, None, context)
+    supplied = {s["ref"] for s in sources}
+    roles = {r["ref"]: r for r in context.get("source_roles", [])}
+    by_ref = {r["ref"]: r for r in rows}
+    for source in sources:
+        ref = source["ref"]
+        if ref not in roles:
+            continue
+        meta = source["metadata"]
+        for key, target in by_ref[ref].get("review_links", {}).items():
+            if target in supplied:
+                meta[key] = target
+        if mentions := [
+            m
+            for m in roles[ref]["mentions"]
+            if m["subject_ref"] == "self" or m["subject_ref"] in visible
+        ]:
+            meta["direct_mentions"] = mentions
+        if actors := [a for a in roles[ref]["actors"] if a["contact_ref"] in visible]:
+            meta["participant_context"] = actors
+
+
+def project_intake(request):
+    """Keep only references whose profiles and source parts survived both budgets."""
+    ctx = request["context"]
+    contacts = {c["subject_ref"] for c in ctx.get("contacts", [])}
+    speakers = {p["subject_ref"] for p in ctx.get("people", [])}
+    supplied = {s["ref"] for s in request["sources"]}
+    sources = []
+    for source in request["sources"]:
+        meta = dict(source.get("metadata", {}))
+        for key in ("reply_to_ref", "thread_parent_ref"):
+            if meta.get(key) not in supplied:
+                meta.pop(key, None)
+        if meta.get("sender_contact_ref") not in contacts:
+            meta.pop("sender_contact_ref", None)
+        if meta.get("original_speaker_ref") not in speakers | {"self"}:
+            meta.pop("original_speaker_ref", None)
+        for key, field in (("participant_context", "contact_ref"), ("direct_mentions", "subject_ref")):
+            if key in meta:
+                kept = [row for row in meta[key] if row[field] in contacts or row[field] == "self"]
+                if len(kept) != len(meta[key]):
+                    meta["incomplete_roster"] = True
+                meta[key] = kept
+        sources.append({**source, "metadata": meta})
+    request["sources"] = sources
+    if "contact_relationships" in ctx:
+        ctx["contact_relationships"] = [
+            edge for edge in ctx["contact_relationships"]
+            if {edge["from_ref"], edge["to_ref"]} <= contacts
+        ]
 
 
 def decision_basis(result, payload):

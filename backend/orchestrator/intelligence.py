@@ -382,9 +382,12 @@ def whatsapp_mentions(text):
 @bounded_graph_reads()
 def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only=False):
     """Bound related retrieval, including dismissed proposals and completed tasks."""
+    import knowledge_review_focus
+
     query = _query(extra_text or " ".join(r["text"] for r in batch))
     identities = list({r["payload"].get("identity_id") for r in batch} - {None})
     reviewing = any(r.get("pending_claim") for r in batch)
+    intake = knowledge_review_focus.intake_enabled() and not reviewing and graph_tasks.enabled()
     conversations = list({r["payload"].get("conversation_id") for r in batch} - {None})
     with get_conn() as conn, conn.cursor() as cur:
         graph_projects.bind(cur,owner)
@@ -444,7 +447,7 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
             # For a saved claim, use speakers from the bounded evidence batch,
             # explicit mentions and graph endpoints. Avoid scanning every past
             # message in a group to discover unrelated participants.
-            (identities, [] if reviewing else conversations, owner, identities),
+            (identities, [] if reviewing or intake else conversations, owner, identities),
         )
         people = [dict(r) for r in cur.fetchall()]
         # Mention targets need not have sent a message in the conversation.
@@ -465,10 +468,31 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
         owner_ids = None
         contact_proposals = None
         review_mentions = []
-        if not extra_text and reviewing:
+        source_roles = []
+        if not extra_text and (reviewing or intake):
             import knowledge_naming
             import knowledge_review_people
 
+            primaries = [r for r in batch if not r.get("supporting")]
+            if intake:
+                # Bound directory lookup to one cohort per batch. Graph expansions
+                # for unresolved batch members run on their own review turn.
+                if len(primaries) > 1:
+                    import contact_names
+
+                    words = set().union(*(knowledge_naming._words(r["text"]) for r in primaries))
+                    review_ids.update(c["contact_id"] for c in contact_names.cohort(cur, owner, words))
+                for primary in primaries:
+                    mentions = knowledge_review_people.slack_links(cur, owner, primary)
+                    actors = knowledge_naming.source_contacts(cur, owner, primary) if len(primaries) == 1 else []
+                    review_ids.update(c["contact_id"] for c in actors)
+                    review_ids.update(m["subject_ref"].removeprefix("contact:") for m in mentions
+                                      if m["subject_ref"] != "self")
+                    source_roles.append({
+                        "ref": primary["ref"], "mentions": mentions,
+                        "actors": [{"contact_ref": contact_ref(c["contact_id"]), "reasons": c["reasons"]}
+                                   for c in actors],
+                    })
             for source in batch:
                 if source.get("pending_claim") and not source.get("confirmed_wait_ref"):
                     discovered.extend(knowledge_naming.review_contacts(cur, owner, source))
@@ -505,12 +529,15 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
         learning_activity.execute(
             cur, "context_contacts",
             """SELECT contact_id, display_name, aliases, birthday, birthday_month, birthday_day, tags, comments FROM contacts
-            WHERE contact_id = ANY(%s) OR to_tsvector('simple', display_name) @@ to_tsquery('simple', %s)
+            WHERE owner_email=%s AND (
+                contact_id = ANY(%s) OR to_tsvector('simple', display_name) @@ to_tsquery('simple', %s))
             ORDER BY (contact_id=ANY(%s)) DESC,(contact_id=ANY(%s)) DESC,
                 (contact_id=ANY(%s)) DESC,contact_id LIMIT 40""",
-            (contact_ids, query, answers, list(review_ids), contact_ids),
+            (owner, contact_ids, query, answers, list(review_ids), contact_ids),
         )
         contacts = [dict(r) for r in cur.fetchall()]
+        endpoints = [c["contact_id"] for c in contacts]
+        relationship_args = [endpoints, endpoints]
         relationships = f"""SELECT relationship_id,from_contact_id,to_contact_id,relationship_type,reciprocal_type
             FROM {graph_contacts.RELATIONSHIPS} WHERE from_contact_id=ANY(%s) OR to_contact_id=ANY(%s)
             ORDER BY relationship_id LIMIT 100"""
@@ -520,17 +547,27 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
                 WHERE subject_kind='contact' AND object_kind='contact' AND qualifiers ? 'relationship_id'
                   AND (qualifiers->>'from_contact_id'=ANY(%s) OR qualifiers->>'to_contact_id'=ANY(%s))
             """)
+            order = "relationship_id"
+            if knowledge_review_focus.intake_enabled() and review_ids:
+                # Rank inside the readable result before LIMIT. A high-degree
+                # owner should not crowd out links among actual participants.
+                targets = sorted(review_ids - (owner_ids or set()))
+                order = """((qualifiers->>'from_contact_id'=ANY(%s) AND qualifiers->>'to_contact_id'=ANY(%s))
+                        OR (qualifiers->>'to_contact_id'=ANY(%s) AND qualifiers->>'from_contact_id'=ANY(%s))) DESC,
+                    (qualifiers->>'from_contact_id'=ANY(%s) OR qualifiers->>'to_contact_id'=ANY(%s)) DESC,
+                    relationship_id"""
+                relationship_args.extend([targets, endpoints, targets, endpoints, targets, targets])
             relationships = f"""
                 SELECT qualifiers->>'relationship_id' AS relationship_id,
                        qualifiers->>'from_contact_id' AS from_contact_id,
                        qualifiers->>'to_contact_id' AS to_contact_id,
                        qualifiers->>'relationship_type' AS relationship_type,
                        qualifiers->>'reciprocal_type' AS reciprocal_type
-                FROM ({visible}) r ORDER BY relationship_id LIMIT 100"""
+                FROM ({visible}) r ORDER BY {order} LIMIT 100"""
         learning_activity.execute(
             cur, "context_contact_relationships",
             relationships,
-            ([c["contact_id"] for c in contacts], [c["contact_id"] for c in contacts]),
+            tuple(relationship_args),
         )
         contact_relationships = [dict(r) for r in cur.fetchall()]
         related_contact_ids = list(
@@ -540,19 +577,24 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
             learning_activity.execute(
                 cur, "context_relationship_contacts",
                 """SELECT contact_id,display_name,aliases,birthday,birthday_month,birthday_day,tags,comments
-                FROM contacts WHERE contact_id=ANY(%s) ORDER BY contact_id LIMIT 100""",
-                (related_contact_ids,),
+                FROM contacts WHERE owner_email=%s AND contact_id=ANY(%s) ORDER BY contact_id LIMIT 100""",
+                (owner, related_contact_ids),
             )
             contacts = list(
                 {c["contact_id"]: c for c in contacts + [dict(r) for r in cur.fetchall()]}.values()
             )
+            visible_endpoint_ids = {c["contact_id"] for c in contacts}
+            contact_relationships = [
+                edge for edge in contact_relationships
+                if {edge["from_contact_id"], edge["to_contact_id"]} <= visible_endpoint_ids
+            ]
         naming_options = []
         primary = [r for r in batch if not r.get("supporting")]
         if not extra_text and len(primary) == 1 and contacts:
             import knowledge_naming
 
             naming_options = knowledge_naming.choices(cur, owner, primary[0], contacts)
-            if naming_options or primary[0].get("pending_claim"):
+            if naming_options or primary[0].get("pending_claim") or intake:
                 own = owner_ids
                 if own is None:
                     cur.execute("""SELECT contact_id FROM contacts c WHERE contact_id=ANY(%s)
@@ -808,6 +850,7 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
     return {
         "entities": entities,
         "source_context": batch,
+        "source_roles": source_roles,
         "naming_options": naming_options,
         **({"contact_proposals": contact_proposals} if contact_proposals is not None else {}),
         "review_mentions": [m for m in review_mentions if m["subject_ref"] == "self"
@@ -828,6 +871,19 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
         "graph_sources": graph_sources,
         "message_links": message_links,
     }
+
+
+def _same_message_instant(saved, current):
+    """PostgreSQL serializes timestamptz using the reading session's time zone."""
+    if saved == current:
+        return True
+    if not isinstance(saved, str) or not isinstance(current, str):
+        return False
+    try:
+        left, right = datetime.fromisoformat(saved), datetime.fromisoformat(current)
+    except ValueError:
+        return False
+    return left.tzinfo is not None and right.tzinfo is not None and left == right
 
 
 def _current(cur, row, owner, *, lock=True):
@@ -884,8 +940,6 @@ def _current(cur, row, owner, *, lock=True):
     if current and row["kind"] == "message":
         semantic_fields = {
             "text",
-            "sent_at",
-            "effective_at",
             "deleted",
             "outgoing",
             "forwarded",
@@ -895,6 +949,9 @@ def _current(cur, row, owner, *, lock=True):
         }
         return not current["payload"].get("excluded") and all(
             current["payload"].get(k) == row["payload"].get(k) for k in semantic_fields
+        ) and all(
+            _same_message_instant(row["payload"].get(k), current["payload"].get(k))
+            for k in ("sent_at", "effective_at")
         )
     return bool(
         current and current["fingerprint"] == row["fingerprint"] and not current["excluded"]
@@ -1139,6 +1196,10 @@ def apply_batch(owner, run, batch, context, findings, *, review=False, advance_r
         }
         with learning_activity.stage("commit_check_evidence"):
             current = {r["source_id"] for r in evidence_rows if r["source_id"] in cited_ids and _current(cur, r, owner)}
+            if findings and context.get("source_roles"):
+                import knowledge_review_people
+
+                knowledge_review_people.check_intake(cur, owner, batch, context)
         tasks = {t["todo_id"]: t for t in context.get("tasks", [])}
         for f in findings:
             if any(e["source_id"] not in current for e in f["evidence"] + f.get("review_evidence", [])):
@@ -1886,6 +1947,10 @@ def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None, ev
                     VALUES (%s,%s,'changed',%s)""",
                     (ident, owner, Jsonb(row["evidence"])),
                 )
+        if accept and row["kind"] in {"task", "task_change"} and f.get("requested_status") not in {"completed", "cancelled"}:
+            import knowledge_waits
+
+            knowledge_waits.accepted_work(cur, owner, f, row["evidence"], task_id=ident)
         cur.execute(
             f"""UPDATE {graph_projects.PROPOSALS} SET status = %s, accepted_id = %s,
             resolved_at = NOW() WHERE proposal_id = %s""",

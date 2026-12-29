@@ -88,6 +88,16 @@ def run():
             WHERE claim_key='review'""")
         conn.commit()
     run_pending_migrations()
+    import knowledge_question_admission
+
+    with as_viewer(owner), db.get_conn() as conn:
+        # Admission can run alongside a scheduled identity review without
+        # completing it or changing the learning receipt.
+        cur = conn.cursor()
+        pending = knowledge_question_admission.reserve(cur, owner)
+        assert pending and pending["question_state"] == "pending" and pending["recheck_identity"]
+        assert knowledge_question_admission.save(cur, pending, "no_target")
+        conn.rollback()
     with db.get_conn() as conn:
         assert [
             x["recheck_identity"]
@@ -343,7 +353,7 @@ def _review_message_links(owner, other):
         ]
         assert roles == [
             {("jo1", "sender")},
-            {("jo1", "reply_author"), ("jo1", "nearby_speaker")},
+            {("jo1", "direct_peer"), ("jo1", "reply_author"), ("jo1", "nearby_speaker")},
             {("jo1", "nearby_speaker")},
         ]
         claim = {
@@ -388,7 +398,7 @@ def _review_message_links(owner, other):
         )
         primary["pending_claim"] = claim
         assert context["review_candidates"] == [
-            {"contact_ref": "contact:jo1", "reasons": ["nearby_speaker", "reply_author"]}
+            {"contact_ref": "contact:jo1", "reasons": ["direct_peer", "nearby_speaker", "reply_author"]}
         ]
         conn.execute("RESET ROLE")
         conn.execute(

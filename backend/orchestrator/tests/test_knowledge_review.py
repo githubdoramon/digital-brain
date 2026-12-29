@@ -24,14 +24,14 @@ from tests.test_intelligence import (  # noqa: F401
 )
 from tests.test_knowledge_waits import chat
 
+pytestmark = pytest.mark.usefixtures("unidentified_reference")
+
 
 @pytest.fixture
 def review(database, monkeypatch):
     setup_owner(database)
     monkeypatch.setattr(db, "get_conn", database)
     with database() as conn:
-        conn.execute("ALTER TABLE contacts ADD COLUMN owner_email text")
-        conn.execute("UPDATE contacts SET owner_email=%s", (OWNER,))
         conn.execute(
             "INSERT INTO contacts(contact_id,display_name,owner_email) VALUES ('two','Alex Grey',%s),('private','Alex Stone',%s)",
             (OWNER, OTHER),
@@ -46,6 +46,9 @@ def review(database, monkeypatch):
         lambda *a, **k: {"findings": [], "deferred_claims": [claim]},
     )
     assert jobs.process_once([OWNER])
+    # These API and answer tests start with a previously surfaced question.
+    with database() as conn:
+        conn.execute("UPDATE knowledge_waits SET question_state='restored'")
     app = FastAPI()
     app.include_router(create_knowledge_router())
     user = {"email": OWNER}
@@ -56,9 +59,59 @@ def review(database, monkeypatch):
 URL = "/mobile/knowledge/questions"
 
 
+@pytest.mark.parametrize("lock", [False, True])
+def test_message_revision_survives_timezone_change_only(database, lock):
+    import intelligence
+    from tests.test_intelligence import FUTURE, ingest
+
+    setup_owner(database)
+    ingest(database, sent="2026-01-03T12:00:00+00:00", forwarded=True)
+    row = intelligence.next_batch(OWNER, FUTURE)[0]
+    with database() as conn:
+        conn.execute("SET LOCAL TIME ZONE 'Asia/Kathmandu'")
+        assert intelligence._current(conn.cursor(), row, OWNER, lock=lock)
+        for field, value in (
+            ("sent_at", "2026-01-03T12:00:00.000001+00:00"),
+            ("effective_at", "2026-01-03T12:00:00"),
+            ("effective_at", "invalid"),
+            ("text", "Changed content"),
+            ("forwarded", False),
+            ("identity_id", "someone-else"),
+        ):
+            changed = {**row, "payload": {**row["payload"], field: value}}
+            assert not intelligence._current(conn.cursor(), changed, OWNER, lock=lock)
+
+
+def test_review_prioritizes_candidate_edges_and_keeps_only_visible_pairs():
+    from intelligence_context import compact_context
+
+    context = {
+        "source_context": [{"pending_claim": {"reason": "ambiguous_person"}, "payload": {}}],
+        "contacts": [
+            {"contact_id": "owner", "display_name": "Owner", "is_owner": True},
+            *[{"contact_id": str(i), "display_name": "Person " + str(i)} for i in range(80)],
+        ],
+        "contact_relationships": [
+            {"relationship_id": str(i), "from_contact_id": str(i), "to_contact_id": "owner",
+             "relationship_type": "Friend", "reciprocal_type": "Friend"}
+            for i in range(80)
+        ],
+    }
+    result = compact_context(context, extraction=True, query="Person", anchors={"contact:79"})
+    visible = {r["contact_id"] for r in result["contacts"]}
+    links = result["contact_relationships"]
+    assert links[0]["from_ref"] == "contact:79"
+    assert all({r["from_contact_id"], r["to_contact_id"]} <= visible for r in links)
+    assert len(visible) < len(context["contacts"])
+
+
 @pytest.mark.parametrize("match", [True, False])
 def test_answer_requires_same_contact_and_validated_evidence(review, database, monkeypatch, match):
     client, user, ref = review
+    monkeypatch.setattr(
+        "knowledge_review_focus.locate",
+        lambda *args: pytest.fail("Confirmed answers must skip reference discovery"),
+    )
     page = client.get(URL).json()
     assert page["active"] == 1 and page["archived"] == 0
     q = page["question"]
@@ -182,8 +235,8 @@ def test_verified_author_supports_only_original_incoming_messages(
 def test_sibling_questions_share_navigation_but_keep_independent_answers(review, database):
     client, _, _ = review
     with database() as conn:
-        conn.execute("""INSERT INTO knowledge_waits(user_email,source_id,part,claim_key,claim,contacts)
-            SELECT user_email,source_id,part,'sibling',claim || '{"statement":"Sam likes puzzles.","missing":"Which Sam?","candidate_refs":[]}', '{}'
+        conn.execute("""INSERT INTO knowledge_waits(user_email,source_id,part,claim_key,claim,contacts,question_state)
+            SELECT user_email,source_id,part,'sibling',claim || '{"statement":"Sam likes puzzles.","missing":"Which Sam?","candidate_refs":[]}', '{}','restored'
             FROM knowledge_waits""")
     counts = client.get(URL + "?counts_only=true").json()
     assert counts["active"] == 2 and counts["question"] is None
@@ -234,6 +287,34 @@ def test_recheck_respects_archive_and_sweep_limit(review, database):
         )
 
 
+@pytest.mark.parametrize("proposals", [None, [], ["accepted"], ["pending"]])
+@pytest.mark.parametrize("has_reply", [False, True])
+def test_review_deferral_choices_follow_available_evidence(monkeypatch, proposals, has_reply):
+    sources = [{"ref": "1:0", "metadata": {}, "text_spans": ["They enjoy chess."]}]
+    if has_reply:
+        sources.append({"ref": "2:0", "metadata": {}, "text_spans": ["Which club?"]})
+    payload = {
+        "knowledge_only": True, "pending_claim": deferred("1:0", "pending_contact")["deferred_claims"][0],
+        "primary_refs": ["1:0"], "sources": sources, "context": {},
+    }
+    if proposals is not None:
+        payload["contact_proposals"] = proposals
+    payload["pending_claim"]["supporting_refs"] = ["1:0", "2:0", "2:0", "3:0"]
+
+    def extract(body, **kwargs):
+        assert json.loads(body)["pending_claim"]["supporting_refs"] == (["2:0"] if has_reply else [])
+        fields = kwargs["response_format"]["json_schema"]["schema"]["$defs"]["DeferredClaim"]["properties"]
+        assert ("pending_contact" in fields["reason"]["enum"]) == (proposals is None or "pending" in proposals)
+        if has_reply:
+            assert fields["supporting_refs"]["items"]["enum"] == ["2:0"]
+        else:
+            assert fields["supporting_refs"]["maxItems"] == 0
+        return {"findings": [], "deferred_claims": [], "wait_outcome": "waiting"}
+
+    monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
+    intelligence_model._ask_validated(payload, phase="Extract one pending claim")
+
+
 def test_pending_review_keeps_competing_contacts_and_reports_model_wait(database, monkeypatch):
     import intelligence
     from tests.test_intelligence import FUTURE, ingest
@@ -260,9 +341,12 @@ def test_pending_review_keeps_competing_contacts_and_reports_model_wait(database
     monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
     context, items = intelligence_model.analyze(OWNER, batch, knowledge_only=True)
     assert not items
-    assert context["wait_review"] == {
+    expected = {
         "decision": "waiting", "stage": "model", "visible_candidates": 2, "linked_sender": True,
     }
+    if intelligence_model.knowledge_review_focus.enabled():
+        expected.update(reference_basis="unresolved", fact_support="unknown", fact_value="unknown")
+    assert context["wait_review"] == expected
 
 
 @pytest.mark.parametrize("origin", ["explicit_alias", "preference", "disagree", "imported", "conflict", "other", "revoked",
@@ -573,6 +657,10 @@ def test_graph_roles_survive_both_passes_and_do_not_override_disagreement(
     from tests.test_intelligence import FUTURE, ingest
 
     setup_owner(database)
+    monkeypatch.setattr(
+        "knowledge_review_focus.call_llm_json",
+        lambda *a, **kw: {"role": "author", "span_index": 0, "expression": "I"},
+    )
     ingest(database, body="I enjoy puzzles.", outgoing=False, forwarded=False)
     with database() as conn:
         conn.execute("UPDATE messaging_identities SET contact_id='alex' WHERE NOT is_self")
@@ -829,6 +917,10 @@ def test_review_speaker_and_indecision(
     assert calls == ([False, True] if expected else [False])
     assert bool(items) == expected
     assert context["wait_outcome"] == ("resolved" if expected else "waiting")
+    import knowledge_review_focus
+
+    if decision == "unsupported" and knowledge_review_focus.enabled():
+        basis = "missing_context"
     assert f"reason={reason} kind=message basis={basis}" in caplog.text
     assert all(
         body not in line
@@ -960,7 +1052,7 @@ def test_literal_name_without_option_number(
         if "naming_options" in request:
             result["naming_choice"] = choice
         if "candidates" not in request:
-            assert kwargs["reasoning_effort"] == "medium"
+            assert kwargs["reasoning_effort"] == ("low" if "reference_focus" in request else "medium")
             bases = kwargs["response_format"]["json_schema"]["schema"]["properties"][
                 "identity_basis"
             ]["enum"]
@@ -1056,6 +1148,7 @@ def test_poll_after_work_preserves_pause(monkeypatch, paused):
     monkeypatch.setattr(jobs.db, "GRAPH_TASK_SCHEMA", "brain_graph")
     monkeypatch.setattr(jobs.llm_admission, "provider_paused", lambda: paused)
     monkeypatch.setattr(jobs, "_refill_reviews", lambda owners: False)
+    monkeypatch.setattr(jobs.knowledge_question_admission, "process", lambda owner: False)
 
     def work(owners):
         calls.append(owners)
@@ -1075,10 +1168,15 @@ def test_poll_after_work_preserves_pause(monkeypatch, paused):
     assert polls == [("knowledge", 10)]
 
 
-@pytest.mark.parametrize("cite_token", [True, False])
-def test_direct_mention_needs_cited_primary_span(review, database, monkeypatch, cite_token):
+@pytest.mark.parametrize("cite_token,routine", [(True, False), (False, False), (True, True)])
+def test_direct_mention_needs_cited_primary_span(review, database, monkeypatch, cite_token, routine):
     import intelligence
+    import knowledge_review_decisions as decisions
     import knowledge_review_people
+
+    monkeypatch.setenv("KNOWLEDGE_FOCUSED_REVIEW", "true")
+    vote = decisions.Proposition("partial", "routine") if routine else decisions.Proposition("supported", "durable")
+    monkeypatch.setattr(decisions, "assess", lambda *args: vote)
 
     row = {
         "ref": "1:0",
@@ -1095,6 +1193,15 @@ def test_direct_mention_needs_cited_primary_span(review, database, monkeypatch, 
         },
     }
     link = {"token": "<@UEXAMPLE>", "subject_ref": "contact:alex"}
+    monkeypatch.setattr(
+        "knowledge_review_focus.locate",
+        lambda *args: {
+            "role": "named_person",
+            "expression": link["token"],
+            "span_index": 0,
+            "usage": "plain",
+        },
+    )
     real = intelligence.context_for
 
     def with_links(*args, **kwargs):
@@ -1105,6 +1212,7 @@ def test_direct_mention_needs_cited_primary_span(review, database, monkeypatch, 
     def extract(body, **kwargs):
         request = json.loads(body)
         assert request["sources"][0]["metadata"]["direct_mentions"] == [link]
+        assert "review_identity" not in request["context"]
         item = {
             **finding(row),
             "subject_ref": "contact:alex",
@@ -1118,6 +1226,11 @@ def test_direct_mention_needs_cited_primary_span(review, database, monkeypatch, 
             ],
         }
         if "candidates" not in request:
+            if "reference_focus" in request:
+                props = kwargs["response_format"]["json_schema"]["schema"]["properties"]
+                assert "fact_support" in props and "wait_outcome" not in props
+                assert kwargs["temperature"] == 0
+                return {"findings": [item], "fact_support": "lasting_attribute" if routine else "supported"}
             assert (
                 "direct_mention"
                 in kwargs["response_format"]["json_schema"]["schema"]["properties"][
@@ -1133,7 +1246,242 @@ def test_direct_mention_needs_cited_primary_span(review, database, monkeypatch, 
 
     monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
     ctx, items = intelligence_model.analyze(OWNER, [row], knowledge_only=True)
-    assert bool(items) == cite_token
-    assert ctx["wait_review"]["stage"] == ("validated" if cite_token else "missing_cited_mention")
+    assert bool(items) == (cite_token and not routine)
+    if routine:
+        assert ctx["wait_outcome"] == "waiting"
+        assert ctx["wait_review"]["stage"] == "fact_disagreement"
+    else:
+        assert ctx["wait_review"]["stage"] == ("validated" if cite_token else "missing_cited_mention")
     monkeypatch.setattr(knowledge_review_people, "slack_links", lambda *_: [])
     assert not knowledge_review_people.context_current(None, OWNER, row, ctx)
+
+
+def test_private_control_uses_prior_question_and_excludes_revised_source(review, database):
+    import knowledge_review
+
+    client, _, ref = review
+    q = client.get(URL).json()["question"]
+    assert (
+        client.post(
+            URL, json={**q, "action": "confirm", "contact_id": "two", "display_name": "Alex Grey"}
+        ).status_code
+        == 200
+    )
+    with database() as conn:
+        cur = conn.cursor()
+        assert list(knowledge_review.regression_examples(cur, OTHER)) == []
+        conn.execute("DELETE FROM knowledge_waits")
+        ((job, label),) = knowledge_review.regression_examples(cur, OWNER)
+        assert label == "contact:two"
+        assert job["wait"]["claim"]["ref"] == ref
+        assert job["wait"]["claim"]["candidate_refs"] == ["contact:alex", "contact:two"]
+        assert set(job["wait"]) == {"claim", "wake"}
+        conn.execute("UPDATE conversation_messages SET content='Revised source.'")
+        assert list(knowledge_review.regression_examples(cur, OWNER)) == []
+        conn.execute("DELETE FROM contacts WHERE contact_id='two'")
+        assert conn.execute("SELECT count(*) n FROM knowledge_review_answers").fetchone()["n"] == 0
+
+
+@pytest.mark.parametrize("case", ["valid", "quoted", "second_rejects", "wrong", "revoked"])
+def test_scoped_name_rule_requires_consistent_evidence(review, database, monkeypatch, case):
+    import knowledge_review_people
+
+    _, _, ref = review
+    monkeypatch.setenv("KNOWLEDGE_FOCUSED_REVIEW", "true")
+    with database() as conn:
+        conn.execute(
+            """INSERT INTO user_facts(fact_id,user_email,fact_mode,rule_type,rule_payload)
+            VALUES('rule',%s,'hard_rule','entity_alias','{"alias_text":"Alex","target_text":"Alex Carter"}')""",
+            (OWNER,),
+        )
+        question = conn.execute("SELECT claim FROM knowledge_waits").fetchone()["claim"]
+    job = {
+        "user_email": OWNER,
+        "source_id": int(ref.split(":")[0]),
+        "part": 0,
+        "wait": {"claim": question, "wake": {"contact": "identity_review"}},
+    }
+    batch = jobs.source_batch(job)
+    monkeypatch.setattr(
+        "knowledge_review_focus.call_llm_json",
+        lambda *a, **k: {
+            "role": "named_person",
+            "expression": "Alex",
+            "span_index": 0,
+            "quality": "durable",
+            "usage": "plain",
+        },
+    )
+
+    def ask(body, **kwargs):
+        p = json.loads(body)
+        checking = "candidates" in p
+        assert p["reference_binding"]["contact_ref"] == "contact:alex"
+        assert p["pending_claim"]["candidate_refs"] == ["contact:alex"]
+        assert "quality" not in p["reference_focus"]
+        item = {
+            **finding({"ref": ref, "text": "fixture"}),
+            "subject_ref": "contact:two" if case == "wrong" else "contact:alex",
+            "statement": "Alex likes quiet keyboards.",
+            "evidence": [{"ref": ref, "span_index": 0, "quote": None}],
+        }
+        reject = case == "quoted" or (checking and case == "second_rejects")
+        properties = kwargs["response_format"]["json_schema"]["schema"]["properties"]
+        assert ("fact_support" in properties) != checking
+        assert ("identity_basis" in properties) is False
+        return {
+            "findings": [item],
+            "naming_choice": 0,
+            "name_usage": "quotation" if reject else "ordinary_name",
+            **(
+                {"review_verdict": "supported", "deferred_claims": []}
+                if checking
+                else {"fact_support": "supported"}
+            ),
+        }
+
+    monkeypatch.setattr(intelligence_model, "call_llm_json", ask)
+    ctx, items = intelligence_model.analyze(OWNER, batch, knowledge_only=True)
+    assert bool(items) == (case in {"valid", "revoked"})
+    if items:
+        with database() as conn:
+            if case == "revoked":
+                conn.execute("DELETE FROM user_facts WHERE fact_id='rule'")
+            assert knowledge_review_people.context_current(conn.cursor(), OWNER, batch[0], ctx) == (
+                case == "valid"
+            )
+    else:
+        assert ctx["wait_outcome"] == "waiting"
+
+
+def test_verified_mention_waits_for_evidence_without_requesting_contact_again(
+    review, database, monkeypatch
+):
+    import knowledge_review_people
+    from knowledge_review_decisions import Identity
+
+    client, _, ref = review
+    assert client.get(URL).json()["active"] == 1
+    confirmed = [{"token": "<@UA>", "subject_ref": "contact:alex"}]
+    current = list(confirmed)
+    monkeypatch.setattr(knowledge_review_people, "slack_links", lambda *a: current)
+
+    def analyze(*args, **kwargs):
+        return {
+            "review_identity": Identity("direct_mention", "contact:alex"),
+            "review_mentions": confirmed,
+            "wait_outcome": "waiting",
+            "identity_basis": "missing_context",
+            "wait_review": {
+                "decision": "waiting",
+                "stage": "model",
+                "visible_candidates": 1,
+                "linked_sender": False,
+                "reference_basis": "direct_mention",
+                "fact_support": "partial",
+                "fact_value": "routine",
+            },
+        }, []
+
+    monkeypatch.setattr(intelligence_model, "analyze", analyze)
+
+    def recheck():
+        with database() as conn:
+            conn.execute("UPDATE knowledge_waits SET recheck_identity=true")
+            assert knowledge_waits.revisit(conn.cursor(), OWNER) == 1
+        assert jobs.process_once([OWNER])
+
+    recheck()
+    page = client.get(URL).json()
+    assert page["active"] == page["archived"] == 0 and page["question"] is None
+    with database() as conn:
+        wait = conn.execute("SELECT * FROM knowledge_waits").fetchone()
+        assert wait["evidence_only"] and not wait["answer_contact"]
+        assert wait["contacts"] == ["contact:alex"] and wait["claim"]["ref"] == ref
+        assert not conn.execute("SELECT FROM knowledge_review_answers").fetchall()
+        assert (
+            conn.execute("SELECT status FROM knowledge_learning").fetchone()["status"] == "deferred"
+        )
+    current.clear()
+    recheck()
+    assert client.get(URL).json()["active"] == 1
+
+
+@pytest.mark.parametrize("reason", ["routine", "incomplete"])
+def test_optional_second_opinion_never_creates_a_manual_answer_and_allows_reopening(
+    review, database, monkeypatch, reason
+):
+    import knowledge_review_decisions as decisions
+
+    client, _, ref = review
+    monkeypatch.setenv("KNOWLEDGE_INTAKE_REVIEW", "true")
+    vote = (decisions.Proposition("partial", "routine") if reason == "routine"
+            else decisions.Proposition("insufficient_context", "uncertain"))
+    monkeypatch.setattr(decisions, "assess", lambda *a: vote)
+    monkeypatch.setattr(decisions, "second_opinion", lambda *a: vote)
+
+    def recheck():
+        with database() as conn:
+            conn.execute("UPDATE knowledge_waits SET recheck_identity=true")
+            assert knowledge_waits.revisit(conn.cursor(), OWNER) == 1
+        assert jobs.process_once([OWNER])
+
+    original = client.get(URL).json()["question"]
+    assert original
+    recheck()
+    assert client.get(URL).json()["active"] == 0
+    stale = {**original, "action": "confirm", "contact_id": "alex", "display_name": "Alex Carter"}
+    assert client.post(URL, json=stale).status_code == 409
+    with database() as conn:
+        row = conn.execute("SELECT * FROM knowledge_waits").fetchone()
+        assert row["evidence_only"] and not row["answer_contact"]
+        assert row["claim"]["ref"] == ref and set(row["contacts"]) == {"contact:alex", "contact:two"}
+        assert not conn.execute("SELECT FROM knowledge_review_answers").fetchall()
+
+    monkeypatch.setattr(decisions, "assess", lambda *a: decisions.Proposition("supported", "durable"))
+    monkeypatch.setattr(decisions, "second_opinion", lambda *a: pytest.fail("unnecessary vote"))
+    monkeypatch.setattr(intelligence_model, "call_llm_json", lambda *a, **k: {
+        "findings": [], "deferred_claims": [], "wait_outcome": "waiting", "identity_basis": "missing_context"
+    })
+    recheck()
+    assert client.get(URL).json()["active"] == 1
+
+
+def test_shadow_match_cannot_approve_or_hide_a_claim(review, database, monkeypatch):
+    import knowledge_review_decisions as decisions
+    import knowledge_review_focus as focus
+    import knowledge_routing as routing
+
+    client, _, ref = review
+    monkeypatch.setenv("KNOWLEDGE_INTAKE_REVIEW", "true")
+    monkeypatch.setenv("KNOWLEDGE_DECISION_ROUTING", "true")
+    monkeypatch.setattr(decisions, "adapter", lambda: object())
+    monkeypatch.setattr(decisions, "opinion", lambda *a: (decisions.Proposition("supported", "durable"), 0.99))
+    monkeypatch.setattr(decisions, "assess", lambda *a: pytest.fail("unnecessary opinion"))
+    monkeypatch.setattr(focus, "locate", lambda *a: {
+        "expression": "Alex", "usage": "plain", "role": "named_person", "span_index": 0,
+    })
+    monkeypatch.setattr(routing, "probe", lambda *a: "relationship")
+    comparisons = []
+
+    def compare(_, request, profiles):
+        comparisons.append(set(profiles))
+        return routing.Suggestion("openchoice", "contact:alex")
+
+    monkeypatch.setattr(routing, "compare", compare)
+
+    def abstain(body, **kwargs):
+        assert "suggestion" not in body and "openchoice" not in body
+        return {"findings": [], "deferred_claims": [], "wait_outcome": "waiting", "identity_basis": "missing_context"}
+
+    monkeypatch.setattr(intelligence_model, "call_llm_json", abstain)
+    with database() as conn:
+        conn.execute("UPDATE knowledge_waits SET recheck_identity=true")
+        assert knowledge_waits.revisit(conn.cursor(), OWNER) == 1
+    assert jobs.process_once([OWNER])
+    assert comparisons == [{"contact:alex", "contact:two"}]
+    assert client.get(URL).json()["active"] == 1
+    with database() as conn:
+        saved = conn.execute("SELECT * FROM knowledge_waits").fetchone()
+        assert saved["claim"]["ref"] == ref and not saved["evidence_only"] and not saved["answer_contact"]
+        assert not conn.execute("SELECT FROM knowledge_review_answers").fetchall()

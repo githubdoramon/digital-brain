@@ -18,6 +18,8 @@ import intelligence_model
 import knowledge
 import knowledge_batching
 import knowledge_prose
+import knowledge_question_admission
+import knowledge_review_focus
 import knowledge_review_people
 import knowledge_screen
 import knowledge_waits
@@ -253,6 +255,24 @@ def source_batch(job):
         original = dict(cur.fetchone())
         rows = [original]
         wait = job.get("wait")
+        if wait and original["kind"] == "legacy_fact" and original["payload"].get("thread_id"):
+            # Imported summaries have no speaker. Recover a bounded set of actual
+            # user turns, never the legacy migration's default subject.
+            cur.execute(
+                """SELECT * FROM intelligence_sources
+                WHERE kind='chat' AND owner_email=%s AND payload->>'thread_id'=%s
+                  AND duplicate_of_source_id IS NULL AND knowledge_source_learnable(payload)
+                ORDER BY source_id DESC LIMIT 4""",
+                (job["user_email"], str(original["payload"]["thread_id"])),
+            )
+            rows.extend(reversed(cur.fetchall()))
+        if original["kind"] == "message" and graph_archive.ENABLED and (
+            wait or knowledge_review_focus.intake_enabled()
+        ):
+            graph_archive.bind_owner(cur, job["user_email"])
+            parents = knowledge_review_people.parent_sources(cur, job["user_email"], original)
+            original["review_links"] = knowledge_review_people.link_refs(parents)
+            rows.extend({**r, "required_support": bool(wait), "linked_parent": True} for r in parents)
         if wait:
             original["pending_claim"] = wait["claim"]
             if answer := wait.get("answer_contact"):
@@ -261,11 +281,6 @@ def source_batch(job):
                     **wait["claim"],
                     "candidate_refs": list(dict.fromkeys([contact_ref(answer), *wait["claim"]["candidate_refs"]])),
                 }
-            if original["kind"] == "message" and graph_archive.ENABLED:
-                graph_archive.bind_owner(cur, job["user_email"])
-                parents = knowledge_review_people.parent_sources(cur, job["user_email"], original)
-                original["review_links"] = knowledge_review_people.link_refs(parents)
-                rows.extend({**r, "required_support": True} for r in parents)
             signals = knowledge_waits.selected_refs(wait)
             if "contact" not in wait["wake"]:
                 original["clarification_refs"] = signals
@@ -471,12 +486,26 @@ def process_once(owners):
                         knowledge_waits.signal(cur, job["user_email"], ["contact:" + c for c in linked], [r])
                 contacts_changed = False
                 effects = Counter()
-                if wait and findings:
+                identity = context.get("review_identity")
+                if not wait and findings and context.get("source_roles"):
+                    graph_knowledge.bind(cur, job["user_email"])
+                    knowledge_review_people.check_intake(cur, job["user_email"], batch, context)
+                evidence_only = bool(
+                    wait and identity and (identity.linked or context.get("evidence_gap"))
+                    and not wait.get("answer_contact")
+                    and context.get("wait_outcome") == "waiting"
+                    and context.get("identity_basis") == "missing_context"
+                    and not context.get("deferred_claims")
+                )
+                if wait and (findings or evidence_only or context.get("wait_outcome") == "unsupported"):
                     graph_knowledge.bind(cur, job["user_email"])
                     primary = next(r for r in eligible if not r.get("supporting"))
-                    if not knowledge_review_people.context_current(cur, job["user_email"], primary, context):
+                    if any(r["source_id"] not in current for r in eligible) or not knowledge_review_people.context_current(
+                        cur, job["user_email"], primary, context
+                    ):
                         findings = []
                         context["wait_outcome"] = "waiting"
+                        evidence_only = False
                         context["wait_review"]["stage"] = "identity_context_changed"
                         context["review_contacts"] = []
                 for f in findings:
@@ -512,7 +541,22 @@ def process_once(owners):
                             if stage == "validated" and outcome == "waiting":
                                 stage = "no_fact_written"
                             reviews.append((review, stage, outcome))
-                        if outcome == "waiting" and context.get("review_contacts"):
+                        missing = (
+                            outcome == "waiting" and context.get("identity_basis") == "no_matching_person"
+                            and len(claims) == 1 and claims[0]["reason"] == "missing_identity"
+                            and not claims[0]["candidate_refs"] and not item["wait"].get("answer_contact")
+                        )
+                        if evidence_only and outcome == "waiting":
+                            item["wait"]["evidence_only"] = True
+                            # Keep original evidence and the question, never a human label.
+                            # Preserve existing candidates unless the exact token identifies one person.
+                            if identity.linked:
+                                refs = [identity.ref] if identity.ref.startswith("contact:") else []
+                                item["wait"]["clear_candidates"] = not refs
+                                claims = [{**item["wait"]["claim"], "candidate_refs": refs}]
+                        if missing:
+                            item["wait"]["clear_candidates"] = True
+                        if outcome == "waiting" and context.get("review_contacts") and not (missing or evidence_only):
                             # The app can show weaker suggestions from live reads.
                             # Avoid waking on future evidence for every nearby speaker
                             # or a name seen only in an unverified claim.
@@ -551,6 +595,16 @@ def process_once(owners):
                 conn.commit()
                 end = time.monotonic()
                 for review, stage, outcome in reviews:
+                    if "second_value" in review:
+                        logger.info(
+                            "[learning] evidence_review support=%s value=%s agreement=%s",
+                            review["second_support"], review["second_value"], context.get("evidence_gap") or "none",
+                        )
+                    if "reference_basis" in review:
+                        logger.info(
+                            "[learning] reference_decision basis=%s fact_support=%s fact_value=%s evidence_only=%s",
+                            review["reference_basis"], review["fact_support"], review["fact_value"], evidence_only,
+                        )
                     logger.info(
                         "[learning] wait_decision model=%s stage=%s outcome=%s visible_candidates=%d linked_sender=%s",
                         review["decision"], stage, outcome, review["visible_candidates"], review["linked_sender"],
@@ -973,13 +1027,33 @@ def _loop():
     import time
 
     next_refresh = 0.0
+    admission_turn = 0
+    learned = 0
     while not _STOP.is_set():
         try:
             if time.monotonic() >= next_refresh:
                 seeded = [initialize_owner(owner) for owner in owners]
                 # Continue bounded imports promptly, back off on drained archives.
                 next_refresh = time.monotonic() + (10 if any(seeded) else 60)
-            processed = process_once(owners)
+            due = learned >= 3
+            processed = not due and process_once(owners)
+            if processed:
+                learned += 1
+            elif not llm_admission.provider_paused():
+                # Bound model work even under a sustained history backlog.
+                with llm_admission.background_work("knowledge", prepared_wait=60, stop=_STOP):
+                    for _ in owners:
+                        owner = owners[admission_turn % len(owners)]
+                        admission_turn += 1
+                        if knowledge_question_admission.process(owner):
+                            processed = True
+                            break
+            if due:
+                if not processed:
+                    processed = process_once(owners)
+                    learned = int(processed)
+                else:
+                    learned = 0
             if not processed and _refill_reviews(owners):
                 # Yield to the same fairness and foreground controls on the next poll.
                 processed = True

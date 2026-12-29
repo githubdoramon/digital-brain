@@ -12,10 +12,22 @@ _BASE = """
     FROM knowledge_waits w JOIN knowledge_learning j USING(user_email,source_id,part)
     JOIN intelligence_sources s USING(source_id)
     WHERE w.user_email=%s AND s.owner_email=w.user_email AND s.duplicate_of_source_id IS NULL
-      AND j.status='deferred' AND w.wake IS NULL AND knowledge_source_learnable(s.payload)
+      AND j.status='deferred' AND w.wake IS NULL AND NOT w.evidence_only
+      AND w.question_state IN ('action','optional','restored')
+      AND (w.question_name IS NULL OR w.question_state='restored' OR w.review_until<=now()
+           OR NOT EXISTS (
+               SELECT FROM knowledge_waits sibling
+               WHERE (sibling.user_email,sibling.source_id,sibling.part)=(w.user_email,w.source_id,w.part)
+                 AND sibling.question_name=w.question_name AND sibling.question_refs=w.question_refs
+                 AND sibling.question_state IN ('action','optional')
+                 AND sibling.review_until>now() AND sibling.wake IS NULL AND NOT sibling.evidence_only
+                 AND (sibling.question_state<>'action',sibling.claim_key)<(w.question_state<>'action',w.claim_key)
+           ))
+      AND knowledge_source_learnable(s.payload)
       AND w.claim->>'reason' IN ('ambiguous_person','pending_contact','missing_identity')
 """
 _FIELDS = """SELECT w.source_id,w.part,w.claim_key,w.claim,w.checked_at,w.review_until,
+    w.question_state,w.question_refs,
     w.answer_contact,s.kind,s.owner_email,s.entity_id,s.payload,s.fingerprint,s.observed_at"""
 
 
@@ -28,6 +40,8 @@ def _version(row):
         "checked_at",
         "review_until",
         "answer_contact",
+        "question_state",
+        "question_refs",
         "fingerprint",
     )
     return hashlib.sha256(
@@ -57,7 +71,7 @@ def questions(owner, archived=False, offset=0, counts_only=False):
             + _BASE
             + """
             AND (w.review_until<=now())=%s
-            ORDER BY w.source_id DESC,w.part,w.claim_key LIMIT 1 OFFSET %s""",
+            ORDER BY (w.question_state='action') DESC,w.source_id DESC,w.part,w.claim_key LIMIT 1 OFFSET %s""",
             (owner, archived, offset),
         )
         row = cur.fetchone()
@@ -66,25 +80,28 @@ def questions(owner, archived=False, offset=0, counts_only=False):
             return result
         claim = row["claim"]
         cur.execute(
-            """SELECT count(*) AS total,count(*) FILTER (WHERE w.claim_key<=%s) AS position """
+            """SELECT count(*) AS total,count(*) FILTER (
+                WHERE (w.question_state<>'action',w.claim_key)<=(%s,%s)) AS position """
             + _BASE
             + """
             AND (w.review_until<=now())=%s AND w.source_id=%s AND w.part=%s""",
-            (row["claim_key"], owner, archived, row["source_id"], row["part"]),
+            (row["question_state"] != "action", row["claim_key"], owner, archived, row["source_id"], row["part"]),
         )
         group = cur.fetchone()
         start = row["part"] * intelligence.CHUNK_SIZE
         excerpt = (row["payload"].get("text") or "")[start : start + intelligence.CHUNK_SIZE + 400]
-        refs = set(claim["candidate_refs"])
+        refs = set(row["question_refs"] or claim["candidate_refs"])
         if row["answer_contact"]:
             refs.add(contact_ref(row["answer_contact"]))
-        if db.GRAPH_TASK_SCHEMA and not row["answer_contact"]:
+        if db.GRAPH_TASK_SCHEMA and not row["answer_contact"] and not row["question_refs"]:
             import knowledge_naming
 
             primary = {**row, "text": excerpt, "pending_claim": claim}
             refs.update(
                 contact_ref(c["contact_id"])
                 for c in knowledge_naming.review_contacts(cur, owner, primary)
+                if claim["reason"] != "missing_identity"
+                or {"source_name","claim_name"}.issubset(c["reasons"])
             )
         cur.execute(
             """SELECT contact_id,display_name FROM contacts
@@ -138,6 +155,17 @@ def decide(owner, decision):
             if not cur.fetchone():
                 return False
             cur.execute(
+                """INSERT INTO knowledge_review_answers
+                (user_email,source_id,part,claim_key,fingerprint,question,contact_id)
+                SELECT w.user_email,w.source_id,w.part,w.claim_key,%s,w.claim,%s
+                FROM knowledge_waits w
+                WHERE (w.user_email,w.source_id,w.part,w.claim_key)=(%s,%s,%s,%s)
+                ON CONFLICT (user_email,source_id,part,claim_key) DO UPDATE
+                SET contact_id=excluded.contact_id, answered_at=now(),
+                    question=excluded.question, fingerprint=excluded.fingerprint""",
+                (row["fingerprint"], decision.contact_id, *key),
+            )
+            cur.execute(
                 """UPDATE knowledge_waits SET answer_contact=%s,recheck_identity=false,
                 review_until=now()+interval '90 days',wake='{"contact":"user_confirmation"}'
                 WHERE (user_email,source_id,part,claim_key)=(%s,%s,%s,%s)""",
@@ -150,9 +178,34 @@ def decide(owner, decision):
             )
         else:
             cur.execute(
-                """UPDATE knowledge_waits SET review_until=CASE WHEN %s THEN now()
+                """UPDATE knowledge_waits SET question_state='restored',review_until=CASE WHEN %s THEN now()
                 ELSE now()+interval '90 days' END WHERE (user_email,source_id,part,claim_key)=(%s,%s,%s,%s)""",
                 (decision.action == "archive", *key),
             )
         conn.commit()
         return True
+
+
+def regression_examples(cur, owner, limit=50):
+    """Read-only local evaluation. Keep labels outside the source loader and model."""
+    graph_archive_links.bind_owner(cur, owner)
+    cur.execute(
+        """SELECT a.source_id,a.part,a.question,a.contact_id AS expected,
+            s.kind,s.entity_id,s.owner_email,s.payload,s.fingerprint
+        FROM knowledge_review_answers a
+        JOIN contacts c ON c.contact_id=a.contact_id AND c.owner_email=a.user_email
+        JOIN intelligence_sources s ON s.source_id=a.source_id AND s.owner_email=a.user_email
+        WHERE a.user_email=%s AND a.fingerprint=s.fingerprint
+          AND s.duplicate_of_source_id IS NULL AND knowledge_source_learnable(s.payload)
+        ORDER BY a.answered_at DESC,a.source_id,a.part,a.claim_key LIMIT %s""",
+        (owner, max(1, min(100, limit))),
+    )
+    for row in cur.fetchall():
+        if intelligence._current(cur, row, owner, lock=False):
+            job = {
+                "user_email": owner,
+                "source_id": row["source_id"],
+                "part": row["part"],
+                "wait": {"claim": row["question"], "wake": {"contact": "identity_review"}},
+            }
+            yield job, contact_ref(row["expected"])

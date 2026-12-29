@@ -58,7 +58,7 @@ def event_people(cur, owner, row):
     learning_activity.execute(
         cur,
         "context_event_participants",
-        f"""SELECT DISTINCT c.contact_id,c.display_name FROM ({links}) l
+        f"""SELECT DISTINCT c.contact_id,c.display_name,c.aliases FROM ({links}) l
             JOIN contacts c USING(contact_id) JOIN events e ON e.id=%s
             WHERE NOT e.is_cancelled AND coalesce(to_jsonb(e)->>'owner_email',%s)=%s
             AND nullif(to_jsonb(e)->>'external_id','') IS NULL
@@ -78,7 +78,9 @@ def _event_matches(cur, owner, row, shared, contacts):
     matches = {}
     for name in sorted(shared):
         linked = [
-            c["contact_id"] for c in people if normalized(c["display_name"]).split()[:1] == [name]
+            c["contact_id"] for c in people
+            if normalized(c["display_name"]).split()[:1] == [name]
+            or any(normalized(alias) == name for alias in c.get("aliases") or [] if alias)
         ]
         if linked:
             matches[name] = (
@@ -92,15 +94,23 @@ def choices(cur, owner, row, contacts):
     if row.get("confirmed_wait_ref") or row.get("supporting"):
         return []
     groups = defaultdict(list)
+    event_aliases = set()
     for c in contacts:
-        parts = normalized(c.get("display_name")).split()
-        if parts:
-            groups[parts[0]].append(c)
+        names = set(normalized(c.get("display_name")).split()[:1])
+        if row["kind"] == "event":
+            for alias in c.get("aliases") or []:
+                if len(parts := normalized(alias).split()) == 1:
+                    names.add(parts[0])
+                    event_aliases.add(parts[0])
+        for name in names:
+            groups[name].append(c)
     words = _words(row["text"])
     shared = {
         name
         for name in groups
-        if name in words and (len(groups[name]) > 1 or row.get("pending_claim"))
+        if name in words and (
+            len(groups[name]) > 1 or row.get("pending_claim") or name in event_aliases
+        )
     }
     if not shared:
         return []
@@ -321,6 +331,11 @@ def review_contacts(cur, owner, row):
         return []
     if row.get("confirmed_wait_ref"):
         return []
+    return source_contacts(cur, owner, row, claim_words=_words(claim.get("statement", "")))
+
+
+def source_contacts(cur, owner, row, *, claim_words=frozenset()):
+    """Same graph endpoints for initial extraction and review of one source."""
     links = []
     if row["kind"] == "event":
         links = [
@@ -329,7 +344,6 @@ def review_contacts(cur, owner, row):
     elif row["kind"] == "message":
         links = knowledge_review_people.message_people(cur, owner, row)
     source_words = _words(row["text"])
-    claim_words = _words(claim.get("statement", ""))
     names = []
     if graph_knowledge.db.GRAPH_TASK_SCHEMA:
         names = contact_names.cohort(cur, owner, claim_words | source_words)

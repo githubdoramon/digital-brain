@@ -162,6 +162,13 @@ An abbreviated name needs the same unique, cited spelling in both passes
 to use an unnumbered source-name option. Resolve Slack user mentions only
 within the readable original message's account and workspace. Require both
 passes to cite the token and recheck the link at commit.
+Migrations 0147 and 0148 separate retained uncertainty, owner answers and
+app visibility. Keep answers scoped to one claim. Only surface an automatic
+question when there are competing live choices for one grounded name and
+both assessments agree an answer would help. Prioritize current work and
+group repeated choices within a source part without sharing answers.
+Reconsider quiet waits on relevant evidence or accepted tasks. Preserve
+explicit archives. Neither admission nor task assignment establishes a fact.
 See [Knowledge](backend/orchestrator/docs/architecture/KNOWLEDGE.md).
 
 **Slack message sync**. Connect one delegated, read-only Slack user grant per
