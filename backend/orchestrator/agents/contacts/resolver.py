@@ -2845,14 +2845,22 @@ def _resolve_contact_via_hard_rules(
         return None
 
     target_text = dedup_targets[0]
-    matches = contacts_service.search_contacts(
-        target_text,
-        search_by="name",
-        include_relationships=False,
-        fuzzy_threshold=80,
-        limit=10,
-    )
-    selected = _select_unique_exact_contact_match(matches, target_text)
+    import db
+    from contact_names import resolve_target
+
+    if db.GRAPH_TASK_SCHEMA:
+        with db.get_conn() as conn, conn.cursor() as cur:
+            db.bind_graph_owner(cur, user_email)
+            selected = resolve_target(cur, user_email, target_text)
+    else:
+        matches = contacts_service.search_contacts(
+            target_text,
+            search_by="name",
+            include_relationships=False,
+            fuzzy_threshold=80,
+            limit=None,
+        )
+        selected = _select_unique_exact_contact_match(matches, target_text)
     if not selected:
         trace.trace_contact_resolution_outcome(
             "hard_rule_skipped",
@@ -2874,29 +2882,9 @@ def _select_unique_exact_contact_match(
     matches: list[dict[str, Any]],
     target_text: str,
 ) -> dict[str, Any] | None:
-    if not matches:
-        return None
-    target_norm = normalize_search_text(target_text)
-    if not target_norm:
-        return None
+    from contact_names import unique_target
 
-    exact_matches: list[dict[str, Any]] = []
-    for match in matches:
-        display_name = str(match.get("display_name") or "")
-        display_norm = normalize_search_text(display_name)
-        alias_norms = [
-            normalize_search_text(str(alias or ""))
-            for alias in (match.get("aliases") or [])
-            if str(alias or "").strip()
-        ]
-        if display_norm == target_norm or target_norm in alias_norms:
-            exact_matches.append(match)
-
-    if len(exact_matches) == 1:
-        return exact_matches[0]
-    if len(exact_matches) > 1:
-        return None
-    return None
+    return unique_target(matches, target_text)
 
 
 def _has_exact_name_or_alias_match(match: dict[str, Any], target_text: str) -> bool:

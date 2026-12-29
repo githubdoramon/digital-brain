@@ -457,7 +457,14 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
         # participants even when a group exceeds the contact window.
         review_ids = {ref.removeprefix("contact:") for r in batch
                       for ref in r.get("pending_claim", {}).get("candidate_refs", [])}
+        discovered = []
         if any(r.get("pending_claim") for r in batch):
+            import knowledge_naming
+
+            for source in batch:
+                if source.get("pending_claim") and not source.get("confirmed_wait_ref"):
+                    discovered.extend(knowledge_naming.review_contacts(cur, owner, source))
+            review_ids.update(c["contact_id"] for c in discovered)
             review_ids.update(p["contact_id"] for p in people
                               if p["identity_id"] in identities and p["contact_id"])
         contact_ids = list(
@@ -516,7 +523,7 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
             )
         naming_options = []
         primary = [r for r in batch if not r.get("supporting")]
-        if not extra_text and len(primary) == 1 and len(contacts) > 1:
+        if not extra_text and len(primary) == 1 and contacts:
             import knowledge_naming
 
             naming_options = knowledge_naming.choices(cur, owner, primary[0], contacts)
@@ -759,6 +766,7 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
         "entities": entities,
         "source_context": batch,
         "naming_options": naming_options,
+        "review_contacts": [contact_ref(c["contact_id"]) for c in discovered if c["contact_id"] in {p["contact_id"] for p in contacts}],
         "standing_instructions": instructions,
         "people": people,
         "contacts": contacts,

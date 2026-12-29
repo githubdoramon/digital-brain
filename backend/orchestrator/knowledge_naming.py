@@ -3,6 +3,7 @@
 import string
 from collections import defaultdict
 
+import contact_names
 import graph_associations
 import graph_knowledge
 from knowledge_references import contact_ref
@@ -10,8 +11,12 @@ from observability import learning_activity
 from search_normalization import normalize_search_text as normalized
 
 
+def _tokens(text):
+    return [word.strip(string.punctuation + "“”‘’") for word in normalized(text).split()]
+
+
 def _words(text):
-    return {word.strip(string.punctuation + "“”‘’") for word in normalized(text).split()}
+    return set(_tokens(text))
 
 
 def _personal_source(cur, row, owner):
@@ -36,17 +41,8 @@ def _personal_source(cur, row, owner):
     return bool(cur.fetchone())
 
 
-def _names(contact):
-    parts = normalized(contact["display_name"]).split()
-    if len(parts) < 2:
-        return set()
-    return {" ".join(parts), parts[0] + " " + parts[-1]} | {
-        normalized(a) for a in contact.get("aliases") or [] if len(normalized(a).split()) >= 2
-    }
-
-
-def _event_matches(cur, owner, row, shared, contacts):
-    """Use the current event's visible people, never suggestions or raw attendee names."""
+def event_people(cur, owner, row):
+    """Use only the current event's visible participants."""
     if graph_associations.ENABLED:
         heads = graph_associations.readable_links("""
             SELECT h.assertion_id,h.version,h.subject_id,h.object_id
@@ -72,8 +68,11 @@ def _event_matches(cur, owner, row, shared, contacts):
         (row["entity_id"], row["entity_id"], owner, owner),
     )
     people = cur.fetchall()
-    if len(people) > 100:
-        return {}
+    return people if len(people) <= 100 else []
+
+
+def _event_matches(cur, owner, row, shared, contacts):
+    people = event_people(cur, owner, row)
     visible = {c["contact_id"] for c in contacts}
     matches = {}
     for name in sorted(shared):
@@ -97,35 +96,67 @@ def choices(cur, owner, row, contacts):
         if parts:
             groups[parts[0]].append(c)
     words = _words(row["text"])
-    shared = {name for name, group in groups.items() if len(group) > 1 and name in words}
+    shared = {
+        name
+        for name in groups
+        if name in words and (len(groups[name]) > 1 or row.get("pending_claim"))
+    }
     if not shared:
         return []
     links = _event_matches(cur, owner, row, shared, contacts) if row["kind"] == "event" else {}
-    defaults = _defaults(cur, owner, shared, contacts) if _personal_source(cur, row, owner) else []
+    personal = _personal_source(cur, row, owner)
+    # An accepted proposal can corroborate an instruction through a live link,
+    # but a proposed event alone is never treated as owner speech.
+    blocked = set()
+    defaults = (
+        _defaults(
+            cur,
+            owner,
+            shared if personal else set(links),
+            contacts,
+            personal=personal,
+            blocked=blocked,
+        )
+        if personal or links
+        else []
+    )
     by_name = {item["name"]: item for item in defaults}
     for name, ref in links.items():
         default = by_name.get(name)
-        if not ref or (default and default["contact_ref"] != ref):
+        if name in blocked or not ref or (default and default["contact_ref"] != ref):
             by_name.pop(name, None)
         elif default:
             default["event_participant"] = True
         else:
             by_name[name] = {"name": name, "contact_ref": ref, "origin": "event_participant"}
+    # Explicit name parts in a citation are independent of speaker defaults.
+    named = contact_names.mentions(contacts, row["text"], shared)
+    cohort = contacts
+    if named and graph_knowledge.db.GRAPH_TASK_SCHEMA:
+        cohort = contact_names.cohort(cur, owner, set(named))
+        # A longer name or another match can be outside the model window.
+        for name in named:
+            by_name.pop(name, None)
+        named = contact_names.mentions(cohort, row["text"], set(named))
+    for name, spellings in sorted(named.items()):
+        if not spellings:
+            continue
+        by_name.pop(name, None)
+        if len(spellings) != 1:
+            continue
+        (spelling,) = spellings
+        match = contact_names.unique_target(cohort, spelling)
+        if match and any(c["contact_id"] == match["contact_id"] for c in groups[name]):
+            by_name[name] = {
+                "name": name,
+                "contact_ref": contact_ref(match["contact_id"]),
+                "origin": "source_name",
+                "spelling": spelling,
+            }
     return list(by_name.values())[:8]
 
 
-def _defaults(cur, owner, shared, contacts):
-    # Check uniqueness against the owner's address book, not a truncated candidate window.
-    learning_activity.execute(
-        cur,
-        "context_naming_contacts",
-        """SELECT contact_id,display_name,aliases FROM contacts
-           WHERE lower(split_part(btrim(display_name),' ',1))=ANY(%s) LIMIT 101""",
-        (list(shared),),
-    )
-    cohort = cur.fetchall()
-    if len(cohort) > 100:
-        return []
+def _defaults(cur, owner, shared, contacts, *, personal=True, blocked=None):
     visible = {c["contact_id"] for c in contacts}
     from user_rules import RULES
 
@@ -138,26 +169,47 @@ def _defaults(cur, owner, shared, contacts):
     )
     for rule in cur.fetchall():
         rules[normalized(rule["alias"])].add(normalized(rule["target"]))
+    first_names = shared | {
+        target.split()[0] for name in shared for target in rules.get(name, ()) if target
+    }
+    # Check uniqueness against the owner's address book, not a truncated candidate window.
+    if graph_knowledge.db.GRAPH_TASK_SCHEMA:
+        cohort = contact_names.cohort(cur, owner, first_names)
+    else:
+        cur.execute(
+            """SELECT contact_id,display_name,aliases FROM contacts
+            WHERE lower(split_part(btrim(display_name),' ',1))=ANY(%s)""",
+            (list(first_names),),
+        )
+        cohort = cur.fetchall()
     result = []
     for name in sorted(shared):
+        if blocked is not None and name in rules:
+            blocked.add(name)
         if name not in rules or len(rules[name]) != 1:
             continue
         (target,) = rules[name]
-        matches = [c for c in cohort if target in _names(c)]
-        if len(matches) == 1 and matches[0]["contact_id"] in visible:
+        match = contact_names.unique_target(cohort, target) if len(target.split()) >= 2 else None
+        if match and match["contact_id"] in visible:
+            if blocked is not None:
+                blocked.discard(name)
             result.append(
                 {
                     "name": name,
-                    "contact_ref": contact_ref(matches[0]["contact_id"]),
+                    "contact_ref": contact_ref(match["contact_id"]),
                     "origin": "explicit_alias",
                 }
             )
     # Soft preferences can supply context when a hard rule is absent. Both model
     # phases must independently identify the same explicit naming convention.
     remaining = shared - rules.keys()
-    if not remaining:
+    if not personal or not remaining:
         return result[:8]
-    soft = "AND NOT EXISTS (SELECT FROM graph_instructions i WHERE i.knowledge_id=k.knowledge_id)" if graph_knowledge.db.GRAPH_TASK_SCHEMA else ""
+    soft = (
+        "AND NOT EXISTS (SELECT FROM graph_instructions i WHERE i.knowledge_id=k.knowledge_id)"
+        if graph_knowledge.db.GRAPH_TASK_SCHEMA
+        else ""
+    )
     table = "graph_claim_rows" if graph_knowledge.db.GRAPH_TASK_SCHEMA else graph_knowledge.ITEMS
     learning_activity.execute(
         cur,
@@ -174,17 +226,14 @@ def _defaults(cur, owner, shared, contacts):
         (owner, sorted(remaining), owner),
     )
     preferences = [r["statement"] for r in cur.fetchall() if len(r["statement"]) <= 500]
-    for name in sorted(remaining):
-        possible = []
-        for statement in preferences:
-            terms = _words(statement)
-            matches = [
-                c
-                for c in cohort
-                if any(set(n.split()) <= terms and n.split()[0] == name for n in _names(c))
-            ]
-            if matches:
-                possible.extend((c["contact_id"], statement) for c in matches)
+    candidates = defaultdict(list)
+    for statement in preferences:
+        for name, spellings in contact_names.mentions(cohort, statement, remaining).items():
+            for spelling in spellings:
+                match = contact_names.unique_target(cohort, spelling)
+                # Retain ambiguity so another statement cannot silently break a tie.
+                candidates[name].append((match["contact_id"] if match else None, statement))
+    for name, possible in sorted(candidates.items()):
         if len({ident for ident, _ in possible}) == 1 and possible[0][0] in visible:
             ident, statement = possible[0]
             result.append(
@@ -208,13 +257,20 @@ def applies(binding, ref, first, evidence, people):
     ]
     if not quotes:
         return False
-    words = _words(" ".join(quotes))
-    # A specific competing name in the citation defeats a bare-name default.
-    return binding["name"] in words and not any(
-        contact_ref(c["contact_id"]) != ref
-        and any(n.split()[0] == binding["name"] and set(n.split()) <= words for n in _names(c))
-        for c in people
-    )
+    name = binding["name"]
+    spellings = {
+        spelling
+        for quote in quotes
+        for spelling in contact_names.mentions(people, quote, {name}).get(name, ())
+    }
+    if binding.get("origin") == "source_name" and binding["spelling"] not in spellings:
+        return False
+    # A specific competing or ambiguous name defeats a bare-name default.
+    for spelling in spellings:
+        match = contact_names.unique_target(people, spelling)
+        if not match or contact_ref(match["contact_id"]) != ref:
+            return False
+    return name in _words(" ".join(quotes))
 
 
 def verified(owner, binding, rows, contacts, proposed, reconciled):
@@ -241,3 +297,26 @@ def verified(owner, binding, rows, contacts, proposed, reconciled):
             {**option, "source_ref": source["ref"]} == binding
             for option in choices(cur, owner, source, contacts)
         )
+
+
+def review_contacts(cur, owner, row):
+    """Discover suggestions without treating the saved question as evidence."""
+    claim = row.get("pending_claim")
+    if not claim or claim.get("reason") != "ambiguous_person" or row.get("supporting"):
+        return []
+    people = event_people(cur, owner, row) if row["kind"] == "event" else []
+    # Names must occur in the actual primary text as well as the saved claim.
+    words = _words(row["text"]) & _words(claim.get("statement", ""))
+    if not words:
+        return []
+    candidates = (
+        contact_names.cohort(cur, owner, words) if graph_knowledge.db.GRAPH_TASK_SCHEMA else []
+    )
+    result = {}
+    for c in [*people, *candidates]:
+        if any(
+            normalized(n).split()[:1] and normalized(n).split()[0] in words
+            for n in [c.get("display_name"), *(c.get("aliases") or [])]
+        ):
+            result[c["contact_id"]] = c
+    return list(result.values())[:20]

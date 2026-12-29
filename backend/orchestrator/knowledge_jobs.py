@@ -302,7 +302,7 @@ def source_batch(job):
 def _finish(job, status, error=None, details=None):
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """UPDATE knowledge_learning SET status=%s,error_code=%s,lease_until=NULL,
+            """UPDATE knowledge_learning SET status=%s,error_code=%s,lease_token=NULL,lease_until=NULL,
             error_details=%s,failed_at=CASE WHEN %s::text IS NOT NULL THEN NOW() ELSE failed_at END,
             next_attempt_at=NOW()+INTERVAL '5 minutes' WHERE user_email=%s AND source_id=%s AND part=%s AND lease_token=%s""",
             (status, error, intelligence.json_value(details or {}), error,
@@ -486,6 +486,15 @@ def process_once(owners):
                             if stage == "validated" and outcome == "waiting":
                                 stage = "no_fact_written"
                             reviews.append((review, stage, outcome))
+                        if outcome == "waiting" and not claims and context.get("review_contacts"):
+                            # Persist suggestions for the app even if the model just returns waiting.
+                            original = item["wait"]["claim"]
+                            refs = list(
+                                dict.fromkeys(
+                                    [*original["candidate_refs"], *context["review_contacts"]]
+                                )
+                            )
+                            claims = [{**original, "candidate_refs": refs[:8]}]
                         knowledge_waits.finish(cur, item, outcome, seen, claims)
                         status = knowledge_waits.status(cur, item)
                     elif ref in deferred and ref in seen:

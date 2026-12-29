@@ -73,15 +73,24 @@ def questions(owner, archived=False, offset=0, counts_only=False):
             (row["claim_key"], owner, archived, row["source_id"], row["part"]),
         )
         group = cur.fetchone()
+        start = row["part"] * intelligence.CHUNK_SIZE
+        excerpt = (row["payload"].get("text") or "")[start : start + intelligence.CHUNK_SIZE + 400]
         refs = set(claim["candidate_refs"])
         if row["answer_contact"]:
             refs.add(contact_ref(row["answer_contact"]))
+        if db.GRAPH_TASK_SCHEMA and not row["answer_contact"]:
+            import knowledge_naming
+
+            primary = {**row, "text": excerpt, "pending_claim": claim}
+            refs.update(
+                contact_ref(c["contact_id"])
+                for c in knowledge_naming.review_contacts(cur, owner, primary)
+            )
         cur.execute(
             """SELECT contact_id,display_name FROM contacts
             WHERE owner_email=%s AND contact_id=ANY(%s::text[]) ORDER BY display_name,contact_id""",
             (owner, [r.removeprefix("contact:") for r in refs if r.startswith("contact:")]),
         )
-        start = row["part"] * intelligence.CHUNK_SIZE
         result["question"] = {
             "source_id": str(row["source_id"]),
             "part": row["part"],
@@ -93,9 +102,7 @@ def questions(owner, archived=False, offset=0, counts_only=False):
             "source_position": group["position"],
             "statement": claim["statement"],
             "missing": claim["missing"],
-            "excerpt": (row["payload"].get("text") or "")[
-                start : start + intelligence.CHUNK_SIZE + 400
-            ],
+            "excerpt": excerpt,
             "contacts": [
                 dict(c, selected=c["contact_id"] == row["answer_contact"]) for c in cur.fetchall()
             ],

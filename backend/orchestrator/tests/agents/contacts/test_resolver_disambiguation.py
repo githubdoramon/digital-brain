@@ -1551,10 +1551,11 @@ def test_resolve_contact_applies_hard_rule_before_disambiguation(monkeypatch):
         lambda query, **_kwargs: [
             {
                 "contact_id": "contact:dana-lewis",
-                "display_name": "Dana Lewis",
+                "display_name": "Dana Quinn Lewis",
                 "aliases": ["Dana"],
                 "match_score": 100,
-            }
+            },
+            {"contact_id": "contact:dana-hart", "display_name": "Dana Hart", "match_score": 100},
         ]
         if query == "Dana Lewis"
         else [],
@@ -1565,6 +1566,16 @@ def test_resolve_contact_applies_hard_rule_before_disambiguation(monkeypatch):
     assert result["status"] == "resolved"
     assert result["matched_via"] == "hard_rule"
     assert result["contact_id"] == "contact:dana-lewis"
+
+
+def test_rule_target_does_not_break_ties_by_rank_or_exact_spelling():
+    contacts = [
+        {"contact_id": "a", "display_name": "Dana Lewis"},
+        {"contact_id": "b", "display_name": "Dána Taylor Lewis"},
+    ]
+    assert resolver._select_unique_exact_contact_match(contacts, "Dana Lewis") is None
+    assert resolver._select_unique_exact_contact_match(contacts, "Dana Tayler Lewis") is None
+    assert resolver._select_unique_exact_contact_match(contacts, "Dana Taylor Lewis") == contacts[1]
 
 
 def test_contact_resolution_timeout_override_replaces_inner_timeout(monkeypatch):

@@ -7,6 +7,7 @@ import re
 from datetime import datetime
 from functools import lru_cache
 
+import contact_names
 import graph_archive_links as graph_archive
 import graph_knowledge
 from db import CHAT_MESSAGES, get_conn
@@ -14,6 +15,7 @@ from knowledge_references import contact_ref, normalize_finding
 from learning_validation import reject
 from observability import learning_activity
 from observability.chat_timing import chat_stage
+from search_normalization import normalize_search_text
 
 KINDS = {
     "person",
@@ -228,6 +230,8 @@ def list_items(
     with chat_stage("knowledge_database_read"), get_conn() as conn, conn.cursor() as cur:
         graph_knowledge.bind(cur, owner)
         graph = bool(graph_knowledge.db.GRAPH_TASK_SCHEMA)
+        if graph:
+            cur.execute("SET LOCAL jit=off")
         manifest = ",graph_packet_manifest(ARRAY[k.assertion_id]) AS graph_manifest" if include_manifest and graph else ""
         candidates = "graph_claim_rows" if graph else graph_knowledge.ITEMS
         # A readable claim already requires every participant to be readable.
@@ -301,16 +305,7 @@ def list_items(
         }.get(sort_order, ("score DESC", "manual DESC", "importance DESC", "updated_at DESC", "knowledge_id"))
         order = ", ".join(rank_fields)
         page_order = ", ".join(f"p.{field}" for field in rank_fields)
-        cur.execute(
-            f"""
-            WITH {alias_matches} eligible AS (
-                SELECT k.knowledge_id,k.manual,k.importance,k.updated_at,k.embedding,k.search_text{graph_fields}
-                FROM {candidates} k
-                WHERE k.user_email=%(owner)s AND (%(include_deleted)s OR k.deleted_at IS NULL)
-                {soft_only}
-                {contact_scope}
-                AND (NOT %(conflicts_only)s OR k.status='conflicted')
-                AND (NOT %(profile)s OR %(conflicts_only)s OR k.category NOT IN ('experience','observation','compatibility','decision'))
+        subject_scope = f"""
                 AND (%(subject)s::text IS NULL OR k.knowledge_id IN (
                     SELECT s.knowledge_id FROM {candidate_subjects} s
                     WHERE s.subject_ref=%(subject)s OR s.subject_ref IN (SELECT 'identity:'||i.identity_id
@@ -320,21 +315,43 @@ def list_items(
                     OR (s.subject_ref='self' AND EXISTS(SELECT FROM contacts c,unnest(c.emails) address
                         WHERE %(subject)s LIKE 'contact:%%' AND c.contact_id=substr(%(subject)s,9)
                           AND lower(address)=lower(%(owner)s)))))
+        """
+        if graph and subject == "self":
+            # Both primary and related self references point at the owner's principal.
+            subject_scope = """AND EXISTS (
+                SELECT FROM graph_nodes n JOIN graph_scopes sc USING(scope_id)
+                JOIN graph_participants p ON p.node_id=n.node_id
+                WHERE sc.owner_email=%(owner)s AND n.kind='principal'
+                AND (p.assertion_id,p.version)=(k.assertion_id,k.graph_version))"""
+        score_sql = """0::real AS score""" if query is None else """
+            greatest(coalesce(similarity.score,0),
+                     ts_rank(k.search_text,to_tsquery('simple',%(words)s))) AS score"""
+        scoring = f"""
+            LEFT JOIN labeled_claims labels USING(knowledge_id)
+            CROSS JOIN LATERAL (
+                SELECT CASE WHEN cardinality(k.embedding)=cardinality(%(vector)s::float8[])
+                    AND cardinality(%(vector)s::float8[])>0 THEN {cosine} END AS score OFFSET 0
+            ) similarity
+            WHERE k.search_text @@ to_tsquery('simple',%(words)s)
+               OR similarity.score >= 0.65 OR labels.knowledge_id IS NOT NULL
+        """ if query is not None else ""
+        search_columns = ",k.embedding,k.search_text" if query is not None else ""
+        cur.execute(
+            f"""
+            WITH {alias_matches} eligible AS (
+                SELECT k.knowledge_id,k.manual,k.importance,k.updated_at{search_columns}{graph_fields}
+                FROM {candidates} k
+                WHERE k.user_email=%(owner)s AND (%(include_deleted)s OR k.deleted_at IS NULL)
+                {soft_only}
+                {contact_scope}
+                AND (NOT %(conflicts_only)s OR k.status='conflicted')
+                AND (NOT %(profile)s OR %(conflicts_only)s OR k.category NOT IN ('experience','observation','compatibility','decision'))
+                {subject_scope}
                 OFFSET 0
             ), matched AS MATERIALIZED (
                 SELECT k.knowledge_id,k.manual,k.importance,k.updated_at{graph_fields},
-                    greatest(coalesce(similarity.score,0),
-                        ts_rank(k.search_text,to_tsquery('simple',%(words)s))) AS score
-                FROM eligible k LEFT JOIN labeled_claims labels USING(knowledge_id)
-                CROSS JOIN LATERAL (
-                    SELECT CASE WHEN cardinality(k.embedding)=cardinality(%(vector)s::float8[])
-                            AND cardinality(%(vector)s::float8[])>0
-                        THEN {cosine} END AS score
-                    OFFSET 0
-                ) similarity
-                WHERE (%(query)s::text IS NULL OR k.search_text @@ to_tsquery('simple',%(words)s)
-                    OR similarity.score >= 0.65
-                    OR labels.knowledge_id IS NOT NULL)
+                    {score_sql}
+                FROM eligible k {scoring}
             ), page AS MATERIALIZED (
                 SELECT * FROM (
                     SELECT * FROM matched
@@ -544,7 +561,7 @@ def ambiguous_candidates(finding, context, evidence):
     """A shared first name is insufficient to attach a fact to one of several contacts."""
     finding = normalize_finding(finding, context)
     refs = [finding.get("subject_ref", ""), *finding.get("related_subjects", [])]
-    text = " ".join(e["quote"] for e in evidence).casefold()
+    text = normalize_search_text(" ".join(e["quote"] for e in evidence))
     people = context.get("contacts", [])
     for ref in refs:
         if not ref.startswith("contact:"):
@@ -566,21 +583,31 @@ def ambiguous_candidates(finding, context, evidence):
             for row in context.get("source_context", [])
         ):
             continue
-        full = target["display_name"].casefold()
-        if full in text:
+        full = normalize_search_text(target["display_name"])
+        first = full.split()[0] if full else ""
+        if not first or not re.search(r"\b" + re.escape(first) + r"\b", text):
             continue
-        first = full.split()[0] if full.split() else ""
+        peers = [
+            c for c in people if normalize_search_text(c["display_name"]).split()[:1] == [first]
+        ]
+        if len(peers) < 2:
+            continue
+        # A short display name can also abbreviate another contact. Never
+        # accept a substring or a shared spelling as a unique full name.
         if (
-            first
-            and re.search(r"\b" + re.escape(first) + r"\b", text)
-            and sum(c["display_name"].casefold().split()[:1] == [first] for c in people) > 1
+            full in text
+            and any(
+                full in contact_names.mentions(people, e["quote"], {first}).get(first, ())
+                for e in evidence
+            )
+            and contact_names.unique_target(people, full) == target
         ):
-            import knowledge_naming
+            continue
+        import knowledge_naming
 
-            if knowledge_naming.applies(context.get("naming_binding"), ref, first, evidence, people):
-                continue
-            return [contact_ref(c["contact_id"]) for c in people
-                    if c["display_name"].casefold().split()[:1] == [first]]
+        if knowledge_naming.applies(context.get("naming_binding"), ref, first, evidence, people):
+            continue
+        return [contact_ref(c["contact_id"]) for c in peers]
     return []
 
 
@@ -731,32 +758,36 @@ def personal_matches(owner, query, *, limit=6):
 
     if not query.strip():
         return []
-    vector = list(vector_for(query[:1500]) or [])
+    vector = list(vector_for(query[:1500]) or []) or None
     with get_conn(connect_timeout=2, options="-c statement_timeout=750 -c lock_timeout=150 -c jit=off") as conn, conn.cursor() as cur:
         graph_knowledge.bind(cur, owner)
         cur.execute("""
-            WITH candidates AS MATERIALIZED (
-                SELECT k.knowledge_id,v.assertion_id,v.version,v.qualifiers,
-                    to_tsvector('simple',v.qualifiers->>'statement') AS words,
-                    CASE WHEN k.embedding_version=v.version AND cardinality(k.embedding)=cardinality(%(vec)s::float8[])
-                      AND cardinality(k.embedding)>0 AND array_ndims(k.embedding)=1
-                      AND array_position(CASE WHEN array_ndims(k.embedding)=1 THEN k.embedding END,NULL) IS NULL
-                      THEN nullif(1-(k.embedding::vector <=> nullif(%(vec)s::float8[],'{}'::float8[])::vector),'NaN'::float8) END AS similarity
-                FROM graph_assertion_versions v JOIN graph_claim_keys k USING(assertion_id)
-                JOIN graph_scopes s ON s.scope_id=v.scope_id
-                WHERE s.owner_email=%(owner)s AND v.predicate='LEGACY_CLAIM'
-                  AND NOT v.archived_snapshot AND v.replaced_at IS NULL
-                  AND v.qualifiers->>'subject_ref'='self' AND v.qualifiers->>'status'='current'
-                  AND v.qualifiers->>'deleted_at' IS NULL AND (v.valid_during IS NULL OR v.valid_during @> now())
-                  AND NOT EXISTS(SELECT FROM graph_instructions i WHERE i.knowledge_id=k.knowledge_id)
+            WITH input AS MATERIALIZED (
+                SELECT graph_profile_vector(%(vec)s::float8[]) AS vec,
+                       to_tsquery('english',%(words)s) AS terms
             ), ranked AS MATERIALIZED (
-                SELECT *, greatest(similarity,ts_rank(words,to_tsquery('simple',%(words)s))) AS score
-                FROM candidates WHERE similarity>=0.65 OR words @@ to_tsquery('simple',%(words)s)
-                ORDER BY score DESC, (qualifiers->>'importance')::int DESC NULLS LAST,assertion_id LIMIT 24
+                SELECT p.assertion_id,p.version,p.importance,
+                       greatest(score.similarity,ts_rank(p.words,q.terms)) AS score
+                FROM graph_profile_search p CROSS JOIN input q
+                CROSS JOIN LATERAL (
+                    SELECT CASE WHEN vector_dims(p.embedding)=vector_dims(q.vec)
+                      THEN nullif(1-(p.embedding <=> q.vec),'NaN'::float8) END AS similarity OFFSET 0
+                ) score
+                WHERE p.user_email=%(owner)s AND (p.valid_from IS NULL OR p.valid_from<=now())
+                  AND (p.valid_until IS NULL OR p.valid_until>now())
+                  AND (score.similarity>=0.65 OR p.words @@ q.terms)
+                  AND NOT EXISTS (SELECT FROM graph_instructions i JOIN graph_claim_keys k USING(knowledge_id)
+                                  WHERE k.assertion_id=p.assertion_id)
+                ORDER BY score DESC,p.importance DESC NULLS LAST,p.assertion_id LIMIT 24
             )
-            SELECT knowledge_id,qualifiers FROM ranked r
+            SELECT k.knowledge_id,v.qualifiers FROM ranked r
             JOIN graph_readable_roots(ARRAY(SELECT assertion_id FROM ranked)) a ON a.node_id=r.assertion_id
-            WHERE graph_premises_current(r.assertion_id,r.version)
-            ORDER BY score DESC, (qualifiers->>'importance')::int DESC NULLS LAST,assertion_id LIMIT %(limit)s
+            JOIN graph_claim_keys k ON k.assertion_id=r.assertion_id
+            JOIN graph_assertion_versions v ON (v.assertion_id,v.version)=(r.assertion_id,r.version)
+            JOIN graph_scopes s ON s.scope_id=v.scope_id
+            WHERE s.owner_email=%(owner)s AND v.replaced_at IS NULL AND NOT v.archived_snapshot
+              AND v.qualifiers->>'subject_ref'='self' AND v.qualifiers->>'status'='current'
+              AND v.qualifiers->>'deleted_at' IS NULL AND graph_premises_current(r.assertion_id,r.version)
+            ORDER BY r.score DESC,r.importance DESC NULLS LAST,r.assertion_id LIMIT %(limit)s
         """, {"owner": owner, "words": intelligence._query(query), "vec": vector, "limit": limit})
         return [{**r["qualifiers"], "knowledge_id": r["knowledge_id"]} for r in cur.fetchall()]

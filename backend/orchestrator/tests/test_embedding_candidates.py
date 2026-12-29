@@ -106,6 +106,10 @@ def test_summary_inputs_keep_authorized_version_pins_without_citations(graph_row
     graph_rows.execute("""
         CREATE TABLE graph_subject_aliases(scope_id bigint,entity_ref text,node_id bigint,label text);
         CREATE TABLE graph_claim_subject_rows(knowledge_id text,subject_ref text);
+        CREATE TABLE graph_nodes(node_id bigint, scope_id bigint,kind text);
+        CREATE TABLE graph_participants(assertion_id bigint,version int,node_id bigint);
+        INSERT INTO graph_nodes VALUES(1,1,'principal');
+        INSERT INTO graph_participants VALUES(9999,1,1),(9998,1,1),(9997,1,1);
         CREATE TABLE messaging_identities(account_id text,identity_id text,contact_id text);
         CREATE TABLE messaging_accounts(account_id text,user_email text);
         CREATE TABLE contacts(contact_id text,emails text[]);
@@ -210,12 +214,17 @@ def test_event_name_option_requires_visible_graph_link_and_owner(graph_rows, mon
     import knowledge_naming
 
     monkeypatch.setattr(graph_associations, "ENABLED", True)
+    import user_rules
+
+    monkeypatch.setattr(user_rules, "RULES", "fixture_rules")
     cur = graph_rows
     cur.execute("""
         CREATE TABLE events(id text,owner_email text,is_cancelled boolean,raw jsonb);
         INSERT INTO events VALUES ('trip','owner',false,'{"source":"proposed_events"}');
-        CREATE TABLE contacts(contact_id text,display_name text);
-        INSERT INTO contacts VALUES ('one','Alex Carter'),('two','Alex Smith');
+        CREATE TABLE contacts(contact_id text,display_name text,owner_email text DEFAULT 'owner',aliases text[]);
+        INSERT INTO contacts(contact_id,display_name) VALUES ('one','Alex Carter'),('two','Alex Smith');
+        CREATE FUNCTION unaccent(text) RETURNS text LANGUAGE sql AS 'SELECT $1';
+        CREATE TABLE fixture_rules(user_email text,rule_payload jsonb,fact_mode text,rule_type text,rule_scope text[]);
         CREATE TABLE graph_node_origins(relation text,node_id bigint,row_key jsonb);
         INSERT INTO graph_node_origins VALUES
             ('events',4,'["trip"]'),('contacts',5,'["one"]'),('contacts',6,'["two"]');
@@ -232,5 +241,10 @@ def test_event_name_option_requires_visible_graph_link_and_owner(graph_rows, mon
         {"name": "alex", "contact_ref": "contact:one", "origin": "event_participant"}
     ]
     assert not knowledge_naming.choices(cur, "other", row, contacts)
+    cur.execute("""INSERT INTO fixture_rules VALUES
+        ('owner','{"alias_text":"Alex","target_text":"Alex Carter"}','hard_rule','entity_alias','{}')""")
+    assert knowledge_naming.choices(cur, "owner", row, contacts) == [
+        {"name": "alex", "contact_ref": "contact:one", "origin": "explicit_alias", "event_participant": True}
+    ]
     cur.execute("UPDATE graph_binary_heads SET assertion_id=9998 WHERE assertion_id=7")
     assert not knowledge_naming.choices(cur, "owner", row, contacts)

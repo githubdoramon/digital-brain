@@ -743,9 +743,9 @@ records the operation type and the number of related subjects and citations.
 
 ### Pipeline timing and identity reviews
 
-For current changes arriving within a minute of successful summary publication,
-keep the existing invalidation immediate and combine writes until that minute
-ends. The deadline is relative to publication, so further writes cannot move it.
+For current changes arriving within five minutes of successful summary publication,
+invalidate immediately and combine writes until the five minutes have elapsed.
+The deadline is relative to publication, so further writes cannot move it.
 History retains its first-dirty window and errors retain their retry schedules.
 Summary inputs omit citation bodies and vectors while keeping assertion versions
 and manifests for validation. The completion log records whether the subject was
@@ -776,16 +776,48 @@ otherwise ambiguous first name. Eligible sources are user chat, original outgoin
 messages and local personal events. Calendar imports, meeting transcripts,
 incoming messages and forwarded messages cannot inherit the owner's defaults.
 Explicit answers take priority. A unique scoped entity alias can refer to a
-contact by first and last name even when the display name includes middle names.
-Current direct self preferences are supplied as untrusted context. Both stages
-must select the same convention and contact, cite the source and still pass
-controller checks. Reread the convention before accepting it. Relationships to
+contact by first name plus any additional name parts in order. A middle
+name, a surname, or both can distinguish people. Every supplied part must
+match one spelling. A bare first name cannot abbreviate a longer name.
+Contact resolution and learning use the same normalized display names and aliases.
+A full spelling and an abbreviated spelling that identify different people
+remain ambiguous. Check the owner’s address book independently of the model’s
+candidate limit. A multi-part spelling in a citation also applies to other
+speakers. Require the exact name tokens in that citation.
+
+Current direct self preferences are supplied as untrusted context. For a
+preference or a participant link alone, both stages must select the same
+option and contact. For an explicit alias corroborated by the unique live
+event participant, the reconciler can omit the option if it retains the same
+contact and cites the same primary source. A conflicting choice blocks it.
+Reread the convention and event links before accepting the result. Relationships to
 a uniquely linked owner help interpret a mention but cannot resolve it alone.
+
+For an open identity question, names shared by the saved statement and
+the primary evidence can bring in contacts even when the saved candidate
+list was empty. These suggestions appear in the review screen and the
+next recheck. They cannot establish a fact or override a user answer.
 
 Only extraction returns a wait decision. Reconciliation checks the proposed
 knowledge and keeps supporting citations for existing facts. An empty result,
 renewed ambiguity, a controller rejection and a protected write are distinct
-outcomes. Never close a question merely because the model proposed resolution.
+outcomes. An empty reconciliation gets one more check against the same
+evidence for a confirmed answer or an alias corroborated by a participant.
+A renewed deferral keeps the question open. Migration 0144 retries paused
+missing_wait_decision failures once when the unanswered question is still
+active, signalled and outside a live lease.
+
+### Profile reads
+
+Migration 0144 validates all overview pins as one set of graph inputs.
+A nonempty overview needs pins. Every pin must still identify the current
+readable version with valid premises. The self feed matches the account
+principal in primary and related participants and skips ranking work for
+an empty search. The owner-scoped graph_profile_search table keeps words
+and vectors for current primary self claims. The existing claim and embedding
+writers refresh it and erasure clears its terms. Personalization ranks
+up to 24 candidates, excludes standing instructions and checks live access,
+version and premises before returning any text.
 
 ### Summary graph checks
 

@@ -266,7 +266,8 @@ def test_pending_review_keeps_competing_contacts_and_reports_model_wait(database
 
 
 @pytest.mark.parametrize("origin", ["explicit_alias", "preference", "disagree", "imported", "conflict", "other", "revoked",
-                                    "participant", "two_participants", "unlinked", "other_event", "discussed"])
+                                    "participant", "two_participants", "unlinked", "other_event", "discussed",
+                                    "corroborated", "empty_retry", "different_link", "conflicting_rules"])
 def test_shared_name_in_personal_event_uses_scoped_naming_context(database, monkeypatch, origin):
     setup_owner(database)
     with database() as conn:
@@ -279,14 +280,20 @@ def test_shared_name_in_personal_event_uses_scoped_naming_context(database, monk
         conn.execute("""INSERT INTO contacts(contact_id,display_name) VALUES ('other','Alex Lake'),('me','Taylor')""")
         conn.execute("UPDATE contacts SET emails=ARRAY[%s] WHERE contact_id='me'", (OWNER,))
         conn.execute("INSERT INTO contact_relationships VALUES('marriage','alex','me','Spouse','Spouse')")
-        if origin in {"participant", "two_participants", "unlinked", "other_event", "discussed"}:
+        anchored = origin in {"corroborated", "empty_retry", "different_link", "conflicting_rules"}
+        if anchored:
+            conn.execute("""INSERT INTO user_facts(fact_id,user_email,fact_mode,rule_type,rule_payload)
+                VALUES('rule',%s,'hard_rule','entity_alias','{"alias_text":"Alex","target_text":"Alex Carter"}')""",
+                         (OWNER,))
+        if anchored or origin in {"participant", "two_participants", "unlinked", "other_event", "discussed"}:
             conn.execute("""UPDATE events SET raw='{"source":"proposed_events"}'""")
             conn.execute("INSERT INTO event_contacts VALUES('outing','me')")
             if origin == "other_event":
                 conn.execute("INSERT INTO events(id,title,start_date,is_cancelled) VALUES('elsewhere','Elsewhere',now(),false)")
                 conn.execute("INSERT INTO event_contacts VALUES('elsewhere','alex')")
             else:
-                conn.execute("INSERT INTO event_contacts VALUES('outing','alex')")
+                conn.execute("INSERT INTO event_contacts VALUES('outing',%s)",
+                             ("other" if origin == "different_link" else "alex",))
             if origin == "two_participants":
                 conn.execute("INSERT INTO event_contacts VALUES('outing','other')")
         elif origin == "preference":
@@ -298,7 +305,7 @@ def test_shared_name_in_personal_event_uses_scoped_naming_context(database, monk
             conn.execute("""INSERT INTO user_facts(fact_id,user_email,fact_mode,rule_type,rule_payload)
                 VALUES('rule',%s,'hard_rule','entity_alias','{"alias_text":"Alex","target_text":"Alex Carter"}')""",
                          (OTHER if origin == "other" else OWNER,))
-        if origin == "conflict":
+        if origin in {"conflict", "conflicting_rules"}:
             conn.execute("""INSERT INTO user_facts(fact_id,user_email,fact_mode,rule_type,rule_payload)
                 VALUES('second',%s,'hard_rule','entity_alias','{"alias_text":"Alex","target_text":"Alex Lake"}')""",
                          (OWNER,))
@@ -323,12 +330,18 @@ def test_shared_name_in_personal_event_uses_scoped_naming_context(database, monk
                   "deferred_claims": []}
         if not checking:
             result["wait_outcome"] = "resolved"
-        if origin in ("imported", "conflict", "other", "two_participants", "other_event"):
+        if origin in ("imported", "conflict", "other", "two_participants", "other_event", "different_link", "conflicting_rules"):
             assert "naming_options" not in payload
         else:
             option, = payload["naming_options"]
             assert option["contact_ref"] == "contact:alex"
             result["naming_choice"] = 0 if checking and origin == "disagree" else 1
+            if anchored:
+                assert option["origin"] == "explicit_alias" and option["event_participant"]
+                if checking:
+                    result["naming_choice"] = 0
+                    if origin == "empty_retry" and len(calls) == 2:
+                        result["findings"] = []
             if origin in {"participant", "unlinked", "discussed"}:
                 assert option["origin"] == "event_participant"
             if origin == "discussed":
@@ -343,8 +356,8 @@ def test_shared_name_in_personal_event_uses_scoped_naming_context(database, monk
 
     monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
     context, items = intelligence_model.analyze(OWNER, [row], knowledge_only=True)
-    assert calls == [False, True]
-    assert bool(items) == (origin in ("explicit_alias", "preference", "participant"))
+    assert calls == ([False, True, True] if origin == "empty_retry" else [False, True])
+    assert bool(items) == (origin in ("explicit_alias", "preference", "participant", "corroborated", "empty_retry"))
     assert context["wait_outcome"] == ("resolved" if items else "waiting")
 
 
@@ -392,3 +405,99 @@ def test_saved_naming_default_does_not_transfer_to_other_speakers_or_competing_n
     assert not knowledge_naming.applies(binding, "contact:a", "Alex", evidence, contacts)
     evidence = [{"source_id": 2, "part": 0, "quote": "Alex called today."}]
     assert not knowledge_naming.applies(binding, "contact:a", "Alex", evidence, contacts)
+
+
+def test_abbreviated_name_requires_same_cited_surname_and_unique_contact():
+    import knowledge_naming
+
+    contacts = [
+        {"contact_id": "a", "display_name": "Alex Robin Carter"},
+        {"contact_id": "b", "display_name": "Alex Lake"},
+    ]
+    row = {"kind": "message", "text": "Alex Carter called.", "payload": {"outgoing": False}}
+    [option] = knowledge_naming.choices(None, OWNER, row, contacts)
+    assert option["origin"] == "source_name"
+    binding = {**option, "source_ref": "1:0"}
+    for quote, expected in [
+        ("Alex called.", False),
+        ("Alex Carter called.", True),
+        ("Alex Carterton called.", False),
+    ]:
+        evidence = [{"source_id": 1, "part": 0, "quote": quote}]
+        assert (
+            knowledge_naming.applies(binding, "contact:a", "Alex", evidence, contacts) == expected
+        )
+    contacts.append({"contact_id": "c", "display_name": "Alex Carter"})
+    assert not knowledge_naming.choices(None, OWNER, row, contacts)
+
+
+def test_empty_saved_list_surfaces_current_owner_suggestions(review, database, monkeypatch):
+    client, _, _ = review
+    with database() as conn:
+        conn.execute("""UPDATE knowledge_waits SET contacts='{}',
+            claim=claim || '{"candidate_refs":[],"statement":"Alex likes quiet keyboards."}'::jsonb""")
+        conn.execute("CREATE FUNCTION unaccent(text) RETURNS text LANGUAGE sql AS 'SELECT $1'")
+    monkeypatch.setattr(db, "GRAPH_TASK_SCHEMA", "brain_graph")
+    page = client.get(URL).json()
+    assert {c["contact_id"] for c in page["question"]["contacts"]} == {"alex", "two"}
+
+
+def test_name_parts_can_be_omitted_but_never_mixed_across_people_or_aliases():
+    import contact_names
+
+    person = {
+        "contact_id": "a",
+        "display_name": "Alex Robin Taylor Carter",
+        "aliases": ["Alec Riley Green"],
+    }
+    people = [person, {"contact_id": "b", "display_name": "Alex Lake"}]
+    for spelling in (
+        "Alex Robin",
+        "Álex Taylor",
+        "Alex Carter",
+        "Alex Robin Carter",
+        "Alex Taylor Carter",
+        "Alex Robin Taylor",
+        "Alec Riley",
+    ):
+        assert contact_names.unique_target(people, spelling) == person
+    for spelling in (
+        "Alex",
+        "Robin Taylor",
+        "Alex Tay",
+        "Alex Taylor Robin",
+        "Alex Taylor Lake",
+        "Alex Riley",
+        "Alex Robin Green",
+        "Alex Robin Robin",
+    ):
+        assert contact_names.unique_target(people, spelling) is None
+
+
+def test_middle_name_can_identify_a_contact_but_a_shared_prefix_cannot():
+    import knowledge
+    import knowledge_naming
+
+    contacts = [
+        {"contact_id": "a", "display_name": "Alex Robin Carter"},
+        {"contact_id": "b", "display_name": "Alex Lake"},
+    ]
+    row = {"kind": "message", "text": "Alex Robin called.", "payload": {"outgoing": False}}
+    [option] = knowledge_naming.choices(None, OWNER, row, contacts)
+    assert option["contact_ref"] == "contact:a" and option["spelling"] == "alex robin"
+    binding = {**option, "source_ref": "1:0"}
+    hint = {"source_id": 1, "part": 0}
+    assert knowledge_naming.applies(
+        binding, "contact:a", "Alex", [{**hint, "quote": row["text"]}], contacts
+    )
+    assert not knowledge_naming.applies(
+        binding, "contact:a", "Alex", [{**hint, "quote": "Alex, Robin called."}], contacts
+    )
+    contacts.append({"contact_id": "c", "display_name": "Alex Robin"})
+    assert not knowledge_naming.choices(None, OWNER, row, contacts)
+    assert knowledge.ambiguous_candidates(
+        {"subject_ref": "contact:c"}, {"contacts": contacts}, [{**hint, "quote": row["text"]}]
+    )
+    row["text"] = "Alex Robin Carter called."
+    [option] = knowledge_naming.choices(None, OWNER, row, contacts)
+    assert option["contact_ref"] == "contact:a" and option["spelling"] == "alex robin carter"

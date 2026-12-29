@@ -193,7 +193,9 @@ def test_repeat_summary_delay_is_bounded_by_publication(database, monkeypatch):
     assert not knowledge_jobs.summarize_once([OWNER])
     with database() as conn, conn.cursor() as cur:
         assert learning_progress._summaries(cur, OWNER)["delayed"] == 1
-        cur.execute("UPDATE knowledge_summaries SET last_success_at=NOW()-INTERVAL '61 seconds'")
+        cur.execute("UPDATE knowledge_summaries SET last_success_at=NOW()-INTERVAL '299 seconds'")
+        assert learning_progress._summaries(cur, OWNER)["delayed"] == 1
+        cur.execute("UPDATE knowledge_summaries SET last_success_at=NOW()-INTERVAL '301 seconds'")
         cur.execute("UPDATE intelligence_knowledge SET statement='The complete quote arrived.'")
         cur.execute("UPDATE knowledge_summaries SET next_attempt_at=NOW()")
         assert learning_progress._summaries(cur, OWNER)["ready"] == 1

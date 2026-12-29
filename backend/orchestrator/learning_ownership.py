@@ -28,4 +28,4 @@ def automatic_source_sql(stamp=SOURCE_TIME):
 
 # Anchor repeat work to the last publication. New writes cannot extend the delay.
 SUMMARY_REPEAT_DELAY_SQL = """(NOT history_dirty AND error_code IS NULL
-    AND last_success_at IS NOT NULL AND last_success_at>NOW()-INTERVAL '1 minute')"""
+    AND last_success_at IS NOT NULL AND last_success_at>NOW()-INTERVAL '5 minutes')"""
