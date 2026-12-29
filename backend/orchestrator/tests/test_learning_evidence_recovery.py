@@ -31,8 +31,11 @@ def test_summary_retry_disables_reasoning_and_reduces_input(monkeypatch):
     calls = []
     monkeypatch.setattr(llm_helpers, "call_llm_json", lambda *a, **k: calls.append((a, k)))
     facts = [{"statement": "Mira prefers quiet keyboards."}, {"statement": "Mira uses Linux."}]
-    jobs._summary_response(facts, {}, 0)
-    jobs._summary_response(facts, {}, 1)
+    rule = "Use metric units."
+    for attempt in (0, 1):
+        jobs._summary_response(facts, {}, attempt, rules=rule)
+    assert len(calls) == 2
+    assert all(rule in options["system_prompt"] and rule not in args[0] for args, options in calls)
     assert all(options["reasoning_effort"] == "none" for _, options in calls)
     assert "Linux" in calls[0][0][0] and "Linux" not in calls[1][0][0]
 
@@ -46,7 +49,7 @@ def test_exhausted_summary_gets_one_retry_then_publishes_without_endless_requeue
         conn.execute("UPDATE knowledge_summaries SET next_attempt_at=NOW()")
     attempts = []
 
-    def response(facts, schema, attempt):
+    def response(facts, schema, attempt, *, rules):
         attempts.append(attempt)
         if attempt and recovered:
             return {"summary": "Inferred: Mira prefers quiet keyboards."}

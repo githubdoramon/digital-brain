@@ -146,9 +146,8 @@ def test_history_summary_coalesces_without_pushing_back_its_first_dirty_boundary
         )
     calls = []
     monkeypatch.setattr(
-        knowledge_jobs,
-        "_summary_response",
-        lambda *a: calls.append(1) or {"summary": "Alex received the complete quote."},
+        "llm_helpers.call_llm_json",
+        lambda *a, **k: calls.append(1) or {"summary": "Alex received the complete quote."},
     )
     assert knowledge_jobs.summarize_once([OWNER])
     assert calls == [1]
@@ -172,9 +171,13 @@ def test_current_change_overrides_history_summary_delay(database, monkeypatch):
         assert not row["history_dirty"]
         conn.execute("UPDATE knowledge_summaries SET next_attempt_at=NOW()")
     monkeypatch.setattr(
-        knowledge_jobs, "_summary_response", lambda *a: {"summary": "The quote arrived today."}
+        "llm_helpers.call_llm_json", lambda *a, **k: {"summary": "The quote arrived today."}
     )
     assert knowledge_jobs.summarize_once([OWNER])
+    with database() as conn:
+        row = conn.execute("SELECT * FROM knowledge_summaries").fetchone()
+        assert row["summary"] == "The quote arrived today."
+        assert row["rendered_version"] == row["version"] and row["error_code"] is None
 
 
 def test_repeat_summary_delay_is_bounded_by_publication(database, monkeypatch):
@@ -182,7 +185,7 @@ def test_repeat_summary_delay_is_bounded_by_publication(database, monkeypatch):
     from tests.test_knowledge import save
 
     save(database)
-    monkeypatch.setattr(knowledge_jobs, "_summary_response", lambda *a: {"summary": "A quote arrived."})
+    monkeypatch.setattr("llm_helpers.call_llm_json", lambda *a, **k: {"summary": "A quote arrived."})
     with database() as conn:
         conn.execute("UPDATE knowledge_summaries SET rendered_version=version,last_success_at=NOW()")
         conn.execute("UPDATE intelligence_knowledge SET statement='A new quote arrived.'")
@@ -195,3 +198,7 @@ def test_repeat_summary_delay_is_bounded_by_publication(database, monkeypatch):
         cur.execute("UPDATE knowledge_summaries SET next_attempt_at=NOW()")
         assert learning_progress._summaries(cur, OWNER)["ready"] == 1
     assert knowledge_jobs.summarize_once([OWNER])
+    with database() as conn:
+        row = conn.execute("SELECT * FROM knowledge_summaries").fetchone()
+        assert row["summary"] == "A quote arrived."
+        assert row["rendered_version"] == row["version"] and row["error_code"] is None
