@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -16,6 +16,10 @@ class ContactProposalAcceptance(BaseModel):
     event: EventEdits | None = None
     contact_resolutions: dict[str, str] = Field(default_factory=dict, max_length=10)
     task_assignee: dict[str, str | None] | None = None
+
+
+class TaskDismissal(BaseModel):
+    reason: Literal["not_mine", "already_done", "not_task"] | None = None
 
 
 def _user_email(user: dict[str, Any]) -> str:
@@ -76,9 +80,13 @@ def create_proposals_router() -> APIRouter:
         return result
 
     @router.post("/mobile/proposals/{proposal_id}/dismiss")
-    def dismiss_mobile_proposal(proposal_id: str, user: dict = Depends(get_current_user)):
+    def dismiss_mobile_proposal(
+        proposal_id: str, body: TaskDismissal | None = None, user: dict = Depends(get_current_user)
+    ):
         dismissed = (
-            intelligence.resolve_proposal(_user_email(user), proposal_id, accept=False)
+            intelligence.resolve_proposal(
+                _user_email(user), proposal_id, accept=False, dismissal_reason=body.reason if body else None
+            )
             if proposal_id.startswith("intel_")
             else contact_enrichment_proposals.dismiss_proposal(_user_email(user), proposal_id)
         )

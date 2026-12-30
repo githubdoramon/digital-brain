@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 import graph_associations as graph_assoc
 import graph_projects
+import intelligence_work_feedback as feedback
 import intelligence_work_roles as roles
 from evidence_quotes import source_quote
 from intelligence_context import fit_payload, json_for, request_limits
@@ -254,10 +255,11 @@ answer, or null if uncertain."""
     return None
 
 
-def _resolve_role(result, finding, fitted, route):
+def _resolve_role(result, finding, fitted, route, trace):
     if route not in {"conflict", "ambiguous"}:
         return result
     answer = _role_review(finding["statement"], fitted["context"]["lookback"])
+    trace["second_actor"] = answer.actor if answer else "unsupported"
     if answer and answer.actor == "owner":
         if result.decision == "owner_task":
             return result
@@ -422,6 +424,15 @@ Use null date/time for non-events."""
 
 
 def review(finding, batch, context, *, now, owner):
+    trace = {}
+    outcome, decision = _review(finding, batch, context, now=now, owner=owner, trace=trace)
+    if trace and (finding["kind"] == "task" or decision["kind"] == "task"):
+        trace["final_decision"] = outcome
+        decision = {**decision, "_work_prediction": trace}
+    return outcome, decision
+
+
+def _review(finding, batch, context, *, now, owner, trace):
     original_ids = {e["source_id"] for e in finding["evidence"]}
     rows = {r["ref"]: r for r in context.get("graph_sources", [])}
     rows.update({r["ref"]: r for r in batch})
@@ -541,15 +552,17 @@ def review(finding, batch, context, *, now, owner):
             timeout=100,
         )
     )
+    primary = result.decision
     result = check_dependency_stake(result, finding, fitted)
     route = roles.route(vote, result.decision)
+    trace.update(feedback.prediction(vote, primary, route))
     if result.decision == "owner_task":
         # Preserve event conversion even when the actor ballot says no open task.
         result = classify_attendance(result, finding, fitted)
         if result.decision == "owner_task":
-            result = _resolve_role(result, finding, fitted, route)
+            result = _resolve_role(result, finding, fitted, route, trace)
     else:
-        result = _resolve_role(result, finding, fitted, route)
+        result = _resolve_role(result, finding, fitted, route, trace)
         result = classify_attendance(result, finding, fitted)
     visible = {r["ref"]: r for r in fitted["context"]["lookback"]}
     proof = []
@@ -597,7 +610,9 @@ def review(finding, batch, context, *, now, owner):
             and len(proof) == 1
             and proof[0]["quote"] == records[0]["text"]
         )
-        if not corroborated and not supported_owner_request(finding, proof, rows, fitted):
+        if corroborated:
+            trace["skipped_addressee_check"] = True
+        elif not supported_owner_request(finding, proof, rows, fitted):
             return "irrelevant", {**finding, "work_basis": "irrelevant", "review_evidence": proof}
     if outcome == "tracked_dependency" and finding["assignee_kind"] not in ("contact", "identity"):
         return "uncertain", finding

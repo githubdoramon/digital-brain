@@ -2179,6 +2179,8 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
             outcome, decision = intelligence_work.review(
                 f, eligible, context, now=intelligence.utcnow(), owner=owner
             )
+            if outcome not in {"owner_task", "tracked_dependency"} and decision.get("_work_prediction"):
+                context.setdefault("filtered_work_predictions", []).append(decision["_work_prediction"])
             if outcome in {"owner_task", "tracked_dependency"}:
                 f = decision
                 _review_resolved_request(f, eligible, context, owner=owner)

@@ -9,6 +9,7 @@ import graph_projects
 import intelligence
 import intelligence_followup as followup
 import intelligence_work
+import intelligence_work_feedback as feedback
 from intelligence_context import json_for
 from llm_helpers import LLMEmptyContentError, LLMOutputExhaustedError
 from llm_policy import LLMRequestRejected
@@ -86,6 +87,7 @@ def review_next(run, *, targeted=False):
     outcome, decision = "stale", candidate
     context = {}
     review_key = None
+    prediction = None
     if not stale:
         context = intelligence.context_for(
             owner, rows + arrivals, candidate["statement"], work_graph=True
@@ -129,6 +131,7 @@ def review_next(run, *, targeted=False):
                 outcome, decision = intelligence_work.review(
                     candidate, rows, context, now=intelligence.utcnow(), owner=owner
                 )
+                prediction = decision.get("_work_prediction")
                 if targeted and outcome == "event" and not arrivals:
                     # A learned fact alone cannot create a new attendance proposal.
                     outcome = "uncertain"
@@ -233,6 +236,8 @@ def review_next(run, *, targeted=False):
             review_key = None
         if any(not intelligence._current(cur, r, owner) for r in rows):
             outcome = "stale"
+        if prediction and review_key and outcome != "stale":
+            feedback.record(cur, owner, proposal["proposal_id"], "followup" if targeted else "scheduled", prediction)
         expire = outcome in ("irrelevant", "duplicate", "stale")
         if outcome == "duplicate":
             duplicate = decision["duplicate_id"]

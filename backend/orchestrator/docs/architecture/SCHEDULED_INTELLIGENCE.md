@@ -510,6 +510,43 @@ check only for a new single-message direct incoming request cited in full.
 Events, duplicates and resolutions keep their own checks. The local
 `[learning] work_role` log records the route and available actor label.
 
+#### Comparing task reviews with owner answers
+
+Migration 0154 stores each committed task review and the eventual owner
+answer in two account-scoped tables. The initial review retains OpenChoice's
+selected class and its probability when supplied, the original Muse verdict
+before controller checks, any focused second verdict, the routing threshold,
+the chosen route, whether the addressee check was skipped and the review
+outcome. Muse supplies no numeric probability in this workflow. The new
+records contain no task text, quotes, names, model explanations or prompts.
+The controller never includes them in subsequent prompts or proposal payloads.
+
+An accepted suggestion uses the final assignee, including any correction.
+The app also offers three optional dismissal reasons for another person's
+work, work already done when proposed, and non-tasks. A plain dismissal,
+expiration or lack of a reply gives no correctness label. Repeated taps and
+later reviews cannot add another answer. Answers on older suggestions with
+no original review are counted separately. No historical guesses are filled in.
+
+Run `sh scripts/work-feedback-report.sh` from the repository root on the Mac
+after deployment. Supply the SSH destination when prompted or as the first
+argument. The bounded read-only query runs under the installation owner's
+database role. Only aggregate JSON is saved to Downloads. The 30-day report
+groups initial suggestions by model family and deployed threshold. Review
+volume also counts filtered candidates, scheduled reviews and follow-ups.
+
+Use the graded counts alongside the accuracy fractions. The shared question
+is whether the owner still had work to do. The `choice_exact_accuracy` metric
+also checks which of the four classes matched the answer. Compare this with
+`mean_choice_score` within each scored band. The `comparisons` rows show
+the individual verdict combinations by answer. Check `skipped_addressee`
+for errors on the shortcut itself. The 80%, 85%, 90% and 95% cumulative
+groups describe observed answers only. They cannot establish how a different
+route would have performed, measure missed work that never surfaced, or
+validate automatic task completions. No threshold changes automatically.
+
+#### Rechecking pending work
+
 For pending personal tasks, a later delivery by another speaker cannot
 establish that the original assignment was irrelevant. Recheck a disputed
 message assignment using its original sources alone. Require evidence of

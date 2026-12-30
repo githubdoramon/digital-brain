@@ -45,6 +45,8 @@ import { formatBirthday } from '@/utils/birthdays';
 import { fetchContactGroups, type ContactGroup } from '@/utils/contactGroups';
 import {
   readProposalList,
+  taskDismissalReasons,
+  type TaskDismissalReason,
   proposalAction,
   pendingContactChoices,
   contactChoiceOptions,
@@ -257,6 +259,7 @@ function ProposalList() {
     Record<string, { kind: string; ref: string | null; name: string }>
   >({});
   const [editingAssignee, setEditingAssignee] = React.useState<string | null>(null);
+  const [dismissOptions, setDismissOptions] = React.useState<string | null>(null);
   const [assigneeQuery, setAssigneeQuery] = React.useState('');
 
   const [contactQuestion, setContactQuestion] = React.useState<{
@@ -566,7 +569,7 @@ function ProposalList() {
   );
 
   const updateEnrichmentProposal = React.useCallback(
-    async (proposal: ProposedEnrichment, action: 'accept' | 'dismiss') => {
+    async (proposal: ProposedEnrichment, action: 'accept' | 'dismiss', reason?: TaskDismissalReason) => {
       if (action === 'accept' && !proposalAction(proposal).supported) {
         showError('This suggestion needs review before it can be applied.');
         return;
@@ -598,6 +601,9 @@ function ProposalList() {
         await apiFetch(`/mobile/proposals/${encodeURIComponent(proposal.proposal_id)}/${action}`, {
           method: 'POST',
           token,
+          ...(action === 'dismiss' && proposal.kind === 'task' && reason
+            ? { body: JSON.stringify({ reason }) }
+            : {}),
           ...(action === 'accept' && (proposal.kind === 'contact_change' || task)
             ? {
                 body: JSON.stringify({
@@ -613,6 +619,7 @@ function ProposalList() {
         setEnrichmentProposals((current) =>
           current.filter((item) => item.proposal_id !== proposal.proposal_id),
         );
+        setDismissOptions((id) => (id === proposal.proposal_id ? null : id));
         showSuccess(action === 'accept' ? 'Changes applied.' : 'Suggestion dismissed.');
       } catch (error) {
         showError(error instanceof Error ? error.message : 'Could not update suggestion.');
@@ -1377,6 +1384,39 @@ function ProposalList() {
                         style={styles.secondaryAction}
                       />
                     </View>
+                    {proposal.kind === 'task' ? (
+                      <View>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityState={{ expanded: dismissOptions === proposal.proposal_id }}
+                          disabled={isSaving}
+                          onPress={() =>
+                            setDismissOptions((id) => (id === proposal.proposal_id ? null : proposal.proposal_id))
+                          }
+                          style={styles.reasonToggle}
+                        >
+                          <Text style={styles.proposalMeta}>
+                            {dismissOptions === proposal.proposal_id ? 'Hide reasons' : 'Dismiss with a reason'}
+                          </Text>
+                        </Pressable>
+                        {dismissOptions === proposal.proposal_id ? (
+                          <View style={styles.chipRow}>
+                            {taskDismissalReasons.map(({ reason, label }) => (
+                              <Pressable
+                                key={reason}
+                                accessibilityRole="button"
+                                accessibilityLabel={`Dismiss suggestion. ${label}`}
+                                disabled={isSaving}
+                                style={[styles.chip, styles.reasonChip]}
+                                onPress={() => void updateEnrichmentProposal(proposal, 'dismiss', reason)}
+                              >
+                                <Text style={styles.chipText}>{label}</Text>
+                              </Pressable>
+                            ))}
+                          </View>
+                        ) : null}
+                      </View>
+                    ) : null}
                   </Card>
                 );
               })}
@@ -1652,6 +1692,8 @@ const styles = StyleSheet.create({
     fontSize: 14,
     color: theme.colors.ink,
   },
+  reasonToggle: { minHeight: 44, alignItems: 'center', justifyContent: 'center' },
+  reasonChip: { minHeight: 44, maxWidth: '100%' },
   chipRow: {
     flexDirection: 'row',
     flexWrap: 'wrap',

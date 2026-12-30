@@ -26,6 +26,7 @@ import graph_tasks
 import intelligence_events
 import intelligence_graph
 import intelligence_work
+import intelligence_work_feedback as work_feedback
 import knowledge_prose
 import messenger_reads
 import projects as project_store
@@ -1246,7 +1247,15 @@ def apply_batch(owner, run, batch, context, findings, *, review=False, advance_r
                 outcome = "proposals_suppressed"
             else:
                 outcome = _save_proposal(cur, owner, f)
+            if (
+                outcome != "proposals_created"
+                and f["kind"] == "task"
+                and f.get("work_basis") in {"owner_task", "tracked_dependency"}
+            ):
+                work_feedback.record(cur, owner, None, "filtered", f.get("_work_prediction"))
             counts[outcome or "findings_skipped"] += 1
+        for trace in context.get("filtered_work_predictions", []):
+            work_feedback.record(cur, owner, None, "filtered", trace)
         import knowledge_waits
 
         claims = context.get("deferred_claims", [])
@@ -1637,7 +1646,7 @@ def _save_proposal(cur, owner, f, *, replaces=None):
             owner,
             f["kind"],
             dedupe,
-            Jsonb({k: v for k, v in f.items() if k not in {"evidence", "verified_resolution", "document_resolution"}}),
+            Jsonb({k: v for k, v in f.items() if k not in {"evidence", "verified_resolution", "document_resolution", "_work_prediction"}}),
             Jsonb(f["evidence"]),
             f.get("reason", ""),
             bool(f.get("work_basis")),
@@ -1645,6 +1654,8 @@ def _save_proposal(cur, owner, f, *, replaces=None):
     )
     if not cur.rowcount:
         return None
+    if f["kind"] == "task":
+        work_feedback.record(cur, owner, proposal_id, "initial", f.get("_work_prediction"))
     if f["kind"] in {"task", "event"}:
         import intelligence_followup
 
@@ -1810,7 +1821,7 @@ def pending_reviews(cur, owner, *, count_only=False):
     return reviews[:100]
 
 
-def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None, event_edits=None, task_assignee=None):
+def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None, event_edits=None, task_assignee=None, dismissal_reason=None):
     with get_conn() as conn, conn.cursor() as cur:
         graph_projects.bind(cur,owner)
         # Serialize the workflow on its owner-scoped record. The graph view also
@@ -1988,6 +1999,11 @@ def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None, ev
             resolved_at = NOW() WHERE proposal_id = %s""",
             ("accepted" if accept else "dismissed", ident, proposal_id),
         )
+        if row["kind"] == "task":
+            work_feedback.answer(
+                cur, owner, proposal_id, accepted=accept,
+                assignee=row["payload"].get("assignee_kind"), reason=dismissal_reason,
+            )
         conn.commit()
         if accept and row["kind"] == "event":
             from events import _enqueue_event_tag_enrichment

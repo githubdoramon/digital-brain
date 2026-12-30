@@ -8,6 +8,7 @@ from decision_adapter import DecisionQuestions
 from observability.logger import get_runtime_logger
 
 logger = get_runtime_logger(__name__)
+AGREEMENT_THRESHOLD = 0.90
 
 QUESTIONS: DecisionQuestions = {
     "actor": {
@@ -31,7 +32,8 @@ QUESTIONS: DecisionQuestions = {
 @dataclass(frozen=True)
 class Vote:
     actor: str
-    score: float
+    score: float | None
+    model: str = "openchoice"
 
 
 def classify(client, action, turns):
@@ -45,7 +47,11 @@ def classify(client, action, turns):
     ]
     result = decisions.typed(client, {"action": action, "messages": messages}, QUESTIONS)
     if result:
-        return Vote(str(result.answers["actor"]), result.scores.get("actor", 0.0))
+        return Vote(
+            str(result.answers["actor"]),
+            result.scores.get("actor"),
+            getattr(client, "model", "openchoice"),
+        )
     return None
 
 
@@ -96,7 +102,7 @@ def route(vote, decision):
         return "standard"
     if decision not in {"owner_task", "irrelevant", "uncertain"}:
         route = "standard"
-    elif vote.score < 0.90 or decision == "uncertain":
+    elif vote.score is None or vote.score < AGREEMENT_THRESHOLD or decision == "uncertain":
         route = "ambiguous"
     elif (vote.actor == "owner") != (decision == "owner_task"):
         route = "conflict"

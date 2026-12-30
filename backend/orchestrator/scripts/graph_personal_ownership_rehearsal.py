@@ -1,5 +1,6 @@
 """Rehearse legacy adoption and two-account isolation in disposable PostgreSQL."""
 
+import json
 from unittest.mock import patch
 
 from graph_clean_install import install
@@ -168,7 +169,7 @@ def run():
                        ('fixture','b','anchor',false,1700000000000,'stalled',3,'source_unavailable'),
                        ('fixture','c','anchor',false,1700000000000,'complete',1,'source_exhausted')""")
             conn.commit()
-        assert run_pending_migrations() == ["0120_calendar_and_history.sql", "0121_bounded_recovery.sql", "0122_history_and_recovery_turns.sql", "0123_review_and_alias_coverage.sql", "0124_learning_recovery.sql", "0125_history_reconciliation.sql", "0126_proposal_reads.sql", "0127_whatsapp_alternate_address.sql", "0128_brief_span_replay.sql", "0129_whatsapp_history_probe.sql", "0130_document_enhancement_recovery.sql", "0131_graph_context_reads.sql", "0132_review_context.sql", "0133_learning_candidates.sql", "0134_knowledge_waits.sql", "0135_claim_summary_inputs.sql", "0136_graph_dependency_reads.sql", "0137_whatsapp_backfill_pause.sql", "0138_multiple_google_calendar_accounts.sql", "0139_slack_messaging.sql", "0140_slack_workspace_connections.sql", "0141_proposal_reanalysis.sql", "0142_knowledge_clarifications.sql", "0143_instruction_authority.sql", "0144_profile_reads.sql", "0145_identity_review.sql", "0146_identity_context.sql", "0147_identity_controls.sql", "0148_question_admission.sql", "0149_reconcile_learning_receipts.sql", "0150_identity_feedback.sql", "0151_confirmed_identity_review.sql", "0152_confirmed_context.sql", "0153_work_context.sql"]
+        assert run_pending_migrations() == ["0120_calendar_and_history.sql", "0121_bounded_recovery.sql", "0122_history_and_recovery_turns.sql", "0123_review_and_alias_coverage.sql", "0124_learning_recovery.sql", "0125_history_reconciliation.sql", "0126_proposal_reads.sql", "0127_whatsapp_alternate_address.sql", "0128_brief_span_replay.sql", "0129_whatsapp_history_probe.sql", "0130_document_enhancement_recovery.sql", "0131_graph_context_reads.sql", "0132_review_context.sql", "0133_learning_candidates.sql", "0134_knowledge_waits.sql", "0135_claim_summary_inputs.sql", "0136_graph_dependency_reads.sql", "0137_whatsapp_backfill_pause.sql", "0138_multiple_google_calendar_accounts.sql", "0139_slack_messaging.sql", "0140_slack_workspace_connections.sql", "0141_proposal_reanalysis.sql", "0142_knowledge_clarifications.sql", "0143_instruction_authority.sql", "0144_profile_reads.sql", "0145_identity_review.sql", "0146_identity_context.sql", "0147_identity_controls.sql", "0148_question_admission.sql", "0149_reconcile_learning_receipts.sql", "0150_identity_feedback.sql", "0151_confirmed_identity_review.sql", "0152_confirmed_context.sql", "0153_work_context.sql", "0154_work_feedback.sql"]
         with as_viewer(OWNER), db.get_conn() as conn:
             import intelligence
 
@@ -245,6 +246,10 @@ def run():
                          '{"statement":"fixture","assignee_kind":"identity","assignee_ref":"fixture-identity"}',
                          '[]','fixture')""", (OWNER,))
             conn.commit()
+            # 0153 hides delegated work for this original account by default.
+            assert not read_proposals("intelligence", intelligence.list_proposals, OWNER)
+            conn.execute("UPDATE intelligence_state SET owner_tasks_only=false WHERE user_email=%s", (OWNER,))
+            conn.commit()
             rows = read_proposals("intelligence", intelligence.list_proposals, OWNER)
             assert len(rows) == 1 and rows[0]["assignee_name"] == "Test assignee"
             from graph_projects import PENDING_PROPOSALS
@@ -298,6 +303,28 @@ def run():
             with conn.cursor() as cur:
                 assert intelligence_graph.related_proposals(cur, OWNER, "pagefixture", []) == expected
             conn.rollback()
+        # A vote and the subsequent answer belong only to the same personal account.
+        import intelligence_work_feedback as feedback
+        from intelligence_work_roles import Vote
+
+        with as_viewer(OWNER), db.get_conn() as conn:
+            trace = feedback.prediction(Vote("owner", 0.923), "owner_task", "agreement")
+            trace["final_decision"] = "owner_task"
+            feedback.record(conn.cursor(), OWNER, "sample", "initial", trace)
+            conn.commit()
+        with as_viewer(OWNER):
+            intelligence.resolve_proposal(OWNER, "sample", accept=False, dismissal_reason="not_mine")
+        aggregate = feedback.installation_report()
+        assert aggregate["initial_suggestions"][0]["totals"]["choice_false_owner"] == 1
+        assert OWNER not in json.dumps(aggregate)
+        for viewer, expected_count in ((OTHER, 0), (OWNER, 1)):
+            with as_viewer(viewer), db.get_conn() as conn:
+                report = feedback.scorecard(conn.cursor(), viewer)
+                assert len(report["initial_suggestions"]) == expected_count
+                for relation in ("intelligence_work_predictions", "intelligence_work_answers"):
+                    assert conn.execute(
+                        f"SELECT count(*) n FROM {relation} WHERE proposal_id='sample'"
+                    ).fetchone()["n"] == expected_count
         # Reproduce the scheduled project-link check with the real projection,
         # then verify that another mention retains the original proposal.
         with as_viewer(OWNER), db.get_conn() as conn, conn.cursor() as cur:

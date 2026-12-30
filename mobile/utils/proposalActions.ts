@@ -1,3 +1,11 @@
+export const taskDismissalReasons = [
+  { reason: 'not_mine', label: "Someone else's task" },
+  { reason: 'already_done', label: 'Already done when suggested' },
+  { reason: 'not_task', label: 'Not a task' },
+] as const;
+
+export type TaskDismissalReason = (typeof taskDismissalReasons)[number]['reason'];
+
 export type ContactChangeGraph = {
   people: { ref: string; display_name: string; birthday: string | null }[];
   relationships: {

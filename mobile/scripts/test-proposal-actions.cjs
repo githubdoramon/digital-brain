@@ -12,6 +12,12 @@ const code = ts.transpileModule(
 const helpers = {};
 new Function('exports', code)(helpers);
 const { proposalAction, pendingContactChoices, contactChoiceOptions } = helpers;
+test('optional task dismissal feedback uses distinct fixed reasons', () => {
+  assert.deepEqual(
+    helpers.taskDismissalReasons.map((item) => item.reason),
+    ['not_mine', 'already_done', 'not_task'],
+  );
+});
 const person = (ref, display_name, birthday = null) => ({ ref, display_name, birthday });
 const contactProposal = (people, relationships = []) => ({
   kind: 'contact_change',

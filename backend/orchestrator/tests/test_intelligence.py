@@ -181,6 +181,7 @@ def database(monkeypatch, request):
             conn.execute((root / "0106_messaging_media.sql").read_text())
             conn.execute((root / "0107_messaging_media_evidence.sql").read_text())
             conn.execute((root / "0153_work_context.sql").read_text().split(";", 1)[1].split("-- This preference")[0])
+            conn.execute((root / "0154_work_feedback.sql").read_text().split(";", 1)[1].split("ALTER TABLE intelligence_work_predictions ENABLE")[0])
             if getattr(request, "param", None) not in {"pre_fairness", "pre_command_ownership"}:
                 install_waits(conn)
         import knowledge
@@ -513,6 +514,12 @@ def test_proposal_acceptance_dismissal_and_replay_are_atomic(database):
     assert not store.list_proposals(OWNER)
     with database() as conn:
         assert conn.execute("SELECT count(*) AS n FROM todos").fetchone()["n"] == 1
+        # A proposal created before prediction capture has no score to reconstruct.
+        report = store.work_feedback.scorecard(conn.cursor(), OWNER)
+        assert not report["initial_suggestions"]
+        assert report["answers_in_window"] == [
+            {"answer": "accepted_owner", "answers": 1, "without_initial_prediction": 1}
+        ]
 
 
 def test_stale_proposal_cannot_be_accepted(database):
