@@ -462,7 +462,7 @@ def test_pending_review_keeps_competing_contacts_and_reports_model_wait(database
 
 
 @pytest.mark.parametrize("origin", ["explicit_alias", "preference", "disagree", "imported", "conflict", "other", "revoked",
-                                    "participant", "two_participants", "unlinked", "other_event", "discussed",
+                                    "participant", "imported_link", "two_participants", "unlinked", "other_event", "discussed",
                                     "corroborated", "empty_retry", "different_link", "conflicting_rules"])
 def test_shared_name_in_personal_event_uses_scoped_naming_context(database, monkeypatch, origin):
     setup_owner(database)
@@ -481,8 +481,12 @@ def test_shared_name_in_personal_event_uses_scoped_naming_context(database, monk
             conn.execute("""INSERT INTO user_facts(fact_id,user_email,fact_mode,rule_type,rule_payload)
                 VALUES('rule',%s,'hard_rule','entity_alias','{"alias_text":"Alex","target_text":"Alex Carter"}')""",
                          (OWNER,))
-        if anchored or origin in {"participant", "two_participants", "unlinked", "other_event", "discussed"}:
+        if anchored or origin in {"participant", "imported_link", "two_participants", "unlinked", "other_event", "discussed"}:
             conn.execute("""UPDATE events SET raw='{"source":"proposed_events"}'""")
+            if origin == "imported_link":
+                conn.execute("ALTER TABLE events ADD COLUMN external_id text")
+                conn.execute("""UPDATE events SET external_id='remote',
+                    raw='{"calendarProvider":"google","attendees":["someone"]}'""")
             conn.execute("INSERT INTO event_contacts VALUES('outing','me')")
             if origin == "other_event":
                 conn.execute("INSERT INTO events(id,title,start_date,is_cancelled) VALUES('elsewhere','Elsewhere',now(),false)")
@@ -538,7 +542,7 @@ def test_shared_name_in_personal_event_uses_scoped_naming_context(database, monk
                     result["naming_choice"] = 0
                     if origin == "empty_retry" and len(calls) == 2:
                         result["findings"] = []
-            if origin in {"participant", "unlinked", "discussed"}:
+            if origin in {"participant", "imported_link", "unlinked", "discussed"}:
                 assert option["origin"] == "event_participant"
             if origin == "discussed":
                 result["naming_choice"] = 0
@@ -553,7 +557,7 @@ def test_shared_name_in_personal_event_uses_scoped_naming_context(database, monk
     monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
     context, items = intelligence_model.analyze(OWNER, [row], knowledge_only=True)
     assert calls == ([False, True, True] if origin == "empty_retry" else [False, True])
-    assert bool(items) == (origin in ("explicit_alias", "preference", "participant", "corroborated", "empty_retry"))
+    assert bool(items) == (origin in ("explicit_alias", "preference", "participant", "imported_link", "corroborated", "empty_retry"))
     assert context["wait_outcome"] == ("resolved" if items else "waiting")
 
 

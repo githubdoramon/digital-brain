@@ -1357,9 +1357,18 @@ publication transaction. The completion log records reused separately from
 repeat_15m. A restart, changed input, fallback or missed publication can
 require fresh inference.
 
-For a single personal event, including an accepted proposed event, review the
-current visible EVENT_CONTACT links separately from owner naming defaults.
+For a single event, including imported meetings and accepted proposed events,
+review current visible EVENT_CONTACT links separately from owner naming defaults.
+An external ID or calendar metadata does not invalidate saved contact links.
+The summary of an imported event still does not establish owner speech.
 A unique same-name participant can disambiguate a cited action in that event
 when both model stages agree. A person merely discussed in the record need
 not be a participant. Recheck the link after inference. Unaccepted proposal
 suggestions and calendar attendee lists do not qualify as event links.
+
+Migration 0155 returns open, unanswered event questions with a participant
+link to admission once. Subsequent participant additions and removals also
+invalidate admission for that event, even when its text has not changed.
+Preserve explicit answers, archives and restores. A unique matching link
+triggers background review without prompting the owner. It never writes an
+answer or a fact by itself.

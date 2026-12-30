@@ -126,14 +126,19 @@ def prepare(cur, owner, primary, supporting, today, *, task_id=None, trace=None)
     if len(matches) != 1:
         return Plan("unclear_target" if question or literal else "no_target")
     name, candidates = next(iter(matches.items()))
+    refs = tuple(sorted(candidates if literal else candidates.intersection(claim["candidate_refs"])))
+    for option in knowledge_naming.choices(cur, owner, primary, cohort):
+        if option["name"] != name or option["origin"] not in (
+            "source_name", "explicit_alias", "event_participant"
+        ):
+            continue
+        # A large address book does not invalidate a unique, event-local link.
+        # The link triggers review, never a confirmation on the owner's behalf.
+        if literal and option["contact_ref"] not in candidates:
+            continue
+        return Plan("linked", refs if len(refs) <= 8 else (option["contact_ref"],))
     if literal and len(candidates) > 8:
         return Plan("unclear_target")
-    refs = tuple(sorted(candidates if literal else candidates.intersection(claim["candidate_refs"])))
-    if any(
-        o["name"] == name and o["origin"] in ("source_name", "explicit_alias", "event_participant")
-        for o in knowledge_naming.choices(cur, owner, primary, cohort)
-    ):
-        return Plan("linked", refs)
     if len(refs) < 2:
         # New evidence for a live namesake can reopen a missing-candidate
         # wait. Never attach a contact or ask on this basis alone.

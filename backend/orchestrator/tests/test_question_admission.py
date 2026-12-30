@@ -361,3 +361,74 @@ def test_new_commitment_changes_relevance_without_identifying_anyone(saved, data
     assert admission.process(OWNER)
     row = snapshot(database)
     assert row["question_state"] == "action" and row["answer_contact"] is None
+
+
+@pytest.mark.parametrize(
+    "links,expected",
+    [
+        ([], "evaluate"),
+        (["private"], "evaluate"),
+        (["alex"], "linked"),
+        (["alex", "two"], "evaluate"),
+    ],
+)
+def test_external_event_uses_only_visible_saved_links(saved, database, links, expected):
+    import knowledge_naming
+
+    with database() as conn:
+        conn.execute("ALTER TABLE events ADD COLUMN external_id text, ADD COLUMN raw jsonb")
+        conn.execute("""INSERT INTO events(id,title,start_date,external_id,raw)
+            VALUES ('lesson','Weekly lesson',now(),'from-sync',
+            '{"calendarProvider":"google","attendees":["Alex Carter"]}')""")
+        for contact in links:
+            conn.execute("INSERT INTO event_contacts VALUES('lesson',%s)", (contact,))
+        row = {
+            "kind": "event",
+            "entity_id": "lesson",
+            "text": "Alex teaches the flute every week.",
+            "payload": {"sent_at": "2026-01-01"},
+            "pending_claim": conn.execute("SELECT claim FROM knowledge_waits").fetchone()["claim"],
+        }
+        cur = conn.cursor()
+        assert not knowledge_naming._personal_source(cur, row, OWNER)
+        assert admission.prepare(cur, OWNER, row, [], "2026-01-01").reason == expected
+        if expected == "linked":
+            conn.execute("""INSERT INTO contacts(contact_id,display_name,owner_email)
+                SELECT 'more-'||i,'Alex Example '||i,%s FROM generate_series(1,8) i""", (OWNER,))
+            trace = {"expression": "Alex", "usage": "plain", "role": "named_person", "span_index": 0}
+            plan = admission.prepare(cur, OWNER, row, [], "2026-01-01", trace=trace)
+            assert plan.reason == "linked" and plan.refs == ("contact:alex",)
+            assert not plan.request
+            conn.execute("UPDATE events SET is_cancelled=true")
+            assert not knowledge_naming.event_people(cur, OWNER, row)
+
+
+def test_linked_imported_meeting_gets_one_background_review_without_an_answer(database, monkeypatch):
+    monkeypatch.setattr(db, "get_conn", database)
+    monkeypatch.setattr(admission.focus, "small_check", lambda *_: pytest.fail("No question needed"))
+    setup_owner(database)
+    with database() as conn:
+        conn.execute("ALTER TABLE events ADD COLUMN external_id text")
+        conn.execute("INSERT INTO contacts(contact_id,display_name) VALUES('two','Alex Grey')")
+        conn.execute("""INSERT INTO events(id,title,summary,start_date,external_id)
+            VALUES('lesson','Weekly lesson','Alex demonstrated a new flute technique.',now(),'sync')""")
+        conn.execute("INSERT INTO event_contacts VALUES('lesson','alex')")
+        sid = conn.execute("""UPDATE intelligence_sources SET owner_email=%s
+            WHERE kind='event' AND entity_id='lesson' RETURNING source_id""", (OWNER,)).fetchone()["source_id"]
+        conn.execute("""INSERT INTO knowledge_learning(user_email,source_id,status)
+            VALUES(%s,%s,'deferred') ON CONFLICT (user_email,source_id,part)
+            DO UPDATE SET status='deferred'""", (OWNER, sid))
+        job = {"user_email": OWNER, "source_id": sid, "part": 0}
+        claim = deferred(f"{sid}:0")["deferred_claims"][0]
+        claim.update(statement="Alex demonstrated a new flute technique.",
+                     candidate_refs=["contact:alex", "contact:two"])
+        knowledge_waits.register(conn.cursor(), job, [claim], [claim["ref"]])
+    assert admission.process(OWNER)
+    row = snapshot(database)
+    assert row["question_reason"] == "linked" and row["recheck_identity"]
+    assert row["answer_contact"] is None
+    assert not knowledge_review.questions(OWNER)["active"]
+    with database() as conn:
+        assert knowledge_waits.refill(conn.cursor(), OWNER) == 1
+        assert knowledge_waits.refill(conn.cursor(), OWNER) == 0
+    assert snapshot(database)["wake"] == {"contact": "identity_review"}

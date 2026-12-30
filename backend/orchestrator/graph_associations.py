@@ -40,7 +40,26 @@ def change(cur, pred, left, right, add=True, attributes=None):
         "SELECT graph_change_association(%s,%s,%s,%s,%s) AS changed",
         (pred, left, right, add, Jsonb(attributes or {})),
     )
-    return cur.fetchone()["changed"]
+    changed = cur.fetchone()["changed"]
+    if changed and pred == "EVENT_CONTACT":
+        # A roster edit need not change the event text or produce a new
+        # source revision. Invalidate admission on this event only.
+        cur.execute(
+            """UPDATE knowledge_waits w SET question_state='pending',
+                       question_reason='participants_changed',admission_after=clock_timestamp(),
+                       admission_attempts=0
+               FROM intelligence_sources s JOIN knowledge_learning j USING(source_id)
+               WHERE s.kind='event' AND s.entity_id=%s AND s.owner_email=graph_session_owner()
+                 AND s.owner_email=j.user_email AND s.duplicate_of_source_id IS NULL
+                 AND (w.user_email,w.source_id,w.part)=(j.user_email,j.source_id,j.part)
+                 AND j.status='deferred' AND (j.lease_until IS NULL OR j.lease_until<=now())
+                 AND w.answer_contact IS NULL AND w.reuse_key IS NULL AND NOT w.evidence_only
+                 AND w.wake IS NULL AND w.review_until>now() AND knowledge_source_learnable(s.payload)
+                 AND w.question_state IN ('pending','action','optional','quiet')
+                 AND w.claim->>'reason' IN ('ambiguous_person','missing_identity','pending_contact')""",
+            (left,),
+        )
+    return changed
 
 
 def replace(cur, pred, subject, members, attributes=None, *, reverse=False):

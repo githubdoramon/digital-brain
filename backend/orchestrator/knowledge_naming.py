@@ -43,7 +43,12 @@ def _personal_source(cur, row, owner):
 
 
 def event_people(cur, owner, row):
-    """Use only the current event's visible participants."""
+    """Use saved contact links regardless of who wrote the event.
+
+    An external ID or calendar metadata rules out assuming owner speech
+    in _personal_source. Neither invalidates a visible event-contact edge.
+    Never construct edges from the raw attendee list.
+    """
     if graph_associations.ENABLED:
         heads = graph_associations.readable_links("""
             SELECT h.assertion_id,h.version,h.subject_id,h.object_id
@@ -61,12 +66,9 @@ def event_people(cur, owner, row):
         f"""SELECT DISTINCT c.contact_id,c.display_name,c.aliases FROM ({links}) l
             JOIN contacts c USING(contact_id) JOIN events e ON e.id=%s
             WHERE NOT e.is_cancelled AND coalesce(to_jsonb(e)->>'owner_email',%s)=%s
-            AND nullif(to_jsonb(e)->>'external_id','') IS NULL
-            AND NOT (coalesce(to_jsonb(e)->'raw','{{}}'::jsonb) ?| ARRAY['calendarProvider','attendees'])
-            AND (to_jsonb(e)->'raw'='{{}}'::jsonb OR
-                 to_jsonb(e)->'raw'->>'source' IN ('event_command','mobile_event_editor','proposed_events'))
+            AND c.owner_email=%s
             LIMIT 101""",
-        (row["entity_id"], row["entity_id"], owner, owner),
+        (row["entity_id"], row["entity_id"], owner, owner, owner),
     )
     people = cur.fetchall()
     return people if len(people) <= 100 else []
@@ -116,8 +118,7 @@ def choices(cur, owner, row, contacts):
         return []
     links = _event_matches(cur, owner, row, shared, contacts) if row["kind"] == "event" else {}
     personal = _personal_source(cur, row, owner)
-    # An accepted proposal can corroborate an instruction through a live link,
-    # but a proposed event alone is never treated as owner speech.
+    # A live link can corroborate an instruction even on an imported event.
     blocked = set()
     defaults = (
         _defaults(

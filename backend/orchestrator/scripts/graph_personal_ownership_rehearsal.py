@@ -1,6 +1,7 @@
 """Rehearse legacy adoption and two-account isolation in disposable PostgreSQL."""
 
 import json
+from pathlib import Path
 from unittest.mock import patch
 
 from graph_clean_install import install
@@ -37,6 +38,50 @@ def check_part_projection(conn):
     assert_parity()
     conn.execute("DELETE FROM intelligence_sources WHERE source_id=%s", (source,))
     assert_parity()
+
+
+def check_event_questions(conn):
+    """Recheck open questions on upgrade and when the same event's roster changes."""
+    import graph_associations
+    import knowledge_naming
+
+    with conn.cursor() as cur:
+        cur.execute("""SELECT source_id FROM intelligence_sources
+            WHERE kind='event' AND entity_id='legacy-event' ORDER BY source_id DESC LIMIT 1""")
+        sid = cur.fetchone()["source_id"]
+        cur.execute("""INSERT INTO knowledge_learning(user_email,source_id,part,status)
+            VALUES (%s,%s,0,'deferred') ON CONFLICT (user_email,source_id,part)
+            DO UPDATE SET status='deferred'""", (OWNER, sid))
+        assert cur.rowcount == 1
+        cur.execute("""INSERT INTO knowledge_waits
+            (user_email,source_id,part,claim_key,claim,contacts,question_state,review_until)
+            SELECT %s,%s,0,k,'{"reason":"ambiguous_person"}','{}',state,now()+age_days*interval '1 day'
+            FROM (VALUES ('open','optional',1),('restored','restored',1),('archived','optional',-1))
+            AS cases(k,state,age_days)""", (OWNER, sid))
+
+        def states():
+            cur.execute("SELECT claim_key,question_state FROM knowledge_waits WHERE source_id=%s", (sid,))
+            return {r["claim_key"]: r["question_state"] for r in cur.fetchall()}
+
+        migration = Path(__file__).resolve().parents[1] / "db_migrations/0155_event_participant_review.sql"
+        cur.execute(migration.read_text())
+        pending = {"open": "pending", "restored": "restored", "archived": "optional"}
+        assert states() == pending
+        cur.execute("""UPDATE knowledge_waits SET question_state='quiet',question_reason='linked'
+            WHERE source_id=%s AND claim_key='open'""", (sid,))
+        args = (cur, "EVENT_CONTACT", "legacy-event", "legacy-contact")
+        assert not graph_associations.change(*args)
+        assert states()["open"] == "quiet"
+        assert graph_associations.change(*args, False)
+        assert states() == pending
+        row = {"entity_id": "legacy-event", "kind": "event"}
+        assert not knowledge_naming.event_people(cur, OWNER, row)
+        cur.execute("""UPDATE knowledge_waits SET question_state='action'
+            WHERE source_id=%s AND claim_key='open'""", (sid,))
+        assert graph_associations.change(*args)
+        assert states() == pending
+        assert len(knowledge_naming.event_people(cur, OWNER, row)) == 1
+        conn.rollback()
 
 
 def check_contact_ranking(conn):
@@ -169,7 +214,7 @@ def run():
                        ('fixture','b','anchor',false,1700000000000,'stalled',3,'source_unavailable'),
                        ('fixture','c','anchor',false,1700000000000,'complete',1,'source_exhausted')""")
             conn.commit()
-        assert run_pending_migrations() == ["0120_calendar_and_history.sql", "0121_bounded_recovery.sql", "0122_history_and_recovery_turns.sql", "0123_review_and_alias_coverage.sql", "0124_learning_recovery.sql", "0125_history_reconciliation.sql", "0126_proposal_reads.sql", "0127_whatsapp_alternate_address.sql", "0128_brief_span_replay.sql", "0129_whatsapp_history_probe.sql", "0130_document_enhancement_recovery.sql", "0131_graph_context_reads.sql", "0132_review_context.sql", "0133_learning_candidates.sql", "0134_knowledge_waits.sql", "0135_claim_summary_inputs.sql", "0136_graph_dependency_reads.sql", "0137_whatsapp_backfill_pause.sql", "0138_multiple_google_calendar_accounts.sql", "0139_slack_messaging.sql", "0140_slack_workspace_connections.sql", "0141_proposal_reanalysis.sql", "0142_knowledge_clarifications.sql", "0143_instruction_authority.sql", "0144_profile_reads.sql", "0145_identity_review.sql", "0146_identity_context.sql", "0147_identity_controls.sql", "0148_question_admission.sql", "0149_reconcile_learning_receipts.sql", "0150_identity_feedback.sql", "0151_confirmed_identity_review.sql", "0152_confirmed_context.sql", "0153_work_context.sql", "0154_work_feedback.sql"]
+        assert run_pending_migrations() == ["0120_calendar_and_history.sql", "0121_bounded_recovery.sql", "0122_history_and_recovery_turns.sql", "0123_review_and_alias_coverage.sql", "0124_learning_recovery.sql", "0125_history_reconciliation.sql", "0126_proposal_reads.sql", "0127_whatsapp_alternate_address.sql", "0128_brief_span_replay.sql", "0129_whatsapp_history_probe.sql", "0130_document_enhancement_recovery.sql", "0131_graph_context_reads.sql", "0132_review_context.sql", "0133_learning_candidates.sql", "0134_knowledge_waits.sql", "0135_claim_summary_inputs.sql", "0136_graph_dependency_reads.sql", "0137_whatsapp_backfill_pause.sql", "0138_multiple_google_calendar_accounts.sql", "0139_slack_messaging.sql", "0140_slack_workspace_connections.sql", "0141_proposal_reanalysis.sql", "0142_knowledge_clarifications.sql", "0143_instruction_authority.sql", "0144_profile_reads.sql", "0145_identity_review.sql", "0146_identity_context.sql", "0147_identity_controls.sql", "0148_question_admission.sql", "0149_reconcile_learning_receipts.sql", "0150_identity_feedback.sql", "0151_confirmed_identity_review.sql", "0152_confirmed_context.sql", "0153_work_context.sql", "0154_work_feedback.sql", "0155_event_participant_review.sql"]
         with as_viewer(OWNER), db.get_conn() as conn:
             import intelligence
 
@@ -358,6 +403,7 @@ def run():
                 WHERE relation='todos' AND row_key='["explicit-task"]'""").fetchone()["node_id"]
 
         with as_viewer(OWNER), db.get_conn() as conn:
+            check_event_questions(conn)
             assert conn.execute("UPDATE documents SET title='Café' WHERE document_id='legacy-document'").rowcount == 1
             assert conn.execute("SELECT count(*) AS n FROM contacts").fetchone()["n"] == 1
             assert conn.execute("SELECT count(*) AS n FROM graph_event_records").fetchone()["n"] == 1
