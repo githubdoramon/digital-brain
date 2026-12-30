@@ -184,7 +184,7 @@ def _revisit_identities(cur, owner):
                 (w.user_email,w.source_id,w.part)=(j.user_email,j.source_id,j.part))
                 OR EXISTS (SELECT FROM knowledge_waits w WHERE
                 (w.user_email,w.source_id,w.part)=(j.user_email,j.source_id,j.part)
-                AND (w.review_until>now() OR w.answer_contact IS NOT NULL)))
+                AND w.review_until>now() AND w.answer_contact IS NULL))
         ), transitions AS MATERIALIZED ({transitions}), candidates AS MATERIALIZED (
             SELECT j.user_email,j.source_id,j.part,t.* FROM deferred j JOIN transitions t USING(identity_id)
             WHERE t.changed_at>j.next_attempt_at
@@ -282,9 +282,10 @@ def source_batch(job):
             original["pending_claim"] = wait["claim"]
             if answer := wait.get("answer_contact"):
                 original["confirmed_wait_ref"] = contact_ref(answer)
+                original["confirmed_claim_key"] = wait["claim_key"]
                 original["pending_claim"] = {
                     **wait["claim"],
-                    "candidate_refs": list(dict.fromkeys([contact_ref(answer), *wait["claim"]["candidate_refs"]])),
+                    "candidate_refs": [contact_ref(answer)],
                 }
             signals = knowledge_waits.selected_refs(wait)
             if "contact" not in wait["wake"]:
@@ -548,6 +549,7 @@ def process_once(owners):
                             if stage == "validated" and outcome == "waiting":
                                 stage = "no_fact_written"
                             reviews.append((review, stage, outcome))
+                            item["wait"]["stage"] = stage
                         missing = (
                             outcome == "waiting" and context.get("identity_basis") == "no_matching_person"
                             and len(claims) == 1 and claims[0]["reason"] == "missing_identity"
@@ -563,7 +565,7 @@ def process_once(owners):
                                 claims = [{**item["wait"]["claim"], "candidate_refs": refs}]
                         if missing:
                             item["wait"]["clear_candidates"] = True
-                        if outcome == "waiting" and context.get("review_contacts") and not (missing or evidence_only):
+                        if outcome == "waiting" and context.get("review_contacts") and not (missing or evidence_only or item["wait"].get("answer_contact")):
                             # The app can show weaker suggestions from live reads.
                             # Avoid waking on future evidence for every nearby speaker
                             # or a name seen only in an unverified claim.
@@ -576,7 +578,7 @@ def process_once(owners):
                                 ]
                                 refs = dict.fromkeys([*original["candidate_refs"], *names])
                                 claims = [{**updated, "candidate_refs": list(refs)[:8]}]
-                        if outcome == "waiting" and not evidence_only:
+                        if outcome == "waiting" and not evidence_only and not item["wait"].get("answer_contact"):
                             item["wait"]["review_trace"] = context.get("review_trace")
                         knowledge_waits.finish(cur, item, outcome, seen, claims)
                         status = knowledge_waits.status(cur, item)

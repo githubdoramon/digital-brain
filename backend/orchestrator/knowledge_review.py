@@ -15,7 +15,7 @@ _BASE = """
     FROM knowledge_waits w JOIN knowledge_learning j USING(user_email,source_id,part)
     JOIN intelligence_sources s USING(source_id)
     WHERE w.user_email=%s AND s.owner_email=w.user_email AND s.duplicate_of_source_id IS NULL
-      AND j.status='deferred' AND w.wake IS NULL AND NOT w.evidence_only
+      AND j.status='deferred' AND w.wake IS NULL AND NOT w.evidence_only AND w.answer_contact IS NULL
       AND w.question_state IN ('action','optional','restored')
       AND (w.question_name IS NULL OR w.question_state='restored' OR w.review_until<=now()
            OR NOT EXISTS (
@@ -24,6 +24,7 @@ _BASE = """
                  AND sibling.question_name=w.question_name AND sibling.question_refs=w.question_refs
                  AND sibling.question_state IN ('action','optional')
                  AND sibling.review_until>now() AND sibling.wake IS NULL AND NOT sibling.evidence_only
+                 AND sibling.answer_contact IS NULL
                  AND (sibling.question_state<>'action',sibling.claim_key)<(w.question_state<>'action',w.claim_key)
            ))
       AND knowledge_source_learnable(s.payload)
@@ -95,9 +96,7 @@ def questions(owner, archived=False, offset=0, counts_only=False):
         start = row["part"] * intelligence.CHUNK_SIZE
         excerpt = (row["payload"].get("text") or "")[start : start + intelligence.CHUNK_SIZE + 400]
         refs = set(row["question_refs"] or claim["candidate_refs"])
-        if row["answer_contact"]:
-            refs.add(contact_ref(row["answer_contact"]))
-        if db.GRAPH_TASK_SCHEMA and not row["answer_contact"] and not row["question_refs"]:
+        if db.GRAPH_TASK_SCHEMA and not row["question_refs"]:
             import knowledge_naming
 
             primary = {**row, "text": excerpt, "pending_claim": claim}
@@ -131,7 +130,7 @@ def questions(owner, archived=False, offset=0, counts_only=False):
             "missing": missing,
             "excerpt": excerpt,
             "contacts": [
-                dict(c, selected=c["contact_id"] == row["answer_contact"]) for c in cur.fetchall()
+                dict(c, selected=False) for c in cur.fetchall()
             ],
         }
         return result
@@ -174,14 +173,17 @@ def decide(owner, decision):
                 ON CONFLICT (user_email,source_id,part,claim_key) DO UPDATE
                 SET contact_id=excluded.contact_id, answered_at=now(),
                     question=excluded.question, fingerprint=excluded.fingerprint,
-                    calibration=excluded.calibration""",
+                    calibration=excluded.calibration,review_count=0,last_review_cause=NULL,
+                    last_review_outcome=NULL,last_review_stage=NULL""",
                 (row["fingerprint"], decision.contact_id, Jsonb(score) if score else None, *key),
             )
             cur.execute(
                 """UPDATE knowledge_waits SET answer_contact=%s,recheck_identity=false,
+                question_state='quiet',question_reason='answered',evidence_only=true,
+                contacts=ARRAY[%s::text],question_refs='{}',
                 review_until=now()+interval '90 days',wake='{"contact":"user_confirmation"}'
                 WHERE (user_email,source_id,part,claim_key)=(%s,%s,%s,%s)""",
-                (decision.contact_id, *key),
+                (decision.contact_id, contact_ref(decision.contact_id), *key),
             )
             cur.execute(
                 """UPDATE knowledge_learning SET status='pending',attempts=0,next_attempt_at=now(),

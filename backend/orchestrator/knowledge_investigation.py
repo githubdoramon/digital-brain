@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 
 import db
 import graph_tasks
+import knowledge_relationships as relationships
 import knowledge_review_context as context_builder
 import knowledge_review_decisions as decisions
 import knowledge_review_focus as focus
@@ -23,6 +24,8 @@ class Investigation:
     history: list = field(default_factory=list)
     search: tuple | None = None
     earlier: list = field(default_factory=list)
+    paths: int = 0
+    shared_events: int = 0
 
     def apply(self, context):
         # The winner never goes into extraction. Only independently readable
@@ -78,7 +81,7 @@ def prior_turns(cur, owner, primary, expression, excluded):
     return turns
 
 
-def neighborhood(context, source, refs):
+def neighborhood(context, source, refs, *, bridges=None):
     """Follow directed links only to a known speaker, owner or other participant."""
     names = {contact_ref(c["contact_id"]): c["display_name"] for c in context["contacts"]}
     roles = {c["contact_ref"]: c["reasons"] for c in context.get("review_candidates", [])}
@@ -97,13 +100,9 @@ def neighborhood(context, source, refs):
         tokens = [m["token"] for m in meta.get("direct_mentions", []) if m["subject_ref"] == ref]
         if tokens:
             profile["mentioned_by"] = tokens
-    for edge in context.get("contact_relationships", []):
-        a, b = contact_ref(edge["from_contact_id"]), contact_ref(edge["to_contact_id"])
-        for ref, peer, label in ((a, b, "relationship_type"), (b, a, "reciprocal_type")):
-            if ref in profiles and peer in actors and peer in names and edge.get(label):
-                links = profiles[ref].setdefault("relationships", [])
-                if len(links) < 4:
-                    links.append({"role": edge[label], "relative_to": names[peer]})
+    possible = relationships.neighborhood(context, profiles, actors, names)
+    if bridges is not None:
+        bridges.extend(possible)
     return profiles
 
 
@@ -223,7 +222,21 @@ def investigate(client, owner, primary, source, sources, context, hint, refs):
         roster.extend(sorted(adjacent - set(roster)))
     if len(roster) > 8:
         return Investigation(probe, routing.Suggestion("overflow"))
-    profiles = neighborhood(context, source, roster)
+    bridges = []
+    profiles = neighborhood(context, source, roster, bridges=bridges)
+    contacts = {contact_ref(c["contact_id"]): c["display_name"] for c in context["contacts"]}
+    owners = [c["display_name"] for c in context["contacts"] if c.get("is_owner")]
+    if len(owners) == 1:
+        request["account_owner"] = owners[0]
+    meta = source["metadata"]
+    peers = {c["contact_ref"] for c in context.get("review_candidates", [])
+             if "direct_peer" in c["reasons"] and c["contact_ref"] in contacts}
+    if meta.get("outgoing") is not True:
+        peers = {meta.get("sender_contact_ref")} & contacts.keys()
+    check_events = (
+        primary.get("kind") == "message" and meta.get("forwarded") is False
+        and hint["role"] == "named_person" and len(profiles) >= 2 and bool(bridges) and len(peers) == 1
+    )
     result = Investigation(probe, routing.Suggestion("abstained"))
     excluded = {r["source_id"] for r in context["source_context"] if "source_id" in r}
     # A probe can request relationship evidence where there are no edges.
@@ -236,9 +249,13 @@ def investigate(client, owner, primary, source, sources, context, hint, refs):
     rank_history = bool(profiles) and (
         fallback or probe in ("history", "combined") or (probe == "exchange" and not look_back)
     )
-    if graph_tasks.enabled() and (look_back or rank_history):
+    if graph_tasks.enabled() and (look_back or rank_history or check_events):
         with db.bounded_graph_reads(), db.get_conn() as conn, conn.cursor() as cur:
             graph_tasks.bind(cur, owner)
+            if check_events:
+                relationships.add_events(cur, owner, primary, profiles, contacts, bridges, next(iter(peers)))
+                if meta.get("sent_at"):
+                    request["message_time"] = meta["sent_at"]
             # A missing shortlist can itself be the problem. An earlier turn
             # may supply a longer spelling even when no profile is available.
             if look_back:
@@ -278,7 +295,9 @@ def investigate(client, owner, primary, source, sources, context, hint, refs):
         enriched, roster, view, words, datetime.now(timezone.utc)
     ):
         profiles[item["contact_ref"]].setdefault("background", []).append(item["statement"])
-    result.signals += sum(
+    result.paths = sum(len(p.get("relationship_paths", [])) for p in profiles.values())
+    result.shared_events = sum(len(p.get("shared_events", [])) for p in profiles.values())
+    result.signals += result.paths + result.shared_events + sum(
         len(p.get("background", [])) + len(p.get("relationships", [])) for p in profiles.values()
     )
     result.suggestion = routing.compare(client, request, profiles)

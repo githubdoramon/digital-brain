@@ -85,6 +85,23 @@ conflict or missing_context. Use unsupported with no_durable_fact only if the
 primary evidence itself does not support a durable fact. Never discard an otherwise
 supported claim because identity remains open."""
 
+CONFIRMED = """The owner has already identified the disputed person for this one claim.
+Use confirmed_wait_ref for that person. The old question and proposed statement
+are hypotheses. Check the original evidence for the actual fact and the person's role.
+The speaker, recipient and person being discussed can differ. Do not assign quoted
+or forwarded words to the speaker. A question about attendance does not prove it.
+Background information and relationships are not evidence for the claim.
+Do not require a surname, choose another candidate, or ask for identity again.
+Never add the confirmed person to an unrelated fact. Preserve other people's roles."""
+
+CONFIRMED_OUTCOME = """Assess fact_support only. Use supported with exactly one finding
+for a lasting fact involving the confirmed person. Cite the primary source and,
+when clarification_refs are supplied, a relevant clarification. A verified original
+speaker may retain their linked identity. Otherwise return no findings. Use
+different_person for contrary attribution, incomplete for insufficient context,
+routine for transient logistics and not_asserted for a question or speculation.
+If unsure, use incomplete."""
+
 
 INTAKE = """Review identity and the proposed fact separately for each source. The original
 speaker, addressed recipient and person being discussed can be different. Only an exact
@@ -207,7 +224,7 @@ def decision_basis(result, payload):
         allowed = {answer}
         if answer and meta.get("sender_contact_ref") == answer:
             allowed.add(meta.get("original_speaker_ref"))
-        blocked = not answer or not refs.intersection(allowed)
+        blocked = not answer or primary not in citations or not refs.intersection(allowed)
     elif basis == "naming_option":
         blocked = (result.get("naming_binding") or {}).get("contact_ref") not in refs
     elif basis == "clarification":

@@ -92,11 +92,17 @@ def test_identity_diagnostics_only_contain_score_bands(monkeypatch, caplog):
                                 "ballot": result.ballot}, "contact:a") == {
         "route": "openchoice", "matched": True, "leader_matched": True,
         "stable": True, "top": "ge95", "rival": "le10",
+        "top_bin": 95, "gap_bin": 85,
     }
     assert caplog.text.count("identity_ballot choices=2 top=ge95 rival=le10") == 2
     assert "identity_reorder agreed=True" in caplog.text
     for private in ("contact:", "Alex", "Synthetic statement", "0.9573"):
         assert private not in caplog.text
+
+
+@pytest.mark.parametrize("top,rival,expected", [(0.8, 0.75, 5), (0.75, 0.75, 0), (1, 0, 100), (0.49, 0.2, 25)])
+def test_score_gap_boundaries(top, rival, expected):
+    assert routing._bin(top, rival) == expected
 
 
 @pytest.mark.parametrize(
@@ -166,6 +172,67 @@ def test_visible_speaker_and_linked_reply_supply_relationships_but_bystanders_do
     assert profiles["contact:child"]["relationships"] == [
         {"role": "child", "relative_to": "speaker"}, {"role": "child", "relative_to": "parent"}
     ]
+
+
+@pytest.mark.parametrize("social", [True, False])
+def test_both_comparisons_see_direct_and_indirect_roles_without_attendance(monkeypatch, social):
+    from contextlib import nullcontext
+    from datetime import datetime, timezone
+
+    text = "Did Jules go to the barbecue?" if social else "Jules reviewed the release for our team."
+    primary = {"kind": "message", "source_id": 1, "text": text,
+               "pending_claim": {"missing": "Which Jules?"}}
+    source = {"kind": "message", "text_spans": [text], "metadata": {
+        "outgoing": True, "forwarded": False, "original_speaker_ref": "self",
+    }}
+    context = {
+        "contacts": [{"contact_id": k, "display_name": n, "is_owner": k == "self"}
+                     for k, n in {"self": "Jean", "w": "Jules North", "s": "Jules Lake",
+                                  "f": "Rory", "peer": "Lee"}.items()],
+        "review_candidates": [{"contact_ref": "contact:peer", "reasons": ["direct_peer"]}],
+        "source_context": [primary],
+        "contact_relationships": [
+            {"from_contact_id": "w", "to_contact_id": "self", "relationship_type": "colleague"},
+            {"from_contact_id": "f", "to_contact_id": "self", "relationship_type": "friend"},
+            {"from_contact_id": "f", "to_contact_id": "s", "relationship_type": "spouse" if social else "parent",
+             "reciprocal_type": "spouse" if social else "child"},
+            {"from_contact_id": "s", "to_contact_id": "hidden", "relationship_type": "parent"},
+        ],
+    }
+
+    def events(cur, owner, sid, endpoints):
+        assert owner == "owner" and sid == 1 and endpoints == {"contact:f", "contact:peer"}
+        return [{"participants": ["f", "peer"] if social else ["f", "other"],
+                 "start_date": datetime(2026, 8, 1, tzinfo=timezone.utc), "title": "Barbecue"}]
+
+    monkeypatch.setattr(investigation.relationships, "shared_events", events)
+    monkeypatch.setattr(investigation.graph_tasks, "enabled", lambda: True)
+    monkeypatch.setattr(investigation.graph_tasks, "bind", lambda *a: None)
+    monkeypatch.setattr(investigation.db, "get_conn", lambda: nullcontext(SimpleNamespace(cursor=nullcontext)))
+    monkeypatch.setattr(routing, "probe", lambda *a: "relationship")
+    seen = []
+    monkeypatch.setattr(decisions, "typed", lambda client, request, questions: seen.append(request))
+    monkeypatch.setattr(focus, "small_check", lambda request, *_: seen.append(request) or {"person": "unknown"})
+    hint = {"role": "named_person", "expression": "Jules", "usage": "plain"}
+    refs = ["contact:w", "contact:s"]
+    result = investigation.investigate(object(), "owner", primary, source, [source], context, hint, refs)
+    assert len(seen) == 2 and seen[0] == seen[1] and seen[0]["account_owner"] == "Jean"
+    work, family = seen[0]["options"].values()
+    assert work["relationships"] == [{"role": "colleague", "relative_to": "Jean"}]
+    assert family["relationship_paths"] == [{
+        "role": "spouse" if social else "child", "relative_to": "Rory", "who_is": "friend", "of": "Jean",
+    }]
+    assert result.shared_events == int(social) and result.paths == 1
+    if social:
+        assert family["shared_events"][0]["conversation_peer"] == "Lee"
+        assert family["shared_events"][0]["linked_with_peer"] == "Rory"
+    assert result.suggestion.ref is None
+    projected = {}
+    result.apply(projected)
+    assert projected == {}
+    source["metadata"]["forwarded"] = True
+    assert investigation.investigate(object(), "owner", primary, source, [source], context, hint, refs).probe == "blocked"
+    assert len(seen) == 2
 
 
 def test_graph_direction_includes_only_known_actors(monkeypatch):

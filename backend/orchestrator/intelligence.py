@@ -516,6 +516,8 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
             review_ids.update(c["contact_id"] for c in discovered)
             review_ids.update(p["contact_id"] for p in people
                               if p["identity_id"] in identities and p["contact_id"])
+        answers = [r["confirmed_wait_ref"].removeprefix("contact:") for r in batch if r.get("confirmed_wait_ref")]
+        review_ids.update(answers)
         contact_ids = list(
             (
                 {r["contact_id"] for r in people}
@@ -525,7 +527,6 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
             )
             - {None}
         )
-        answers = [r["confirmed_wait_ref"].removeprefix("contact:") for r in batch if r.get("confirmed_wait_ref")]
         learning_activity.execute(
             cur, "context_contacts",
             """SELECT contact_id, display_name, aliases, birthday, birthday_month, birthday_day, tags, comments FROM contacts

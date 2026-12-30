@@ -248,13 +248,15 @@ def select(cur, job):
         """SELECT claim_key,claim,wake,answer_contact,question_context,
                   (review_until>now() OR answer_contact IS NOT NULL) AS active FROM knowledge_waits
            WHERE (user_email,source_id,part)=(%s,%s,%s)
-           ORDER BY active DESC,wake IS NULL,answer_contact IS NULL,checked_at,claim_key LIMIT 1""",
+           ORDER BY active DESC,wake IS NULL,
+               CASE WHEN wake IS NULL THEN answer_contact IS NOT NULL ELSE answer_contact IS NULL END,
+               checked_at,claim_key LIMIT 1""",
         receipt(job),
     )
     row = cur.fetchone()
     if not row:
         return True
-    if not row["active"]:
+    if not row["active"] or (not row["wake"] and row["answer_contact"]):
         # A question can expire after admission but before claim. Never
         # reinterpret the saved question as a fresh historical extraction.
         cur.execute(
@@ -266,7 +268,7 @@ def select(cur, job):
         cur.execute(
             """UPDATE knowledge_waits SET wake='{"contact":"identity_change"}'
             WHERE (user_email,source_id,part)=(%s,%s,%s) AND wake IS NULL
-            AND (review_until>now() OR answer_contact IS NOT NULL)""",
+            AND review_until>now() AND answer_contact IS NULL""",
             receipt(job),
         )
         row["wake"] = {"contact": "identity_change"}
@@ -289,7 +291,7 @@ def finish(cur, job, outcome, seen, claims):
     # Preserve the original question and evidence. A clarification can narrow
     # or expand the supplied candidates before another source resolves it.
     updated = wait["claim"]
-    if len(claims) == 1 and claims[0]["ref"] == updated["ref"]:
+    if not wait.get("answer_contact") and len(claims) == 1 and claims[0]["ref"] == updated["ref"]:
         # A newly useful supporting turn can fall outside the next neighborhood.
         # Retain only parts actually supplied and still current at commit. A
         # sibling claim on the same part must not change this claim's support.
@@ -349,7 +351,7 @@ def finish(cur, job, outcome, seen, claims):
                 job["started_at"],
                 Jsonb(updated),
                 refresh, watched, refresh, Jsonb(trace) if trace else None,
-                None if outcome == "skipped" else bool(wait.get("evidence_only")),
+                None if outcome == "skipped" else bool(wait.get("answer_contact") or wait.get("evidence_only")),
                 refresh, "quiet" if wait.get("evidence_only") else "pending",
                 refresh, refresh, refresh, context,
                 outcome != "skipped",
@@ -363,6 +365,16 @@ def finish(cur, job, outcome, seen, claims):
         sorted(set(wait["wake"].values())),
         outcome,
     )
+    if wait.get("answer_contact"):
+        cause = wait["wake"].get("contact")
+        if cause not in ("user_confirmation", "answer_recovery"):
+            cause = "new_context"
+        cur.execute(
+            """UPDATE knowledge_review_answers SET review_count=review_count+1,
+                      last_review_cause=%s,last_review_outcome=%s,last_review_stage=%s
+               WHERE (user_email,source_id,part,claim_key,contact_id)=(%s,%s,%s,%s,%s)""",
+            (cause, outcome, wait.get("stage"), *receipt(job), wait["claim_key"], wait["answer_contact"]),
+        )
     diagnostic("knowledge_claim_review", claim=wait["claim"], wake=wait["wake"], outcome=outcome)
 
 

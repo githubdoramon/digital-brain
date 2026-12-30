@@ -2,6 +2,7 @@
 """Clarification answers never replace source evidence or another account's answer."""
 
 import json
+from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
@@ -22,7 +23,7 @@ from tests.test_intelligence import (  # noqa: F401
     finding,
     setup_owner,
 )
-from tests.test_knowledge_waits import chat
+from tests.test_knowledge_waits import chat, check_current_commitment
 
 pytestmark = pytest.mark.usefixtures("unidentified_reference")
 
@@ -145,14 +146,125 @@ def test_answer_requires_same_contact_and_validated_evidence(review, database, m
         }
         result = {"findings": [item], "deferred_claims": []}
         if "candidates" not in payload:
-            result["wait_outcome"] = "resolved"
+            return {"fact_support": "supported", "findings": [item]}
         return result
 
     monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
     assert jobs.process_once([OWNER])
-    assert seen == ["contact:alex", "contact:alex"]
+    assert seen == ["contact:alex"] * (2 if match else 1)
     assert len(knowledge.list_items(OWNER)) == int(match)
-    assert client.get(URL).json()["active"] == int(not match)
+    assert client.get(URL).json()["active"] == 0
+    if not match:
+        assert client.post(URL, json=answer).status_code == 409
+        with database() as conn:
+            row = conn.execute("SELECT * FROM knowledge_waits").fetchone()
+            assert row["answer_contact"] == "alex" and row["evidence_only"]
+            assert row["contacts"] == ["contact:alex"] and not row["wake"]
+        jobs.initialize_owner(OWNER)
+        with database() as conn:
+            row = conn.execute("""SELECT status,wake FROM knowledge_learning
+                JOIN knowledge_waits USING(user_email,source_id,part)""").fetchone()
+            assert row == {"status": "deferred", "wake": None}
+
+
+@pytest.mark.parametrize("support", ["supported", "different_person", "incomplete", "routine", "not_asserted", "revoked"])
+def test_recover_confirmed_preference_for_future_work(review, database, monkeypatch, support):
+    client, _, ref = review
+    q = client.get(URL).json()["question"]
+    answer = {**q, "action": "confirm", "contact_id": "alex", "display_name": "Alex Carter"}
+    assert client.post(URL, json=answer).status_code == 200
+    assert client.get(URL).json()["active"] == 0
+    sql = (Path(__file__).parents[1] / "db_migrations/0151_confirmed_identity_review.sql").read_text().split(";", 2)[2]
+    with database() as conn:
+        conn.execute("""UPDATE knowledge_waits SET question_state='optional',evidence_only=false,wake=NULL""")
+        conn.execute("UPDATE knowledge_learning SET status='deferred'")
+        conn.execute("UPDATE knowledge_review_answers SET fingerprint='stale'")
+        assert conn.execute(sql).rowcount == 0
+        conn.execute("UPDATE knowledge_review_answers a SET fingerprint=s.fingerprint FROM intelligence_sources s WHERE s.source_id=a.source_id")
+        assert conn.execute(sql).rowcount == 1
+        assert conn.execute(sql).rowcount == 0
+        assert knowledge_waits.refill(conn.cursor(), OWNER, maintenance=True) == 1
+
+    def extract(body, **kwargs):
+        payload = json.loads(body)
+        assert payload["confirmed_wait_ref"] == "contact:alex"
+        assert payload["pending_claim"]["candidate_refs"] == ["contact:alex"]
+        assert "candidate_context" not in payload and "naming_options" not in payload
+        assert "The owner has already identified" in kwargs["system_prompt"]
+        assert "Recheck the named person" not in kwargs["system_prompt"]
+        item = {
+            **finding({"ref": ref, "text": "fixture"}), "subject_ref": "contact:alex",
+            "predicate": "preference", "statement": "Alex likes quiet keyboards.",
+            "evidence": [{"ref": ref, "span_index": 0, "quote": None}],
+        }
+        result = {"findings": [item], "deferred_claims": []}
+        if "candidates" in payload:
+            if support == "revoked":
+                with database() as conn:
+                    conn.execute("DELETE FROM knowledge_review_answers")
+            return {**result, "review_verdict": "supported"}
+        fields = kwargs["response_format"]["json_schema"]["schema"]["properties"]
+        assert set(fields) == {"fact_support", "findings"}
+        assert "wait_outcome" not in kwargs["system_prompt"]
+        if support in ("supported", "revoked"):
+            return {"fact_support": "supported", "findings": [item]}
+        # A conflicting attribution must block even a contradictory positive finding.
+        return {"fact_support": support, "findings": [item] if support == "different_person" else []}
+
+    monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
+    assert jobs.process_once([OWNER])
+    resolved = support == "supported"
+    assert len(knowledge.list_items(OWNER)) == int(resolved)
+    assert client.get(URL).json()["active"] == client.get(URL).json()["archived"] == 0
+    with database() as conn:
+        assert conn.execute(sql).rowcount == 0
+        assert knowledge_waits.refill(conn.cursor(), OWNER, maintenance=True) == 0
+        receipt = conn.execute("SELECT * FROM knowledge_review_answers").fetchone()
+        if support == "revoked":
+            assert receipt is None
+        else:
+            assert receipt["review_count"] == 1 and receipt["last_review_cause"] == "answer_recovery"
+            expected = "unsupported" if support in ("routine", "not_asserted") else "waiting"
+            assert receipt["last_review_outcome"] == ("resolved" if resolved else expected)
+            assert receipt["last_review_stage"] == ("validated" if resolved else "model")
+            waiting = conn.execute("SELECT count(*) AS n FROM knowledge_waits").fetchone()["n"]
+            assert waiting == int(support in ("different_person", "incomplete"))
+    check_current_commitment(database, monkeypatch, resolved)
+
+
+def test_confirmed_wait_checks_only_new_evidence_about_selected_person(review, database, monkeypatch):
+    import knowledge_screen
+
+    client, _, _ = review
+    q = client.get(URL).json()["question"]
+    answer = {**q, "action": "confirm", "contact_id": "alex", "display_name": "Alex Carter"}
+    assert client.post(URL, json=answer).status_code == 200
+    monkeypatch.setattr(intelligence_model, "call_llm_json", lambda *a, **k: {
+        "findings": [], "fact_support": "incomplete",
+    })
+    assert jobs.process_once([OWNER])
+    with database() as conn:
+        sid = chat(conn, "other", "Alex Carter plays chess.")
+        conn.execute("UPDATE knowledge_learning SET status='done' WHERE source_id=%s", (sid,))
+        cur = conn.cursor()
+        knowledge_waits.signal(cur, OWNER, ["contact:two"], [{"source_id": sid}])
+        assert knowledge_waits.refill(cur, OWNER, maintenance=True) == 0
+        knowledge_waits.signal(cur, OWNER, ["contact:alex"], [{"source_id": sid}])
+        assert knowledge_waits.refill(cur, OWNER, maintenance=True) == 1
+
+    def screen(body, **kwargs):
+        question = json.loads(body)["questions"]["0"]
+        assert "person is settled" in question["missing"] and "Which Alex" not in body
+        return {"0": "unrelated"}
+
+    monkeypatch.setattr(knowledge_screen, "call_llm_json", screen)
+    monkeypatch.setattr(intelligence_model, "call_llm_json", lambda *a, **k: pytest.fail("unrelated"))
+    assert jobs.process_once([OWNER])
+    with database() as conn:
+        knowledge_waits.signal(conn.cursor(), OWNER, ["contact:alex"], [{"source_id": sid}])
+        assert knowledge_waits.refill(conn.cursor(), OWNER, maintenance=True) == 0
+        assert conn.execute("SELECT last_review_outcome FROM knowledge_review_answers").fetchone()["last_review_outcome"] == "skipped"
+    assert not knowledge.list_items(OWNER) and client.get(URL).json()["active"] == 0
 
 
 def test_archive_restore_and_stale_question(review, database):
@@ -218,17 +330,17 @@ def test_verified_author_supports_only_original_incoming_messages(
         }
         result = {"findings": [item], "deferred_claims": []}
         if "candidates" not in payload:
-            result["wait_outcome"] = "resolved"
+            return {"fact_support": "supported", "findings": [item]}
         return result
 
     monkeypatch.setattr(intelligence_model, "call_llm_json", extract)
     context, items = intelligence_model.analyze(OWNER, batch, knowledge_only=True)
     expected = not (outgoing or forwarded)
-    assert calls == (["contact:alex"] if expected else [None]) * 2
+    assert calls == (["contact:alex"] * 2 if expected else [None])
     assert bool(items) == expected
-    assert context["wait_review"]["decision"] == "resolved"
+    assert context["wait_review"]["decision"] == ("resolved" if expected else "waiting")
     assert context["wait_review"]["linked_sender"] is expected
-    assert context["wait_review"]["stage"] == ("validated" if expected else "confirmed_contact")
+    assert context["wait_review"]["stage"] == ("validated" if expected else "basis_mismatch")
     assert context["wait_outcome"] == ("resolved" if expected else "waiting")
 
 

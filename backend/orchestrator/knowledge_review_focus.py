@@ -816,6 +816,9 @@ def fact_schema(schema, *, check_durability=False):
 def fact_decision(result, basis="naming_option", *, check_durability=False):
     """Only an applicable rule and a positive assertion can proceed to verification."""
     support = result.pop("fact_support", None)
+    if basis == "owner_answer" and support in ("routine", "not_asserted") and result.get("findings") == []:
+        result.update(wait_outcome="unsupported", identity_basis="no_durable_fact")
+        return
     if (
         basis == "naming_option" and result.get("name_usage") != "ordinary_name"
     ) or support == "different_person":
@@ -830,6 +833,8 @@ def fact_decision(result, basis="naming_option", *, check_durability=False):
 
 def fact_basis(payload):
     """For an exact supplied reference the remaining question is factual support."""
+    if payload.get("confirmed_wait_ref"):
+        return "owner_answer"
     if (
         not payload.get("reference_focus")
         or payload.get("clarification_refs")

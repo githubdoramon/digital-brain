@@ -1017,6 +1017,20 @@ verified sender, reply or thread author, direct peer, owner or an event
 participant. A bystander in a nearby message is insufficient. A rival with
 less known history remains a possible match.
 
+Both comparisons receive the same owner label, directed roles and up to
+three two-step paths per candidate. Use a reciprocal label only when the
+graph supplies one. Intermediaries need a unique visible name and cannot be
+competing candidates. A named, non-forwarded message with multiple choices
+can also use a verified incoming sender or a direct recipient. Check up to
+24 native, non-cancelled events from seven days before through one day
+after the message, using the owner and start date index. Check current
+readable EVENT_CONTACT links for at most 32 endpoints. Include at most two
+events per candidate linking the peer and a different person with a known
+role relative to the candidate. Do not send guest lists. A question about
+attendance establishes no attendance. These extra links are comparison
+context only and cannot be cited as evidence. Count paths and shared events
+in identity_discovery without logging names or titles.
+
 Migration 0150 keeps a temporary reference and comparison on the exact
 wait, separate from the question. A suggested contact can subscribe that
 wait to new contact evidence through the existing indexed contact list.
@@ -1030,9 +1044,34 @@ Only a confirmed answer on that same question records agreement with the
 suggestion and with the first OpenChoice ballot leader. A tied leader or
 missing prediction stays ungraded. The answer's calibration column contains
 only agreement flags, route, order stability when tested and score bands.
+New first ballots include five percentage point lower bounds for the top
+score and its lead over the runner-up. A single option has no margin.
+Older answers without those fields cannot be retrospectively bucketed.
 Keep calibration outside regression example inputs. These answers cover the
 subset of questions presented and answered, so report sample size and
 coverage before changing routing thresholds.
+
+Migration 0151 gives prior, still-visible confirmations one recovery wake
+when the owner, source fingerprint, statement, claim key and contact match
+and the deferred receipt is active and unleased. Preserve pending signals.
+New confirmations immediately leave both question lists. A confirmation
+fixes one person's identity on one claim through extraction and reconciliation.
+The first pass reports only fact_support and findings. The controller supplies
+owner_answer for a positive finding and requires the primary citation and the
+confirmed person. Both passes must still agree on the person and factual
+support. Recheck the answer receipt, owner, live contact and revision under
+lock before committing a finding. Unsupported claims can retire. A remaining
+factual gap keeps the answer, watches the selected contact and can receive
+new evidence without asking for identity again. An unrelated contact change
+cannot restart the answered claim.
+
+Keep review_count and the last cause, stage and outcome on the answer in
+the same transaction as the worker receipt. Counts start with 0151.
+Resolved requires a recorded knowledge effect. An absent wait alone does
+not establish success. The synthetic review regression follows recovery
+through a separate, actionable source and checks that only a supported
+preference personalizes the proposal. This tests the production controller
+and persistence with scripted model responses.
 
 The worker's learning counters distinguish graph links to candidates
 (`identity_candidates`), other actors and additional history or turns

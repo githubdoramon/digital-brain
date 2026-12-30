@@ -173,6 +173,12 @@ Migration 0150 rechecks eligible unanswered choices once per owner when routing
 is enabled. Verify the located name against the original span. A prediction
 can subscribe a wait to fresh evidence only. Keep predictions outside model
 inputs and the app. Score them only against explicit answers to the same claim.
+Migration 0151 hides answered claims immediately and recovers eligible prior
+answers once. Keep the specific owner answer fixed through both fact reviews
+and recheck its receipt, contact and source at commit. A later factual gap
+waits for new evidence. Record the committed outcome separately from identity
+agreement. Directed paths and shared events can inform model comparisons.
+They cannot establish attendance, authorize a fact or override an answer.
 See [Knowledge](backend/orchestrator/docs/architecture/KNOWLEDGE.md).
 
 **Slack message sync**. Connect one delegated, read-only Slack user grant per

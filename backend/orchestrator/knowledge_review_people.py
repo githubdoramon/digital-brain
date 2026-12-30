@@ -189,6 +189,18 @@ def context_current(cur, owner, primary, context):
     """A changed link, revoked participant or newly competing contact requires a new review."""
     import knowledge_naming
 
+    if answer := primary.get("confirmed_wait_ref"):
+        cur.execute(
+            """SELECT 1 FROM knowledge_review_answers a
+               JOIN contacts c ON c.owner_email=a.user_email AND c.contact_id=a.contact_id
+               WHERE (a.user_email,a.source_id,a.part,a.claim_key)=(%s,%s,%s,%s)
+                 AND a.contact_id=%s AND a.fingerprint=%s AND a.question->>'statement'=%s
+               FOR SHARE OF a,c""",
+            (owner, primary["source_id"], primary["part"], primary["confirmed_claim_key"],
+             answer.removeprefix("contact:"), primary["fingerprint"], primary["pending_claim"]["statement"]),
+        )
+        if not cur.fetchone():
+            return False
     if binding := context.get("naming_binding"):
         options = knowledge_naming.choices(cur, owner, primary, context["contacts"])
         if not any({**o, "source_ref": primary["ref"]} == binding for o in options):
