@@ -16,7 +16,21 @@ PASS_TO_EXTRACTION = 0.80
 
 
 def enabled():
-    return focus.intake_enabled() and os.getenv("KNOWLEDGE_DECISION_ROUTING", "").lower() == "true"
+    setting = os.getenv("KNOWLEDGE_DECISION_ROUTING")
+    return focus.intake_enabled() and (
+        focus.muse_deployment() if setting is None else setting.strip().lower() == "true"
+    )
+
+
+def configuration():
+    """Effective settings only. Endpoint reachability is measured by real decisions."""
+    client = decisions.adapter()
+    return {
+        "intake": focus.intake_enabled(),
+        "focused_review": focus.enabled(),
+        "decision_model_configured": client is not None,
+        "decision_routing": enabled() and client is not None,
+    }
 
 
 @dataclass(frozen=True)

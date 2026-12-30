@@ -21,6 +21,7 @@ import knowledge_prose
 import knowledge_question_admission
 import knowledge_review_focus
 import knowledge_review_people
+import knowledge_routing
 import knowledge_screen
 import knowledge_waits
 import learning_fairness
@@ -63,6 +64,10 @@ def initialize_owner(owner):
             "SELECT version FROM knowledge_backfills WHERE user_email=%s FOR UPDATE", (owner,)
         )
         fresh = cur.fetchone()["version"] < 1
+        if db.GRAPH_TASK_SCHEMA and knowledge_routing.configuration()["decision_routing"]:
+            queued = knowledge_waits.start_routed_reviews(cur, owner)
+            if queued:
+                logger.info("[learning] routed_reviews_scheduled claims=%d", queued)
         if fresh:
             learning_activity.execute(
                 cur, "seed_chat_sources",
@@ -969,10 +974,10 @@ def index_once(owners):
 
 def progress(owner):
     with get_conn() as conn, conn.cursor() as cur:
+        jobs = learning_ownership.recorded_jobs_sql(indexed=bool(db.GRAPH_TASK_SCHEMA))
         cur.execute(
-            """SELECT j.status,COUNT(*) AS count FROM knowledge_learning j JOIN intelligence_sources s USING(source_id)
-            WHERE j.user_email=%s AND s.duplicate_of_source_id IS NULL AND knowledge_source_learnable(s.payload) GROUP BY j.status""",
-            (owner,),
+            f"SELECT status,COUNT(*) AS count FROM ({jobs}) receipts GROUP BY status",
+            {"owner": owner},
         )
         return {r["status"]: r["count"] for r in cur.fetchall()}
 
@@ -981,10 +986,13 @@ def retry_failed(owner):
     historical = intelligence.retry_failures(owner)
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            """UPDATE knowledge_learning j SET status='pending',attempts=0,batch_limit=1,
+            f"""UPDATE knowledge_learning j SET status='pending',attempts=0,batch_limit=1,
             lease_token=NULL,lease_until=NULL,next_attempt_at=NOW()
             FROM intelligence_sources s WHERE j.source_id=s.source_id AND s.duplicate_of_source_id IS NULL
-                AND j.user_email=%s AND j.status='failed'""",
+                AND j.user_email=%s AND j.status='failed'
+                AND (s.owner_email IS NULL OR s.owner_email=j.user_email)
+                AND knowledge_source_learnable(s.payload)
+                AND {learning_ownership.learning_scope_sql()}""",
             (owner,),
         )
         queued = cur.rowcount
@@ -1126,6 +1134,7 @@ def start_worker():
     global _THREAD, _SUMMARY_THREAD, _INDEX_THREAD, _PROGRESS_THREAD, _SAMPLE_THREAD, _INVALIDATION_THREAD
     _STOP.clear()
     if not _THREAD or not _THREAD.is_alive():
+        logger.info("[knowledge] identity_review_config %s", knowledge_routing.configuration())
         _THREAD = threading.Thread(target=_loop, name="knowledge-learning", daemon=True)
         _THREAD.start()
     if not _SUMMARY_THREAD or not _SUMMARY_THREAD.is_alive():

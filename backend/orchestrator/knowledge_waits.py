@@ -181,6 +181,31 @@ def revisit(cur, owner):
     return refill(cur, owner, maintenance=True)
 
 
+def start_routed_reviews(cur, owner):
+    """Revisit admitted claims once on activation. Do not replay all quiet waits."""
+    cur.execute(
+        """UPDATE knowledge_backfills SET identity_routing_started_at=now()
+           WHERE user_email=%s AND identity_routing_started_at IS NULL""",
+        (owner,),
+    )
+    if not cur.rowcount:
+        return 0
+    cur.execute(
+        """UPDATE knowledge_waits w SET recheck_identity=true
+           FROM knowledge_learning j JOIN intelligence_sources s USING(source_id)
+           WHERE (j.user_email,j.source_id,j.part)=(w.user_email,w.source_id,w.part)
+             AND w.user_email=%s AND s.owner_email=w.user_email AND j.status='deferred'
+             AND (j.lease_until IS NULL OR j.lease_until<=now())
+             AND w.question_state IN ('action','optional') AND w.review_until>now()
+             AND w.answer_contact IS NULL AND NOT w.evidence_only
+             AND NOT w.recheck_identity AND w.wake IS NULL
+             AND w.claim->>'reason' IN ('ambiguous_person','missing_identity')
+             AND s.duplicate_of_source_id IS NULL AND knowledge_source_learnable(s.payload)""",
+        (owner,),
+    )
+    return cur.rowcount
+
+
 def refill(cur, owner, *, maintenance=False):
     """Refill a drained queue without repeating the archive and evidence scans."""
     # Revisit old candidates gradually, once. Never reset failures, steal a

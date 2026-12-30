@@ -99,9 +99,10 @@ def create_intelligence_router():
             )
             runs = [dict(r) for r in cur.fetchall()]
             cur.execute(
-                """SELECT COUNT(*) FILTER (WHERE next_attempt_at IS NOT NULL) AS retrying,
+                f"""SELECT COUNT(*) FILTER (WHERE next_attempt_at IS NOT NULL) AS retrying,
                 COUNT(*) FILTER (WHERE next_attempt_at IS NULL) AS paused
-                FROM intelligence_failures WHERE user_email=%s""",
+                FROM intelligence_failures f WHERE user_email=%s AND NOT knowledge_only
+                AND {intelligence.outstanding_failure_sql()}""",
                 (user["email"],),
             )
             failures = dict(cur.fetchone())

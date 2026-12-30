@@ -1330,20 +1330,24 @@ def defer_batch(owner, run, batch, code, *, review=False, details=None, split_si
 
 
 def retry_failures(owner):
-    """Replay retained failures and wake completed/failed runs for this owner only."""
+    """Replay outstanding scheduled work only. Knowledge history has its own queue."""
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            "UPDATE intelligence_failures SET attempts=0,next_attempt_at=NOW(),batch_limit=1 WHERE user_email=%s",
+            f"""UPDATE intelligence_failures f SET attempts=0,next_attempt_at=NOW(),batch_limit=1
+            WHERE f.user_email=%s AND NOT f.knowledge_only AND {outstanding_failure_sql()}""",
             (owner,),
         )
         count = cur.rowcount
+        if not count:
+            return 0
         cur.execute(
-            """UPDATE intelligence_runs r SET status='pending',next_attempt_at=NOW()
+            f"""UPDATE intelligence_runs r SET status='pending',next_attempt_at=NOW()
             WHERE r.status IN ('failed','succeeded') AND r.run_id IN (
                 SELECT DISTINCT ON (x.knowledge_only) x.run_id FROM intelligence_runs x
-                WHERE x.user_email=%s AND EXISTS (
+                WHERE x.user_email=%s AND NOT x.knowledge_only AND EXISTS (
                     SELECT 1 FROM intelligence_failures f JOIN intelligence_sources s USING(source_id)
-                    WHERE f.user_email=x.user_email AND f.knowledge_only=x.knowledge_only AND s.observed_at<=x.cutoff)
+                    WHERE f.user_email=x.user_email AND f.knowledge_only=x.knowledge_only AND s.observed_at<=x.cutoff
+                      AND {outstanding_failure_sql()})
                 ORDER BY x.knowledge_only,x.cutoff DESC,x.run_id)""",
             (owner,),
         )

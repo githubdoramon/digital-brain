@@ -11,6 +11,7 @@ import db
 import graph_knowledge
 import graph_projects
 import intelligence
+import knowledge_routing
 import learning_fairness
 import learning_ownership
 import llm_admission
@@ -157,7 +158,12 @@ def _learning(cur, owner):
         if row["phase"] not in ("processed", "available_on_demand"):
             kinds[row["kind"]] = kinds.get(row["kind"], 0) + row["count"]
         if row["status"]:
-            counts[row["status"]] = counts.get(row["status"], 0) + row["count"]
+            status = row["status"]
+            if row["phase"] == "available_on_demand":
+                status = "available_on_demand"
+            elif status == "running" and row["phase"] == "ready":
+                status = "pending"
+            counts[status] = counts.get(status, 0) + row["count"]
     cur.execute(
         f"""SELECT {_HISTORY_SQL.format(stamp=learning_ownership.SOURCE_TIME)} AS historical,j.historical AS queue_historical,
             s.kind,j.source_id::text||':'||j.part::text AS source_ref,
@@ -274,22 +280,25 @@ def capture_coverage(cur, owner):
     work = dict(cur.fetchone())
     initialized = work.pop("initialized")
     cur.execute(
-        """SELECT count(*) FILTER (WHERE next_attempt_at IS NOT NULL) AS retrying,
+        f"""SELECT count(*) FILTER (WHERE next_attempt_at IS NOT NULL) AS retrying,
             count(*) FILTER (WHERE next_attempt_at IS NULL) AS paused
-        FROM intelligence_failures WHERE user_email=%s AND NOT knowledge_only""",
+        FROM intelligence_failures f WHERE user_email=%s AND NOT knowledge_only
+        AND {intelligence.outstanding_failure_sql()}""",
         (owner,),
     )
     work.update(cur.fetchone())
+    jobs = learning_ownership.recorded_jobs_sql(indexed=bool(db.GRAPH_TASK_SCHEMA))
     cur.execute(
-        """SELECT historical, count(*) FILTER (WHERE status='done') AS processed,
-            count(*) FILTER (WHERE status<>'done') AS remaining,
+        f"""SELECT historical, count(*) FILTER (WHERE status='done') AS processed,
+            count(*) FILTER (WHERE status NOT IN ('done','available_on_demand')) AS remaining,
+            count(*) FILTER (WHERE status='available_on_demand') AS available_on_demand,
             count(*) FILTER (WHERE status='failed' AND attempts<3) AS retrying,
             count(*) FILTER (WHERE status='failed' AND attempts>=3) AS paused,
             count(*) FILTER (WHERE status='deferred') AS deferred
-        FROM knowledge_learning WHERE user_email=%s GROUP BY historical""",
-        (owner,),
+        FROM ({jobs}) receipts GROUP BY historical""",
+        {"owner": owner},
     )
-    empty = dict.fromkeys(("processed", "remaining", "retrying", "paused", "deferred"), 0)
+    empty = dict.fromkeys(("processed", "remaining", "retrying", "paused", "deferred", "available_on_demand"), 0)
     lanes = {r["historical"]: {k: r[k] for k in empty} for r in cur.fetchall()}
     return {"initialized": initialized, "work": work,
             "ongoing": lanes.get(False, empty), "history": lanes.get(True, empty)}
@@ -341,6 +350,7 @@ def snapshot(owner):
     return {
         "as_of": state["as_of"],
         "knowledge_waits": waits,
+        "identity_review": knowledge_routing.configuration(),
         "initialized": initialized,
         "history_caught_up": initialized
         and all(
@@ -402,6 +412,7 @@ def log_snapshot(owner):
             "initialized",
             "history_caught_up",
             "knowledge_waits",
+            "identity_review",
             "workers",
             "learning_cutoff",
             "history_policy",

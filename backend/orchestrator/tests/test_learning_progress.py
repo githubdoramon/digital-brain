@@ -105,7 +105,9 @@ def test_learning_states_ownership_expired_leases_and_original_dates(database):
     assert lane["oldest_pending_observed_at"].year >= 2026
     assert lane["last_success_at"] is not None and lane["next_retry_at"] is not None
     assert report["learning"]["ongoing"]["total"] == 1
-    assert report["counts"] == {"done": 1, "pending": 2, "running": 2, "failed": 2, "deferred": 1}
+    # Expired work is ready to claim. Only a live lease counts as running.
+    assert report["counts"] == {"done": 1, "pending": 3, "running": 1, "failed": 2, "deferred": 1}
+    assert jobs.progress(OWNER) == report["counts"]
 
 
 def test_canonical_history_includes_late_imports_and_legacy_lane_is_retired(database):

@@ -206,11 +206,13 @@ def test_hint_is_reused_on_repair(monkeypatch, routed):
         import knowledge_review_decisions as decisions
         import knowledge_routing as routing
 
-        monkeypatch.setenv("KNOWLEDGE_INTAKE_REVIEW", "true")
-        monkeypatch.setenv("KNOWLEDGE_DECISION_ROUTING", "true")
-        monkeypatch.setattr(decisions, "adapter", lambda: object())
+        monkeypatch.setenv("LLM_CHAT_MODEL_SMART", "muse-glimmer")
+        for key in ("KNOWLEDGE_INTAKE_REVIEW", "KNOWLEDGE_DECISION_ROUTING", "KNOWLEDGE_DECISION_MODEL"):
+            monkeypatch.delenv(key, raising=False)
+        assert routing.configuration()["decision_routing"]
 
-        def opinion(*args):
+        def opinion(client, *args):
+            assert client.model == "openchoice"
             calls.append("typed")
             return decisions.Proposition("supported", "durable"), 0.9
 

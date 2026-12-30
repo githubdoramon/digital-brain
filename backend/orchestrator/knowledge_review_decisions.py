@@ -151,8 +151,10 @@ QUESTIONS: DecisionQuestions = {
 
 
 def adapter():
-    model = os.getenv("KNOWLEDGE_DECISION_MODEL", "").strip()
-    base = os.getenv("LLM_BASE_URL", "").rstrip("/")
+    # Share the primary gateway only. An explicit empty model disables typed calls.
+    default = "openchoice" if focus.muse_deployment() and focus.intake_enabled() else ""
+    model = os.getenv("KNOWLEDGE_DECISION_MODEL", default).strip()
+    base = os.getenv("LLM_BASE_URL", "").strip().rstrip("/")
     if not model or not base:
         return None
     return DecisionAdapter(

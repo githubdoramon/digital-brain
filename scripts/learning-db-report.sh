@@ -53,7 +53,8 @@ indexed_reply = """        JOIN graph_structure edge ON edge.object_id=o.node_id
 """
 
 def run():
-    import db, knowledge_waits, intelligence_graph
+    import db, knowledge_waits, intelligence_graph, knowledge_routing, learning_ownership, intelligence
+    emit("identity_review",knowledge_routing.configuration())
     with db.get_conn(options="-c default_transaction_read_only=on -c statement_timeout=15000 -c lock_timeout=1000 -c jit=off",
                      connect_timeout=5) as conn, conn.cursor() as c:
         def rows(label, sql, args=None):
@@ -89,13 +90,15 @@ def run():
             owner=owners[0]["user_email"]
         db.bind_graph_owner(c,owner)
         rows("waits","SELECT count(*) claims,count(wake) signalled FROM knowledge_waits WHERE user_email=%s",(owner,))
-        rows("jobs","SELECT historical,status,count(*) FROM knowledge_learning WHERE user_email=%s GROUP BY 1,2",(owner,))
-        rows("failures","SELECT review,next_attempt_at IS NULL paused,count(*) FROM intelligence_failures WHERE user_email=%s GROUP BY 1,2",(owner,))
-        rows("failure_groups","""SELECT review,knowledge_only, next_attempt_at IS NULL paused,
+        jobs=learning_ownership.recorded_jobs_sql(indexed=bool(db.GRAPH_TASK_SCHEMA))
+        rows("jobs",f"SELECT historical,status,count(*) FROM ({jobs}) receipts GROUP BY 1,2",{"owner":owner})
+        active="f.user_email=%s AND NOT f.knowledge_only AND "+intelligence.outstanding_failure_sql()
+        rows("failures",f"SELECT review,next_attempt_at IS NULL paused,count(*) FROM intelligence_failures f WHERE {active} GROUP BY 1,2",(owner,))
+        rows("failure_groups",f"""SELECT review,knowledge_only, next_attempt_at IS NULL paused,
             CASE WHEN error_code IN ('output_exhausted','invalid_subject','invalid_evidence','invalid_schema',
               'analysis_failed','context_length_exceeded','output_degenerate','database_wait','invalid_request',
               'invalid_contact_change') THEN error_code ELSE 'other' END reason, count(*)
-            FROM intelligence_failures WHERE user_email=%s GROUP BY 1,2,3,4""",(owner,))
+            FROM intelligence_failures f WHERE {active} GROUP BY 1,2,3,4""",(owner,))
         def plan(label, sql, args):
             try:
                 with conn.transaction():

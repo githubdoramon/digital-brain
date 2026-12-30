@@ -11,7 +11,7 @@ from llm_helpers import (
     build_json_schema_response_format,
     call_llm_json,
 )
-from llm_policy import LLMRequestRejected
+from llm_policy import LLMRequestRejected, is_muse_glimmer
 from search_normalization import normalize_search_text
 
 ROLES = ("author", "addressee", "named_person", "mentioned_person", "unclear")
@@ -51,8 +51,13 @@ return an empty list. If the referent itself is unclear use unclear_referent. If
 person matches use no_matching_person. For unsupported return no deferred claims."""
 
 
+def muse_deployment():
+    return is_muse_glimmer(os.getenv("LLM_CHAT_MODEL_SMART"))
+
+
 def intake_enabled():
-    return os.getenv("KNOWLEDGE_INTAKE_REVIEW", "").strip().lower() == "true"
+    setting = os.getenv("KNOWLEDGE_INTAKE_REVIEW")
+    return muse_deployment() if setting is None else setting.strip().lower() == "true"
 
 
 def enabled():

@@ -694,11 +694,12 @@ def test_reasoning_only_summary_retries_once_without_exposing_reasoning(database
 
 def test_retry_wakes_failed_learning_and_summaries_for_owner_only(database):
     save(database)
+    ingest(database, owner=OTHER, ident="other-message")
     with database() as conn:
-        source = conn.execute("SELECT source_id FROM intelligence_sources LIMIT 1").fetchone()[
-            "source_id"
-        ]
         for owner in (OWNER, OTHER):
+            source = conn.execute(
+                "SELECT source_id FROM intelligence_sources WHERE owner_email=%s LIMIT 1", (owner,)
+            ).fetchone()["source_id"]
             conn.execute(
                 "INSERT INTO knowledge_learning(user_email,source_id,status,attempts,error_code) VALUES(%s,%s,'failed',3,'invalid_request')",
                 (owner, source),

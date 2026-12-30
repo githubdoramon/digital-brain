@@ -158,6 +158,11 @@ def test_six_month_scope_keeps_old_evidence_and_on_demand_retrieval_learns_it(
     assert report["learning"]["history"]["available_on_demand"] == 2
     assert report["learning"]["history"]["oldest_pending_source_at"] == datetime.fromisoformat(recent)
     assert report["learning"]["history"]["remaining"] == 2
+    assert report["counts"] == {"pending": 2, "available_on_demand": 2}
+    assert knowledge_jobs.progress(OWNER) == report["counts"]
+    with database() as conn:
+        history = learning_progress.capture_coverage(conn.cursor(), OWNER)["history"]
+        assert history["remaining"] == history["available_on_demand"] == 2
     seen = []
     monkeypatch.setattr(
         model,
@@ -181,6 +186,7 @@ def test_six_month_scope_keeps_old_evidence_and_on_demand_retrieval_learns_it(
         == 0
     )
     assert knowledge_demand.queue_retrieved(OWNER, [{"kind": "conversation", "id": entity}]) == 1
+    assert knowledge_jobs.progress(OWNER) == {"pending": 1, "available_on_demand": 1, "done": 2}
     assert knowledge_demand.queue_retrieved(OWNER, [{"kind": "conversation", "id": entity}]) == 0
     assert knowledge_jobs.process_once([OWNER])
     assert seen[-1] == [old_ids[0]]
@@ -207,6 +213,8 @@ def test_demand_does_not_revive_paused_ambiguous_or_command_owned_sources(databa
         rows = conn.execute(
             "SELECT entity_id FROM intelligence_sources ORDER BY source_id"
         ).fetchall()
+    assert knowledge_jobs.retry_failed(OWNER)["queued"] == 0
+    assert states(database)[ids[0]]["status"] == "failed"
     monkeypatch.setattr(knowledge_demand, "get_conn", database)
     assert (
         knowledge_demand.queue_retrieved(

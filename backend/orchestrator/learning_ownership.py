@@ -38,3 +38,24 @@ def learning_scope_sql(stamp=SOURCE_TIME):
         OR (j.source_id IS NOT NULL AND (j.user_email,j.source_id,j.part) IN (
             SELECT w.user_email,w.source_id,w.part FROM knowledge_waits w
             WHERE w.review_until>now() OR w.answer_contact IS NOT NULL)))"""
+
+
+def recorded_jobs_sql(*, indexed):
+    """Classify existing receipts without fetching completed sources or re-seeding them."""
+    if indexed:
+        sources = "intelligence_source_parts s ON (s.owner_email,s.source_id,s.part)=(j.user_email,j.source_id,j.part)"
+        learnable, stamp = "s.learnable", "s.sent_at"
+    else:
+        sources = "intelligence_sources s ON s.source_id=j.source_id AND (s.owner_email IS NULL OR s.owner_email=j.user_email)"
+        learnable = "s.duplicate_of_source_id IS NULL AND knowledge_source_learnable(s.payload)"
+        stamp = SOURCE_TIME
+    return f"""SELECT historical,status,attempts FROM knowledge_learning
+        WHERE user_email=%(owner)s AND status='done'
+        UNION ALL
+        SELECT j.historical,
+            CASE WHEN j.status='running' AND j.lease_until>now() THEN 'running'
+                 WHEN NOT {learning_scope_sql(stamp)} THEN 'available_on_demand'
+                 WHEN j.status='running' THEN 'pending'
+                 ELSE j.status END AS status,j.attempts
+        FROM knowledge_learning j JOIN {sources}
+        WHERE j.user_email=%(owner)s AND j.status<>'done' AND {learnable}"""

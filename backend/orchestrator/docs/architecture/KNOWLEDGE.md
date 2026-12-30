@@ -640,6 +640,16 @@ complete extraction of the entire archive. The app distinguishes recent coverage
 from older searchable material. Active leases can finish normally across a policy
 change, and completed old knowledge remains counted and searchable.
 
+Migration 0149 removes exhausted extraction failures only with a completion
+for the same owner, source and part. Scheduled extraction requires a successful
+`intelligence_processed` receipt. The retired knowledge-only lane requires
+`knowledge_learning.status='done'`. A review remains independent. Unused
+duplicate note jobs can be removed when their original still exists and they
+have no live lease, prior success, demand, wait or answer. All source versions
+remain intact. Progress and recorded queue counts separate on-demand work from
+pending work and count only live leases as running. Manual recovery respects the
+same learning horizon and skips completed extractions.
+
 Authenticated memory search and explicit event/document/message/chat retrieval queue
 original selected older evidence for knowledge-only background learning. This is not
 learning from the assistant's answer or search snippet. Requests are bounded to five
@@ -819,9 +829,10 @@ instead of looking up everyone who ever spoke in the group.
 
 #### Identity evidence at intake
 
-`KNOWLEDGE_INTAKE_REVIEW=true` opts both workers into graph-assisted
-extraction and enables focused review. It defaults to off. This setting
-does not enqueue older completed receipts. The independent
+`LLM_CHAT_MODEL_SMART` set to Muse Glimmer enables graph-assisted intake
+in both workers and focused review by default. Override with
+`KNOWLEDGE_INTAKE_REVIEW=true` or `false`. Other models retain opt-in behavior.
+This setting does not enqueue older completed receipts. The independent
 `KNOWLEDGE_FOCUSED_REVIEW=true` experiment covers pending claims only.
 
 At intake, attach typed speaker and mention links to each source separately.
@@ -929,7 +940,8 @@ question. Only a missing-context wait with no further deferrals qualifies.
 Preserve the claim and normal wake/expiry rules. A subsequent review must
 establish the link again. Never fill in a human answer from this path.
 
-With intake enabled, optionally set `KNOWLEDGE_DECISION_MODEL=openchoice`.
+With intake enabled, Muse Glimmer defaults to `KNOWLEDGE_DECISION_MODEL=openchoice`.
+An explicitly empty value disables all typed requests.
 Use only a trusted gateway. The typed request goes to `LLM_BASE_URL/systemone`
 using `LLM_API_KEY` with environment proxies and redirects disabled. It has a
 four-second timeout and a 12,000-byte state limit. For a fact vote only the proposition,
@@ -947,8 +959,15 @@ normal review applies. Reassess the decision on the next relevant signal.
 
 #### Decision routing and graph investigation
 
-The separate `KNOWLEDGE_DECISION_ROUTING=true` experiment requires intake
-review and a configured typed model. It runs on unanswered ambiguous or
+Routing defaults on for Muse Glimmer and requires intake review and a configured
+typed model. Override with `KNOWLEDGE_DECISION_ROUTING=true` or `false`.
+Existing explicit overrides take precedence. Check `identity_review` in the
+progress response for effective settings and `review_routing` in worker logs
+for actual use. On first activation per account, the graph worker flags
+unanswered active action and optional claims for one bounded review. It skips
+archived, restored, quiet, ignored, answered, already signalled and leased work.
+The normal four-claim refill and admission rules still apply.
+Routing runs on unanswered ambiguous or
 missing identity claims without new clarification. It does not rescan
 historical sources. A single repair reuses the investigation. The typed
 endpoint now also receives a compact comparison of up to eight visible
