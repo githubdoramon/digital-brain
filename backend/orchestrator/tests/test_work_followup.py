@@ -17,6 +17,7 @@ from tests.test_intelligence import (  # noqa: F401
     OWNER,
     database,
     finding,
+    ingest,
     run,
     setup_owner,
 )
@@ -155,6 +156,7 @@ def test_later_batch_turn_suppresses_already_delivered_work(database, monkeypatc
 
     def verify(prompt, **kwargs):
         [later] = json.loads(prompt)["context"]["lookback"]
+        assert later["speaker"] == "account_owner" and later["speaker_is_task_assignee"]
         return {"completed": True, "message_id": later["message_id"], "quote": later["body"]}
 
     monkeypatch.setattr(model, "call_llm_json", verify)
@@ -270,6 +272,8 @@ def test_accepted_task_closure_needs_independent_proof_and_live_version(
         if case == "manual_edit":
             with database() as conn:
                 conn.execute("UPDATE todos SET description='Send a second quote'")
+        [proof] = body["evidence"]
+        assert proof["speaker"] == "account_owner" and proof["speaker_is_task_assignee"]
         return {"completed": case != "partial"}
 
     monkeypatch.setattr(model, "call_llm_json", assess)
@@ -281,3 +285,42 @@ def test_accepted_task_closure_needs_independent_proof_and_live_version(
         if case == "wrong_actor":
             assert not calls
         assert len(conn.execute("SELECT * FROM intelligence_proposals").fetchall()) == 1
+
+
+@pytest.mark.parametrize("targeted", [True, False])
+@pytest.mark.parametrize(
+    "verdict", ["irrelevant", "original_only", "cancelled", "withdrawn", "resolved"]
+)
+def test_requester_delivery_cannot_erase_owner_work(database, monkeypatch, targeted, verdict):
+    save(database)
+    withdrawn = verdict == "withdrawn"
+    body = "I sent Alex the full quote just now."
+    if withdrawn:
+        body += " You no longer need to send your copy."
+    ingest(database, ident="reply", outgoing=False, sent="2026-01-03T11:00:00Z", body=body)
+
+    def assess(prompt, *, response_format, **kwargs):
+        data = json.loads(prompt)
+        name = response_format["json_schema"]["name"]
+        if name == "work_withdrawal":
+            assert data["later_message"] == body
+            return {"explicit_withdrawal": withdrawn}
+        records = data["context"]["lookback"]
+        if name == "work_role_review":
+            [request_row] = records
+            assert request_row["text"] == "Please send the full quote to Alex."
+            return {
+                "actor": "owner",
+                "citation": {"ref": request_row["ref"], "quote": request_row["text"]},
+            }
+        original = next(r for r in records if r["text"] != body)
+        arrival = next(r for r in records if r["text"] == body)
+        if verdict == "original_only":
+            return answer("irrelevant", [original])
+        return answer("cancelled" if withdrawn else verdict, [arrival, original])
+
+    monkeypatch.setattr(work, "call_llm_json", assess)
+    assert pending.review_next(ready(database) if targeted else run(database), targeted=targeted)
+    with database() as conn:
+        row = conn.execute("SELECT status FROM intelligence_proposals").fetchone()
+        assert row["status"] == ("expired" if withdrawn else "pending")

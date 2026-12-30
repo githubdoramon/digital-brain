@@ -200,3 +200,65 @@ def test_linked_document_closure(database):  # noqa: F811
         print("work_replay linked_document expected expired actual", row["status"], flush=True)
         assert row["status"] == "expired"
         assert row["resolution_evidence"][0]["entity_id"] == "instrument"
+
+
+@pytest.mark.parametrize("accepted", [False, True], ids=["suggested", "accepted"])
+@pytest.mark.parametrize(
+    "outgoing,reply,done",
+    [
+        (True, "I sent the costume measurements to the tailor.", True),
+        (False, "I sent the costume measurements to the tailor.", False),
+        (True, "I sent half the measurements. The rest are pending.", False),
+        (True, "I'll send the costume measurements to the tailor tomorrow.", False),
+        (
+            True,
+            "Is ‘I sent the costume measurements to the tailor’ a good example? I haven't sent them.",
+            False,
+        ),
+    ],
+    ids=["delivery", "requester", "partial", "plan", "quotation"],
+)
+def test_live_followup(database, accepted, outgoing, reply, done):  # noqa: F811
+    """Isolate follow-up decisions from variation in initial extraction."""
+    import intelligence_pending
+    from tests.test_intelligence import reviewed_task
+    from tests.test_work_followup import ready
+    from tests.test_work_lifecycle import candidate
+
+    setup_owner(database)
+    ingest(
+        database,
+        ident="request",
+        outgoing=False,
+        sent=DAY.isoformat(),
+        body="Please send the costume measurements to the tailor tomorrow.",
+    )
+    batch = intelligence.next_batch(OWNER, FUTURE)
+    context = intelligence.context_for(OWNER, batch)
+    finding = reviewed_task(candidate(batch, context))
+    finding["statement"] = "Send the costume measurements to the tailor"
+    intelligence.apply_batch(OWNER, run(database), batch, context, [finding])
+    with database() as conn:
+        conn.execute("UPDATE intelligence_runs SET lease_until=NULL")
+    [proposal] = intelligence.list_proposals(OWNER)
+    if accepted:
+        assert intelligence.resolve_proposal(OWNER, proposal["proposal_id"], accept=True)[
+            "accepted"
+        ]
+        with database() as conn:
+            conn.execute("UPDATE todos SET created_at=%s", (DAY + timedelta(minutes=1),))
+    ingest(
+        database,
+        ident="reply",
+        outgoing=outgoing,
+        body=reply,
+        sent=(DAY + timedelta(minutes=2)).isoformat(),
+    )
+    assert intelligence_pending.review_next(ready(database), targeted=True)
+    with database() as conn:
+        if accepted:
+            row = conn.execute("SELECT status FROM todos").fetchone()
+            assert row["status"] == ("completed" if done else "pending")
+        else:
+            row = conn.execute("SELECT status FROM intelligence_proposals").fetchone()
+            assert row["status"] == ("expired" if done else "pending")

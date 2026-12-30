@@ -491,9 +491,32 @@ behavior. Accepted tasks, explicit assignments and event drafts are unchanged.
 
 The independent attendance check also verifies whether the proposed owner
 action remains open. Outgoing requests can delegate work. A separate promise
-to follow up must stand on its own. Direct incoming requests still require
-their own check. The later-message review includes other turns from the same
+to follow up must stand on its own. The later-message review includes other turns from the same
 batch and competing work even when the neighborhood omitted those turns.
+
+For owner task candidates in one confirmed direct conversation, OpenChoice
+independently classifies the action as owner, other, closed or none. It sees
+the proposed action and up to twelve complete, unforwarded messages in time
+order with sender and recipient roles. Linked documents and other threads
+stay in the main review. This uses the same gateway, limits and
+`KNOWLEDGE_DECISION_MODEL` switch as [knowledge review](KNOWLEDGE.md).
+An invalid or unavailable vote leaves the standard review in place.
+
+Muse still checks the work against the original sources. When ownership is
+disputed, uncertain or scored below 90%, a focused Muse review must cite
+the original exchange, without seeing the previous votes. The threshold
+controls routing only. An agreeing high score saves the separate addressee
+check only for a new single-message direct incoming request cited in full.
+Events, duplicates and resolutions keep their own checks. The local
+`[learning] work_role` log records the route and available actor label.
+
+For pending personal tasks, a later delivery by another speaker cannot
+establish that the original assignment was irrelevant. Recheck a disputed
+message assignment using its original sources alone. Require evidence of
+explicit withdrawal for cancellation. Scheduled reviews and arrival-triggered
+reviews share these safeguards. Completion reviewers receive verified
+speaker and assignee roles for eligible messages. These annotations stay
+out of stored evidence. Document proof receives no message speaker.
 
 The existing worker subscribes pending tasks and attendance proposals to
 specific source, conversation, project and person references. Startup adds
@@ -525,6 +548,13 @@ and `WORK_REPLAY_BASE_URL` to its provider, then run
 `.venv/bin/python -m pytest -sq tests/test_work_model_replay.py` from the orchestrator.
 Each checkpoint prints expected and actual proposal kinds and actors. Compare the same
 cases on both revisions; failures and unavailable providers should be reported separately.
+The follow-up cases seed pending and accepted work separately. With the same
+private gateway configuration, run
+`WORK_REPLAY_ROLES=1 .venv/bin/python -m pytest -sq tests/test_work_roles.py`
+to check the 46 English, Portuguese and Spanish cases. The live test reports
+standalone ownership misses and checks the combined review on the quoted
+example and attendance cases. The offline tests use scripted responses to
+exercise evidence handling, disagreements and fallback behavior.
 
 The replay adopts thread-level argument attribution from [MailEx](https://aclanthology.org/2023.emnlp-main.801/),
 calendar decisions from [ProEvent](https://arxiv.org/abs/2607.17701), temporal updates and

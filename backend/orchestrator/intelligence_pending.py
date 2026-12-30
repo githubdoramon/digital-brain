@@ -101,7 +101,7 @@ def review_next(run, *, targeted=False):
                 r for r in context["graph_sources"] if r["ref"] not in extra
             ]
         review_key = intelligence.key(
-            "work-review-v3",
+            "work-review-v4",
             candidate["statement"],
             candidate.get("event_date"),
             json_for(
@@ -133,11 +133,9 @@ def review_next(run, *, targeted=False):
                     # A learned fact alone cannot create a new attendance proposal.
                     outcome = "uncertain"
                 if (
-                    targeted
-                    and outcome == "irrelevant"
-                    and not any(e["source_id"] in ids for e in decision.get("review_evidence", []))
+                    outcome in {"irrelevant", "cancelled"}
+                    and not intelligence_work.dismissal_supported(candidate, outcome, decision, rows)
                 ):
-                    # An unrelated arrival cannot invalidate a prior commitment.
                     outcome = "uncertain"
                 if (
                     targeted

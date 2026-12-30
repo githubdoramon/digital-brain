@@ -814,6 +814,16 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
         related += [dict(r) for r in cur.fetchall()]
         graph_sources = []
         message_links = []
+        direct_conversations = []
+        if work_graph and conversations:
+            cur.execute(
+                """SELECT c.conversation_id FROM messaging_conversations c
+                   JOIN messaging_accounts a USING(account_id)
+                   WHERE a.user_email=%s AND c.conversation_id=ANY(%s)
+                   AND c.kind='direct' AND NOT c.analysis_excluded""",
+                (owner, conversations),
+            )
+            direct_conversations = [r["conversation_id"] for r in cur.fetchall()]
         if work_graph:
             tasks, knowledge, related, graph_sources, message_links = intelligence_graph.expand(
                 cur, owner, batch, query, projects, tasks, knowledge, people, lookback, related, _current, CHUNK_SIZE,
@@ -875,6 +885,7 @@ def context_for(owner, batch, extra_text="", *, work_graph=False, knowledge_only
         "related": related,
         "graph_sources": graph_sources,
         "message_links": message_links,
+        "direct_conversations": direct_conversations,
     }
 
 
