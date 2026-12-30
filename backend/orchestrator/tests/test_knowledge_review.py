@@ -1466,7 +1466,9 @@ def test_shadow_match_cannot_approve_or_hide_a_claim(review, database, monkeypat
 
     def compare(_, request, profiles):
         comparisons.append(set(profiles))
-        return routing.Suggestion("openchoice", "contact:alex")
+        return routing.Suggestion("muse", "contact:alex", {
+            "leader": "contact:two", "top": "ge80_lt95", "rival": "le10",
+        })
 
     monkeypatch.setattr(routing, "compare", compare)
 
@@ -1485,3 +1487,16 @@ def test_shadow_match_cannot_approve_or_hide_a_claim(review, database, monkeypat
         saved = conn.execute("SELECT * FROM knowledge_waits").fetchone()
         assert saved["claim"]["ref"] == ref and not saved["evidence_only"] and not saved["answer_contact"]
         assert not conn.execute("SELECT FROM knowledge_review_answers").fetchall()
+        assert saved["review_trace"]["expression"] == "Alex"
+        assert saved["review_trace"]["suggested"] == "contact:alex"
+    q = client.get(URL).json()["question"]
+    assert "suggested" not in str(q) and "ballot" not in str(q)
+    assert client.post(URL, json={**q, "action": "confirm", "contact_id": "two",
+                                  "display_name": "Alex Grey"}).status_code == 200
+    with database() as conn:
+        row = conn.execute("SELECT question, calibration FROM knowledge_review_answers").fetchone()
+        assert row["question"] == saved["claim"]
+        assert row["calibration"] == {
+            "route": "muse", "matched": False, "leader_matched": True,
+            "top": "ge80_lt95", "rival": "le10",
+        }

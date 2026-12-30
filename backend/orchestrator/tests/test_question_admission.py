@@ -42,6 +42,54 @@ def snapshot(database):
         return conn.execute("SELECT * FROM knowledge_waits").fetchone()
 
 
+@pytest.mark.parametrize("usage", ["plain", "quoted", "conflicting", "uncertain", "legacy"])
+def test_source_reference_independent_of_question_wording(saved, database, monkeypatch, usage):
+    from psycopg.types.json import Jsonb
+
+    trace = {"expression": "Alex", "usage": usage, "role": "named_person", "span_index": 0}
+    with database() as conn:
+        claim = conn.execute("SELECT claim FROM knowledge_waits").fetchone()["claim"]
+        claim["missing"] = "Who is the instructor?"
+        if usage != "legacy":
+            claim.update(statement="The instructor teaches weekly.", candidate_refs=[])
+        conn.execute("UPDATE knowledge_waits SET claim=%s,review_trace=%s",
+                     (Jsonb(claim), None if usage == "legacy" else Jsonb(trace)))
+    calls = []
+
+    def vote(body, *args):
+        calls.append(body["name"])
+        return YES
+
+    monkeypatch.setattr(admission.focus, "small_check", vote)
+    assert admission.process(OWNER)
+    if usage in ("plain", "legacy"):
+        assert calls == ["alex", "alex"]
+        assert snapshot(database)["question_refs"] == ["contact:alex", "contact:two"]
+        question = knowledge_review.questions(OWNER)["question"]
+        assert "alex" in question["missing"].lower()
+        assert "instructor" not in question["missing"]
+    else:
+        assert not calls and not knowledge_review.questions(OWNER)["active"]
+
+
+def test_disputed_reference_must_be_a_whole_name_in_the_same_span():
+    trace = {"expression": "Alex", "usage": "plain", "role": "named_person", "span_index": 0}
+    for text in ("Alexandra plays.", "Sam plays.", "x" * 999 + " Alex plays."):
+        assert admission.grounded_name({"text": text}, trace) is None
+
+
+def test_legacy_recovery_abstains_on_two_competing_sets(saved, database):
+    with database() as conn:
+        conn.execute("INSERT INTO contacts(contact_id,display_name,owner_email) VALUES('four','Sam Beck',%s)", (OWNER,))
+        claim = conn.execute("SELECT claim FROM knowledge_waits").fetchone()["claim"]
+        claim.update(statement="Alex and Sam teach.", missing="Who teaches?")
+        claim["candidate_refs"].append("contact:four")
+        plan = admission.prepare(conn.cursor(), OWNER, {
+            "text": "Alex and Sam teach.", "kind": "chat", "payload": {}, "pending_claim": claim,
+        }, [], "2026-01-01")
+        assert not plan.request and not plan.refs
+
+
 @pytest.mark.parametrize(
     "second,expected", [(YES, 1), ({**YES, "ask": "wait"}, 0), ({**YES, "impact": "routine"}, 0)]
 )
@@ -196,6 +244,48 @@ def test_admission_preserves_recheck_and_surfaces_one_decision_per_name(
             ).fetchone()["answer_contact"]
             is None
         )
+
+
+def test_newly_admitted_legacy_choice_requests_only_one_comparison(saved, database, monkeypatch):
+    import knowledge_routing
+
+    monkeypatch.setattr(db, "GRAPH_TASK_SCHEMA", "synthetic")
+    monkeypatch.setattr(knowledge_routing, "configuration", lambda: {"decision_routing": True})
+    with database() as conn, conn.cursor() as cur:
+        cur.execute("UPDATE knowledge_waits SET question_reason='unclear_target'")
+        for expected in (True, False):
+            row = admission.reserve(cur, OWNER)
+            assert admission.save(cur, row, "optional", ["contact:alex", "contact:two"], name="alex")
+            cur.execute("SELECT recheck_identity FROM knowledge_waits")
+            assert cur.fetchone()["recheck_identity"] is expected
+            cur.execute("UPDATE knowledge_waits SET question_state='pending', recheck_identity=false, admission_after=now()")
+
+
+def test_feedback_upgrade_only_reopens_eligible_visibility_checks(saved, database):
+    from pathlib import Path
+
+    migration = (Path(__file__).resolve().parents[1] / "db_migrations/0150_identity_feedback.sql").read_text()
+    with database() as conn:
+        conn.execute("ALTER TABLE knowledge_waits DROP COLUMN review_trace")
+        conn.execute("ALTER TABLE knowledge_review_answers DROP COLUMN calibration")
+        conn.execute("ALTER TABLE knowledge_backfills DROP COLUMN identity_feedback_started_at")
+        conn.execute("UPDATE knowledge_waits SET question_state='quiet', question_reason='no_target'")
+        conn.execute("""INSERT INTO knowledge_waits
+            (user_email,source_id,part,claim_key,claim,contacts,question_state,question_reason,
+             review_until,evidence_only,recheck_identity,answer_contact,wake)
+            SELECT user_email,source_id,part,k,claim,
+                CASE WHEN k='empty' THEN '{}'::text[] ELSE contacts END,
+                CASE WHEN k='restored' THEN 'restored' ELSE 'quiet' END,
+                CASE WHEN k='weak' THEN 'weak_evidence' ELSE 'unclear_target' END,
+                CASE WHEN k='expired' THEN now()-interval '1 hour' ELSE review_until END,
+                k='evidence', k='scheduled', CASE WHEN k='answered' THEN 'alex' END,
+                CASE WHEN k='awake' THEN '{"contact":"identity_change"}'::jsonb END
+            FROM knowledge_waits CROSS JOIN unnest(ARRAY['empty','restored','weak','expired',
+              'evidence','scheduled','answered','awake','eligible']) k""")
+        conn.execute(migration.split(";", 1)[1])
+        due = conn.execute("SELECT question_reason FROM knowledge_waits WHERE question_state='pending'").fetchall()
+        assert sorted(r["question_reason"] for r in due) == ["no_target", "unclear_target"]
+        assert conn.execute("SELECT status FROM knowledge_learning").fetchone()["status"] == "deferred"
 
 
 def test_new_contact_evidence_can_find_previously_empty_roster(saved, database, monkeypatch):

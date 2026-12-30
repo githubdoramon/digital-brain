@@ -54,16 +54,59 @@ def test_review_retains_only_current_support_for_the_same_question(database):
             assert saved["claim"]["supporting_refs"] == expected
 
 
+def check_current_commitment(database, monkeypatch, resolved):
+    """Only a new, actionable commitment can turn learned context into proposed work."""
+    import intelligence
+    from tests.test_intelligence import FUTURE, ingest, run
+
+    assert not intelligence.list_proposals(OWNER)
+    ingest(database, body="I'll choose a keyboard for Alex Carter this week.")
+    batch = intelligence.next_batch(OWNER, FUTURE)
+    fresh = next(r for r in batch if r["kind"] == "message" and r["actionable"])
+    calls = []
+
+    def propose(body, **kwargs):
+        payload = json.loads(body)
+        facts = payload["context"]["knowledge"]
+        preference = any(k["subject_ref"] == "contact:alex" and k["predicate"] == "preference"
+                         for k in facts)
+        calls.append(preference)
+        title = "Choose a quiet keyboard for Alex Carter" if preference else "Choose a keyboard for Alex Carter"
+        task = {**finding(fresh, kind="task"), "statement": title, "reason": "Owner committed to choosing."}
+        return {"findings": [task]}
+
+    def review(body, *, response_format, **kwargs):
+        if response_format["json_schema"]["name"] == "attendance_review":
+            return {"confirmed_attendance": False, "title": "", "date": None, "local_time": None, "evidence": []}
+        return {
+            "decision": "owner_task", "reason": "The owner committed to choosing a keyboard.",
+            "title": "", "date": None, "local_time": None,
+            "evidence": [{"ref": fresh["ref"], "quote": fresh["text"]}],
+        }
+
+    monkeypatch.setattr(intelligence_model, "call_llm_json", propose)
+    monkeypatch.setattr(intelligence_model.intelligence_work, "call_llm_json", review)
+    ctx, findings = intelligence_model.analyze(OWNER, batch)
+    assert calls == [resolved, resolved]
+    intelligence.apply_batch(OWNER, run(database), batch, ctx, findings)
+    proposal, = intelligence.list_proposals(OWNER)
+    assert proposal["kind"] == "task"
+    assert ("quiet" in proposal["payload"]["statement"]) == resolved
+    assert {e["source_id"] for e in proposal["source_evidence"]} == {fresh["source_id"]}
+    assert not intelligence.list_proposals(OTHER)
+
+
+@pytest.mark.parametrize("watch_only", [True, False])
 @pytest.mark.parametrize("cite_trigger", [True, False])
 def test_cross_thread_claim_resolution_preserves_sibling_and_requires_real_citations(
-    database, monkeypatch, cite_trigger
+    database, monkeypatch, cite_trigger, watch_only
 ):
     setup_owner(database)
     with database() as conn:
         original = chat(conn, "one", "Alex likes quiet keyboards. Sam has a dog.")
     ref = f"{original}:0"
     blocked = deferred(ref)["deferred_claims"][0]
-    blocked["candidate_refs"] = ["contact:alex"]
+    blocked["candidate_refs"] = [] if watch_only else ["contact:alex"]
     sibling = {
         **blocked,
         "statement": "Sam has a dog.",
@@ -102,6 +145,15 @@ def test_cross_thread_claim_resolution_preserves_sibling_and_requires_real_citat
     assert jobs.process_once([OWNER])
     assert learning_progress.snapshot(OWNER)["knowledge_waits"]["ambiguous_person"]["total"] == 2
     with database() as conn:
+        if watch_only:
+            row = conn.execute(
+                "SELECT claim_key,claim,checked_at FROM knowledge_waits WHERE claim->>'statement'=%s",
+                (blocked["statement"],),
+            ).fetchone()
+            trace = {"route": "muse", "suggested": "contact:alex"}
+            job = {"user_email": OWNER, "source_id": original, "part": 0, "started_at": row["checked_at"],
+                   "wait": {**row, "wake": {"contact": "initial_review"}, "review_trace": trace}}
+            knowledge_waits.finish(conn.cursor(), job, "waiting", [ref], [])
         other = f"{chat(conn, 'two', 'The keyboard fan is Alex Carter, who works in Paris.')}:0"
         knowledge_waits.signal(
             conn.cursor(),
@@ -117,6 +169,7 @@ def test_cross_thread_claim_resolution_preserves_sibling_and_requires_real_citat
         if not cite_trigger:
             assert conn.execute("SELECT count(*) AS n FROM knowledge_waits").fetchone()["n"] == 2
             assert not any(k["predicate"] == "preference" for k in knowledge.list_items(OWNER))
+            check_current_commitment(database, monkeypatch, False)
             return
         assert conn.execute("SELECT claim FROM knowledge_waits").fetchall() == [{"claim": sibling}]
         assert (
@@ -127,6 +180,31 @@ def test_cross_thread_claim_resolution_preserves_sibling_and_requires_real_citat
         )
     fact = next(k for k in knowledge.list_items(OWNER) if k["predicate"] == "preference")
     assert {e["source_id"] for e in fact["evidence"]} == {original, int(other.split(":")[0])}
+    check_current_commitment(database, monkeypatch, True)
+
+
+def test_suggestion_only_subscribes_to_future_independent_evidence(database):
+    setup_owner(database)
+    with database() as conn:
+        original = chat(conn, "primary", "The instructor likes quiet keyboards.")
+        claim = deferred(f"{original}:0")["deferred_claims"][0]
+        cur = conn.cursor()
+        job = {"user_email": OWNER, "source_id": original, "part": 0, "started_at": "2026-01-03T11:00:00Z"}
+        knowledge_waits.register(cur, job, [claim], [claim["ref"]])
+        row = conn.execute("SELECT claim_key,claim FROM knowledge_waits").fetchone()
+        job["wait"] = {**row, "wake": {"contact": "initial_review"},
+                       "review_trace": {"route": "muse", "suggested": "contact:alex"}}
+        knowledge_waits.finish(cur, job, "waiting", [claim["ref"]], [])
+        current = conn.execute("SELECT * FROM knowledge_waits").fetchone()
+        assert not current["answer_contact"] and not current["wake"] and current["claim"] == claim
+        evidence = [{"source_id": chat(conn, "different", "Alex Carter is the instructor.")}]
+        knowledge_waits.signal(cur, OTHER, ["contact:alex"], evidence)
+        knowledge_waits.signal(cur, OWNER, ["contact:else"], evidence)
+        assert not conn.execute("SELECT wake FROM knowledge_waits").fetchone()["wake"]
+        knowledge_waits.signal(cur, OWNER, ["contact:alex"], evidence)
+        assert conn.execute("SELECT wake FROM knowledge_waits").fetchone()["wake"] == {
+            f"{evidence[0]['source_id']}:0": "contact_evidence"
+        }
 
 
 def test_waiting_again_deduplicates_signal_and_unrelated_distant_chat(database, monkeypatch):

@@ -184,8 +184,9 @@ def revisit(cur, owner):
 def start_routed_reviews(cur, owner):
     """Revisit admitted claims once on activation. Do not replay all quiet waits."""
     cur.execute(
-        """UPDATE knowledge_backfills SET identity_routing_started_at=now()
-           WHERE user_email=%s AND identity_routing_started_at IS NULL""",
+        """UPDATE knowledge_backfills SET identity_feedback_started_at=now(),
+                  identity_routing_started_at=coalesce(identity_routing_started_at,now())
+           WHERE user_email=%s AND identity_feedback_started_at IS NULL""",
         (owner,),
     )
     if not cur.rowcount:
@@ -197,6 +198,7 @@ def start_routed_reviews(cur, owner):
              AND w.user_email=%s AND s.owner_email=w.user_email AND j.status='deferred'
              AND (j.lease_until IS NULL OR j.lease_until<=now())
              AND w.question_state IN ('action','optional') AND w.review_until>now()
+             AND w.review_trace IS NULL
              AND w.answer_contact IS NULL AND NOT w.evidence_only
              AND NOT w.recheck_identity AND w.wake IS NULL
              AND w.claim->>'reason' IN ('ambiguous_person','missing_identity')
@@ -323,9 +325,17 @@ def finish(cur, job, outcome, seen, claims):
             if ref in seen and wait["wake"][ref] != "unrelated"
         ]
         context = list(dict.fromkeys(context + wait.get("question_context", [])))[:4]
+        trace = wait.get("review_trace")
+        # A suggestion can only subscribe this wait to new source evidence.
+        # Never put it in the claim, confirmation, or list shown to the user.
+        watched = list(updated["candidate_refs"])
+        if trace and (suggested := trace.get("suggested")) and suggested not in watched:
+            watched.append(suggested)
         cur.execute(
             """UPDATE knowledge_waits SET wake=nullif(wake-%s::text[],'{}'::jsonb),
-               seen=ARRAY(SELECT DISTINCT unnest(seen || %s::text[])),checked_at=%s,claim=%s,contacts=%s,
+               seen=ARRAY(SELECT DISTINCT unnest(seen || %s::text[])),checked_at=%s,claim=%s,
+               contacts=CASE WHEN %s THEN %s::text[] ELSE contacts END,
+               review_trace=CASE WHEN %s THEN %s ELSE review_trace END,
                evidence_only=coalesce(%s,evidence_only),
                question_state=CASE WHEN %s AND question_state<>'restored' THEN %s ELSE question_state END,
                admission_after=CASE WHEN %s THEN now() ELSE admission_after END,
@@ -338,7 +348,7 @@ def finish(cur, job, outcome, seen, claims):
                 list(set(seen) | set(handled)),
                 job["started_at"],
                 Jsonb(updated),
-                updated["candidate_refs"],
+                refresh, watched, refresh, Jsonb(trace) if trace else None,
                 None if outcome == "skipped" else bool(wait.get("evidence_only")),
                 refresh, "quiet" if wait.get("evidence_only") else "pending",
                 refresh, refresh, refresh, context,

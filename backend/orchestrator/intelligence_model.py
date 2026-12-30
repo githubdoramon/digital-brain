@@ -2281,6 +2281,14 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
             bool(primary["metadata"].get("reply_to_ref") or primary["metadata"].get("thread_parent_ref")),
             any(set(c["reasons"]) - {"source_name","claim_name"} for c in payload.get("candidate_context", [])),
         )
+        if search := snapshot.investigation:
+            logger.info(
+                "[learning] identity_discovery actors=%d history=%d earlier=%d searched=%s route=%s stage=%s",
+                sum(bool(set(c["reasons"]) - {"source_name", "claim_name"})
+                    for c in payload.get("participant_context", [])),
+                len(search.history), len(search.earlier), bool(search.search),
+                search.suggestion.route, stage,
+            )
         if context.get("review_candidates"):
             logger.info(
                 "[learning] identity_candidates total=%d graph=%d stage=%s",
@@ -2301,6 +2309,9 @@ def _analyze(owner, batch, *, knowledge_only=False, repair_hint=None, snapshot=N
         }
         if snapshot.identity is not None:
             # Keep the controller's decision out of every model request.
+            context["review_trace"] = knowledge_routing.review_trace(
+                snapshot.reference_focus or {}, snapshot.investigation, visible
+            )
             context["review_identity"] = snapshot.identity
             context["evidence_gap"] = quiet
             if snapshot.assessment_route:

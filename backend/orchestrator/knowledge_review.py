@@ -3,9 +3,12 @@
 import hashlib
 import json
 
+from psycopg.types.json import Jsonb
+
 import db
 import graph_archive_links
 import intelligence
+import knowledge_routing
 from knowledge_references import contact_ref
 
 _BASE = """
@@ -27,7 +30,7 @@ _BASE = """
       AND w.claim->>'reason' IN ('ambiguous_person','pending_contact','missing_identity')
 """
 _FIELDS = """SELECT w.source_id,w.part,w.claim_key,w.claim,w.checked_at,w.review_until,
-    w.question_state,w.question_refs,
+    w.question_state,w.question_refs,w.question_name,w.review_trace,
     w.answer_contact,s.kind,s.owner_email,s.entity_id,s.payload,s.fingerprint,s.observed_at"""
 
 
@@ -42,6 +45,7 @@ def _version(row):
         "answer_contact",
         "question_state",
         "question_refs",
+        "question_name",
         "fingerprint",
     )
     return hashlib.sha256(
@@ -108,6 +112,12 @@ def questions(owner, archived=False, offset=0, counts_only=False):
             WHERE owner_email=%s AND contact_id=ANY(%s::text[]) ORDER BY display_name,contact_id""",
             (owner, [r.removeprefix("contact:") for r in refs if r.startswith("contact:")]),
         )
+        missing = claim["missing"]
+        if row["question_name"] and row["question_state"] in ("action", "optional"):
+            # Ask about the same expression as the admitted alternatives, even
+            # when the original model question omitted it or named other actors.
+            spelling = (row["review_trace"] or {}).get("expression") or row["question_name"].title()
+            missing = f"Which contact does “{spelling}” refer to here?"
         result["question"] = {
             "source_id": str(row["source_id"]),
             "part": row["part"],
@@ -118,7 +128,7 @@ def questions(owner, archived=False, offset=0, counts_only=False):
             "source_total": group["total"],
             "source_position": group["position"],
             "statement": claim["statement"],
-            "missing": claim["missing"],
+            "missing": missing,
             "excerpt": excerpt,
             "contacts": [
                 dict(c, selected=c["contact_id"] == row["answer_contact"]) for c in cur.fetchall()
@@ -154,16 +164,18 @@ def decide(owner, decision):
             )
             if not cur.fetchone():
                 return False
+            score = knowledge_routing.calibration(row["review_trace"], contact_ref(decision.contact_id))
             cur.execute(
                 """INSERT INTO knowledge_review_answers
-                (user_email,source_id,part,claim_key,fingerprint,question,contact_id)
-                SELECT w.user_email,w.source_id,w.part,w.claim_key,%s,w.claim,%s
+                (user_email,source_id,part,claim_key,fingerprint,question,contact_id,calibration)
+                SELECT w.user_email,w.source_id,w.part,w.claim_key,%s,w.claim,%s,%s
                 FROM knowledge_waits w
                 WHERE (w.user_email,w.source_id,w.part,w.claim_key)=(%s,%s,%s,%s)
                 ON CONFLICT (user_email,source_id,part,claim_key) DO UPDATE
                 SET contact_id=excluded.contact_id, answered_at=now(),
-                    question=excluded.question, fingerprint=excluded.fingerprint""",
-                (row["fingerprint"], decision.contact_id, *key),
+                    question=excluded.question, fingerprint=excluded.fingerprint,
+                    calibration=excluded.calibration""",
+                (row["fingerprint"], decision.contact_id, Jsonb(score) if score else None, *key),
             )
             cur.execute(
                 """UPDATE knowledge_waits SET answer_contact=%s,recheck_identity=false,

@@ -169,6 +169,10 @@ both assessments agree an answer would help. Prioritize current work and
 group repeated choices within a source part without sharing answers.
 Reconsider quiet waits on relevant evidence or accepted tasks. Preserve
 explicit archives. Neither admission nor task assignment establishes a fact.
+Migration 0150 rechecks eligible unanswered choices once per owner when routing
+is enabled. Verify the located name against the original span. A prediction
+can subscribe a wait to fresh evidence only. Keep predictions outside model
+inputs and the app. Score them only against explicit answers to the same claim.
 See [Knowledge](backend/orchestrator/docs/architecture/KNOWLEDGE.md).
 
 **Slack message sync**. Connect one delegated, read-only Slack user grant per

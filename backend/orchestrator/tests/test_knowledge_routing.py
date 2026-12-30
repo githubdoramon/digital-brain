@@ -46,8 +46,9 @@ def test_separate_yes_scores_and_selected_choice_probability():
     ],
 )
 def test_only_confident_positive_can_skip_preliminary_review(
-    monkeypatch, support, value, score, fast
+    monkeypatch, caplog, support, value, score, fast
 ):
+    caplog.set_level("INFO", logger=routing.__name__)
     source, claim, _ = inputs(CASES[0])
     calls = []
 
@@ -69,6 +70,33 @@ def test_only_confident_positive_can_skip_preliminary_review(
     assert len(calls) == int(not fast)
     assert result.proposition.quality == "durable"
     assert not decisions.agreed_gap(result.proposition, result.independent)
+    if not score:
+        expected = "unscored_or_zero"
+    elif support != "supported" or value != "durable":
+        expected = "needs_confirmation"
+    else:
+        expected = "pass" if fast else "low_score"
+    assert f"proposition_gate reason={expected} " in caplog.text
+
+
+def test_identity_diagnostics_only_contain_score_bands(monkeypatch, caplog):
+    caplog.set_level("INFO", logger=routing.__name__)
+    scores = iter([{"A": 0.9573, "B": 0.10}, {"B": 0.9573, "A": 0.10}])
+    monkeypatch.setattr(
+        decisions, "typed", lambda *args: SimpleNamespace(scores=next(scores))
+    )
+    profiles = {"contact:a": {"name": "Alex Gray"}, "contact:b": {"name": "Alex Lee"}}
+    result = routing.compare(object(), {"source": ["Synthetic statement"]}, profiles)
+    assert result.route == "openchoice"
+    assert routing.calibration({"route": result.route, "suggested": result.ref,
+                                "ballot": result.ballot}, "contact:a") == {
+        "route": "openchoice", "matched": True, "leader_matched": True,
+        "stable": True, "top": "ge95", "rival": "le10",
+    }
+    assert caplog.text.count("identity_ballot choices=2 top=ge95 rival=le10") == 2
+    assert "identity_reorder agreed=True" in caplog.text
+    for private in ("contact:", "Alex", "Synthetic statement", "0.9573"):
+        assert private not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -118,6 +146,26 @@ def test_no_singleton_shortcut_and_no_invalid_choice(monkeypatch, person, phrase
     monkeypatch.setattr(routing, "ballot", lambda *a: "contact:a")
     monkeypatch.setattr(focus, "small_check", lambda *a: {"person": person, "phrase": phrase})
     assert not routing.compare(object(), {"source": ["Kim"]}, {"contact:a": {"name": "Kim"}}).ref
+
+
+def test_visible_speaker_and_linked_reply_supply_relationships_but_bystanders_do_not():
+    context = {
+        "contacts": [{"contact_id": key, "display_name": key} for key in ("speaker", "child", "parent", "nearby")],
+        "review_candidates": [
+            {"contact_ref": "contact:parent", "reasons": ["reply_author"]},
+            {"contact_ref": "contact:nearby", "reasons": ["nearby_speaker"]},
+        ],
+        "contact_relationships": [
+            {"from_contact_id": ref, "to_contact_id": "child", "reciprocal_type": "child"}
+            for ref in ("speaker", "parent", "nearby")
+        ],
+    }
+    profiles = investigation.neighborhood(
+        context, {"metadata": {"sender_contact_ref": "contact:speaker"}}, ["contact:child"]
+    )
+    assert profiles["contact:child"]["relationships"] == [
+        {"role": "child", "relative_to": "speaker"}, {"role": "child", "relative_to": "parent"}
+    ]
 
 
 def test_graph_direction_includes_only_known_actors(monkeypatch):
@@ -331,6 +379,37 @@ def test_muse_must_survive_blind_reordering(monkeypatch, repeat):
         {"a": {"name": "Alex West"}, "b": {"name": "Alex Lee"}},
     )
     assert suggestion == routing.Suggestion("unstable")
+
+
+@pytest.mark.parametrize("probe", ["relationship", "exchange"])
+def test_empty_graph_probe_recovers_independent_history(monkeypatch, probe):
+    from contextlib import nullcontext
+
+    primary = {"kind": "message", "source_id": 1, "text": "Kim plays cello.",
+               "pending_claim": {"missing": "Which Kim?"}}
+    source = {"kind": "message", "text_spans": [primary["text"]], "metadata": {}}
+    context = {"contacts": [{"contact_id": "k", "display_name": "Kim Ellis"}],
+               "source_context": [primary]}
+    monkeypatch.setattr(investigation.graph_tasks, "enabled", lambda: True)
+    monkeypatch.setattr(investigation.graph_tasks, "bind", lambda *a: None)
+    monkeypatch.setattr(investigation.db, "get_conn", lambda: nullcontext(SimpleNamespace(cursor=nullcontext)))
+    monkeypatch.setattr(investigation, "prior_turns", lambda *a: [])
+    monkeypatch.setattr(routing, "probe", lambda *a: probe)
+
+    def history(cur, owner, refs, query):
+        assert owner == "owner" and refs == ["contact:k"] and "cello" in query
+        return [{"subject_ref": refs[0], "assertion_id": i, "statement": f"Music lesson {i}",
+                 "status": "current", "evidence": [{"source_id": i}]} for i in [1, 2]]
+
+    def compare(_, request, profiles):
+        assert profiles["contact:k"]["background"] == ["Music lesson 2"]
+        return routing.Suggestion("abstained")
+
+    monkeypatch.setattr(people, "candidate_history", history)
+    monkeypatch.setattr(routing, "compare", compare)
+    hint = {"role": "named_person", "expression": "Kim", "usage": "plain"}
+    result = investigation.investigate(object(), "owner", primary, source, [source], context, hint, ["contact:k"])
+    assert result.signals == 1 and not result.suggestion.ref
 
 
 def test_search_can_find_spelling_before_directory_has_a_match(monkeypatch):

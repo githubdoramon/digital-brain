@@ -50,7 +50,27 @@ class Plan:
     request: dict | None = None
 
 
-def prepare(cur, owner, primary, supporting, today, *, task_id=None):
+def grounded_name(primary, trace):
+    """Revalidate the exact source span. Never turn a substring into a name."""
+    from intelligence_model import source_spans
+
+    if trace.get("role") != "named_person" or trace.get("usage") != "plain":
+        return None
+    spans = source_spans(primary["text"])
+    index, expression = trace.get("span_index"), trace.get("expression")
+    if type(index) is not int or not 0 <= index < len(spans) or not isinstance(expression, str):
+        return None
+    span = spans[index]
+    if not expression.strip() or expression not in span or len(expression) > 120:
+        return None
+    start = span.index(expression)
+    end = start + len(expression)
+    if (start and span[start - 1].isalnum()) or (end < len(span) and span[end].isalnum()):
+        return None
+    return normalize(expression).strip()
+
+
+def prepare(cur, owner, primary, supporting, today, *, task_id=None, trace=None):
     """Only spend model capacity on a live choice about one grounded name."""
     claim = primary["pending_claim"]
     data = primary["payload"]
@@ -58,10 +78,22 @@ def prepare(cur, owner, primary, supporting, today, *, task_id=None):
         return Plan("indirect")
     if primary["kind"] == "message" and data.get("forwarded") is not False:
         return Plan("indirect")
+    literal = grounded_name(primary, trace) if trace else None
+    if trace and not literal:
+        return Plan("unclear_target")
     links = people.slack_links(cur, owner, primary)
-    if any(link["token"] in claim["missing"] for link in links):
-        return Plan("linked", tuple(sorted({link["subject_ref"] for link in links})))
-    common = knowledge_naming._words(primary["text"]) & knowledge_naming._words(claim["missing"])
+    linked = {
+        link["subject_ref"] for link in links
+        if (link["token"] == trace["expression"] if literal else link["token"] in claim["missing"])
+    }
+    if linked:
+        return Plan("linked", tuple(sorted(linked)))
+    words = knowledge_naming._words(primary["text"])
+    question = words & knowledge_naming._words(claim["missing"])
+    # Older receipts have no locator. Permit a recovery only where the
+    # original and proposition share a name with competing saved contacts.
+    statement = words & knowledge_naming._words(claim["statement"])
+    common = {literal.split()[0]} if literal else question | statement
     if not common:
         return Plan("no_target")
     if db.GRAPH_TASK_SCHEMA:
@@ -77,10 +109,25 @@ def prepare(cur, owner, primary, supporting, today, *, task_id=None):
             parts = normalize(form).split()
             if parts and parts[0] in common:
                 matches.setdefault(parts[0], set()).add(contact_ref(person["contact_id"]))
+    if literal:
+        candidates = set(focus.candidates_for_name({"contacts": cohort}, literal))
+        matches = {literal.split()[0]: candidates} if candidates else {}
+    else:
+        explicit = {k: v for k, v in matches.items() if k in question}
+        if len(explicit) == 1:
+            matches = explicit
+        else:
+            matches = {
+                k: v for k, v in matches.items()
+                if k in statement and (not explicit or k in explicit)
+                and len(v.intersection(claim["candidate_refs"])) >= 2
+            }
     if len(matches) != 1:
-        return Plan("unclear_target")
+        return Plan("unclear_target" if question or literal else "no_target")
     name, candidates = next(iter(matches.items()))
-    refs = tuple(sorted(candidates.intersection(claim["candidate_refs"])))
+    if literal and len(candidates) > 8:
+        return Plan("unclear_target")
+    refs = tuple(sorted(candidates if literal else candidates.intersection(claim["candidate_refs"])))
     if any(
         o["name"] == name and o["origin"] in ("source_name", "explicit_alias", "event_participant")
         for o in knowledge_naming.choices(cur, owner, primary, cohort)
@@ -116,7 +163,7 @@ def prepare(cur, owner, primary, supporting, today, *, task_id=None):
                 :10
             ],
             "outgoing": data.get("outgoing"),
-            "name": name,
+            "name": literal or name,
             "context": [s["text"][:600] for s in supporting[:4]],
             "proposal": claim["statement"],
             "question": claim["missing"],
@@ -196,11 +243,20 @@ def reserve(cur, owner):
 def save(cur, row, reason, refs=(), *, name=None, retry=0):
     attempts = row["admission_attempts"] + int(reason == "error")
     state = "pending" if retry and attempts < 3 else state_for(reason)
+    # A legacy gap may become answerable after the owner's initial pass.
+    # Changing the reason consumes this opportunity even if no model votes.
+    feedback = False
+    if (state in ("action", "optional") and row["question_reason"] in ("no_target", "unclear_target")
+            and not row["review_trace"] and row["claim"]["reason"] in ("ambiguous_person", "missing_identity")
+            and db.GRAPH_TASK_SCHEMA):
+        import knowledge_routing
+
+        feedback = knowledge_routing.configuration()["decision_routing"]
     cur.execute(
         """
         UPDATE knowledge_waits w SET question_state=%s,question_reason=%s,question_refs=%s,question_name=%s,
             admission_after=clock_timestamp()+%s*interval '1 second',admission_attempts=%s,
-            recheck_identity=w.recheck_identity OR (%s AND w.question_reason IS DISTINCT FROM 'linked')
+            recheck_identity=w.recheck_identity OR %s OR (%s AND w.question_reason IS DISTINCT FROM 'linked')
         FROM knowledge_learning j
         WHERE (w.user_email,w.source_id,w.part,w.claim_key)=(%s,%s,%s,%s)
           AND (j.user_email,j.source_id,j.part)=(w.user_email,w.source_id,w.part)
@@ -214,6 +270,7 @@ def save(cur, row, reason, refs=(), *, name=None, retry=0):
             name,
             retry,
             attempts,
+            feedback,
             reason == "linked",
             row["user_email"],
             row["source_id"],
@@ -270,7 +327,8 @@ def process(owner):
         with db.get_conn() as conn, conn.cursor() as cur:
             bind(cur)
             plan = prepare(
-                cur, owner, batch[0], batch[1:], row["today"], task_id=row["question_task"]
+                cur, owner, batch[0], batch[1:], row["today"],
+                task_id=row["question_task"], trace=row["review_trace"]
             )
         reason = evaluate(plan)
         llm_admission.release_after_inference()
@@ -279,7 +337,8 @@ def process(owner):
             if plan.request and (
                 not all(intelligence._current(cur, s, owner) for s in batch)
                 or prepare(
-                    cur, owner, batch[0], batch[1:], row["today"], task_id=row["question_task"]
+                    cur, owner, batch[0], batch[1:], row["today"],
+                    task_id=row["question_task"], trace=row["review_trace"]
                 )
                 != plan
             ):

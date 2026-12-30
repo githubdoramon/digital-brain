@@ -85,9 +85,10 @@ def neighborhood(context, source, refs):
     actors = {
         ref
         for ref, why in roles.items()
-        if set(why) & {"sender", "event_participant", "direct_peer"}
+        if set(why) & {"sender", "event_participant", "direct_peer", "reply_author", "thread_author"}
     }
     actors.update(contact_ref(c["contact_id"]) for c in context["contacts"] if c.get("is_owner"))
+    actors.update(speaker_contacts(context, source))
     profiles = {r: {"name": names[r]} for r in refs if r in names}
     meta = source["metadata"]
     for ref, profile in profiles.items():
@@ -225,10 +226,16 @@ def investigate(client, owner, primary, source, sources, context, hint, refs):
     profiles = neighborhood(context, source, roster)
     result = Investigation(probe, routing.Suggestion("abstained"))
     excluded = {r["source_id"] for r in context["source_context"] if "source_id" in r}
-    look_back = hint["role"] == "named_person" and (
-        not profiles or probe in ("exchange", "combined")
+    # A probe can request relationship evidence where there are no edges.
+    # Fall back to the same bounded searches instead of comparing empty profiles.
+    no_edges = not any(p.get("relationships") for p in profiles.values())
+    fallback = probe == "relationship" and no_edges
+    look_back = primary.get("kind") == "message" and hint["role"] == "named_person" and (
+        not profiles or fallback or probe in ("exchange", "combined")
     )
-    rank_history = bool(profiles) and probe in ("history", "combined")
+    rank_history = bool(profiles) and (
+        fallback or probe in ("history", "combined") or (probe == "exchange" and not look_back)
+    )
     if graph_tasks.enabled() and (look_back or rank_history):
         with db.bounded_graph_reads(), db.get_conn() as conn, conn.cursor() as cur:
             graph_tasks.bind(cur, owner)
@@ -240,6 +247,8 @@ def investigate(client, owner, primary, source, sources, context, hint, refs):
                     result.earlier = turns
                     request["earlier_in_same_conversation"] = earlier_context(turns)
                     result.signals += len(turns)
+                elif probe == "exchange" and profiles:
+                    rank_history = True
             if rank_history:
                 subjects = set(profiles)
                 subjects.update(

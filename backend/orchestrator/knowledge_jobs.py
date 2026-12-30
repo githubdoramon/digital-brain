@@ -502,7 +502,8 @@ def process_once(owners):
                     and context.get("identity_basis") == "missing_context"
                     and not context.get("deferred_claims")
                 )
-                if wait and (findings or evidence_only or context.get("wait_outcome") == "unsupported"):
+                if wait and (findings or evidence_only or context.get("wait_outcome") == "unsupported"
+                             or (context.get("review_trace") or {}).get("suggested")):
                     graph_knowledge.bind(cur, job["user_email"])
                     primary = next(r for r in eligible if not r.get("supporting"))
                     if any(r["source_id"] not in current for r in eligible) or not knowledge_review_people.context_current(
@@ -513,6 +514,7 @@ def process_once(owners):
                         evidence_only = False
                         context["wait_review"]["stage"] = "identity_context_changed"
                         context["review_contacts"] = []
+                        context.pop("review_trace", None)
                 for f in findings:
                     if all(e["source_id"] in current for e in f["evidence"]):
                         if f["kind"] == "knowledge":
@@ -574,6 +576,8 @@ def process_once(owners):
                                 ]
                                 refs = dict.fromkeys([*original["candidate_refs"], *names])
                                 claims = [{**updated, "candidate_refs": list(refs)[:8]}]
+                        if outcome == "waiting" and not evidence_only:
+                            item["wait"]["review_trace"] = context.get("review_trace")
                         knowledge_waits.finish(cur, item, outcome, seen, claims)
                         status = knowledge_waits.status(cur, item)
                     elif ref in deferred and ref in seen:

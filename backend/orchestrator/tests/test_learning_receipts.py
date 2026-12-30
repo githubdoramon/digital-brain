@@ -114,6 +114,10 @@ def test_first_routed_review_only_rechecks_open_unanswered_choices(database):
             (OWNER, OTHER),
         )
         cur.execute("UPDATE knowledge_learning SET status='deferred'")
+        cur.execute(
+            "UPDATE knowledge_backfills SET identity_routing_started_at='2026-01-01' WHERE user_email=%s",
+            (OWNER,),
+        )
         for i, key in enumerate([*parts, foreign]):
             cur.execute(
                 """INSERT INTO knowledge_waits(user_email,source_id,part,claim_key,claim,contacts,
@@ -137,6 +141,10 @@ def test_first_routed_review_only_rechecks_open_unanswered_choices(database):
             (parts[9],),
         )
         assert knowledge_waits.start_routed_reviews(cur, OWNER) == 2
+        cur.execute("""SELECT identity_routing_started_at='2026-01-01' AS original,
+                              identity_feedback_started_at IS NOT NULL AS started
+                       FROM knowledge_backfills WHERE user_email=%s""", (OWNER,))
+        assert cur.fetchone() == {"original": True, "started": True}
         cur.execute(
             "SELECT source_id FROM knowledge_waits WHERE recheck_identity ORDER BY source_id"
         )

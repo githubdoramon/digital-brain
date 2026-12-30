@@ -42,7 +42,8 @@ saved question. Routine arrangements and requests with no lasting information ar
 unsupported, even if an identity is unclear. Never drop a durable claim over identity. candidate_refs are suggestions. participant_context and
 other contacts are background unless a specific source link makes them relevant.
 Compare the exact name, speaker direction, direct mentions, verified name options,
-attendance and directed relationship links for that reference. Do not count people
+attendance and directed relationship links for that reference. The amount of
+recorded history can differ. Missing background cannot exclude a rival. Do not count people
 who fit different roles as alternatives. Check for contrary evidence even outside the list.
 For competing_people, provide two distinct plausible contacts in competing_matches.
 For each, cite a supplied source ref and span index and briefly explain the connection

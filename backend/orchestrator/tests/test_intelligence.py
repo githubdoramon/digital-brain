@@ -33,6 +33,7 @@ def install_waits(conn):
     conn.execute(controls[:controls.index("ALTER TABLE knowledge_review_answers ENABLE")])
     conn.execute(controls[controls.index("ALTER TABLE knowledge_waits ADD COLUMN evidence_only"):])
     conn.execute((root / "0148_question_admission.sql").read_text().split(";", 1)[1])
+    conn.execute((root / "0150_identity_feedback.sql").read_text().split(";", 1)[1])
 
 
 def deferred(ref, reason="ambiguous_person"):

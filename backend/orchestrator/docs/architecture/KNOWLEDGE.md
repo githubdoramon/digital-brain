@@ -966,6 +966,9 @@ progress response for effective settings and `review_routing` in worker logs
 for actual use. On first activation per account, the graph worker flags
 unanswered active action and optional claims for one bounded review. It skips
 archived, restored, quiet, ignored, answered, already signalled and leased work.
+Migration 0150 adds a separate activation marker so previously routed accounts
+also get one pass on eligible questions with no recorded comparison. A legacy
+target gap that becomes eligible during admission can receive that pass too.
 The normal four-claim refill and admission rules still apply.
 Routing runs on unanswered ambiguous or
 missing identity claims without new clarification. It does not rescan
@@ -1007,9 +1010,36 @@ evidence without the scores or first winner. A selection must cite a literal
 primary phrase. A separate conflict check at 0.90 can veto it. A Muse
 selection among multiple contacts must also survive a blind reversal. Missing
 profiles, excessive alternatives and invalid output cannot select a person.
-Only the route and counts go into review diagnostics. Experimental picks
-cannot remove alternatives, hide questions, write answers or authorize facts.
-Only corroborating background reaches the regular extraction path.
+An empty relationship search falls back to bounded history and, for a
+named message reference, the prior-turn window. An exchange search without
+usable earlier turns also checks history. Directed links can involve the
+verified sender, reply or thread author, direct peer, owner or an event
+participant. A bystander in a nearby message is insufficient. A rival with
+less known history remains a possible match.
+
+Migration 0150 keeps a temporary reference and comparison on the exact
+wait, separate from the question. A suggested contact can subscribe that
+wait to new contact evidence through the existing indexed contact list.
+The ordinary relevance screen, extraction, reconciliation, citation and
+revision checks still apply. The model never sees an earlier winner or
+score. A suggestion cannot narrow the options, hide a question, write
+an answer or authorize a fact. The next substantive review replaces
+the trace. Screening out unrelated evidence preserves it.
+
+Only a confirmed answer on that same question records agreement with the
+suggestion and with the first OpenChoice ballot leader. A tied leader or
+missing prediction stays ungraded. The answer's calibration column contains
+only agreement flags, route, order stability when tested and score bands.
+Keep calibration outside regression example inputs. These answers cover the
+subset of questions presented and answered, so report sample size and
+coverage before changing routing thresholds.
+
+The worker's learning counters distinguish graph links to candidates
+(`identity_candidates`), other actors and additional history or turns
+(`identity_discovery`), and the facts and edges that fit each extraction
+request (`identity_context`). Repeated attempts can produce more than one
+request per review. `identity_ballot`, `identity_reorder` and
+`proposition_gate` record thresholds and routes without names or text.
 
 #### Which questions reach the app
 
@@ -1021,8 +1051,15 @@ releases the connection before inference. A changed receipt, wake, answer,
 expired question or superseded reservation invalidates the result. Provider
 deferrals delay evaluation without spending the three error attempts.
 
-The controller requires a single name shared by the question and original
-source and two matching live contacts among the saved choices. Forwarded or
+For a focused review the controller rechecks the located plain name in its
+original source span and reads the owner's current matching contacts. Quoted,
+conflicting, unclear or partial-token references stay quiet. For older
+receipts, use the name shared by the question and source. If that is
+inconclusive, require exactly one competing set among saved contacts whose
+name appears in the source and proposed statement. Migration 0150 retries
+visibility checks only for active quiet target gaps with at least two
+watched contacts and no answer, queued review or evidence-only flag.
+The app's question names the admitted expression. Forwarded or
 unattributed messages and imported records stay in background investigation.
 Verified links return to identity review. An unresolved contact proposal can
 block asking. Only eligible choices reach the model. A positive first assessment
@@ -1043,6 +1080,15 @@ pending task informs admission. An assignment never proves who the source
 meant. Explicitly archived questions stay archived.
 
 #### Measuring identity separately
+
+The PostgreSQL benchmark in `tests/test_knowledge_waits.py` runs the worker,
+source loaders, controller and proposal flow with synthetic model responses.
+A later turn supplies the missing connection, either through a saved candidate
+or a comparison-only subscription. The positive branch requires both
+citations and makes the preference available to later work. Omitting the
+clarifying citation keeps the preference out of the new proposal. In both
+branches the task needs independent current evidence. This checks propagation
+and access boundaries, without estimating a model's success rate.
 
 For a local snapshot, call `scripts.identity_controls.provider_controls(cur,
 owner, cutoff, limit=200)` inside an owner-bound read-only graph transaction.
