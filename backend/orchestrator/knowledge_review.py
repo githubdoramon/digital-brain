@@ -8,6 +8,7 @@ from psycopg.types.json import Jsonb
 import db
 import graph_archive_links
 import intelligence
+import knowledge_mentions
 import knowledge_routing
 from knowledge_references import contact_ref
 
@@ -166,16 +167,26 @@ def decide(owner, decision):
             score = knowledge_routing.calibration(row["review_trace"], contact_ref(decision.contact_id))
             cur.execute(
                 """INSERT INTO knowledge_review_answers
-                (user_email,source_id,part,claim_key,fingerprint,question,contact_id,calibration)
-                SELECT w.user_email,w.source_id,w.part,w.claim_key,%s,w.claim,%s,%s
+                (user_email,source_id,part,claim_key,fingerprint,question,contact_id,calibration,mention)
+                SELECT w.user_email,w.source_id,w.part,w.claim_key,%s,w.claim,%s,%s,%s
                 FROM knowledge_waits w
                 WHERE (w.user_email,w.source_id,w.part,w.claim_key)=(%s,%s,%s,%s)
                 ON CONFLICT (user_email,source_id,part,claim_key) DO UPDATE
                 SET contact_id=excluded.contact_id, answered_at=now(),
                     question=excluded.question, fingerprint=excluded.fingerprint,
-                    calibration=excluded.calibration,review_count=0,last_review_cause=NULL,
+                    calibration=excluded.calibration,mention=excluded.mention,review_count=0,last_review_cause=NULL,
                     last_review_outcome=NULL,last_review_stage=NULL""",
-                (row["fingerprint"], decision.contact_id, Jsonb(score) if score else None, *key),
+                (row["fingerprint"], decision.contact_id, Jsonb(score) if score else None,
+                 Jsonb(knowledge_mentions.locator(row["review_trace"])) if row["review_trace"] else None, *key),
+            )
+            # Recheck only automatically admitted siblings. Never manufacture a user answer.
+            cur.execute(
+                """UPDATE knowledge_waits SET question_state='pending',admission_after=now(),admission_attempts=0
+                   WHERE (user_email,source_id,part)=(%s,%s,%s) AND claim_key<>%s
+                     AND question_state IN ('action','optional') AND review_until>now()
+                     AND answer_contact IS NULL AND NOT evidence_only AND wake IS NULL
+                     AND question_name=%s AND %s=ANY(question_refs)""",
+                (*key, row["question_name"], contact_ref(decision.contact_id)),
             )
             cur.execute(
                 """UPDATE knowledge_waits SET answer_contact=%s,recheck_identity=false,

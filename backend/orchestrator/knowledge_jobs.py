@@ -23,6 +23,7 @@ import knowledge_review_focus
 import knowledge_review_people
 import knowledge_routing
 import knowledge_screen
+import knowledge_support
 import knowledge_waits
 import learning_fairness
 import learning_ownership
@@ -184,7 +185,7 @@ def _revisit_identities(cur, owner):
                 (w.user_email,w.source_id,w.part)=(j.user_email,j.source_id,j.part))
                 OR EXISTS (SELECT FROM knowledge_waits w WHERE
                 (w.user_email,w.source_id,w.part)=(j.user_email,j.source_id,j.part)
-                AND w.review_until>now() AND w.answer_contact IS NULL))
+                AND w.review_until>now() AND w.answer_contact IS NULL AND w.reuse_key IS NULL))
         ), transitions AS MATERIALIZED ({transitions}), candidates AS MATERIALIZED (
             SELECT j.user_email,j.source_id,j.part,t.* FROM deferred j JOIN transitions t USING(identity_id)
             WHERE t.changed_at>j.next_attempt_at
@@ -283,6 +284,8 @@ def source_batch(job):
             if answer := wait.get("answer_contact"):
                 original["confirmed_wait_ref"] = contact_ref(answer)
                 original["confirmed_claim_key"] = wait["claim_key"]
+                if wait.get("reuse_key"):
+                    original["reuse_key"] = wait["reuse_key"]
                 original["pending_claim"] = {
                     **wait["claim"],
                     "candidate_refs": [contact_ref(answer)],
@@ -407,6 +410,39 @@ def _defer_learning(jobs, exc):
         )
 
 
+def _review_batch(job, batch, eligible):
+    """Spend one extra review only if we found new original evidence for a factual gap."""
+    owner = job["user_email"]
+    primary = next((r for r in eligible if not r.get("supporting")), None)
+    if not primary or not primary.get("confirmed_wait_ref"):
+        return intelligence_model.analyze(owner, batch, knowledge_only=True, durable_splits=True)
+    wake = job["wait"]["wake"]
+    if wake == {"contact": "context_recovery"}:
+        # Migration already knows this was incomplete. Do not repeat the same model input.
+        context = {"wait_outcome": "waiting", "identity_basis": "missing_context",
+                   "wait_review": {"decision": "waiting", "stage": "no_new_support",
+                                   "visible_candidates": 1, "linked_sender": False}}
+    else:
+        context, findings = intelligence_model.analyze(owner, batch, knowledge_only=True, durable_splits=True)
+        if (findings or context.get("wait_outcome") != "waiting"
+                or context.get("identity_basis") != "missing_context"
+                or context.get("wait_review", {}).get("stage") != "model"):
+            return context, findings
+    extra = intelligence_model.eligible_sources(knowledge_support.expand(owner, primary, batch))
+    logger.info("[learning] confirmed_support sources=%d", len(extra))
+    if not extra:
+        return context, []
+    primary["additional_refs"] = [s["ref"] for s in extra]
+    batch.extend(extra)
+    eligible.extend(extra)
+    context, findings = intelligence_model.analyze(owner, batch, knowledge_only=True, durable_splits=True)
+    context["additional_support"] = extra
+    # A search can clarify an incomplete claim, never retire it on a negative guess.
+    if context.get("wait_outcome") == "unsupported":
+        context["wait_outcome"] = "waiting"
+    return context, findings
+
+
 @traced_intelligence_run()
 @llm_admission.background_work("knowledge", prepared_wait=60, stop=_STOP)
 @learning_activity.stage("process_batch")
@@ -454,9 +490,7 @@ def process_once(owners):
             )
             # The shared analyzer returns immediately for ineligible sources,
             # retaining its normal selection diagnostics without a model request.
-            context, findings = intelligence_model.analyze(
-                job["user_email"], batch, knowledge_only=True, durable_splits=True
-            )
+            context, findings = _review_batch(job, batch, eligible)
             llm_admission.release_after_inference()
             commit_started = time.monotonic()
             with learning_activity.stage("commit_batch"), get_conn() as conn, conn.cursor() as cur:
@@ -503,7 +537,8 @@ def process_once(owners):
                     and context.get("identity_basis") == "missing_context"
                     and not context.get("deferred_claims")
                 )
-                if wait and (findings or evidence_only or context.get("wait_outcome") == "unsupported"
+                if wait and (findings or evidence_only or (wait.get("reuse_key") and needs_model)
+                             or context.get("wait_outcome") == "unsupported"
                              or (context.get("review_trace") or {}).get("suggested")):
                     graph_knowledge.bind(cur, job["user_email"])
                     primary = next(r for r in eligible if not r.get("supporting"))
@@ -581,6 +616,12 @@ def process_once(owners):
                         if outcome == "waiting" and not evidence_only and not item["wait"].get("answer_contact"):
                             item["wait"]["review_trace"] = context.get("review_trace")
                         knowledge_waits.finish(cur, item, outcome, seen, claims)
+                        if item["wait"].get("reuse_key") and (
+                            context.get("identity_basis") == "conflict" or item["wait"].get("stage") in (
+                                "identity_context_changed", "confirmed_contact", "basis_mismatch",
+                            )
+                        ):
+                            knowledge_waits.release_mention(cur, item, item["wait"])
                         status = knowledge_waits.status(cur, item)
                     elif ref in deferred and ref in seen:
                         knowledge_waits.register(cur, item, claims, seen, changed=contacts_changed)

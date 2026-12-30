@@ -13,6 +13,21 @@ DAY = datetime(2026, 2, 3, 10, tzinfo=timezone.utc)
 
 # Each step is ingested only after the previous checkpoint has been scored.
 CASES = {
+    "already_delivered": [
+        ([(False, "Could you send the updated rehearsal list?"),
+          (True, "I sent you the updated rehearsal list this morning.")], []),
+    ],
+    "delegation_acknowledged": [
+        ([(True, "Can you check the stage lights?"), (False, "I'll check them tonight.")], []),
+    ],
+    "owner_still_owes_delivery": [
+        ([(True, "I'll send you the final drawings."),
+          (True, "The draft is almost ready. I haven't sent the drawings yet.")], ["task"]),
+    ],
+    "owner_followup": [
+        ([(False, "I'll check the stage lights."),
+          (True, "I'll call the studio tomorrow to confirm the inspection date.")], ["task"]),
+    ],
     "delegated": [([(True, "Pede à tua equipa para imprimir os cartazes da oficina.")], [])],
     "owner": [
         ([(True, "I will send the final rehearsal schedule to the conductor tomorrow.")], ["task"])
@@ -130,7 +145,7 @@ def test_timeline(case, database):  # noqa: F811
             actors,
             flush=True,
         )
-        if kinds != expected or (actors and case in {"owner", "resolved"} and actors != ["user"]):
+        if kinds != expected or (actors and case != "dependency" and actors != ["user"]):
             misses.append(turn)
         if case == "attendance" and any(
             (p["payload"].get("event_date"), p["payload"].get("event_time"))

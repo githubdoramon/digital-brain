@@ -71,7 +71,8 @@ def signal(cur, owner, contacts, evidence):
                 wake=coalesce(wake,'{}') || jsonb_build_object(%s::text,'contact_evidence'),
                 review_until=CASE WHEN review_until<=now() THEN now()+interval '90 days' ELSE review_until END
             WHERE user_email=%s AND (review_until>now() OR question_state='quiet')
-              AND (contacts && %s::text[] OR (question_state='quiet' AND question_refs && %s::text[]))
+              AND (contacts && %s::text[] OR
+                   (question_state='quiet' AND reuse_key IS NULL AND question_refs && %s::text[]))
               AND source_id<>%s
               AND NOT (%s=ANY(seen)) AND NOT coalesce(wake ? %s,false)""",
             (ref, owner, sorted(refs), sorted(refs), e["source_id"], ref, ref),
@@ -88,7 +89,7 @@ def accepted_work(cur, owner, finding, evidence, *, task_id):
                admission_after=now(),admission_attempts=0,
                question_state=CASE WHEN question_state='restored' THEN question_state ELSE 'pending' END,
                review_until=CASE WHEN review_until<=now() THEN now()+interval '90 days' ELSE review_until END
-               WHERE (user_email,source_id,part)=(%s,%s,%s) AND answer_contact IS NULL
+               WHERE (user_email,source_id,part)=(%s,%s,%s) AND answer_contact IS NULL AND reuse_key IS NULL
                  AND (review_until>now() OR question_state IN ('quiet','ignored'))""",
             (task_id, owner, item["source_id"], item.get("part", 0)),
         )
@@ -222,7 +223,7 @@ def refill(cur, owner, *, maintenance=False):
             AND w.wake IS NULL AND j.status='deferred' AND s.owner_email=w.user_email
             AND (j.lease_until IS NULL OR j.lease_until<=now())
             AND s.duplicate_of_source_id IS NULL AND knowledge_source_learnable(s.payload)
-            AND w.answer_contact IS NULL
+            AND w.answer_contact IS NULL AND w.reuse_key IS NULL
           ORDER BY w.checked_at,w.source_id,w.part,w.claim_key LIMIT 4 FOR UPDATE OF w SKIP LOCKED
         ) UPDATE knowledge_waits w SET recheck_identity=false,wake='{"contact":"identity_review"}'
           FROM due d WHERE w.user_email=%s AND (w.source_id,w.part,w.claim_key)=(d.source_id,d.part,d.claim_key)""",
@@ -245,18 +246,19 @@ def select(cur, job):
     """Attach an active question, returning false if the receipt only has archived questions."""
     # Direct identity changes and accepted contact edits already wake the receipt.
     cur.execute(
-        """SELECT claim_key,claim,wake,answer_contact,question_context,
+        """SELECT claim_key,claim,wake,answer_contact,question_context,reuse_key,
                   (review_until>now() OR answer_contact IS NOT NULL) AS active FROM knowledge_waits
            WHERE (user_email,source_id,part)=(%s,%s,%s)
            ORDER BY active DESC,wake IS NULL,
-               CASE WHEN wake IS NULL THEN answer_contact IS NOT NULL ELSE answer_contact IS NULL END,
+               CASE WHEN wake IS NULL THEN answer_contact IS NOT NULL OR reuse_key IS NOT NULL
+                    ELSE answer_contact IS NULL END,
                checked_at,claim_key LIMIT 1""",
         receipt(job),
     )
     row = cur.fetchone()
     if not row:
         return True
-    if not row["active"] or (not row["wake"] and row["answer_contact"]):
+    if not row["active"] or (not row["wake"] and (row["answer_contact"] or row["reuse_key"])):
         # A question can expire after admission but before claim. Never
         # reinterpret the saved question as a fresh historical extraction.
         cur.execute(
@@ -264,16 +266,41 @@ def select(cur, job):
             WHERE (user_email,source_id,part)=(%s,%s,%s)""", receipt(job),
         )
         return False
+    if row["reuse_key"]:
+        cur.execute(
+            """SELECT a.contact_id FROM knowledge_review_answers a
+               JOIN intelligence_sources s ON s.owner_email=a.user_email AND s.source_id=a.source_id
+               JOIN contacts c ON c.owner_email=a.user_email AND c.contact_id=a.contact_id
+               WHERE (a.user_email,a.source_id,a.part,a.claim_key)=(%s,%s,%s,%s)
+                 AND a.fingerprint=s.fingerprint""", (*receipt(job), row["reuse_key"]),
+        )
+        if answer := cur.fetchone():
+            row["answer_contact"] = answer["contact_id"]
+        else:
+            release_mention(cur, job, row)
+            cur.execute("""UPDATE knowledge_learning SET status=%s,lease_token=NULL,lease_until=NULL
+                        WHERE (user_email,source_id,part)=(%s,%s,%s)""", (status(cur, job), *receipt(job)))
+            return False
     if not row["wake"]:
         cur.execute(
             """UPDATE knowledge_waits SET wake='{"contact":"identity_change"}'
             WHERE (user_email,source_id,part)=(%s,%s,%s) AND wake IS NULL
-            AND review_until>now() AND answer_contact IS NULL""",
+            AND review_until>now() AND answer_contact IS NULL AND reuse_key IS NULL""",
             receipt(job),
         )
         row["wake"] = {"contact": "identity_change"}
     job["wait"] = row
     return True
+
+
+def release_mention(cur, job, wait):
+    cur.execute(
+        """UPDATE knowledge_waits SET reuse_key=NULL,question_state='pending',question_reason='reuse_blocked',
+               admission_after=now(),admission_attempts=0,evidence_only=false,
+               wake=nullif(wake-'contact','{}'::jsonb),contacts=question_refs
+           WHERE (user_email,source_id,part,claim_key)=(%s,%s,%s,%s) AND reuse_key IS NOT NULL""",
+        (*receipt(job), wait["claim_key"]),
+    )
 
 
 def selected_refs(wait):
@@ -365,9 +392,9 @@ def finish(cur, job, outcome, seen, claims):
         sorted(set(wait["wake"].values())),
         outcome,
     )
-    if wait.get("answer_contact"):
+    if wait.get("answer_contact") and not wait.get("reuse_key"):
         cause = wait["wake"].get("contact")
-        if cause not in ("user_confirmation", "answer_recovery"):
+        if cause not in ("user_confirmation", "answer_recovery", "context_recovery", "addition_recovery"):
             cause = "new_context"
         cur.execute(
             """UPDATE knowledge_review_answers SET review_count=review_count+1,

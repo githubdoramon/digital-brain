@@ -1,5 +1,8 @@
 # Bounded Agent Architecture Overview
 
+The [product goal and outcome measures](PROACTIVE_INTELLIGENCE.md) describe
+which opportunities Brain should notice and how to measure whether it helped.
+
 ## Core Principle
 
 **"The model proposes, the controller validates and decides."**

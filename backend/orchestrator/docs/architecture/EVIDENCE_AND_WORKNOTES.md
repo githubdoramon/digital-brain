@@ -12,8 +12,10 @@ The web trial owns its own arrival queue, candidate selection, model review,
 private project copies and replay. See [the trial behavior](SCHEDULED_INTELLIGENCE.md#project-brief-trial)
 and the implementation in [evidence](../../project_brief_evidence.py),
 [review](../../project_brief_model.py) and [trial processing](../../project_brief_trials.py).
-Scheduled intelligence and historical learning keep their existing schedules,
-receipts and action policies. The shared flow below is a design for future work.
+Scheduled intelligence also consumes a separate queue for targeted reviews
+of existing work between scheduled runs. See [context changes](SCHEDULED_INTELLIGENCE.md#context-changes-between-scheduled-runs).
+Historical learning retains its knowledge-only policy. The shared flow below
+is a design for future work.
 
 ## Start with the evidence
 

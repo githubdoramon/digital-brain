@@ -328,8 +328,9 @@ collapsed card requests counts only. Opening it retrieves one question and
 a source excerpt after a current-source check. The counts cover deferred
 receipts without outstanding signals. They can differ from progress, which
 includes questions being rechecked and archived questions. Consecutive
-questions from the same source part share navigation. An answer applies to
-one assertion only, even when sibling questions sound similar.
+questions from the same source part share navigation. Each answer receipt
+belongs to one assertion. Migration 0152 can reuse the identity of the
+same grounded occurrence. Similar question wording is insufficient.
 
 POST locks the receipt and question, compares the displayed revision, rechecks
 access to the source and verifies the selected contact ID and displayed name
@@ -1051,6 +1052,8 @@ Keep calibration outside regression example inputs. These answers cover the
 subset of questions presented and answered, so report sample size and
 coverage before changing routing thresholds.
 
+### Confirmations and later context
+
 Migration 0151 gives prior, still-visible confirmations one recovery wake
 when the owner, source fingerprint, statement, claim key and contact match
 and the deferred receipt is active and unleased. Preserve pending signals.
@@ -1072,6 +1075,39 @@ not establish success. The synthetic review regression follows recovery
 through a separate, actionable source and checks that only a supported
 preference personalizes the proposal. This tests the production controller
 and persistence with scripted model responses.
+
+Migration 0152 retains the reference locator separately from the prediction.
+After confirmation, reconsider other automatically admitted questions in the
+same part about that name. Reuse an answer only when the owner, source
+fingerprint, part, plain named expression and span match, the text has one
+occurrence, the contact remains a live choice, and no competing answer exists.
+For a single older answer without a locator, the existing independent locator
+may recover the disputed words without seeing the choice. Never extend a
+first-name convention to other occurrences. Retain the originating claim key
+on the wait and revalidate the answer and candidate set before saving.
+There is no second answer, prediction grade or implied confirmation of a fact.
+Explicit archives and manually restored questions remain separate.
+
+When a confirmed claim is incomplete, check up to four current, readable,
+non-inferred claims for the selected contact and nearby native events linked
+to that contact. Follow the links to the original source parts. Rank bounded
+results by shared terms, skip stale, duplicate, generated and forwarded
+material, and supply up to three additional passages. The additional review
+must cite both the original and a relevant additional passage. Recheck the
+graph links and revisions at commit. A negative search leaves the gap open.
+
+When reconciliation keeps the primary person and adds exactly one related
+person without removing another, independently review the original candidate
+without showing the suggested addition. A confirmed original can stand alone.
+Accept the addition only when both reviews independently include that person,
+cite the same multi-part name on primary evidence and the owner directory
+still identifies a single matching contact. Changed primary roles, dropped
+people and unverified additions remain blocked.
+
+On upgrade only live deferred answers at the incomplete model or changed
+identity stages receive a recovery wake. Incomplete cases with no additional
+evidence skip inference. Do not replay settled claims or historical work.
+See [proactive outcomes](PROACTIVE_INTELLIGENCE.md) for what happens next.
 
 The worker's learning counters distinguish graph links to candidates
 (`identity_candidates`), other actors and additional history or turns

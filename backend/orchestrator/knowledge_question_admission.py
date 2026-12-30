@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 import contact_names
 import db
+import knowledge_mentions
 import knowledge_naming
 import knowledge_review_focus as focus
 import knowledge_review_people as people
@@ -330,7 +331,14 @@ def process(owner):
                 cur, owner, batch[0], batch[1:], row["today"],
                 task_id=row["question_task"], trace=row["review_trace"]
             )
-        reason = evaluate(plan)
+            answers = []
+            if plan.request and row["question_reason"] != "reuse_blocked":
+                answers = knowledge_mentions.prior(cur, owner, batch[0], row["claim_key"])
+        trace = row["review_trace"]
+        if answers and any(contact_ref(a["contact_id"]) in plan.refs for a in answers):
+            trace = knowledge_mentions.locate_missing(batch[0], row, answers)
+        reuse = knowledge_mentions.match(batch[0], trace, plan.refs, answers) if plan.request else None
+        reason = "same_mention" if reuse else evaluate(plan)
         llm_admission.release_after_inference()
         with db.get_conn() as conn, conn.cursor() as cur:
             bind(cur)
@@ -343,6 +351,9 @@ def process(owner):
                 != plan
             ):
                 save(cur, row, "changed", retry=5)
+            elif reuse:
+                if not knowledge_mentions.schedule(cur, row, batch[0], plan, trace, answers):
+                    save(cur, row, "changed", retry=5)
             else:
                 save(cur, row, reason, plan.refs, name=(plan.request or {}).get("name"))
             conn.commit()

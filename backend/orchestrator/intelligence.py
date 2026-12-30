@@ -67,7 +67,11 @@ def initialize(owner: str):
     """Register the activation boundary once; seed existing sources as knowledge only."""
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            "INSERT INTO intelligence_state(user_email) VALUES (%s) ON CONFLICT DO NOTHING",
+            ("INSERT INTO intelligence_state(user_email,owner_tasks_only) "
+             "SELECT v.owner,EXISTS(SELECT FROM graph_installation_owner WHERE owner_email=v.owner) "
+             "FROM (VALUES (%s::text)) v(owner) ON CONFLICT DO NOTHING"
+             if graph_tasks.enabled() else
+             "INSERT INTO intelligence_state(user_email) VALUES (%s) ON CONFLICT DO NOTHING"),
             (owner,),
         )
         cur.execute("SELECT * FROM intelligence_state WHERE user_email = %s FOR UPDATE", (owner,))
@@ -1369,9 +1373,15 @@ def _save_knowledge(cur, owner, f):
         outcome = _save_knowledge_base(cur, owner, f)
         knowledge.decorate(cur, owner, f, outcome)
     if outcome in {"facts_created", "facts_updated", "facts_supported"}:
+        import intelligence_followup
         import knowledge_waits
 
         knowledge_waits.signal(cur, owner, [f["subject_ref"], *f.get("related_subjects", [])], f["evidence"])
+        if outcome != "facts_supported" and f.get("status") == "current":
+            intelligence_followup.signal(
+                cur, owner, [f["subject_ref"], *f.get("related_subjects", [])],
+                knowledge_id=f.get("existing_id") or key(owner, f["subject_ref"], f["predicate"]),
+            )
     return outcome
 
 
@@ -1622,7 +1632,13 @@ def _save_proposal(cur, owner, f, *, replaces=None):
             bool(f.get("work_basis")),
         ),
     )
-    return "proposals_created" if cur.rowcount else None
+    if not cur.rowcount:
+        return None
+    if f["kind"] in {"task", "event"}:
+        import intelligence_followup
+
+        intelligence_followup.register(cur, owner, proposal_id, f, f["evidence"])
+    return "proposals_created"
 
 
 def proposal_revision_id(cur, owner, dedupe, replaces):
@@ -1769,7 +1785,7 @@ def pending_reviews(cur, owner, *, count_only=False):
                 SELECT * FROM {graph_projects.PROPOSALS} p
                 WHERE p.proposal_id=k.proposal_id AND p.user_email=k.user_email OFFSET 0
             ) v
-            WHERE k.user_email=%s AND k.status='pending'
+            WHERE k.user_email=%s AND k.status='pending' AND {graph_projects.show_work("v")}
             ORDER BY k.created_at DESC,k.proposal_id LIMIT 100 OFFSET %s
         )
         SELECT {select} FROM visible p ORDER BY p.created_at DESC,p.proposal_id""",

@@ -479,8 +479,8 @@ def log_delivery_sample(owner):
                 (owner,),
             ),
             "proposal_visibility": (
-                f"""SELECT count(*) AS pending FROM {graph_projects.PROPOSALS}
-                    WHERE user_email=%s AND status='pending'""",
+                f"""SELECT count(*) AS pending FROM {graph_projects.PROPOSALS} p
+                    WHERE user_email=%s AND status='pending' AND {graph_projects.show_work("p")}""",
                 (owner,),
             ),
             "whatsapp_history": (

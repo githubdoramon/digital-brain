@@ -174,17 +174,34 @@ def actor_matches(cur, task, message):
     return False
 
 
-def completion_messages(cur, task, batch, context):
+def completion_messages(cur, task, batch, context, *, owner=None):
     ids = {e["source_id"] for e in task["evidence"]}
     requested, conversations = request_bounds([r for r in batch if r["source_id"] in ids])
     if not requested:
         return []
+    # Neighborhoods omit anchors and can run out of space in busy conversations.
+    # Include other current turns from this batch before applying the review cap.
+    messages = []
+    others = [r["entity_id"] for r in batch + context.get("graph_sources", [])
+              if r["kind"] == "message" and r["source_id"] not in ids
+              and r["payload"].get("conversation_id") in conversations]
+    if owner and others:
+        cur.execute(messenger_reads.query(cur, owner, """
+            SELECT m.message_id,left(m.body,1200) AS body,md5(m.body) AS body_hash,
+                   m.sent_at,m.sender_identity_id,m.outgoing,m.conversation_id,m.forwarded
+            FROM @messages m JOIN messaging_accounts a USING(account_id)
+            JOIN messaging_conversations c USING(account_id,conversation_id)
+            WHERE a.user_email=%s AND m.message_id=ANY(%s) AND NOT m.deleted
+              AND NOT c.analysis_excluded AND (c.kind<>'channel' OR a.provider IN ('teams','slack'))
+              AND m.sent_at>%s AND m.sent_at<=now() ORDER BY m.sent_at DESC,m.message_id"""),
+            (owner, others, requested))
+        messages = cur.fetchall()
     return [
         m
-        for m in context.get("lookback", [])
+        for m in messages + context.get("lookback", [])
         if m["conversation_id"] in conversations
         and m["sent_at"] > requested
-        and not m.get("forwarded", True)
+        and m.get("forwarded") is False
         and actor_matches(cur, task, m)
     ]
 
@@ -214,9 +231,10 @@ def resolution_is_current(cur, owner, finding, batch):
     return bool(
         requested
         and message["sent_at"] > requested
+        and message["sent_at"] <= datetime.now(message["sent_at"].tzinfo)
         and message["body_hash"] == resolution["body_hash"]
         and message["conversation_id"] in conversations
-        and not message["forwarded"]
+        and message["forwarded"] is False
         and actor_matches(cur, finding, message)
         and source_quote(resolution["quote"], message["body"])
     )

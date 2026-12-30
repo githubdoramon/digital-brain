@@ -189,7 +189,17 @@ def context_current(cur, owner, primary, context):
     """A changed link, revoked participant or newly competing contact requires a new review."""
     import knowledge_naming
 
-    if answer := primary.get("confirmed_wait_ref"):
+    if supporting := context.get("additional_support"):
+        import knowledge_support
+
+        if not knowledge_support.current(cur, owner, primary, supporting):
+            return False
+    if primary.get("reuse_key"):
+        import knowledge_mentions
+
+        if not knowledge_mentions.current(cur, owner, primary):
+            return False
+    elif answer := primary.get("confirmed_wait_ref"):
         cur.execute(
             """SELECT 1 FROM knowledge_review_answers a
                JOIN contacts c ON c.owner_email=a.user_email AND c.contact_id=a.contact_id
@@ -220,6 +230,15 @@ def context_current(cur, owner, primary, context):
             fresh += candidate_history(cur, owner, *search)
         versions = {(item["assertion_id"], item["graph_version"]) for item in fresh}
         if any((item["assertion_id"], item["graph_version"]) not in versions for item in previous):
+            return False
+    if added := context.get("additional_person"):
+        spelling, expected = added
+        if db.GRAPH_TASK_SCHEMA:
+            match = contact_names.resolve_target(cur, owner, spelling)
+        else:
+            cur.execute("SELECT contact_id,display_name,aliases FROM contacts WHERE owner_email=%s", (owner,))
+            match = contact_names.unique_target(cur.fetchall(), spelling)
+        if not match or match["contact_id"] != expected:
             return False
     if context.get("review_name") and db.GRAPH_TASK_SCHEMA:
         spelling, expected = context["review_name"]

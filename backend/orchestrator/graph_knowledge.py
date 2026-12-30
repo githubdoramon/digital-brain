@@ -221,7 +221,12 @@ def change(cur, owner, ident, *, statement=None, category=None, importance=None,
         fields["category"] = category
     if importance is not None:
         fields["importance"] = importance
-    _write(cur, ident, row["graph_version"], fields, _related(cur, ident), row["evidence"])
+    related = _related(cur, ident)
+    _write(cur, ident, row["graph_version"], fields, related, row["evidence"])
+    if not allow_instruction:
+        import intelligence_followup
+
+        intelligence_followup.signal(cur, owner, [row["subject_ref"], *related], knowledge_id=ident)
     cur.execute("SELECT * FROM graph_knowledge_items WHERE knowledge_id=%s", (ident,))
     return cur.fetchone()
 

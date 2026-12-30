@@ -255,7 +255,7 @@ SCHEDULED_INTELLIGENCE = ScheduledJobSpec(
     time_local=time(hour=5),
     times_local=("05:00", "19:00"),
     timezone_name="Europe/Lisbon",
-    description="Reviews new evidence and retained history with bounded fair turns, maintains knowledge, proposes work and completes evidenced tasks.",
+    description="Reviews new evidence on schedule and revisits linked open work between runs when its context changes.",
     trigger_source="backend scheduler",
 )
 

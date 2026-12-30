@@ -35,6 +35,7 @@ def install_waits(conn):
     conn.execute((root / "0148_question_admission.sql").read_text().split(";", 1)[1])
     conn.execute((root / "0150_identity_feedback.sql").read_text().split(";", 1)[1])
     conn.execute((root / "0151_confirmed_identity_review.sql").read_text().split(";")[1])
+    conn.execute((root / "0152_confirmed_context.sql").read_text().split(";", 1)[1].split("-- Preserve")[0])
 
 
 def deferred(ref, reason="ambiguous_person"):
@@ -179,6 +180,7 @@ def database(monkeypatch, request):
             conn.execute((root / "0122_history_and_recovery_turns.sql").read_text().split(";", 2)[1])
             conn.execute((root / "0106_messaging_media.sql").read_text())
             conn.execute((root / "0107_messaging_media_evidence.sql").read_text())
+            conn.execute((root / "0153_work_context.sql").read_text().split(";", 1)[1].split("-- This preference")[0])
             if getattr(request, "param", None) not in {"pre_fairness", "pre_command_ownership"}:
                 install_waits(conn)
         import knowledge
@@ -1339,7 +1341,7 @@ def test_project_recovered_in_reconciliation_then_linked_on_acceptance(database,
     project = {**finding(batch[0], kind="project"), "statement": "Seed library", "project_goal": "Open a lending library for seeds.", "project_status": "ongoing"}
     def review(_prompt, *, response_format, **kwargs):
         if response_format["json_schema"]["name"] == "attendance_review":
-            return {"confirmed_attendance": False, "title": "", "date": None, "local_time": None, "evidence": []}
+            return {"confirmed_attendance": False, "open_owner_work": True, "title": "", "date": None, "local_time": None, "evidence": []}
         return {
             "decision": "owner_task",
             "reason": "The sender committed to the work.",

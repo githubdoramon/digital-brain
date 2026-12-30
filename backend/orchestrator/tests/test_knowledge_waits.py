@@ -77,7 +77,7 @@ def check_current_commitment(database, monkeypatch, resolved):
 
     def review(body, *, response_format, **kwargs):
         if response_format["json_schema"]["name"] == "attendance_review":
-            return {"confirmed_attendance": False, "title": "", "date": None, "local_time": None, "evidence": []}
+            return {"confirmed_attendance": False, "open_owner_work": True, "title": "", "date": None, "local_time": None, "evidence": []}
         return {
             "decision": "owner_task", "reason": "The owner committed to choosing a keyboard.",
             "title": "", "date": None, "local_time": None,

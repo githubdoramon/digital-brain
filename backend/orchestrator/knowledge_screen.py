@@ -37,7 +37,8 @@ def candidates(cur, job, refs):
         cur,
         "claim_screen_candidates",
         """
-        SELECT w.source_id,w.part,w.claim_key,w.claim,w.wake,w.answer_contact IS NOT NULL AS answered,
+        SELECT w.source_id,w.part,w.claim_key,w.claim,w.wake,
+               (w.answer_contact IS NOT NULL OR w.reuse_key IS NOT NULL) AS answered,
                s.kind,s.entity_id,s.owner_email,s.payload,s.fingerprint
         FROM knowledge_waits w JOIN knowledge_learning j USING(user_email,source_id,part)
         JOIN intelligence_sources s USING(source_id)

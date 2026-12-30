@@ -1,0 +1,100 @@
+# Proactive intelligence
+
+**Brain should reduce how much the owner has to remember, coordinate and do.**
+Given a change in the owner's life, recognize what now needs attention, do useful
+preparation before being asked, and close the loop when the situation changes.
+Success includes keeping quiet when the work is already handled.
+
+## What good assistance looks like
+
+| Incoming context | Useful response | When to stay quiet |
+| --- | --- | --- |
+| The owner promises to choose equipment for someone | Recall their relevant preferences, prepare a shortlist and a recommendation, and connect it to the commitment | A preference alone creates no obligation. Avoid duplicating an existing task. |
+| A collaborator promises a deliverable needed for a deadline | Track the dependency separately from the owner's work. Prepare a follow-up when the deadline is at risk. | A casual promise with no stake for the owner needs no reminder. Stop when delivery is verified. |
+| An upcoming meeting changes | Update the brief with decisions, unresolved issues and what the owner needs to prepare | Skip unchanged agendas and cancelled meetings. |
+| A new message answers an open question | Revise affected work and retire stale suggestions with a link to the evidence | Do not resurrect dismissed work, overwrite manual edits or infer agreement from silence. |
+
+These are target behaviors. Sending messages, making purchases and other
+external commitments require appropriate authorization. Prepare a private
+draft or a decision when the action itself is outside granted authority.
+
+## What exists today
+
+[Scheduled intelligence](SCHEDULED_INTELLIGENCE.md) reviews current sources at
+05:00 and 19:00 Europe/Lisbon. It can propose work, review open items and
+record verified completions. [Knowledge](KNOWLEDGE.md) supplies preferences and
+evidence. The [project brief trial](EVIDENCE_AND_WORKNOTES.md) tests ongoing
+preparation against private copies. Migration 0153 revisits linked pending
+task and attendance proposals between scheduled runs. A new original source
+can also trigger a completion check for a task accepted from a proposal.
+Learning a preference can improve the explanation of an open suggestion.
+It cannot create work or establish completion. Tasks created independently
+still rely on scheduled matching. Project briefs and meeting preparation
+remain separate consumers.
+
+## How to measure progress
+
+Use a specific opportunity as the unit. Record what was knowable at the time,
+who had the responsibility, when help would still have mattered, the least
+intrusive useful action, and evidence of later resolution. Allow several
+acceptable actions, including silence. A proposal is an intermediate result.
+
+1. **Useful help delivered in time.** Of independently reviewed opportunities,
+   how many received useful preparation, a timely decision or an authorized
+   action before the owner had to handle them? Count misses, including cases
+   where there was no proposal.
+2. **Interruption cost.** Track unnecessary, duplicate, stale and misassigned
+   suggestions and questions. Report acceptance among explicit decisions by
+   kind, alongside pending and expired counts. A dismissal alone cannot tell
+   us why a suggestion failed.
+3. **Follow-through.** Track whether accepted work was completed, whether
+   changed plans updated existing work and whether verified delivery stopped
+   reminders. Completion alone cannot establish that Brain caused it.
+4. **Trust.** Audit wrong-person actions, unsupported claims, ignored manual
+   corrections and unauthorized side effects. Keep these separate from
+   usefulness and treat them as release blockers.
+
+Run `python -m scripts.proactive_outcomes` in the orchestrator for a read-only
+installation-owner baseline. It returns counts only. The cohort covers
+proposals created in the preceding 30 days and their current status. Older
+pending items are counted separately in the over-seven-day measure, which
+overlaps the cohort. Completion evidence covers a separate rolling period
+and can overlap accepted work. Do not sum those totals. These are operational
+indicators. The database alone cannot measure missed opportunities or time saved.
+
+## Task relevance benchmark
+
+Evaluate **whether a task should have been proposed at all**. Separate
+who owns a commitment, whether any work remains, and whether the owner
+wants to manage this kind of work. A correctly identified dependency may
+deserve no interruption. A task may have been useful earlier in the day
+and already completed before the proposal appeared. Sample accepted,
+dismissed, expired and pending work plus matched arrivals that produced
+nothing. Separate owner commitments, third-party dependencies and already
+handled work. Blind the reviewer to the outcome, use only evidence available
+at decision time, then compare with later decisions and corrections. Keep
+private material local and use synthetic cases for repeatable model evaluations.
+
+The report groups tasks by recorded assignee independently of reviewer basis.
+For each visible task it measures the age of the oldest available citation,
+whether the owner spoke in the cited messages and whether another owner
+message was available after a citation but before proposal creation. Timing
+cannot establish completion. For comparison it selects the latest processed
+uncited turn of the same direction in that conversation within the preceding
+two days. Counts are distinct within each group. A turn may match more than
+one group. These are candidates for investigating missed work. No assumption
+of a missed commitment or a negative label follows from the absence of a citation.
+
+The synthetic work replay covers ownership, delegation, a separate owner
+follow-up, partial progress, delivery before a proposal, delivery after a
+proposal, attendance and dependencies. Exercise controller safeguards with
+`tests/test_work_followup.py` and the graph release rehearsal. Model replay
+is opt-in. Track owner work retained separately from dependency visibility.
+
+## Next milestone
+
+Prioritize fewer unnecessary proposals while maintaining coverage of verified
+commitments. For the useful cases, measure how often Brain can prepare the
+next step or update an existing item without another question. Follow the
+[evidence and worknotes design](EVIDENCE_AND_WORKNOTES.md) for reusing arrival
+processing across project briefs and meeting preparation.

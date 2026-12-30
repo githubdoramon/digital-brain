@@ -41,7 +41,7 @@ def neighborhood(context, profiles, actors, names):
     return bridges
 
 
-def shared_events(cur, owner, source_id, endpoints):
+def shared_events(cur, owner, source_id, endpoints, *, minimum_links=2):
     """Check links for a small indexed window of native events, never invite lists."""
     heads = graph_associations.readable_links("""
         SELECT h.assertion_id,h.version,h.subject_id,h.object_id,e.id,e.start_date,e.title,
@@ -58,7 +58,7 @@ def shared_events(cur, owner, source_id, endpoints):
             SELECT e.id,e.start_date,left(e.title,120) AS title
             FROM intelligence_sources s JOIN events e ON e.owner_email=s.owner_email
               AND e.start_date BETWEEN s.learning_at-interval '7 days' AND s.learning_at+interval '1 day'
-            WHERE s.source_id=%s AND s.owner_email=%s AND s.kind='message'
+            WHERE s.source_id=%s AND s.owner_email=%s AND s.kind IN ('message','event','chat')
               AND s.duplicate_of_source_id IS NULL AND NOT e.is_cancelled
               AND nullif(e.external_id,'') IS NULL
               AND (e.raw='{{}}'::jsonb OR e.raw->>'source' IN ('event_command','mobile_event_editor','proposed_events'))
@@ -66,8 +66,8 @@ def shared_events(cur, owner, source_id, endpoints):
             ORDER BY e.start_date DESC,e.id LIMIT 24
         ) SELECT id,title,start_date,array_agg(DISTINCT contact_id) AS participants
           FROM ({heads}) readable GROUP BY id,title,start_date
-          HAVING count(DISTINCT contact_id)>=2 ORDER BY start_date DESC,id""",
-        (source_id, owner, sorted(r.removeprefix("contact:") for r in endpoints)),
+          HAVING count(DISTINCT contact_id)>=%s ORDER BY start_date DESC,id""",
+        (source_id, owner, sorted(r.removeprefix("contact:") for r in endpoints), minimum_links),
     )
     return cur.fetchall()
 

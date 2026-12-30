@@ -18,6 +18,15 @@ TASKS = "graph_visible_tasks" if db.GRAPH_TASK_SCHEMA else "todos"
 PROPOSALS = "graph_proposals" if db.GRAPH_TASK_SCHEMA else "intelligence_proposals"
 MESSAGES = "graph_reader_messages" if db.GRAPH_TASK_SCHEMA else "messaging_messages"
 
+
+def show_work(alias):
+    """Keep delegated work available as context even when its review is paused."""
+    return f"""({alias}.kind<>'task' OR
+        ({alias}.payload->>'assignee_kind'='user' AND
+         {alias}.payload->>'work_basis' IS DISTINCT FROM 'tracked_dependency') OR
+        NOT EXISTS (SELECT FROM intelligence_state config
+                    WHERE config.user_email={alias}.user_email AND config.owner_tasks_only))"""
+
 # Lock only the base row. The visible projection includes optional targets
 # (Postgres rejects row locks on their nullable side). Match current status
 # on the locked row too, in case another reviewer acted during the wait.
@@ -109,6 +118,17 @@ def change(
             "SELECT graph_project_link(%s,%s,%s,%s,%s,%s,%s)",
             (project, kind, record, add, expected_id, expected_version, operation_id),
         )
+        if add and kind in ("event", "document"):
+            # The source can predate the link. Queue only its current revision.
+            cur.execute(
+                """INSERT INTO intelligence_work_arrivals(source_id,user_email)
+                   SELECT source_id,owner_email FROM intelligence_sources
+                   WHERE owner_email=%s AND kind=%s AND entity_id=%s AND NOT historical
+                     AND EXISTS (SELECT FROM intelligence_work_watch
+                                 WHERE user_email=%s AND subjects && ARRAY[%s::text])
+                   ORDER BY source_id DESC LIMIT 1 ON CONFLICT DO NOTHING""",
+                (owner, kind, record, owner, "project:" + project),
+            )
     except psycopg.errors.InsufficientPrivilege as exc:
         raise HTTPException(404, "Project or record unavailable") from exc
     except psycopg.Error as exc:

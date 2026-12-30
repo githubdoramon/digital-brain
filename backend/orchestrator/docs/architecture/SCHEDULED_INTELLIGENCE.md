@@ -480,6 +480,44 @@ reviews preserve pending work. Verified irrelevance, cancellation, completion or
 can expire it; reclassification to attendance writes the replacement in the same transaction.
 Older model clients can still dismiss a proposal. Event acceptance requires the reviewed form.
 
+### Context changes between scheduled runs
+
+Migration 0153 sets `intelligence_state.owner_tasks_only` for the original
+installation owner. The review list, review counts and Top of Mind hide
+task suggestions with a different or unknown assignee and tracked dependencies.
+The proposal remains available for context and resolution. Setting the flag
+to false restores still-pending suggestions. Other owners keep their current
+behavior. Accepted tasks, explicit assignments and event drafts are unchanged.
+
+The independent attendance check also verifies whether the proposed owner
+action remains open. Outgoing requests can delegate work. A separate promise
+to follow up must stand on its own. Direct incoming requests still require
+their own check. The later-message review includes other turns from the same
+batch and competing work even when the neighborhood omitted those turns.
+
+The existing worker subscribes pending tasks and attendance proposals to
+specific source, conversation, project and person references. Startup adds
+existing records ten at a time. An incoming message must match the conversation.
+New event and document revisions can match via participants or project
+membership, including a project link added after import. A changed fact can
+nominate pending proposals via concrete subjects. Self alone never wakes
+the whole queue. Always reload visible current facts and original evidence.
+
+The capture trigger queues source IDs only. The worker consumes 32 at a time
+per account and coalesces changes for a minute, retaining up to eight recent
+source IDs and four fact IDs per proposal. The full scheduled pass remains
+independent. The worker offers every third turn to follow-up work during a
+backlog and uses idle turns whenever possible. A renewable lease and change
+counter protect the result. Three failed attempts pause a target until new
+evidence arrives. Model admission delays do not consume attempts.
+
+For accepted tasks only fresh actionable evidence can initiate completion.
+Reuse the scheduled selector, independent verifier and commit checks. Re-read
+the original proposal, task version, assignee and evidence before committing.
+Preserve the document comparison default. Explicit dismissals and expired
+proposals stop receiving updates. No external actions or project brief edits
+are triggered by this worker. See [outcome measures](PROACTIVE_INTELLIGENCE.md).
+
 The deterministic lifecycle suite uses disposable PostgreSQL. The opt-in model replay
 uses the same ingestion, extraction, validation and persistence on invented EN/PT timelines.
 Set `MESSAGING_TEST_DSN` to a disposable database, `WORK_REPLAY_MODEL` to the smart model

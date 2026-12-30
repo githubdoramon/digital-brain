@@ -13,6 +13,7 @@ from psycopg.errors import LockNotAvailable, QueryCanceled
 import db
 import graph_saved_waits
 import intelligence
+import intelligence_followup
 import intelligence_model
 import intelligence_pending
 import intelligence_reanalysis
@@ -81,6 +82,8 @@ def claim_run(owners):
                 AND (r.lease_until IS NULL OR r.lease_until <= NOW()))
             AND NOT EXISTS(SELECT 1 FROM intelligence_runs active WHERE active.user_email = s.user_email
                 AND NOT active.knowledge_only AND active.lease_until > NOW())
+            AND NOT EXISTS(SELECT FROM intelligence_work_watch w
+                WHERE w.user_email=s.user_email AND w.lease_until>now())
             ORDER BY s.last_claimed_at NULLS FIRST,s.user_email FOR UPDATE SKIP LOCKED LIMIT 1""",
             (list(owners),),
         )
@@ -186,12 +189,14 @@ def finish_run(run, *, more=False, failed=False):
 
 
 @llm_admission.background_work("intelligence", poll_seconds=POLL_SECONDS)
-def process_once(owners):
+def process_once(owners, *, prefer_followup=False):
     if llm_admission.still_waiting():
         return True  # Poll promptly without rotating leases while the model is busy.
+    if prefer_followup and owners and intelligence_followup.process(owners):
+        return True
     run = claim_run(owners)
     if not run:
-        return False
+        return intelligence_followup.process(owners) if owners and not prefer_followup else False
     try:
         with (
             learning_activity.stage("process_batch", cutoff=run["cutoff"], batches_at_claim=run.get("batches")),
@@ -404,14 +409,17 @@ def _owners():
 @learning_activity.worker("intelligence")
 def _loop():
     next_schedule_check = 0.0
+    turn = 0
     while not _STOP.is_set():
         try:
             owners = _owners()
             if monotonic() >= next_schedule_check:
                 for owner in owners:
                     enqueue_due(owner)
+                    intelligence_followup.bootstrap(owner)
                 next_schedule_check = monotonic() + POLL_SECONDS
-            processed = process_once(owners)
+            turn = (turn + 1) % 3
+            processed = process_once(owners, prefer_followup=turn == 0)
         except Exception as exc:
             logger.warning("[intelligence] worker_tick_failed error=%s sqlstate=%s",
                            type(exc).__name__, getattr(exc, "sqlstate", None))

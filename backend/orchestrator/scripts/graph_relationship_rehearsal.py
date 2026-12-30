@@ -162,8 +162,10 @@ def exercise_learning_context():
     import db
     import graph_projects
     import intelligence
+    import intelligence_followup
     import intelligence_graph
     import intelligence_jobs
+    import intelligence_pending
     import knowledge_jobs
     import messaging_archive
 
@@ -264,6 +266,40 @@ def exercise_learning_context():
     check("scheduled_proposal_checks", not any(
         p["suggested_value"] == "Send the pilot checklist" for p in intelligence.list_proposals(OTHER)
     ))
+    with db.get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur, OTHER)
+        check("work_context_checks", not cur.execute(
+            "SELECT FROM intelligence_work_watch WHERE user_email=%s", (reader,)
+        ).fetchone())
+        graph_projects.bind(cur, reader)
+        cur.execute("""INSERT INTO documents(document_id,title,content,document_date,file_path,file_name)
+                       VALUES ('pilot-work-proof','New pilot checklist','Pilot checklist draft',now(),
+                               'fixture/pilot.txt','pilot.txt')""")
+        conn.commit()
+    # Import alone has no connection to this task. A later project link supplies one.
+    intelligence_followup.dispatch(reader)
+    with db.get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur, reader)
+        check("work_context_checks", not cur.execute(
+            "SELECT FROM intelligence_work_watch WHERE ready_at IS NOT NULL"
+        ).fetchone())
+        graph_projects.change(cur, reader, first, "document", "pilot-work-proof", True)
+        conn.commit()
+    check("work_context_checks", intelligence_followup.dispatch(reader))
+    with db.get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur, reader)
+        cur.execute("UPDATE intelligence_work_watch SET ready_at=now() WHERE ready_at IS NOT NULL")
+        check("work_context_checks", cur.rowcount == 1)
+        conn.commit()
+    job = intelligence_followup.claim({reader})
+    check("work_context_checks", job is not None)
+    with patch.object(intelligence_pending.intelligence_work, "review", return_value=("uncertain", {})):
+        check("work_context_checks", intelligence_pending.review_next(job, targeted=True))
+    with db.get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur, reader)
+        check("work_context_checks", cur.execute(
+            "SELECT outcome FROM intelligence_work_watch WHERE proposal_id=%s", (job["proposal_id"],)
+        ).fetchone()["outcome"] == "uncertain")
     # A proposal can match exclusively through a graph-projected field or its
     # current conversation evidence. Both paths still require a readable proposal.
     from psycopg.types.json import Jsonb

@@ -6,6 +6,12 @@ Personal memory orchestrator with a **bounded agent architecture**. Backend: Fas
 
 **Core principle**: "The model proposes. The controller validates, executes, and decides."
 
+**Product goal**. Use incoming life context to reduce what the owner must
+remember, coordinate or do. Prepare useful work before the owner asks, act
+within granted authority and stay quiet when no intervention helps. Measure
+useful outcomes, missed opportunities and interruption cost together. See
+[Proactive intelligence](backend/orchestrator/docs/architecture/PROACTIVE_INTELLIGENCE.md).
+
 **Personal ownership**. Each personal record, source revision, graph link and derived artifact belongs to one account. Account reads, writes and background work stay within that account. The same provider record imported by two accounts creates independent copies. Migration 0114 assigns previously unowned records to the installation's original account, preserves explicit owners and removes installation-wide graph grants.
 
 **Natural-language intent**. Interpret requests and follow-ups from their meaning and conversation context. Before introducing or extending any keyword list, phrase match, or regular expression that infers intent, including as a fallback, explain the proposed rule and ask Ramon whether it makes sense. Implement it only after his explicit approval. Include paraphrases and the same wording used with a different intent in evaluations.
@@ -123,7 +129,10 @@ Chat resolves project names, goals or current-thread membership with `search_mem
 and retrieves bounded sections with `get_project`. A conversation link supplies context only. Historical learning stays knowledge-only.
 
 **Work relevance and attendance**: Migration 0099 reviews current evidence through project,
-contact and source links. Propose owner commitments and evidenced third-party dependencies.
+contact and source links. Separate owner commitments from evidenced third-party dependencies.
+Migration 0153 pauses task suggestions for other or unknown assignees for the original
+owner. Retain the dependencies as context, keep accepted work intact and count only
+visible reviews in the app. A dismissal alone does not establish irrelevance.
 Confirmed attendance enters Proposed items as an editable event draft. Check open tasks
 even when new evidence yields no new fact. Page the full final review and revisit older
 pending work. Preserve direct-assignee, provenance and manual-edit guards. Document-based
@@ -131,7 +140,10 @@ completion of accepted tasks defaults to read-only comparison. See
 `backend/orchestrator/docs/architecture/SCHEDULED_INTELLIGENCE.md`.
 
 **Scheduled intelligence**: `intelligence_jobs.py` reviews new messaging, event,
-and document evidence at 05:00/19:00 Europe/Lisbon. Its one-time historical pass is
+and document evidence at 05:00/19:00 Europe/Lisbon. Between runs the same worker
+revisits linked pending proposals and checks accepted tasks against new direct
+evidence. Hints from knowledge and shared subjects cannot prove completion.
+Its one-time historical pass is
 knowledge-only. Facts/contact knowledge update automatically; tasks/projects/edits
 enter Proposed items. Explicit verified direct evidence may complete a matching
 task automatically, with source links and manual-override protection. Keep source
@@ -163,10 +175,10 @@ to use an unnumbered source-name option. Resolve Slack user mentions only
 within the readable original message's account and workspace. Require both
 passes to cite the token and recheck the link at commit.
 Migrations 0147 and 0148 separate retained uncertainty, owner answers and
-app visibility. Keep answers scoped to one claim. Only surface an automatic
+app visibility. Keep answer receipts scoped to one claim. Only surface an automatic
 question when there are competing live choices for one grounded name and
 both assessments agree an answer would help. Prioritize current work and
-group repeated choices within a source part without sharing answers.
+group repeated choices within a source part without copying answer receipts.
 Reconsider quiet waits on relevant evidence or accepted tasks. Preserve
 explicit archives. Neither admission nor task assignment establishes a fact.
 Migration 0150 rechecks eligible unanswered choices once per owner when routing
@@ -179,6 +191,12 @@ and recheck its receipt, contact and source at commit. A later factual gap
 waits for new evidence. Record the committed outcome separately from identity
 agreement. Directed paths and shared events can inform model comparisons.
 They cannot establish attendance, authorize a fact or override an answer.
+Migration 0152 permits reuse of a confirmed occurrence across claims on the
+same owner, revision and part. Require a single grounded occurrence and
+recheck the live answer and choices. Never manufacture an answer, training
+label or global alias. Validate every claim separately. For incomplete facts
+follow bounded graph links to original evidence. Check added people
+independently and never silently accept changes to the primary person.
 See [Knowledge](backend/orchestrator/docs/architecture/KNOWLEDGE.md).
 
 **Slack message sync**. Connect one delegated, read-only Slack user grant per

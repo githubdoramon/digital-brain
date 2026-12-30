@@ -217,7 +217,7 @@ PROPOSALS = f"""
         evidence AS primary_evidence, evidence || coalesce(payload->'review_evidence','[]') AS evidence,
         dates.day, dates.day >= %(today)s AS current_anchor,
         false AS standing, NULL::timestamptz AS confirmed_at, 0 AS importance
-    FROM {graph_projects.PROPOSALS}
+    FROM {graph_projects.PROPOSALS} suggestion
     CROSS JOIN LATERAL (SELECT CASE WHEN kind='event' THEN payload->>'event_date'
         ELSE payload->>'due_date' END AS target) timing
     CROSS JOIN LATERAL (SELECT CASE WHEN pg_input_is_valid(timing.target,'date')
@@ -225,6 +225,7 @@ PROPOSALS = f"""
     WHERE user_email=%(owner)s AND status='pending'
         AND kind IN ('task','event') AND work_reviewed_at IS NOT NULL
         AND payload->>'work_basis' IN ('tracked_dependency','owner_task','event')
+        AND {graph_projects.show_work("suggestion")}
         AND (kind<>'event' OR dates.day IS NULL OR dates.day >= %(today)s)
         AND NOT EXISTS (SELECT 1 FROM intelligence_projects p
             WHERE p.project_id=payload->>'project_id' AND p.user_email=%(owner)s

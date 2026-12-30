@@ -94,6 +94,7 @@ def test_project_document_can_retire_existing_proposal_without_creating_task(
         if "action" in payload:
             return {
                 "confirmed_attendance": False,
+                "open_owner_work": True,
                 "title": "",
                 "date": None,
                 "local_time": None,
@@ -185,6 +186,7 @@ def test_reclassify_accept_and_deduplicate_attendance(database, monkeypatch):
         if "action" in json.loads(payload):
             return {
                 "confirmed_attendance": True,
+                "open_owner_work": False,
                 "title": "Studio open day",
                 "date": "2026-02-11",
                 "local_time": None,

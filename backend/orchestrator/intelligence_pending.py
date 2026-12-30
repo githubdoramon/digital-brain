@@ -7,25 +7,43 @@ from pydantic import ValidationError
 
 import graph_projects
 import intelligence
+import intelligence_followup as followup
 import intelligence_work
 from intelligence_context import json_for
 from llm_helpers import LLMEmptyContentError, LLMOutputExhaustedError
 from llm_policy import LLMRequestRejected
 
 
-def review_next(run):
+def review_next(run, *, targeted=False):
     owner = run["user_email"]
     with intelligence.get_conn() as conn, conn.cursor() as cur:
-        cur.execute(
-            f"""SELECT * FROM {graph_projects.PROPOSALS} WHERE user_email=%s AND status='pending'
-            AND kind IN ('task','event') AND created_at<=%s
-            AND (work_reviewed_at IS NULL OR work_reviewed_at<%s)
-            ORDER BY work_reviewed_at NULLS FIRST,created_at,proposal_id LIMIT 1""",
-            (owner, run["cutoff"], run["cutoff"]),
-        )
+        graph_projects.bind(cur, owner)
+        if targeted:
+            cur.execute(
+                f"""SELECT * FROM {graph_projects.PROPOSALS}
+                        WHERE user_email=%s AND proposal_id=%s AND kind IN ('task','event')
+                          AND (status='pending' OR (kind='task' AND status='accepted'))""",
+                (owner, run["proposal_id"]),
+            )
+        else:
+            cur.execute(
+                f"""SELECT * FROM {graph_projects.PROPOSALS} WHERE user_email=%s AND status='pending'
+                AND kind IN ('task','event') AND created_at<=%s
+                AND (work_reviewed_at IS NULL OR work_reviewed_at<%s)
+                ORDER BY work_reviewed_at NULLS FIRST,created_at,proposal_id LIMIT 1""",
+                (owner, run["cutoff"], run["cutoff"]),
+            )
         proposal = cur.fetchone()
-        if not proposal:
+        accepted = proposal and proposal["status"] == "accepted"
+        task = followup.active_task(cur, owner, proposal) if accepted else None
+        if not proposal or (accepted and not task):
+            if targeted:
+                followup.finish(cur, run, "closed")
+                conn.commit()
+                return True
             return False
+        arrivals = followup.sources(cur, run) if targeted else []
+        facts = followup.facts(cur, run) if targeted else []
         ids = list({e["source_id"] for e in proposal["evidence"]})
         cur.execute(
             "SELECT * FROM intelligence_sources WHERE source_id=ANY(%s) AND (owner_email IS NULL OR owner_email=%s)",
@@ -51,6 +69,15 @@ def review_next(run):
                     ],
                 }
             )
+        arrivals = [r for r in arrivals if r["source_id"] not in ids]
+        if targeted and (
+            stale or (not arrivals and (accepted or (run["arrivals"] and not run["knowledge_ids"])))
+        ):
+            followup.finish(cur, run, "stale")
+            conn.commit()
+            return True
+    if accepted:
+        return followup.review_task(run, proposal, task, rows, arrivals)
     candidate = {
         **proposal["payload"],
         "proposal_id": proposal["proposal_id"],
@@ -60,9 +87,21 @@ def review_next(run):
     context = {}
     review_key = None
     if not stale:
-        context = intelligence.context_for(owner, rows, candidate["statement"], work_graph=True)
+        context = intelligence.context_for(
+            owner, rows + arrivals, candidate["statement"], work_graph=True
+        )
+        if facts:
+            pinned = {k["knowledge_id"] for k in facts}
+            context["knowledge"] = facts + [
+                k for k in context["knowledge"] if k["knowledge_id"] not in pinned
+            ]
+        if arrivals:
+            extra = {r["ref"]: r for r in arrivals}
+            context["graph_sources"] = arrivals + [
+                r for r in context["graph_sources"] if r["ref"] not in extra
+            ]
         review_key = intelligence.key(
-            "work-review-v2",
+            "work-review-v3",
             candidate["statement"],
             candidate.get("event_date"),
             json_for(
@@ -90,6 +129,48 @@ def review_next(run):
                 outcome, decision = intelligence_work.review(
                     candidate, rows, context, now=intelligence.utcnow(), owner=owner
                 )
+                if targeted and outcome == "event" and not arrivals:
+                    # A learned fact alone cannot create a new attendance proposal.
+                    outcome = "uncertain"
+                if (
+                    targeted
+                    and outcome == "irrelevant"
+                    and not any(e["source_id"] in ids for e in decision.get("review_evidence", []))
+                ):
+                    # An unrelated arrival cannot invalidate a prior commitment.
+                    outcome = "uncertain"
+                if (
+                    targeted
+                    and proposal["kind"] == "task"
+                    and outcome in {"owner_task", "tracked_dependency", "uncertain"}
+                    and any(r["kind"] == "message" for r in arrivals)
+                ):
+                    import intelligence_model
+
+                    check = dict(candidate)
+                    intelligence_model._review_resolved_request(check, rows, context, owner=owner)
+                    proof = check.get("verified_resolution")
+                    if proof:
+                        later = next(
+                            (
+                                r
+                                for r in arrivals
+                                if r["kind"] == "message"
+                                and r["entity_id"] == proof["message_id"]
+                                and proof["quote"] in r["text"]
+                            ),
+                            None,
+                        )
+                        if later:
+                            citation = intelligence.evidence_for(
+                                {
+                                    "kind": "complete",
+                                    "evidence": [{"ref": later["ref"], "quote": proof["quote"]}],
+                                },
+                                [later],
+                            )
+                            outcome = "resolved"
+                            decision = {**check, "work_basis": outcome, "review_evidence": citation}
             except (
                 ValidationError,
                 json.JSONDecodeError,
@@ -104,19 +185,41 @@ def review_next(run):
                 outcome = "uncertain"
                 review_key = None
     with intelligence.get_conn() as conn, conn.cursor() as cur:
+        graph_projects.bind(cur, owner)
+        if not targeted:
+            cur.execute(
+                """SELECT 1 FROM intelligence_runs WHERE run_id=%s AND user_email=%s AND
+                        lease_token=%s AND lease_until>now() FOR UPDATE""",
+                (run["run_id"], owner, run["lease_token"]),
+            )
+            if not cur.fetchone():
+                raise ValueError("lease_expired")
         cur.execute(
-            """SELECT 1 FROM intelligence_runs WHERE run_id=%s AND user_email=%s AND
-                    lease_token=%s AND lease_until>now() FOR UPDATE""",
-            (run["run_id"], owner, run["lease_token"]),
-        )
-        if not cur.fetchone():
-            raise ValueError("lease_expired")
-        cur.execute(
-            f"""SELECT v.status FROM {graph_projects.PENDING_PROPOSALS}
+            f"""SELECT v.* FROM {graph_projects.PENDING_PROPOSALS}
             WHERE v.proposal_id=%s AND v.user_email=%s FOR UPDATE OF locked""",
             (proposal["proposal_id"], owner),
         )
         live_proposal = cur.fetchone()
+        if targeted:
+            changed = not live_proposal or any(
+                live_proposal[k] != proposal[k]
+                for k in ("payload", "evidence", "work_reviewed_at", "work_review_key")
+            )
+            if (
+                changed
+                or followup.facts(cur, run) != facts
+                or any(
+                    not followup.routing_refs(cur, owner, r).intersection(run["subjects"])
+                    for r in arrivals
+                )
+                or any(not intelligence._current(cur, r, owner) for r in rows + arrivals)
+            ):
+                followup.finish(cur, run, "stale")
+                conn.commit()
+                return True
+            if not followup.finish(cur, run, outcome):
+                conn.commit()
+                return True
         if not live_proposal or live_proposal["status"] != "pending":
             return True
         proof = decision.get("review_evidence", [])
@@ -135,7 +238,7 @@ def review_next(run):
         expire = outcome in ("irrelevant", "duplicate", "stale")
         if outcome == "duplicate":
             duplicate = decision["duplicate_id"]
-            graph_projects.bind(cur,owner)
+            graph_projects.bind(cur, owner)
             cur.execute(
                 f"""SELECT EXISTS(SELECT 1 FROM events WHERE id=%s AND NOT is_cancelled)
                 OR EXISTS(SELECT 1 FROM todos t JOIN {graph_projects.RECORDS} r ON r.kind='task' AND r.record_id=t.todo_id
@@ -148,6 +251,8 @@ def review_next(run):
             expire = cur.fetchone()["present"]
         if outcome in ("resolved", "cancelled"):
             expire = intelligence_work.resolution_supported(cur, owner, decision, all_rows, rows)
+            if decision.get("verified_resolution"):
+                expire = expire and intelligence.resolution_is_current(cur, owner, decision, rows)
         if outcome in {
             "owner_task",
             "tracked_dependency",
@@ -162,6 +267,7 @@ def review_next(run):
                 intelligence._save_proposal(cur, owner, decision)
                 expire = True
         if outcome in ("owner_task", "tracked_dependency", "event") and not expire:
+            followup.register(cur, owner, proposal["proposal_id"], candidate, decision["evidence"])
             cur.execute(
                 f"UPDATE {graph_projects.PROPOSALS} SET reason=%s,evidence=%s WHERE proposal_id=%s",
                 (decision["reason"], Jsonb(decision["evidence"]), proposal["proposal_id"]),
