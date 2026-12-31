@@ -31,6 +31,8 @@ Separate occurrences retain their own histories, including genuine restorations.
 
 ## Project brief trial
 
+The web entry point now opens [Proactive Brain](PROACTIVE_TRIAL.md). The following describes the earlier project-only worker.
+
 The trial runs independently of scheduled analysis. See
 [Evidence and worknotes](EVIDENCE_AND_WORKNOTES.md) for the planned shared flow
 and the boundaries between project, meeting and task decisions.

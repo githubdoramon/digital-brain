@@ -5,7 +5,7 @@ ongoing work. When meeting preparation becomes the second consumer, extract the
 operations both need. Keep each consumer responsible for what matters to its
 subject and what actions are allowed.
 
-## Current boundary
+## Original boundary
 
 Source revisions and graph relationships already serve multiple features.
 The web trial owns its own arrival queue, candidate selection, model review,
@@ -14,8 +14,7 @@ and the implementation in [evidence](../../project_brief_evidence.py),
 [review](../../project_brief_model.py) and [trial processing](../../project_brief_trials.py).
 Scheduled intelligence also consumes a separate queue for targeted reviews
 of existing work between scheduled runs. See [context changes](SCHEDULED_INTELLIGENCE.md#context-changes-between-scheduled-runs).
-Historical learning retains its knowledge-only policy. The shared flow below
-is a design for future work.
+Historical learning retains its knowledge-only policy. The [Proactive Brain trial](PROACTIVE_TRIAL.md) implements the shared flow in private trials.
 
 ## Start with the evidence
 

@@ -1,0 +1,760 @@
+"use client";
+import { useEffect, useState } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { api } from "@/lib/api";
+import s from "./page.module.css";
+
+type Trial = {
+  trial_id: string;
+  started_at: string;
+  stopped_at?: string;
+  proactive: boolean;
+};
+type Evidence = {
+  title?: string;
+  kind?: string;
+  url?: string;
+  ref?: string;
+  day?: string;
+  state?: string;
+  subject?: string;
+  detail?: string;
+  text?: string;
+  citations?: { source_id: number; quote?: string }[];
+};
+type Subject = {
+  ref: string;
+  record: Evidence;
+  note: { text?: string; basis?: Evidence[]; paused?: boolean };
+  version: number;
+  correction: string;
+  review_at?: string;
+  total: number;
+};
+type Work = {
+  id: string;
+  title: string;
+  kind: string;
+  status: string;
+  subject: string;
+  ref: string;
+  links: string[];
+  pinned: boolean;
+  body: string;
+  basis: Evidence[];
+  updated_at: string;
+  search_at?: string;
+  version: number;
+};
+type Step = {
+  id: number;
+  trigger_kind: string;
+  subject?: string;
+  ref?: string;
+  attempts: number;
+  finished_at?: string;
+  created_at: string;
+  replay?: number;
+  hint?: Record<string, unknown>;
+  incoming?: { title: string; passages: string[]; ref: string };
+  result?: {
+    title?: string;
+    text?: string;
+    reason?: string;
+    error?: string;
+    excluded?: boolean;
+    basis?: Evidence[];
+    stories?: Evidence[];
+    subjects?: number;
+    changed?: number;
+    route?: string;
+    actions?: { title: string; purpose: string }[];
+  };
+};
+type Feed = {
+  captured?: string;
+  subjects: Subject[];
+  work: Work[];
+  history: Step[];
+  more: boolean;
+  working: boolean;
+  counts: Record<string, number>;
+};
+type Params = {
+  before?: number;
+  ref?: string;
+  offset?: number;
+  search?: string;
+};
+const tabs = [
+  "Prepared",
+  "Decisions",
+  "Following",
+  "Research",
+  "Activity",
+  "Archive",
+] as const;
+type Tab = (typeof tabs)[number];
+const date = (v?: string) =>
+  v
+    ? new Date(v).toLocaleString(undefined, {
+        month: "short",
+        day: "numeric",
+        hour: "numeric",
+        minute: "2-digit",
+      })
+    : "";
+const endpoint = "/proactive";
+function Proof({ items }: { items?: Evidence[] }) {
+  if (!items?.length) return null;
+  return (
+    <details>
+      <summary>Evidence ({items.length})</summary>
+      {items.map((e, i) => (
+        <blockquote key={i}>
+          <strong>{e.title || e.kind}</strong> {e.day || ""} {e.state || ""}
+          {e.url && /^https?:\/\//.test(e.url) && (
+            <a href={e.url} target="_blank" rel="noreferrer">
+              {" "}
+              Open source ↗
+            </a>
+          )}
+          <div>{e.text || e.detail}</div>
+          {e.citations?.map((c, j) => (
+            <p key={j}>
+              {c.quote} <small>Source {c.source_id}</small>
+            </p>
+          ))}
+          <small>{e.subject || e.ref}</small>
+        </blockquote>
+      ))}
+    </details>
+  );
+}
+type Send = (action: string, data?: Record<string, unknown>) => void;
+function Artifact({
+  w,
+  send,
+  inspect,
+}: {
+  w: Work;
+  send: Send;
+  inspect: (ref: string) => void;
+}) {
+  const [edit, setEdit] = useState(false);
+  const [text, setText] = useState(w.body);
+  const search = ["monitor", "research"].includes(w.kind);
+  function act(action: string) {
+    send(action, { work: w.id, version: w.version, text });
+  }
+  return (
+    <article>
+      <div className={s.line}>
+        <button className={s.link} onClick={() => inspect(w.ref)}>
+          {w.subject} ↗
+        </button>
+        <small>{date(w.updated_at)}</small>
+      </div>
+      <h2>{w.title}</h2>
+      <div className={s.tag}>
+        {w.kind} · {w.status}
+        {w.pinned ? " · Pinned" : ""}
+      </div>
+      {edit || w.status === "proposed" ? (
+        <>
+          <textarea
+            aria-label={search ? "Public query" : "Draft"}
+            value={text}
+            maxLength={search ? 180 : 12000}
+            rows={search ? 2 : 12}
+            onChange={(e) => setText(e.target.value)}
+          />
+          {search && (
+            <p>
+              Only this query goes to Tavily.{" "}
+              {w.kind === "monitor"
+                ? "Brain checks it every 12 hours until you stop it."
+                : "Brain searches once."}
+            </p>
+          )}
+          <div className={s.line}>
+            <button
+              className={s.primary}
+              disabled={!text.trim()}
+              onClick={() => act(search ? "approve" : "edit")}
+            >
+              {search
+                ? w.kind === "monitor"
+                  ? "Approve monitoring"
+                  : "Approve search"
+                : "Save & pin"}
+            </button>
+            {edit && <button onClick={() => setEdit(false)}>Cancel</button>}
+          </div>
+        </>
+      ) : (
+        <div className={s.prose}>
+          <ReactMarkdown
+            remarkPlugins={[remarkGfm]}
+            components={{
+              img: () => null,
+              a: ({ href, children }) => (
+                <a href={href} target="_blank" rel="noreferrer">
+                  {children}
+                </a>
+              ),
+            }}
+          >
+            {w.body}
+          </ReactMarkdown>
+        </div>
+      )}
+      {w.search_at && <p>Next check {date(w.search_at)}</p>}
+      <Proof items={w.basis} />
+      {w.links.length > 1 && (
+        <details>
+          <summary>Linked subjects</summary>
+          {w.links.map((ref) => (
+            <button key={ref} onClick={() => inspect(ref)}>
+              {ref}
+            </button>
+          ))}
+        </details>
+      )}
+      <div className={s.buttons}>
+        {!search && !edit && (
+          <>
+            <button onClick={() => navigator.clipboard.writeText(w.body)}>
+              Copy
+            </button>
+            <button onClick={() => setEdit(true)}>Edit</button>
+            <button onClick={() => act("pin")}>
+              {w.pinned ? "Unpin" : "Pin"}
+            </button>
+            {w.status === "ready" && (
+              <button onClick={() => act("useful")}>Useful</button>
+            )}
+          </>
+        )}
+        {!["dismissed", "retired"].includes(w.status) && (
+          <button onClick={() => act("dismissed")}>
+            {w.status === "approved" ? "Stop monitoring" : "Dismiss"}
+          </button>
+        )}
+      </div>
+    </article>
+  );
+}
+function Following({
+  x,
+  send,
+  inspect,
+}: {
+  x: Subject;
+  send: Send;
+  inspect: (ref: string) => void;
+}) {
+  const [text, setText] = useState(x.correction);
+  const act = (action: string) =>
+    send(action, { ref: x.ref, version: x.version, text });
+  return (
+    <article>
+      <div className={s.line}>
+        <span className={s.tag}>
+          {x.record.kind} · {x.note.paused ? "Paused" : x.record.state}
+        </span>
+        <small>{x.record.day}</small>
+      </div>
+      <h2>{x.record.title}</h2>
+      <p>{x.note.text || x.record.detail}</p>
+      {x.correction && (
+        <blockquote>Your correction · {x.correction}</blockquote>
+      )}
+      {x.review_at && <small>Next review {date(x.review_at)}</small>}
+      <Proof items={x.note.basis || [x.record]} />
+      {x.record.kind !== "proposal" && (
+        <>
+          {" "}
+          <details>
+            <summary>Correct Brain’s understanding</summary>
+            <textarea
+              rows={3}
+              maxLength={2000}
+              aria-label="Correction"
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+            />
+            <button onClick={() => act("correct")}>Save & reassess</button>
+          </details>
+          <div className={s.buttons}>
+            <button onClick={() => inspect(x.ref)}>See activity</button>
+            <button onClick={() => act("check")}>
+              {x.note.paused ? "Resume" : "Review now"}
+            </button>
+            {!x.note.paused && (
+              <button onClick={() => act("pause")}>Pause</button>
+            )}
+          </div>
+        </>
+      )}
+    </article>
+  );
+}
+function StepCard({ x, send }: { x: Step; send: Send }) {
+  const r = x.result;
+  return (
+    <article>
+      <div className={s.line}>
+        <span className={s.tag}>
+          {x.trigger_kind}
+          {x.replay ? " · Replay" : ""} · #{x.id}
+        </span>
+        <small>{date(x.finished_at || x.created_at)}</small>
+      </div>
+      <h2>{x.subject || r?.title || "Review of current priorities"}</h2>
+      {x.incoming && (
+        <blockquote>
+          {x.incoming.title} · {x.incoming.ref}
+          <p>{x.incoming.passages.join(" ")}</p>
+        </blockquote>
+      )}
+      {r?.error && (
+        <p role="alert">
+          {r.error} · {x.attempts} attempts {x.finished_at ? "" : "· Retrying"}
+        </p>
+      )}
+      {r?.subjects !== undefined && (
+        <p>
+          {r.subjects} subjects · {r.changed} new or changed
+        </p>
+      )}
+      {r?.reason && <p>{r.reason}</p>}
+      {r?.actions?.map((a, i) => (
+        <p key={i}>
+          <strong>{a.title}</strong> · {a.purpose}
+        </p>
+      ))}
+      <Proof items={r?.basis || r?.stories} />
+      <details>
+        <summary>Review details</summary>
+        <pre>{JSON.stringify({ hint: x.hint, ...r }, null, 2)}</pre>
+      </details>
+      {x.incoming &&
+        x.ref &&
+        !x.ref.startsWith("source:") &&
+        x.finished_at &&
+        (r?.excluded ? (
+          <p>Excluded for this subject</p>
+        ) : (
+          <button
+            onClick={() => {
+              if (
+                confirm(
+                  "Exclude this source revision for this subject and retire its unpinned work?",
+                )
+              )
+                send("exclude", { job: x.id });
+            }}
+          >
+            Wrong subject
+          </button>
+        ))}
+      {x.finished_at && x.ref && !r?.excluded && (
+        <button onClick={() => send("replay", { job: x.id })}>
+          Replay with current context
+        </button>
+      )}
+    </article>
+  );
+}
+export default function Page() {
+  const [trials, setTrials] = useState<Trial[]>([]);
+  const [id, setId] = useState("");
+  const [feed, setFeed] = useState<Feed>();
+  const [params, setParams] = useState<Params>({});
+  const [tab, setTab] = useState<Tab>("Prepared");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [loaded, setLoaded] = useState(false);
+  const [rev, refresh] = useState(0);
+  const [query, setQuery] = useState("");
+
+  const trial = trials.find((x) => x.trial_id === id);
+  const active = trials.some((x) => !x.stopped_at);
+  const stopped = !!trial?.stopped_at;
+  function select(v: string) {
+    setId(v);
+    setFeed(undefined);
+    setParams({});
+    setQuery("");
+    setError("");
+  }
+  useEffect(() => {
+    let live = true;
+    api
+      .get<{ trials: Trial[] }>(endpoint)
+      .then((r) => {
+        if (live) {
+          setTrials(r.trials);
+          setId((old) =>
+            r.trials.some((x) => x.trial_id === old)
+              ? old
+              : r.trials[0]?.trial_id || "",
+          );
+          setLoaded(true);
+        }
+      })
+      .catch(() => {
+        if (live) setError("Couldn’t load trials.");
+      });
+    return () => {
+      live = false;
+    };
+  }, [rev]);
+  useEffect(() => {
+    if (!trial?.proactive) return;
+    let live = true;
+    let timer: ReturnType<typeof setTimeout>;
+    async function load() {
+      try {
+        const data = await api.post<Feed>(
+          endpoint + "/" + id + "/view",
+          params,
+        );
+        if (live) setFeed(data);
+      } catch (e) {
+        if (live) {
+          setFeed(undefined);
+          setError(e instanceof Error ? e.message : "Couldn’t refresh.");
+        }
+      } finally {
+        if (!stopped && live) timer = setTimeout(load, 15000);
+      }
+    }
+    load();
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [id, trial?.proactive, params, stopped, rev]);
+  async function send(action: string, data: Record<string, unknown> = {}) {
+    setBusy(true);
+    setError("");
+    try {
+      if (action === "start") {
+        const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        const r = await api.post<{ trial_id: string }>(
+          endpoint + "?timezone=" + encodeURIComponent(zone),
+          {},
+        );
+        select(r.trial_id);
+        setTab("Prepared");
+      } else {
+        await api.post(endpoint + "/" + id, { action, ...data });
+        if (action === "delete") select("");
+      }
+      refresh((x) => x + 1);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Couldn’t save changes.");
+    } finally {
+      setBusy(false);
+    }
+  }
+  function open(next: Tab, ref?: string) {
+    setTab(next);
+    setParams({ ref });
+    setQuery("");
+  }
+  const inspect = (ref: string) => open("Activity", ref);
+  const list = (tab: Tab) =>
+    feed?.work.filter((w) =>
+      ["dismissed", "useful", "retired", "searched"].includes(w.status)
+        ? tab === "Archive"
+        : w.kind === "decision"
+          ? tab === "Decisions"
+          : ["monitor", "research"].includes(w.kind)
+            ? tab === "Research"
+            : tab === "Prepared",
+    ) || [];
+  const c = feed?.counts;
+  return (
+    <main className={s.page}>
+      <header>
+        <span className={s.tag}>Private trial</span>
+        <h1>Proactive Brain</h1>
+        <p>
+          See what Brain follows, what it prepares and where it needs your
+          judgment.
+        </p>
+        <div className={s.line}>
+          {!!trials.length && (
+            <select
+              aria-label="Trial"
+              value={id}
+              onChange={(e) => select(e.target.value)}
+            >
+              {trials.map((t) => (
+                <option key={t.trial_id} value={t.trial_id}>
+                  {date(t.started_at)} ·{" "}
+                  {t.stopped_at
+                    ? "Stopped"
+                    : t.proactive
+                      ? "Following"
+                      : "Project briefs"}
+                </option>
+              ))}
+            </select>
+          )}
+          {loaded && !active && (
+            <button
+              disabled={busy}
+              className={s.primary}
+              onClick={() => send("start")}
+            >
+              Start trial
+            </button>
+          )}
+          {trial && !stopped && (
+            <>
+              <button
+                disabled={busy}
+                onClick={() => {
+                  if (
+                    confirm(
+                      "Stop background reviews and searches for this trial?",
+                    )
+                  )
+                    send("stop");
+                }}
+              >
+                Stop trial
+              </button>
+              {trial.proactive && (
+                <button disabled={busy} onClick={() => send("refresh")}>
+                  Refresh subjects
+                </button>
+              )}
+            </>
+          )}
+          {stopped && (
+            <button
+              disabled={busy}
+              onClick={() => {
+                if (confirm("Delete this trial and its private work?"))
+                  send("delete");
+              }}
+            >
+              Delete trial
+            </button>
+          )}
+        </div>
+      </header>
+      {error && (
+        <p role="alert">
+          {error}{" "}
+          <button
+            onClick={() => {
+              setError("");
+              refresh((x) => x + 1);
+            }}
+          >
+            Reload
+          </button>
+        </p>
+      )}
+      {!loaded && !error && <p>Loading trials…</p>}
+      {loaded && !trial && (
+        <article>
+          <h2>Start with what matters now</h2>
+          <p>
+            Brain will review your current projects, tasks, calendar and
+            knowledge. It keeps working when you close this page. Drafts and
+            changes stay here. You choose which web searches to approve.
+          </p>
+        </article>
+      )}
+      {trial && !trial.proactive && (
+        <p>Stop your project brief trial to start following all subjects.</p>
+      )}
+      {feed && c && (
+        <>
+          <section className={s.status}>
+            <div className={s.line}>
+              <strong>
+                {stopped
+                  ? "Stopped"
+                  : !feed.captured
+                    ? "Discovering subjects…"
+                    : feed.working
+                      ? "Reviewing"
+                      : "Following"}
+              </strong>
+              <small>
+                {feed.captured && "Subjects checked " + date(feed.captured)}
+              </small>
+            </div>
+            <div className={s.metrics}>
+              {[
+                [c.pending, "Due"],
+                [c.inbox, "Arrivals"],
+                [c.quick, "Quick reviews"],
+                [c.smart, "Smart calls"],
+                [c.retrying, "Retrying"],
+                [c.failed + (c.inbox_failed || 0), "Failed"],
+              ].map(([n, k]) => (
+                <div key={k}>
+                  <b>{n}</b>
+                  {k}
+                </div>
+              ))}
+            </div>
+            {!stopped && (c.failed > 0 || c.inbox_failed > 0) && (
+              <button disabled={busy} onClick={() => send("retry")}>
+                Retry failures
+              </button>
+            )}
+            {c.oldest_seconds > 60 && (
+              <small>
+                Oldest pending review · {Math.floor(c.oldest_seconds / 60)} min
+              </small>
+            )}
+          </section>
+          <nav>
+            {tabs.map((name) => (
+              <button
+                key={name}
+                aria-current={tab === name ? "page" : undefined}
+                onClick={() => open(name)}
+              >
+                {name} {list(name).length || ""}
+              </button>
+            ))}
+          </nav>
+          <fieldset disabled={busy || stopped}>
+            {tab === "Following" ? (
+              <>
+                <form
+                  className={s.line}
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    setParams({ search: query });
+                  }}
+                >
+                  <input
+                    type="search"
+                    maxLength={200}
+                    placeholder="Find a subject"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                  />
+                  <button>Search</button>
+                </form>
+                {feed.subjects.map((x) => (
+                  <Following
+                    key={x.ref + x.version}
+                    x={x}
+                    send={send}
+                    inspect={inspect}
+                  />
+                ))}
+                {!feed.subjects.length && <p>No subjects to show yet.</p>}
+              </>
+            ) : tab === "Activity" ? (
+              <>
+                {params.ref && (
+                  <button onClick={() => open("Activity")}>
+                    Show all subjects
+                  </button>
+                )}
+                {feed.history.map((x) => (
+                  <StepCard key={x.id} x={x} send={send} />
+                ))}
+                {!feed.history.length && <p>No reviews here yet.</p>}
+              </>
+            ) : (
+              <>
+                {list(tab).map((w) => (
+                  <Artifact
+                    key={w.id + w.version}
+                    w={w}
+                    send={send}
+                    inspect={inspect}
+                  />
+                ))}
+                {!list(tab).length && (
+                  <article>
+                    <h2>
+                      {
+                        {
+                          Prepared: "No work ready yet",
+                          Decisions: "Nothing needs your decision",
+                          Research: "No searches proposed",
+                          Archive: "No archived work",
+                        }[tab]
+                      }
+                    </h2>
+                    <p>
+                      {tab === "Research"
+                        ? "Review and approve public queries here before Brain searches."
+                        : "Open Activity to see what Brain considered and why."}
+                    </p>
+                  </article>
+                )}
+              </>
+            )}
+          </fieldset>
+          <div className={s.buttons}>
+            {tab === "Following" && (
+              <>
+                <span>{feed.subjects[0]?.total || 0} subjects</span>
+                {!!params.offset && (
+                  <button
+                    onClick={() =>
+                      setParams({
+                        ...params,
+                        offset: (params.offset || 0) - 40,
+                      })
+                    }
+                  >
+                    Previous
+                  </button>
+                )}
+                {(params.offset || 0) + 40 < feed.subjects[0]?.total && (
+                  <button
+                    onClick={() =>
+                      setParams({
+                        ...params,
+                        offset: (params.offset || 0) + 40,
+                      })
+                    }
+                  >
+                    Next
+                  </button>
+                )}
+              </>
+            )}
+            {tab === "Activity" && (
+              <>
+                {params.before && (
+                  <button onClick={() => setParams({ ref: params.ref })}>
+                    Latest
+                  </button>
+                )}
+                {feed.more && (
+                  <button
+                    onClick={() =>
+                      setParams({ ...params, before: feed.history.at(-1)?.id })
+                    }
+                  >
+                    Older reviews
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        </>
+      )}
+    </main>
+  );
+}

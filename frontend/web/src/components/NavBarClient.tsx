@@ -21,7 +21,7 @@ type NavBarClientProps = {
 
 const primaryItems: NavItem[] = [
   { href: "/", label: "Home" },
-  { href: "/top-of-mind", label: "Top of mind" },
+  { href: "/proactive", label: "Proactive Brain" },
   { href: "/contacts", label: "Contacts" },
   { href: "/documents", label: "Documents" },
   { href: "/todos", label: "Todos" },
@@ -30,7 +30,6 @@ const primaryItems: NavItem[] = [
 
 const secondaryItems: NavItem[] = [
   { href: "/meetings", label: "Meetings" },
-  { href: "/project-briefs", label: "Project briefs" },
   { href: "/evals", label: "Evals" },
   { href: "/system", label: "System Status" },
   { href: "/system/calendars", label: "Calendar Sync" },

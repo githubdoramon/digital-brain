@@ -284,9 +284,10 @@ def _knowledge_query(graph=False):
         return matching
     return f"""
         WITH relevant AS MATERIALIZED ({matching})
-        SELECT * FROM relevant
-        WHERE graph_can_read_nodes(ARRAY[assertion_id])
-          AND graph_premises_current(assertion_id,graph_version)
+        SELECT r.* FROM relevant r
+        JOIN graph_readable_roots(ARRAY(SELECT assertion_id FROM relevant)) visible
+          ON visible.node_id=r.assertion_id
+        WHERE graph_premises_current(r.assertion_id,r.graph_version)
     """
 
 
@@ -385,6 +386,7 @@ def _set_remaining_timeout(cur, deadline):
 def _read_dated(conn, cur, kind, query, params, sources, deadline):
     """Apply the per-kind limit to eligible findings, including after a source edit."""
     eligible = []
+    checked = set(sources)
     with conn.cursor(name=f"mind_{kind}") as scan:
         scan.execute(_dated_candidates(query), params)
         while True:
@@ -393,8 +395,13 @@ def _read_dated(conn, cur, kind, query, params, sources, deadline):
             if not batch:
                 break
             _set_remaining_timeout(cur, deadline)
-            current = _current_citations(cur, params["owner"], batch)
-            sources.update(current)
+            # Many claims cite the same message. Revalidate each source once per
+            # repeatable-read scan, including invalidated sources.
+            fresh = {e["source_id"] for row in batch for e in row["evidence"] if e.get("source_id")} - checked
+            if fresh:
+                sources.update(_current_citations(cur,params["owner"],[{"evidence":[{"source_id":sid} for sid in fresh]}]))
+                checked.update(fresh)
+            current=sources
             for row in batch:
                 citations = {e.get("source_id") for e in row["evidence"]}
                 manual = row.get("manual", False)
@@ -412,7 +419,7 @@ def _read_dated(conn, cur, kind, query, params, sources, deadline):
                         continue
                     row["evidence_at"] = None
                 eligible.append(row)
-                if len(eligible) > PER_KIND:
+                if params.get("limit") and len(eligible) > PER_KIND:
                     return eligible
     return eligible
 
@@ -439,6 +446,7 @@ def _assemble(records, current_sources, today):
         subjects.extend("project:" + i for i in projects)
         items[key] = {
             "id": key,
+            **({"node": row["assertion_id"]} if row.get("assertion_id") else {}),
             "kind": kind,
             "title": row["title"],
             "state": row["state"],
@@ -543,10 +551,12 @@ def snapshot(owner, zone: ZoneInfo, *, request_id=None):
     return result
 
 
-def _snapshot(owner, zone: ZoneInfo, deadline, request_id):
+def _snapshot(owner, zone: ZoneInfo, deadline, request_id, *, continuous=False):
     with get_conn() as conn, conn.cursor() as cur:
         logger.info("[top_of_mind] Database connected request_id=%s", request_id)
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        if continuous:
+            db.bind_graph_owner(cur, owner)
         cur.execute("SELECT NOW() AS captured_at")
         captured_at = cur.fetchone()["captured_at"]
         today = captured_at.astimezone(zone).date()
@@ -557,7 +567,7 @@ def _snapshot(owner, zone: ZoneInfo, deadline, request_id):
             "through": today + timedelta(days=WINDOW_DAYS),
             "zone": zone.key,
             "window": WINDOW_DAYS,
-            "limit": PER_KIND + 1,
+            "limit": None if continuous else PER_KIND + 1,
             "closed": [TODO_STATUS_COMPLETED, "cancelled", *LEGACY_COMPLETED_STATUSES],
             "relationships": [
                 "family",
@@ -594,6 +604,7 @@ def _snapshot(owner, zone: ZoneInfo, deadline, request_id):
         current_sources = set()
         if db.GRAPH_TASK_SCHEMA:
             graph_saved_waits.viewer(cur, owner)
+        cap = None if continuous else PER_KIND
         for kind, query in READERS.items():
             started = monotonic()
             logger.info("[top_of_mind] Starting %s reader request_id=%s", kind, request_id)
@@ -608,10 +619,10 @@ def _snapshot(owner, zone: ZoneInfo, deadline, request_id):
                 cur.execute(query + " LIMIT %(limit)s", params)
                 rows = cur.fetchall()
                 _set_remaining_timeout(cur, deadline)
-                current_sources.update(_current_citations(cur, owner, rows[:PER_KIND]))
-            if len(rows) > PER_KIND:
+                current_sources.update(_current_citations(cur, owner, rows[:cap]))
+            if cap and len(rows) > cap:
                 limited.append(kind)
-            records.extend({**r, "kind": kind} for r in rows[:PER_KIND])
+            records.extend({**r, "kind": kind} for r in rows[:cap])
             logger.info(
                 "[top_of_mind] %s reader finished request_id=%s seconds=%.2f",
                 kind, request_id, monotonic() - started,
@@ -619,7 +630,7 @@ def _snapshot(owner, zone: ZoneInfo, deadline, request_id):
         groups = _assemble(records, current_sources, today)
         _set_remaining_timeout(cur, deadline)
         logger.info("[top_of_mind] Starting coverage reader request_id=%s", request_id)
-        coverage = learning_progress.capture_coverage(cur, owner)
+        coverage = {} if continuous else learning_progress.capture_coverage(cur, owner)
     return {
         "captured_at": captured_at,
         "timezone": zone.key,
@@ -627,5 +638,5 @@ def _snapshot(owner, zone: ZoneInfo, deadline, request_id):
         **groups,
         "coverage": coverage,
         "limited": limited,
-        "limit_per_kind": PER_KIND,
+        "limit_per_kind": cap,
     }

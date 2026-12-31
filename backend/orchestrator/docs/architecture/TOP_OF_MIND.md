@@ -1,10 +1,10 @@
 # Top of mind in Digital Brain
 
-The web app's **Top of mind** page builds a private, read-only snapshot for the signed-in user. It answers “What would I expect my assistant to remember to pay attention to, and why?”
-
-## Running a snapshot
-
-Select **Run snapshot** in the web navigation's Top of mind page. The authenticated web proxy calls `POST /mobile/intelligence/top-of-mind` with the browser's timezone. Brain reads the current records, citations and extraction coverage in a single repeatable-read transaction. Coverage reports the last successful scheduled cutoff, outstanding runs and failures, and work already registered in the current and historical knowledge queues. These counts exclude unqueued sources. Selection and grouping are deterministic. The run makes no model calls and writes no records. **Run again** replaces the displayed capture. **Save snapshot** downloads the JSON, including source references, selected record versions where available, and the capture time.
+The [Proactive Brain trial](PROACTIVE_TRIAL.md) uses these readers continuously.
+The original diagnostic snapshot API remains available through
+`POST /mobile/intelligence/top-of-mind`. It reads current records, citations
+and extraction coverage in a repeatable-read transaction. The snapshot API
+makes no model calls and writes no records.
 
 The calendar window runs through 15 days from today in the selected timezone. Birthdays use the same window and require an explicit close-friend or family relationship to a contact matching the owner's email. Open tasks may have any due date. Calendar records, tasks, configured news topics, projects, proposals and learned knowledge are scoped to the signed-in owner. Each source category admits up to 60 candidates per capture, and the coverage panel identifies categories that reached the limit. The snapshot groups items through explicit event and project links, preserving each individual obligation. Pending work proposals remain separately labeled. Learned claims show stored excerpts from current sources. Opening a citation reads the source on demand.
 
@@ -54,11 +54,5 @@ For example, here is the proposed context portion of a request triggered by a Go
 ```
 
 The announcement itself travels in the request's input. That dependency is sufficient to explain personal relevance. A different example is the clinic promising to send the preparation form for a daughter's appointment. The appointment and the outstanding form belong together. When the form arrives, the wait closes and the form stays linked to the appointment.
-
-## Build order
-
-1. Review an actual capture from the Top of mind page. Use its evidence links and coverage to investigate the first concrete omission or irrelevant inclusion.
-2. Rebuild from a second capture. Inspect what appeared, changed and disappeared, including a resolved wait and a standing subject that had no activity. Introduce persistent derived state and incremental updates once those transitions are understood.
-3. Produce the exact SamwiseOS request for one material change and inspect it beside the two snapshots. Those reviewed inputs are the starting fixtures for separate retrieval and decision evaluations.
 
 **Implementation references.** Brain already has batch-driven [related context retrieval](../../intelligence.py), [project and evidence traversal](../../intelligence_graph.py), and [knowledge revision and deletion rules](KNOWLEDGE.md). The first milestone adds an owner-wide starting point. The research precedent for ranking by observed activity and relationships comes from [Mylyn's task-context study](https://eclipse.dev/mylyn/publications/2006-11-mylar-fse.pdf). The public-feed matching direction follows the [standing-query pattern](https://www.elastic.co/docs/reference/query-languages/query-dsl/query-dsl-percolate-query) and can use Brain's existing PostgreSQL store.

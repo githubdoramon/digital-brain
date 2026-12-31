@@ -58,6 +58,7 @@ from routes.microsoft_calendar import create_microsoft_calendar_router
 from routes.my_day import router as my_day_router
 from routes.news import create_news_router
 from routes.places import create_places_router
+from routes.proactive import router as proactive_router
 from routes.project_brief_trials import router as project_brief_trial_router
 from routes.proposals import create_proposals_router
 from routes.proposed_events import create_proposed_events_router
@@ -238,6 +239,7 @@ api.include_router(create_messaging_router())
 api.include_router(slack_router)
 api.include_router(create_intelligence_router())
 api.include_router(project_brief_trial_router)
+api.include_router(proactive_router)
 api.include_router(create_knowledge_router())
 api.include_router(create_rules_router())
 api.include_router(create_places_router())

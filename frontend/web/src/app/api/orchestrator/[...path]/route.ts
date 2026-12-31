@@ -33,6 +33,7 @@ export async function handler(
 
   const { path = [] } = await context.params;
   const targetPath = path.join("/");
+  const privateTrial = path[0] === "proactive";
   const url = new URL(`${ORCHESTRATOR_BASE}/${targetPath}`);
 
   request.nextUrl.searchParams.forEach((value, key) => {
@@ -61,8 +62,8 @@ export async function handler(
 
   console.info("[orchestrator-proxy] request", {
     method: request.method,
-    path: targetPath,
-    ...(snapshotId ? { request_id: snapshotId, auth_ms: authMs } : { url: url.toString() }),
+    path: privateTrial ? "proactive" : targetPath,
+    ...(snapshotId ? { request_id: snapshotId, auth_ms: authMs } : privateTrial ? {} : { url: url.toString() }),
     auth_source: auth.source,
     has_authorization: !!auth.header,
   });
@@ -83,7 +84,7 @@ export async function handler(
 
     console.info("[orchestrator-proxy] response", {
       method: request.method,
-      path: targetPath,
+      path: privateTrial ? "proactive" : targetPath,
       status: backendResponse.status,
       ok: backendResponse.ok,
       ...(snapshotId ? { request_id: snapshotId, duration_ms: Math.round(performance.now() - snapshotStartedAt) } : {}),
@@ -101,7 +102,7 @@ export async function handler(
         error_type: error instanceof Error ? error.name : typeof error,
         duration_ms: Math.round(performance.now() - snapshotStartedAt),
       });
-    } else {
+    } else if (!privateTrial) {
       console.error("Orchestrator proxy error", error);
     }
     return new Response(

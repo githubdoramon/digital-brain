@@ -18,6 +18,12 @@ These are target behaviors. Sending messages, making purchases and other
 external commitments require appropriate authorization. Prepare a private
 draft or a decision when the action itself is outside granted authority.
 
+## Proactive web trial
+
+[Proactive Brain](PROACTIVE_TRIAL.md) connects private continuous attention,
+scheduled preparation, evidence changes and opt-in research. The existing live
+intelligence worker remains independent.
+
 ## What exists today
 
 [Scheduled intelligence](SCHEDULED_INTELLIGENCE.md) reviews current sources at
@@ -29,8 +35,7 @@ task and attendance proposals between scheduled runs. A new original source
 can also trigger a completion check for a task accepted from a proposal.
 Learning a preference can improve the explanation of an open suggestion.
 It cannot create work or establish completion. Tasks created independently
-still rely on scheduled matching. Project briefs and meeting preparation
-remain separate consumers.
+still rely on scheduled matching. The web trial evaluates project and meeting preparation together.
 
 ## How to measure progress
 
@@ -91,10 +96,7 @@ proposal, attendance and dependencies. Exercise controller safeguards with
 `tests/test_work_followup.py` and the graph release rehearsal. Model replay
 is opt-in. Track owner work retained separately from dependency visibility.
 
-## Next milestone
+## Next evaluation
 
-Prioritize fewer unnecessary proposals while maintaining coverage of verified
-commitments. For the useful cases, measure how often Brain can prepare the
-next step or update an existing item without another question. Follow the
-[evidence and worknotes design](EVIDENCE_AND_WORKNOTES.md) for reusing arrival
-processing across project briefs and meeting preparation.
+Compare proactive work with the scheduled proposal baseline, including missed
+opportunities, usefulness before the deadline and the cost of interruptions.

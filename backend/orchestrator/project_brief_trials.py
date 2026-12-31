@@ -421,7 +421,7 @@ def claim():
         cur.execute(
             """WITH candidate AS (
                 SELECT trial_id FROM project_brief_trials t
-                WHERE stopped_at IS NULL AND owner_email=ANY(%s) AND (lease_until IS NULL OR lease_until<now())
+                WHERE stopped_at IS NULL AND NOT (state ? 'proactive') AND owner_email=ANY(%s) AND (lease_until IS NULL OR lease_until<now())
                   AND failures<3 AND retry_at<=now() AND (
                     EXISTS(SELECT FROM jsonb_each(t.state->'projects') p WHERE p.value->>'generated'='false')
                     OR EXISTS(SELECT FROM project_brief_arrivals a WHERE a.trial_id=t.trial_id AND outcome IS NULL)
@@ -757,7 +757,10 @@ def _loop():
     while not _STOP.is_set():
         try:
             dispatched = dispatch_arrivals()
-            if process_once() or dispatched:
+            from proactive_worker import tick
+
+            proactive = tick()
+            if process_once() or dispatched or proactive:
                 continue
         except Exception as exc:
             log_failure("worker", exc)

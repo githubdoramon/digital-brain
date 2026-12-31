@@ -518,7 +518,7 @@ def _search_tavily_news(
     return []
 
 
-def _search_tavily_key(query: str, api_key: str, max_results: int) -> list[NewsArticle]:
+def _search_tavily_key(query: str, api_key: str, max_results: int, *, trial_topic: str | None = None) -> list[NewsArticle]:
     api_url = os.getenv("TAVILY_API_URL", "https://api.tavily.com/search")
     timeout = int(os.getenv("TAVILY_TIMEOUT", "30"))
     max_retries = max(1, _coerce_int(os.getenv("TAVILY_NEWS_MAX_RETRIES"), fallback=3))
@@ -527,7 +527,7 @@ def _search_tavily_key(query: str, api_key: str, max_results: int) -> list[NewsA
     payload = {
         "api_key": api_key,
         "query": query,
-        "topic": "news",
+        "topic": trial_topic or "news",
         "time_range": "day",
         "max_results": max(1, min(max_results, 10)),
         "search_depth": "basic",
@@ -535,6 +535,10 @@ def _search_tavily_key(query: str, api_key: str, max_results: int) -> list[NewsA
         "include_raw_content": False,
     }
 
+    if trial_topic:
+        query = "[private]"
+        if trial_topic == "general":
+            payload.pop("time_range")
     data: dict[str, Any] | None = None
     for attempt in range(1, max_retries + 1):
         t0 = perf_counter()
@@ -563,6 +567,8 @@ def _search_tavily_key(query: str, api_key: str, max_results: int) -> list[NewsA
                     query,
                     elapsed_ms,
                 )
+                if trial_topic:
+                    raise RuntimeError("Search unavailable")
                 return []
             response.raise_for_status()
             data = response.json()
@@ -595,6 +601,8 @@ def _search_tavily_key(query: str, api_key: str, max_results: int) -> list[NewsA
                 elapsed_ms,
                 attempt,
             )
+            if trial_topic:
+                raise RuntimeError("Search unavailable")
             return []
         except requests.RequestException as exc:
             elapsed_ms = _ms_since(t0)
@@ -617,12 +625,18 @@ def _search_tavily_key(query: str, api_key: str, max_results: int) -> list[NewsA
                 query,
                 elapsed_ms,
             )
+            if trial_topic:
+                raise RuntimeError("Search unavailable")
             return []
         except ValueError:
             logger.error("[news.tavily] Invalid JSON response query=%r", query)
+            if trial_topic:
+                raise RuntimeError("Search unavailable")
             return []
 
     if not isinstance(data, dict):
+        if trial_topic:
+            raise RuntimeError("Search unavailable")
         return []
 
     results = data.get("results") or []
@@ -1089,3 +1103,15 @@ def _clean_html(text: str) -> str:
     cleaned = re.sub(r"<[^>]+>", " ", text)
     cleaned = re.sub(r"\s+", " ", cleaned)
     return cleaned.strip()
+
+def trial_search(query, *, monitor):
+    """Only controller-approved queries. No shared topic, mention or cluster writes."""
+    keys = _tavily_keys()
+    if not keys:
+        raise RuntimeError("Missing search configuration")
+    for index,key in enumerate(keys):
+        try:
+            return _deduplicate(_search_tavily_key(query,key,5,trial_topic="news" if monitor else "general"))
+        except _TavilyAccessError as exc:
+            if exc.status != 432 or index+1 == len(keys):
+                raise
