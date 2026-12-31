@@ -4,7 +4,9 @@ Open **Proactive Brain** at `/proactive`. Stop any previous project trial first.
 Start once per owner, in the browser timezone, and close the page. The existing
 project brief worker services the trial. A stopped trial retains its private history
 until deleted. Stopping invalidates the lease. A request already in flight can
-finish but cannot publish. Apply migrations through 0157. Existing trials continue with their saved work intact.
+finish but cannot publish. Apply migrations through 0158. Keep the current trial
+running. The migration requeues active jobs that failed the old trial-wide
+readability check. Unrelated failures retain their existing retry state.
 
 ## Durable flow
 
@@ -102,8 +104,24 @@ finish but cannot publish. Apply migrations through 0157. Existing trials contin
   work or dismiss it to retain feedback. Editing pins the draft.
 - The worker retries failures with backoff, retaining terminal failures
   after three attempts. Refresh keeps retrying. **Retry failures** includes
-  inbox failures. Evidence removal can invalidate the trial under the
-  existing brief erasure rules. If access is lost, stop and start fresh.
+  inbox failures. Reading the feed or processing a review isolates unavailable
+  evidence within the existing trial. Affected jobs and cards stay private,
+  including edits, approvals and pins. They cannot be replayed, retrieved as
+  related work or used for searches. Affected notes lose generated content
+  while corrections, exclusions and pauses survive. Active subjects get a
+  fresh review with currently readable inputs. Stopped trials never enqueue
+  reviews. New jobs track input references beyond the citations selected by
+  the model. Older jobs rely on their saved context, requests and citations.
+  Restored access permits new use after validation. Historical cards stay
+  hidden. Physical deletion of an intelligence source keeps the existing
+  trial erasure rules. Missing account scope still blocks access.
+- Filter logs for `[proactive] evidence_denied` and `[proactive] evidence_recovery`.
+  The first groups failures by stage, input kind, reason and dependency kind.
+  The second counts affected inputs, suspended subjects, hidden jobs and work,
+  cleared notes and fresh reviews. For local investigation, the owner-scoped
+  trial's `project_brief_inputs` rows retain `withheld_at`, `withheld_reason`
+  and `withheld_dependency` until a fresh lookup reuses the input. Message
+  content, account identifiers and record identifiers stay out of these logs.
 - Filter system logs for `[work_resolution]` to inspect lookup yield by
   evidence path, time spent, explicit reply routing, stale proof and committed
   results. Lookup counts describe candidates, not verified completions.

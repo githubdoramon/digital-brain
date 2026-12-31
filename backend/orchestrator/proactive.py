@@ -10,6 +10,7 @@ from psycopg import errors
 from psycopg.types.json import Jsonb
 
 import db
+import proactive_recovery as recovery
 import project_brief_evidence as evidence
 import project_brief_trials as trials
 import top_of_mind
@@ -44,10 +45,10 @@ def start(owner, zone):
     return {"trial_id": tid}
 
 
-def enqueue(cur, tid, ref, kind, payload=None):
+def enqueue(cur, tid, ref, kind, payload=None, *, input_refs=None):
     cur.execute(
-        "INSERT INTO proactive_jobs(trial_id,ref,trigger_kind,payload) VALUES (%s,%s,%s,%s)",
-        (tid, ref, kind, Jsonb(payload or {})),
+        "INSERT INTO proactive_jobs(trial_id,ref,trigger_kind,payload,input_refs) VALUES (%s,%s,%s,%s,%s)",
+        (tid, ref, kind, Jsonb(payload or {}), input_refs),
     )
 
 
@@ -112,7 +113,7 @@ def local_news(cur, tid):
     """Reuse the owner's already ingested public news before requesting new searches."""
     cur.execute(
         """SELECT ref,body FROM proactive_work w JOIN proactive_subjects s USING(trial_id,ref)
-      WHERE trial_id=%s AND active AND NOT note?'paused' AND kind='monitor' AND status IN ('approved','proposed')
+      WHERE trial_id=%s AND NOT w.withheld AND active AND NOT note?'paused' AND kind='monitor' AND status IN ('approved','proposed')
       UNION SELECT ref,record->>'title' FROM proactive_subjects WHERE trial_id=%s AND active
         AND NOT note?'paused' AND record->>'kind'='topic'""",
         (tid, tid),
@@ -150,39 +151,43 @@ def local_news(cur, tid):
     return count
 
 
-def visible(cur, tid, refs):
+def denied_subjects(cur, tid, refs):
     """Verify current graph access again on reads, replay and before publishing."""
     if not refs:
-        return
+        return set()
     cur.execute(
         """WITH origins AS MATERIALIZED (
-        SELECT coalesce((s.record->>'node')::bigint,o.node_id) node_id
+        SELECT s.ref,coalesce((s.record->>'node')::bigint,o.node_id) node_id
         FROM proactive_subjects s LEFT JOIN graph_node_origins o ON o.relation=CASE s.record->>'kind'
           WHEN 'project' THEN 'intelligence_projects' WHEN 'task' THEN 'todos'
           WHEN 'proposal' THEN 'intelligence_proposals' WHEN 'birthday' THEN 'contacts'
           WHEN 'event' THEN 'events' WHEN 'topic' THEN 'news_topics' END
           AND o.row_key=jsonb_build_array(substr(s.ref,strpos(s.ref,':')+1))
         WHERE s.trial_id=%s AND s.ref=ANY(%s) AND s.record->>'kind'<>'arrival'
-    ) SELECT EXISTS(SELECT node_id FROM origins EXCEPT SELECT node_id FROM graph_readable_roots(
-          ARRAY(SELECT node_id FROM origins WHERE node_id IS NOT NULL))) AS denied""",
+    ) SELECT ref FROM origins LEFT JOIN graph_readable_roots(
+          ARRAY(SELECT node_id FROM origins WHERE node_id IS NOT NULL)) g USING(node_id)
+          WHERE g.node_id IS NULL""",
         (tid, list(refs)),
     )
-    if cur.fetchone()["denied"]:
-        raise HTTPException(409, "The evidence has changed. Refresh subjects before continuing.")
+    return {r["ref"] for r in cur.fetchall()}
 
 
-def readable(cur, tid):
-    if not evidence.inputs_readable(cur, tid):
-        raise HTTPException(
-            409, "Some supporting evidence is no longer available. Start a fresh trial."
-        )
+class SubjectUnavailable(HTTPException):
+    def __init__(self, refs):
+        self.refs = refs
+        super().__init__(409, "The evidence has changed. Refresh subjects before continuing.")
 
 
-def trial(cur, owner, tid, lock=False):
-    row = trials.read_trial(cur, owner, tid, lock=lock)
+def visible(cur, tid, refs):
+    if denied := denied_subjects(cur, tid, refs):
+        raise SubjectUnavailable(denied)
+
+
+def trial(cur, owner, tid, *, writable=False):
+    row = trials.read_trial(cur, owner, tid, lock=True)
     if not row["state"].get("proactive"):
         raise HTTPException(404, "Trial not found")
-    if lock and row["stopped_at"]:
+    if writable and row["stopped_at"]:
         raise HTTPException(409, "This trial has stopped.")
     return row
 
@@ -195,10 +200,12 @@ def summary(cur, tid):
         count(*) FILTER(WHERE result->>'route'='smart') smart,
         count(*) FILTER(WHERE finished_at IS NULL AND attempts>0) retrying,
         extract(epoch FROM now()-min(created_at) FILTER(WHERE finished_at IS NULL AND due<=now()))::int oldest_seconds
-      FROM proactive_jobs WHERE trial_id=%s""",
+      FROM proactive_jobs WHERE trial_id=%s AND NOT withheld""",
         (tid,),
     )
     counts = cur.fetchone()
+    cur.execute("SELECT count(*) n FROM proactive_work WHERE trial_id=%s AND withheld", (tid,))
+    counts["withheld"] = cur.fetchone()["n"]
     cur.execute(
         """SELECT count(*) FILTER(WHERE outcome IS NULL) n,count(*) FILTER(WHERE outcome='failed') failed
           FROM project_brief_arrivals WHERE trial_id=%s AND (outcome IS NULL OR outcome='failed')""",
@@ -211,57 +218,74 @@ def summary(cur, tid):
 def feed(owner, tid, before=None, ref=None, offset=0, search=""):
     with session(owner) as cur:
         row = trial(cur, owner, tid)
-        readable(cur, tid)
-        cur.execute(
-            """SELECT ref,record,note,correction,version,review_at,count(*) OVER() AS total
-           FROM proactive_subjects WHERE trial_id=%s AND active
-             AND (strpos(lower(record->>'title'),lower(%s))>0 OR ref=%s)
-           ORDER BY (ref=%s) DESC,(note?'text') DESC,(record->>'kind'='project') DESC,record->>'day',record->>'kind',ref LIMIT 40 OFFSET %s""",
-            (tid, search, ref, ref, offset),
-        )
-        subjects = cur.fetchall()
-        cur.execute(
-            """SELECT w.id,w.ref,w.kind,w.title,w.body,w.basis,w.links,w.version,w.status,w.pinned,
-           w.updated_at,w.search_at,w.presentation,s.record->>'title' subject,
-           CASE WHEN w.presentation->>'form'='offer_checklist' AND NOT w.pinned AND w.status='ready'
-             AND s.active AND NOT s.note?'paused' THEN coalesce((
-               SELECT CASE WHEN j.finished_at IS NULL THEN 'pending'
-                  WHEN j.result?'error' THEN 'failed' ELSE 'declined' END
-               FROM proactive_jobs j WHERE j.trial_id=w.trial_id AND j.payload?'checklist'
-                  AND j.payload->>'checklist'=w.id::text
-                  AND j.payload->'request'->'opportunity'->>'target_version'=w.version::text
-               ORDER BY j.id DESC LIMIT 1),'available') END checklist
-           FROM proactive_work w
-           JOIN proactive_subjects s USING(trial_id,ref)
-           WHERE w.trial_id=%s AND (s.active OR w.pinned OR EXISTS(SELECT FROM proactive_subjects x WHERE
-              x.trial_id=w.trial_id AND x.ref=ANY(w.links) AND x.active))
-           ORDER BY updated_at DESC""",
-            (tid,),
-        )
-        work = cur.fetchall()
-        cur.execute(
-            """SELECT j.id,j.ref,j.trigger_kind,j.attempts,j.created_at,j.finished_at,j.result,
-            j.payload->'hint' hint,j.payload->'incoming' incoming,j.payload->'replay' replay,
-            s.record->>'title' subject FROM proactive_jobs j LEFT JOIN proactive_subjects s USING(trial_id,ref)
-            WHERE j.trial_id=%s AND (%s::bigint IS NULL OR j.id<%s) AND (%s::text IS NULL OR j.ref=%s)
-            AND (j.finished_at IS NOT NULL OR j.attempts>0) ORDER BY j.id DESC LIMIT 41""",
-            (tid, before, before, ref, ref),
-        )
-        history = cur.fetchall()
-        refs = {x["ref"] for x in [*subjects, *history, *work] if x["ref"]}
-        for entry in [*(x["note"] for x in subjects), *(x["result"] or {} for x in history), *work]:
-            refs.update(pin["subject"] for pin in entry.get("basis", []) if pin.get("subject"))
-        visible(cur, tid, refs)
-        return {
-            "captured": row["state"].get("captured"),
-            "working": row["working"],
-            "stopped": row["stopped_at"],
-            "subjects": subjects,
-            "work": work,
-            "history": history[:40],
-            "more": len(history) > 40,
-            "counts": summary(cur, tid),
-        }
+        recovery.recover(cur, tid, "feed")
+        # A removed subject can also appear on older pages and linked cards.
+        # If a page fails, check the remaining records together, then reread once.
+        try:
+            return _page(cur, tid, row, before, ref, offset, search)
+        except SubjectUnavailable as exc:
+            cur.execute(
+                "SELECT ref FROM proactive_subjects WHERE trial_id=%s AND NOT record?'unavailable'",
+                (tid,),
+            )
+            denied = denied_subjects(cur, tid, [x["ref"] for x in cur.fetchall()])
+            recovery.recover(cur, tid, "subjects", denied | exc.refs)
+            return _page(cur, tid, row, before, ref, offset, search)
+
+
+def _page(cur, tid, row, before, ref, offset, search):
+    cur.execute(
+        """SELECT ref,record,note,correction,version,review_at,count(*) OVER() AS total
+       FROM proactive_subjects WHERE trial_id=%s AND active
+         AND (strpos(lower(record->>'title'),lower(%s))>0 OR ref=%s)
+       ORDER BY (ref=%s) DESC,(note?'text') DESC,(record->>'kind'='project') DESC,record->>'day',record->>'kind',ref LIMIT 40 OFFSET %s""",
+        (tid, search, ref, ref, offset),
+    )
+    subjects = cur.fetchall()
+    cur.execute(
+        """SELECT w.id,w.ref,w.kind,w.title,w.body,w.basis,w.links,w.version,w.status,w.pinned,
+       w.updated_at,w.search_at,w.presentation,s.record->>'title' subject,
+       CASE WHEN w.presentation->>'form'='offer_checklist' AND NOT w.pinned AND w.status='ready'
+         AND s.active AND NOT s.note?'paused' THEN coalesce((
+           SELECT CASE WHEN j.finished_at IS NULL THEN 'pending'
+              WHEN j.result?'error' THEN 'failed' ELSE 'declined' END
+           FROM proactive_jobs j WHERE j.trial_id=w.trial_id AND NOT j.withheld AND j.payload?'checklist'
+              AND j.payload->>'checklist'=w.id::text
+              AND j.payload->'request'->'opportunity'->>'target_version'=w.version::text
+           ORDER BY j.id DESC LIMIT 1),'available') END checklist
+       FROM proactive_work w
+       JOIN proactive_subjects s USING(trial_id,ref)
+       WHERE w.trial_id=%s AND NOT w.withheld AND (s.active OR w.pinned OR EXISTS(SELECT FROM proactive_subjects x WHERE
+          x.trial_id=w.trial_id AND x.ref=ANY(w.links) AND x.active))
+       ORDER BY updated_at DESC""",
+        (tid,),
+    )
+    work = cur.fetchall()
+    cur.execute(
+        """SELECT j.id,j.ref,j.trigger_kind,j.attempts,j.created_at,j.finished_at,j.result,
+        j.payload->'hint' hint,j.payload->'incoming' incoming,j.payload->'replay' replay,
+        s.record->>'title' subject FROM proactive_jobs j LEFT JOIN proactive_subjects s USING(trial_id,ref)
+        WHERE j.trial_id=%s AND NOT j.withheld AND (%s::bigint IS NULL OR j.id<%s) AND (%s::text IS NULL OR j.ref=%s)
+        AND (j.finished_at IS NOT NULL OR j.attempts>0) ORDER BY j.id DESC LIMIT 41""",
+        (tid, before, before, ref, ref),
+    )
+    history = cur.fetchall()
+    refs = {x["ref"] for x in [*subjects, *history, *work] if x["ref"]}
+    for card in work:
+        refs.update(card["links"])
+    for entry in [*(x["note"] for x in subjects), *(x["result"] or {} for x in history), *work]:
+        refs.update(pin["subject"] for pin in entry.get("basis", []) if pin.get("subject"))
+    visible(cur, tid, refs)
+    return {
+        "captured": row["state"].get("captured"),
+        "working": row["working"],
+        "stopped": row["stopped_at"],
+        "subjects": subjects,
+        "work": work,
+        "history": history[:40],
+        "more": len(history) > 40,
+        "counts": summary(cur, tid),
+    }
 
 
 def request_checklist(cur, tid, w):
@@ -310,13 +334,14 @@ def request_checklist(cur, tid, w):
                 "evidence": w["basis"],
             },
         },
+        input_refs=w["input_refs"],
     )
 
 
 def change(owner, tid, cmd):
     with session(owner) as cur:
-        trial(cur, owner, tid, True)
-        readable(cur, tid)
+        trial(cur, owner, tid, writable=True)
+        recovery.recover(cur, tid, "control")
         action = cmd.action
         if action == "retry":
             cur.execute(
@@ -325,7 +350,7 @@ def change(owner, tid, cmd):
             )
             cur.execute(
                 """UPDATE proactive_jobs SET finished_at=NULL,attempts=0,due=now(),result=NULL
-                WHERE trial_id=%s AND result?'error' AND NOT result?'retried'""",
+                WHERE trial_id=%s AND NOT withheld AND result?'error' AND NOT result?'retried'""",
                 (tid,),
             )
         elif action == "refresh":
@@ -338,7 +363,7 @@ def change(owner, tid, cmd):
         elif action == "exclude":
             cur.execute(
                 """SELECT ref,payload->'incoming' packet FROM proactive_jobs
-                WHERE trial_id=%s AND id=%s AND trigger_kind='arrival' AND finished_at IS NOT NULL""",
+                WHERE trial_id=%s AND NOT withheld AND id=%s AND trigger_kind='arrival' AND finished_at IS NOT NULL""",
                 (tid, cmd.job),
             )
             match = cur.fetchone()
@@ -355,7 +380,7 @@ def change(owner, tid, cmd):
             )
             cur.execute(
                 """UPDATE proactive_work SET status='retired',search_at=NULL,version=version+1,updated_at=now()
-                WHERE trial_id=%s AND ref=%s AND NOT pinned AND basis @> %s""",
+                WHERE trial_id=%s AND NOT withheld AND ref=%s AND NOT pinned AND basis @> %s""",
                 (tid, ref, pin),
             )
             cur.execute(
@@ -365,7 +390,7 @@ def change(owner, tid, cmd):
             enqueue(cur, tid, ref, "correction")
         elif action == "replay":
             cur.execute(
-                "SELECT * FROM proactive_jobs WHERE trial_id=%s AND id=%s AND finished_at IS NOT NULL",
+                "SELECT * FROM proactive_jobs WHERE trial_id=%s AND NOT withheld AND id=%s AND finished_at IS NOT NULL",
                 (tid, cmd.job),
             )
             job = cur.fetchone()
@@ -384,6 +409,7 @@ def change(owner, tid, cmd):
                     job["ref"],
                     job["trigger_kind"],
                     {**job["payload"], "replay": job["id"]},
+                    input_refs=job["input_refs"],
                 )
         elif action in {"correct", "pause", "check"}:
             cur.execute(
@@ -407,14 +433,14 @@ def change(owner, tid, cmd):
             if action == "pause":
                 cur.execute(
                     """UPDATE proactive_work SET status='proposed',search_at=NULL,version=version+1
-                      WHERE trial_id=%s AND ref=%s AND status='approved'""",
+                      WHERE trial_id=%s AND NOT withheld AND ref=%s AND status='approved'""",
                     (tid, cmd.ref),
                 )
             if action != "pause":
                 enqueue(cur, tid, cmd.ref, "correction" if action == "correct" else "manual")
         else:
             cur.execute(
-                "SELECT * FROM proactive_work WHERE trial_id=%s AND id=%s AND version=%s FOR UPDATE",
+                "SELECT * FROM proactive_work WHERE trial_id=%s AND NOT withheld AND id=%s AND version=%s FOR UPDATE",
                 (tid, cmd.work, cmd.version),
             )
             w = cur.fetchone()

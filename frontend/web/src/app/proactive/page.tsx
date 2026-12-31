@@ -421,6 +421,7 @@ export default function Page() {
   const [tab, setTab] = useState<Tab>("Prepared");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [loadError, setLoadError] = useState("");
   const [loaded, setLoaded] = useState(false);
   const [rev, refresh] = useState(0);
   const [query, setQuery] = useState("");
@@ -434,6 +435,7 @@ export default function Page() {
     setParams({});
     setQuery("");
     setError("");
+    setLoadError("");
   }
   useEffect(() => {
     let live = true;
@@ -467,11 +469,14 @@ export default function Page() {
           endpoint + "/" + id + "/view",
           params,
         );
-        if (live) setFeed(data);
+        if (live) {
+          setFeed(data);
+          setLoadError("");
+        }
       } catch (e) {
         if (live) {
           setFeed(undefined);
-          setError(e instanceof Error ? e.message : "Couldn’t refresh.");
+          setLoadError(e instanceof Error ? e.message : "Couldn’t refresh.");
         }
       } finally {
         if (!stopped && live) timer = setTimeout(load, 15000);
@@ -595,12 +600,13 @@ export default function Page() {
           )}
         </div>
       </header>
-      {error && (
+      {(error || loadError) && (
         <p role="alert">
-          {error}{" "}
+          {error || loadError}{" "}
           <button
             onClick={() => {
               setError("");
+              setLoadError("");
               refresh((x) => x + 1);
             }}
           >
@@ -654,6 +660,12 @@ export default function Page() {
                 </div>
               ))}
             </div>
+            {c.withheld > 0 && (
+              <small>
+                {c.withheld === 1 ? "1 suggestion is" : `${c.withheld} suggestions are`}{" "}
+                hidden because some supporting evidence is unavailable.
+              </small>
+            )}
             {!stopped && (c.failed > 0 || c.inbox_failed > 0) && (
               <button disabled={busy} onClick={() => send("retry")}>
                 Retry failures

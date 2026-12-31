@@ -12,6 +12,7 @@ import llm_admission
 import news_feeds
 import proactive as store
 import proactive_model as model
+import proactive_recovery as recovery
 import project_brief_evidence as evidence
 import project_brief_trials as trials
 import work_decisions
@@ -57,7 +58,7 @@ def reply_subjects(cur, tid, parent):
         """SELECT ref FROM proactive_subjects WHERE trial_id=%s AND active AND NOT note?'paused'
         AND record->>'kind'<>'proposal' AND NOT coalesce(note->'excluded','[]') ? %s
         AND (ref=%s OR record->'citations' @> %s OR proactive_source_refs(note->'basis') @> %s::text[]
-             OR ref IN (SELECT w.ref FROM proactive_work w WHERE w.trial_id=%s AND proactive_source_refs(w.basis) @> %s::text[]))""",
+             OR ref IN (SELECT w.ref FROM proactive_work w WHERE w.trial_id=%s AND NOT w.withheld AND proactive_source_refs(w.basis) @> %s::text[]))""",
         (
             tid,
             parent_ref,
@@ -175,7 +176,7 @@ def route(cur, t, arrival):
                 "[work_resolution] stage=route lane=trial explicit_reply=true candidates=%d",
                 len(targets),
             )
-        evidence.remember_inputs(cur, tid, [packet, *context])
+        recovery.remember(cur, tid, [packet, *context])
         for ref, hint in targets.items():
             store.enqueue(
                 cur, tid, ref, "arrival", {"incoming": packet, "context": context, "hint": hint}
@@ -339,7 +340,7 @@ def related_work(cur, tid, record, pins, target=None):
     cur.execute(
         """SELECT id::text,title,kind,status,pinned,left(body,500) body,version,links,proactive_source_refs(basis) AS sources,
           jsonb_path_query_array(basis,'$[*].subject') AS cited
-        FROM proactive_work w WHERE trial_id=%s AND (
+        FROM proactive_work w WHERE trial_id=%s AND NOT withheld AND (
           id=%s OR proactive_source_refs(basis) && %s::text[] OR links && %s OR
           ref IN (SELECT ref FROM proactive_subjects WHERE trial_id=%s AND record->>'root'=ANY(%s)))
         ORDER BY (id IS NOT DISTINCT FROM %s::uuid) DESC,
@@ -457,7 +458,7 @@ def writing_context(cur, t, j, s):
         return None
     if p.get("checklist"):
         cur.execute(
-            """SELECT 1 FROM proactive_work WHERE trial_id=%s AND id=%s AND version=%s
+            """SELECT 1 FROM proactive_work WHERE trial_id=%s AND NOT withheld AND id=%s AND version=%s
             AND status='ready' AND NOT pinned AND presentation->>'form'='offer_checklist'""",
             (tid, p["checklist"], op["target_version"]),
         )
@@ -533,10 +534,24 @@ def context(cur, t, j, s):
     return data, packets, links
 
 
+def current_job(cur, t, j):
+    current = locked(cur, t)
+    if not current or current["version"] != t["version"]:
+        return False
+    if recovery.recover(cur, t["trial_id"], "load"):
+        return False
+    cur.execute(
+        "SELECT 1 FROM proactive_jobs WHERE trial_id=%s AND id=%s AND NOT withheld AND finished_at IS NULL",
+        (t["trial_id"], j["id"]),
+    )
+    return bool(cur.fetchone())
+
+
 def load(t, j):
     tid, ref, kind, p = t["trial_id"], j["ref"], j["trigger_kind"], j["payload"]
     with store.session(t["owner_email"]) as cur:
-        store.readable(cur, tid)
+        if not current_job(cur, t, j):
+            return None
         cur.execute("SELECT * FROM proactive_subjects WHERE trial_id=%s AND ref=%s", (tid, ref))
         s = cur.fetchone()
         if (not s["active"] and not p.get("hint", {}).get("standalone")) or s["note"].get("paused"):
@@ -549,14 +564,20 @@ def load(t, j):
         store.visible(cur, tid, [ref])
         if kind == "search":
             cur.execute(
-                """SELECT body,kind,seen FROM proactive_work WHERE trial_id=%s AND id=%s
+                """SELECT body,kind,seen FROM proactive_work WHERE trial_id=%s AND NOT withheld AND id=%s
                 AND status='approved' AND version=%s""",
                 (tid, p["id"], p["version"]),
             )
             return cur.fetchone()
-        if kind == "write":
-            return writing_context(cur, t, j, s)
-        return context(cur, t, j, s)
+        arg = writing_context(cur, t, j, s) if kind == "write" else context(cur, t, j, s)
+        if arg:
+            request = arg[0]
+            refs = recovery.references(request["evidence"])
+            refs.update(j["input_refs"] or [])
+            if request.get("prior"):
+                refs.update(s["note_refs"] or [])
+            j["input_refs"] = sorted(refs)
+        return arg
 
 
 def discover(search):
@@ -584,7 +605,8 @@ def screen(t, j):
     if j["trigger_kind"] != "initial" or not j["ref"].startswith("knowledge:") or j["payload"]:
         return None
     with store.session(t["owner_email"]) as cur:
-        store.readable(cur, t["trial_id"])
+        if not current_job(cur, t, j):
+            return None
         cur.execute(
             """SELECT j.id,s.ref,s.record FROM proactive_jobs j JOIN proactive_subjects s USING(trial_id,ref)
           WHERE j.trial_id=%s AND j.trigger_kind='initial' AND j.finished_at IS NULL AND j.payload='{}'
@@ -700,7 +722,7 @@ def save_work(cur, j, op, body, basis, presentation=None):
     if target:
         cur.execute(
             """SELECT * FROM proactive_work WHERE trial_id=%s AND id=%s
-            AND NOT pinned AND status IN ('ready','proposed','approved') AND version=%s""",
+            AND NOT withheld AND NOT pinned AND status IN ('ready','proposed','approved') AND version=%s""",
             (tid, target, op["target_version"]),
         )
         old = cur.fetchone()
@@ -717,17 +739,17 @@ def save_work(cur, j, op, body, basis, presentation=None):
             return False
     links = list(dict.fromkeys([ref, *op["links"]]))
     cur.execute(
-        """SELECT id FROM proactive_work WHERE trial_id=%s AND kind=%s AND links && %s
+        """SELECT id FROM proactive_work WHERE trial_id=%s AND NOT withheld AND kind=%s AND links && %s
         AND (lower(title)=lower(%s) OR lower(body)=lower(%s)) AND (%s::uuid IS NULL OR id<>%s) LIMIT 1""",
         (tid, kind, links, op["title"], body, target, target),
     )
     if cur.fetchone():
         return False
     cur.execute(
-        """INSERT INTO proactive_work(trial_id,id,ref,kind,title,body,links,basis,status,presentation)
-        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        """INSERT INTO proactive_work(trial_id,id,ref,kind,title,body,links,basis,status,presentation,input_refs)
+        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
         ON CONFLICT(trial_id,id) DO UPDATE SET title=excluded.title,body=excluded.body,basis=excluded.basis,presentation=excluded.presentation,
-           updated_at=now(),version=proactive_work.version+1,
+           updated_at=now(),version=proactive_work.version+1,input_refs=excluded.input_refs,
            links=ARRAY(SELECT DISTINCT unnest(proactive_work.links||excluded.links))""",
         (
             tid,
@@ -740,6 +762,7 @@ def save_work(cur, j, op, body, basis, presentation=None):
             Jsonb(basis),
             status,
             Jsonb(presentation or {}),
+            j["input_refs"],
         ),
     )
     return True
@@ -790,9 +813,6 @@ def apply(cur, t, j, out):
             }
     if kind == "write":
         packets = out.pop("packets")
-        evidence.remember_inputs(cur, tid, packets)
-        if packets:
-            store.readable(cur, tid)
         out["turns"] = len(packets)
         if out.get("saved") is False:
             return out
@@ -809,11 +829,8 @@ def apply(cur, t, j, out):
             out.update(outcome="duplicate_or_protected", reason="Existing work kept.")
         return out
     request = out.pop("request")
-    packets = out.pop("packets")
+    out.pop("packets")
     links = out.pop("links")
-    evidence.remember_inputs(cur, tid, packets)
-    if packets:
-        store.readable(cur, tid)
     hours = out.get("hours") or (24 if request["evidence"][0].get("day") else 168)
     now = datetime.fromisoformat(request["now"])
     next_review = now + timedelta(hours=hours)
@@ -830,10 +847,18 @@ def apply(cur, t, j, out):
     if out.get("note"):
         note.update(text=out["note"], basis=out["basis"])
     cur.execute(
-        """UPDATE proactive_subjects SET note=note||%s,
+        """UPDATE proactive_subjects SET note=note||%s,note_refs=CASE WHEN %s THEN %s ELSE note_refs END,
         review_at=%s,active=active OR %s,version=version+1
         WHERE trial_id=%s AND ref=%s RETURNING version""",
-        (Jsonb(note), next_review, bool(out.get("basis")), tid, ref),
+        (
+            Jsonb(note),
+            bool(out.get("note")),
+            j["input_refs"],
+            next_review,
+            bool(out.get("basis")),
+            tid,
+            ref,
+        ),
     )
     version = cur.fetchone()["version"]
     for op in out.get("actions", []):
@@ -857,6 +882,7 @@ def apply(cur, t, j, out):
                     "request": {**request, "opportunity": op},
                     "intake_vote": work_decisions.signal(out),
                 },
+                input_refs=j["input_refs"],
             )
         else:
             op["saved"] = save_work(cur, j, op, op["query"], op["basis"])
@@ -911,7 +937,9 @@ def tick():
             current = locked(cur, t)
             if not current:
                 return True
-            if current["version"] != t["version"] and j["trigger_kind"] != "search":
+            if current["version"] != t["version"] and (
+                j["trigger_kind"] != "search" or out.get("skip")
+            ):
                 release(cur, t)
                 return True
             if "screened" in out:
@@ -919,7 +947,10 @@ def tick():
                 release(cur, t)
                 return True
             if j["trigger_kind"] != "refresh":
-                store.readable(cur, t["trial_id"])
+                recovery.remember(cur, t["trial_id"], out.get("packets", []))
+                if recovery.recover(cur, t["trial_id"], "save"):
+                    release(cur, t)
+                    return True
             if j["ref"] and not out.get("skip"):
                 req = out.get("request", j["payload"].get("request", {}))
                 store.visible(
@@ -933,8 +964,8 @@ def tick():
             result = apply(cur, t, j, out)
             result["elapsed_ms"] = round((time.monotonic() - started) * 1000)
             cur.execute(
-                "UPDATE proactive_jobs SET finished_at=now(),result=%s WHERE id=%s",
-                (Jsonb(result), j["id"]),
+                "UPDATE proactive_jobs SET finished_at=now(),result=%s,input_refs=%s WHERE id=%s",
+                (Jsonb(result), j["input_refs"], j["id"]),
             )
             release(cur, t)
             cur.execute(
@@ -976,6 +1007,14 @@ def tick():
             result.get("outcome"),
             result.get("turns"),
         )
+    except store.SubjectUnavailable as exc:
+        # A stale subject in a related card must not strand the current job.
+        with store.session(t["owner_email"]) as cur:
+            if locked(cur, t):
+                denied = store.denied_subjects(cur, t["trial_id"], exc.refs)
+                if denied:
+                    recovery.recover(cur, t["trial_id"], stage, denied)
+                release(cur, t)
     except llm_admission.BackgroundDeferred as exc:
         with store.session(t["owner_email"]) as cur:
             release(cur, t, exc.delay)
@@ -1003,7 +1042,7 @@ def tick():
                     cur.execute(
                         """UPDATE proactive_jobs SET attempts=attempts+1,result=%s,
                         due=now()+make_interval(secs=>%s),finished_at=CASE WHEN %s THEN NULL ELSE now() END
-                        WHERE id=%s""",
+                        WHERE id=%s AND NOT withheld""",
                         (
                             Jsonb({"stage": stage, "error": detail}),
                             min(600, 15 * (j["attempts"] + 1)),

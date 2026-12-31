@@ -262,7 +262,146 @@ def exercise_proactive(owner, other):
             change(action="replay", job=feed()["history"][0]["id"])
             assert worker.tick()
             assert feed()["history"][0]["replay"]
+            exercise_recovery(owner, tid, arrival, card, change, feed)
             project_brief_trials.control(owner, tid, "stop")
             assert not worker.tick()
     finally:
         project_brief_trials.control(owner, tid, "delete")
+
+
+def exercise_recovery(owner, tid, arrival, card, change, feed):
+    """Simulate a legacy trial losing a grant while it has a pending review."""
+    from fastapi import HTTPException
+    from psycopg.types.json import Jsonb
+
+    import db
+    import proactive
+    import proactive_worker as worker
+
+    packet = arrival["incoming"]
+    node = packet["node_id"]
+    ref = card["ref"]
+    pin = {"ref": packet["ref"], "text": "Hidden sample"}
+    with proactive.session(owner) as cur:
+        cur.execute(
+            """UPDATE proactive_work SET pinned=true,body='Private edit',input_refs=NULL,basis=%s
+               WHERE trial_id=%s AND id=%s""",
+            (Jsonb([pin]), tid, card["id"]),
+        )
+        cur.execute(
+            """UPDATE proactive_subjects SET note=note||%s,note_refs=NULL WHERE trial_id=%s AND ref=%s""",
+            (Jsonb({"text": "Private note", "basis": [pin]}), tid, ref),
+        )
+        proactive.enqueue(cur, tid, ref, "write", {"request": {"evidence": [pin]}})
+        proactive.enqueue(cur, tid, ref, "manual")
+    with db.get_conn() as conn:
+        grant = conn.execute(
+            "DELETE FROM graph_read_grants WHERE node_id=%s RETURNING audience_scope", (node,)
+        ).fetchone()["audience_scope"]
+        conn.commit()
+    try:
+        # A page read repairs the existing trial and schedules no duplicate work.
+        for _ in range(2):
+            page = feed()
+            assert page["counts"]["withheld"] == 1
+            assert page["counts"]["pending"] == 1
+            assert all(x["id"] != arrival["id"] for x in page["history"])
+            assert any(x["kind"] == "monitor" for x in page["work"])
+            item = next(x for x in page["subjects"] if x["ref"] == ref)
+            assert "text" not in item["note"] and item["correction"] == "Already sent"
+        try:
+            change(action="replay", job=arrival["id"])
+            raise AssertionError("Replayed blocked context")
+        except HTTPException as exc:
+            assert exc.status_code == 409
+        with proactive.session(owner) as cur:
+            cur.execute(
+                "SELECT pinned,body FROM proactive_work WHERE id=%s AND withheld", (card["id"],)
+            )
+            assert cur.fetchone() == {"pinned": True, "body": "Private edit"}
+            cur.execute(
+                "SELECT withheld_reason FROM project_brief_inputs WHERE trial_id=%s AND node_id=%s",
+                (tid, node),
+            )
+            assert cur.fetchone()["withheld_reason"] == "source_access"
+        assert worker.tick()
+        assert feed()["history"][0]["trigger_kind"] == "manual"
+        assert feed()["counts"]["failed"] == 0
+    finally:
+        with db.get_conn() as conn:
+            conn.execute("INSERT INTO graph_read_grants VALUES(%s,%s)", (node, grant))
+            conn.commit()
+
+    # Withdraw access to the underlying record between inference and publish.
+    with proactive.session(owner) as cur:
+        proactive.recovery.remember(cur, tid, [packet])
+        proactive.enqueue(cur, tid, ref, "manual")
+        cur.execute(
+            "SELECT object_id FROM graph_structure WHERE basis_id=%s AND predicate='SOURCE_RECORD'",
+            (node,),
+        )
+        dependency = cur.fetchone()["object_id"]
+    grants = []
+
+    def revoke_during_review(t, j):
+        assert j["ref"] == ref and t["trial_id"] == tid
+        with db.get_conn() as conn:
+            grants.extend(
+                conn.execute(
+                    "DELETE FROM graph_read_grants WHERE node_id=%s RETURNING audience_scope",
+                    (dependency,),
+                ).fetchall()
+            )
+            conn.commit()
+        return {"skip": True, "reason": "Stale result"}
+
+    try:
+        with patch.object(worker, "run", side_effect=revoke_during_review):
+            assert worker.tick()
+        assert grants
+        with proactive.session(owner) as cur:
+            cur.execute(
+                "SELECT withheld_reason,withheld_dependency FROM project_brief_inputs WHERE trial_id=%s AND node_id=%s",
+                (tid, node),
+            )
+            assert cur.fetchone() == {
+                "withheld_reason": "dependency_access",
+                "withheld_dependency": dependency,
+            }
+        assert all((j["result"] or {}).get("reason") != "Stale result" for j in feed()["history"])
+        assert worker.tick()
+        assert feed()["counts"]["failed"] == 0
+    finally:
+        with db.get_conn() as conn:
+            for g in grants:
+                conn.execute(
+                    "INSERT INTO graph_read_grants VALUES(%s,%s)", (dependency, g["audience_scope"])
+                )
+            conn.commit()
+
+    # Context-only turns have no source_id. An old arrival can still point
+    # to one after its origin is gone. Recover without opening the page.
+    with proactive.session(owner) as cur:
+        missing = {"node_id": -1, "ref": "context:missing", "context_only": True}
+        proactive.recovery.remember(cur, tid, [missing])
+        proactive.enqueue(cur, tid, ref, "arrival", {"context": [missing]})
+        proactive.enqueue(cur, tid, ref, "write", {"request": {"evidence": [missing]}})
+    with patch.object(worker.model, "write") as writer:
+        assert worker.tick()
+        writer.assert_not_called()
+    page = feed()
+    assert page["counts"]["pending"] == 1
+    assert page["counts"]["failed"] == 0
+    assert worker.tick()
+    assert feed()["counts"]["pending"] == 0
+
+    # A missing canonical subject uses a different visibility check.
+    with proactive.session(owner) as cur:
+        cur.execute(
+            """INSERT INTO proactive_subjects(trial_id,ref,record)
+               VALUES(%s,'task:missing','{"kind":"task","title":"Missing item"}')""",
+            (tid,),
+        )
+    page = feed()
+    assert all(x["ref"] != "task:missing" for x in page["subjects"])
+    assert any(x["kind"] == "monitor" for x in page["work"])

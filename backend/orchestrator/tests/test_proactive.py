@@ -487,3 +487,52 @@ def test_smart_timing_keeps_both_inputs_and_outputs_private(monkeypatch, caplog)
     assert offline.call_args.kwargs["sensitive_payload"]
     assert "stage=smart operation=Assessment evidence=1" in caplog.text
     assert "PRIVATE-" not in caplog.text
+
+
+def test_recovery_tracks_context_and_nested_citations_without_text():
+    assert worker.recovery.references(
+        [
+            {"subject": "task:one", "citations": [{"source_id": 41, "quote": "private"}]},
+            {"ref": "source:41", "title": "private"},
+            {"ref": "context:77", "context_only": True, "text": "private"},
+            {"url": "https://example.invalid/", "text": "private"},
+        ]
+    ) == {"task:one", "source:41", "context:77"}
+
+
+def test_missing_owner_scope_cannot_quarantine_or_expose_data(monkeypatch, caplog):
+    from fastapi import HTTPException
+
+    cur = Mock()
+    cur.fetchone.return_value = {"ok": False}
+    check = Mock()
+    monkeypatch.setattr(worker.recovery, "unavailable", check)
+    with pytest.raises(HTTPException) as exc:
+        worker.recovery.recover(cur, "private-trial", "feed")
+    assert exc.value.status_code == 409
+    check.assert_not_called()
+    cur.execute.assert_called_once()
+    assert "reason=owner_scope" in caplog.text and "private-trial" not in caplog.text
+
+
+def test_recovery_logs_denial_categories_without_identifiers(monkeypatch, caplog):
+    cur = Mock()
+    cur.fetchone.return_value = {"ok": True, "stopped_at": None}
+    cur.fetchall.return_value = []
+    cur.rowcount = 0
+    denied = [
+        {
+            "node_id": 923456,
+            "source_id": 856789,
+            "dependency": 765432,
+            "kind": "message",
+            "reason": "merged_message",
+            "dependency_kind": "message",
+        }
+    ]
+    monkeypatch.setattr(worker.recovery, "unavailable", lambda *_: denied)
+    assert worker.recovery.recover(cur, "private-trial", "load")
+    assert "stage=load reason=merged_message kind=message" in caplog.text
+    assert "evidence_recovery stage=load invalid_inputs=1" in caplog.text
+    for secret in ("private-trial", "923456", "856789", "765432"):
+        assert secret not in caplog.text
