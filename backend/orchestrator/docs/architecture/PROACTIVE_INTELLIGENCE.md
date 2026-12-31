@@ -24,6 +24,38 @@ draft or a decision when the action itself is outside granted authority.
 scheduled preparation, evidence changes and opt-in research. The existing live
 intelligence worker remains independent.
 
+## Shared evidence and decisions
+
+`work_resolution.py` follows a specific request across owner-readable graph
+edges. Given up to 12 original source revisions it retrieves candidates from
+explicit replies, current saved-answer citations, proposal resolution evidence
+and completion evidence on tasks that are still completed. It follows the
+citations back to originals and returns at most 12 candidates. A citation for
+an older revision cannot silently turn into evidence from a newer one. A
+shared project, person or topic can suggest where to look. A change to a
+record does not imply that every commitment mentioned in it has changed.
+
+`work_decisions.py` asks the configured decision model independent, bounded
+questions. Each consumer chooses the relevant questions about material change,
+resolution, the owner's next action, added value and duplication. For example,
+the owner has already asked for a review. Rewording that request adds nothing
+even if the question is open. An answer can settle the question while leaving
+a separate obligation to implement the result.
+
+The controller owns the consequences of each assessment.
+
+| Consumer | Evidence required for a change |
+| --- | --- |
+| Saved question | The original exchange and a direct, later reply by the other speaker, with current version and visibility checks. A withdrawn answer can reopen the question. |
+| New or pending proposal | Current citations, a later qualified actor or a linked original document, and the existing verification rules. If the cheaper model sees a settled request while scheduled review leaves the task open or uncertain, a direct assignee message can trigger an additional independent completion check. |
+| Accepted task | The original manual-edit, assignee, actionability, time and version guards plus verified delivery. Document review retains its existing read-only default. |
+| Private trial | Settling or reopening needs two dated, current original sources. Retirement also needs the matching unprotected card and version. A separate opportunity still needs a benefit for the owner. |
+
+The cheaper model cannot close live work. Its votes on saved answers and
+completion verification are measured alongside the independent primary
+review. Only the trial uses confident votes to skip reviews. The trial never
+writes back to the live graph. There is no global closed flag for a topic.
+
 ## What exists today
 
 [Scheduled intelligence](SCHEDULED_INTELLIGENCE.md) reviews current sources at

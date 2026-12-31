@@ -44,11 +44,17 @@ def exercise_proactive(owner, other):
             )
         with (
             patch.object(model, "quick", return_value={"vote": "review", "confidence": 0.99}),
+            patch.object(model.routing, "adapter", return_value=None),
             patch.object(model, "muse") as muse,
         ):
 
             def plan(action):
                 return model.Assessment(
+                    owner="owner",
+                    value="useful",
+                    resolution="unchanged",
+                    request_index=None,
+                    proof_index=None,
                     relevant=True,
                     reason="Preparation needed",
                     note="Sample requested",
@@ -69,13 +75,118 @@ def exercise_proactive(owner, other):
 
             muse.side_effect = [
                 plan("prepare"),
-                model.Artifact(text="Sample draft", evidence=[0]),
+                model.Artifact(
+                    title="Compare",
+                    summary="Compare materials",
+                    form="offer_checklist",
+                    recipients=[],
+                    text="",
+                    evidence=[0],
+                ),
+                model.Review(
+                    actor="owner",
+                    voice="private",
+                    audience="private",
+                    contribution="new_step",
+                    outcome="new",
+                    existing=None,
+                    evidence=[0],
+                ),
+                model.Artifact(
+                    title="Compare",
+                    summary="Compare materials",
+                    form="checklist",
+                    recipients=[],
+                    text="- Review materials",
+                    evidence=[0],
+                ),
+                model.Review(
+                    actor="owner",
+                    voice="private",
+                    audience="private",
+                    contribution="usable_preparation",
+                    outcome="material_update",
+                    existing=0,
+                    evidence=[0],
+                ),
                 plan("monitor"),
             ]
             assert worker.tick()
             assert worker.tick()
-            assert feed()["work"][0]["body"] == "Sample draft"
+            card = feed()["work"][0]
+            assert card["body"] == "Compare materials" and card["checklist"] == "available"
+            for _ in range(2):
+                change(action="checklist", work=card["id"], version=card["version"])
+            assert feed()["work"][0]["checklist"] == "pending"
             with proactive.session(owner) as cur:
+                cur.execute(
+                    """SELECT * FROM proactive_jobs WHERE trial_id=%s AND payload?'checklist'
+                       AND finished_at IS NULL""",
+                    (tid,),
+                )
+                (job,) = cur.fetchall()
+                cur.execute(
+                    "SELECT * FROM proactive_subjects WHERE trial_id=%s AND ref=%s",
+                    (tid, card["ref"]),
+                )
+                subject = cur.fetchone()
+                for pinned, status, version in [
+                    (True, "ready", 1),
+                    (False, "dismissed", 1),
+                    (False, "ready", 2),
+                ]:
+                    with cur.connection.transaction(force_rollback=True):
+                        cur.execute(
+                            "UPDATE proactive_work SET pinned=%s,status=%s,version=%s WHERE trial_id=%s AND id=%s",
+                            (pinned, status, version, tid, card["id"]),
+                        )
+                        assert worker.writing_context(cur, {"trial_id": tid}, job, subject) is None
+            assert worker.tick()
+            (second,) = feed()["work"]
+            assert second["body"] == "- Review materials" and second["id"] == card["id"]
+            assert second["checklist"] is None and feed()["counts"]["pending"] == 0
+            with proactive.session(owner) as cur:
+                # The workspace rehearsal has a user correction after the original request.
+                cur.execute("""SELECT source_id FROM intelligence_sources WHERE kind='chat'
+                    AND owner_email=graph_session_owner() AND payload->>'text'='Prepare the synthetic handover.'""")
+                source = cur.fetchone()["source_id"]
+                citation = [{"citations": [{"source_id": source}]}]
+                replies = worker.turns(cur, citation, [])
+                assert len(replies) == 2 and replies[-1]["passages"] == ["Use the blue revision."]
+                assert worker.turns(cur, citation, [replies[-1]["ref"]]) == replies[:1]
+                from psycopg.types.json import Jsonb
+
+                from work_resolution import current_pair
+
+                pair = [source, replies[-1]["source_id"]]
+                assert current_pair(cur, owner, pair)
+                assert not current_pair(cur, other, pair)
+                with cur.connection.transaction(force_rollback=True):
+                    cur.execute("SELECT set_config('brain.intelligence_write','on',true)")
+                    cur.execute("UPDATE todos SET status='completed' WHERE todo_id='trial-test'")
+                    for kind, revision in [
+                        ("created", source),
+                        ("completed", replies[-1]["source_id"]),
+                    ]:
+                        cur.execute(
+                            "SELECT graph_add_task_action('trial-test',%s,%s)",
+                            (kind, Jsonb([{"source_id": revision}])),
+                        )
+                    matched = worker.resolution_packets(cur, owner, citation, [])
+                    assert [x["ref"] for x in matched] == [replies[-1]["ref"]]
+                    assert not worker.resolution_packets(cur, owner, citation, [replies[-1]["ref"]])
+                    assert not worker.resolution_packets(cur, other, citation, [])
+
+                cur.execute(
+                    "UPDATE proactive_work SET basis=%s WHERE trial_id=%s AND id=%s",
+                    (Jsonb(citation), tid, card["id"]),
+                )
+                assert "task:trial-test" in worker.reply_subjects(cur, tid, {"source_id": source})
+                assert not worker.reply_subjects(cur, tid, {"source_id": -1})
+                sibling = worker.related_work(
+                    cur, tid, {"id": "other"}, [{"ref": replies[0]["ref"]}]
+                )
+                assert len(sibling) == 1 and sibling[0]["id"] == str(card["id"])
                 cur.execute(
                     "UPDATE proactive_subjects SET review_at=now() WHERE trial_id=%s AND ref='task:trial-test'",
                     (tid,),
@@ -98,6 +209,11 @@ def exercise_proactive(owner, other):
             assert feed()["work"][0]["search_at"]
             muse.side_effect = [
                 model.Assessment(
+                    owner="owner",
+                    value="useful",
+                    resolution="unchanged",
+                    request_index=None,
+                    proof_index=None,
                     relevant=False,
                     reason="No impact",
                     note="",
@@ -117,6 +233,11 @@ def exercise_proactive(owner, other):
             project_brief_trials.dispatch_arrivals()
             muse.side_effect = None
             muse.return_value = model.Assessment(
+                owner="owner",
+                value="useful",
+                resolution="unchanged",
+                request_index=None,
+                proof_index=None,
                 relevant=False,
                 reason="No changes",
                 note="",

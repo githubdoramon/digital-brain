@@ -4,7 +4,7 @@ Open **Proactive Brain** at `/proactive`. Stop any previous project trial first.
 Start once per owner, in the browser timezone, and close the page. The existing
 project brief worker services the trial. A stopped trial retains its private history
 until deleted. Stopping invalidates the lease. A request already in flight can
-finish but cannot publish. Migration 0156 is required.
+finish but cannot publish. Apply migrations through 0157. Existing trials continue with their saved work intact.
 
 ## Durable flow
 
@@ -15,19 +15,23 @@ finish but cannot publish. Migration 0156 is required.
    an independent review. Pending proposals supply context only. A record
    leaving the selection is suspended without assuming completion.
 2. Current arrivals are routed by identity, prior evidence, membership and
-   indexed term overlap. Direct links are retained alongside up to five text
+   indexed term overlap. An explicit reply can reach subjects and cards
+   citing the parent even when no words match. Direct links are retained alongside up to five text
    candidates. Weak matches also get a standalone assessment. Historical
    imports and identical meeting updates cannot trigger new assignments.
    Project reviews read the existing bounded project evidence package.
    The controller checks owner access, trial lease and version, and citation
    indexes. Related subjects can share an artifact. One review can fail or
    be replayed independently.
-3. The configured OpenChoice adapter screens routine work. Only a quiet
-   result scoring at least 0.95 can skip further analysis. Standalone
-   background knowledge can be screened eight records at a time. Ambiguity,
-   missing scores, adapter failure and actionable cases go to the configured
-   smart model. Project initialization, corrections, changes, discoveries
-   and explicit reviews use the smart model directly. Writing is a separate
+3. [Shared work decisions](PROACTIVE_INTELLIGENCE.md#shared-evidence-and-decisions)
+   separate new information, resolution, who acts and preparation value.
+   Compare against existing work for duplicate or changed outcomes. OpenChoice
+   can screen up to four independent background subjects at once. Large batches
+   split before sending. A single input over 12,000 bytes, a missing score,
+   uncertainty, an adapter error or any score below 0.95 requires smart review.
+   Only unchanged subjects with no owner intervention or useful preparation
+   can skip intake. Project initialization, corrections, changes, discoveries
+   and explicit reviews go directly to the smart model. Writing is a separate
    background job. There is no model-facing mutation tool.
 4. The next review follows the model's suggested delay or defaults to a day
    for dated items and a week otherwise. Dated reviews also consider the
@@ -44,6 +48,47 @@ finish but cannot publish. Migration 0156 is required.
    The configured model gateways receive private context as in brief reviews.
    Pausing a subject requires reapproval of its searches.
 
+## What reaches the owner
+
+- The writer can decline an opportunity. It receives the owner's contact name
+  and aliases, task assignment, source direction, corrections and existing
+  work. Up to three cited message or chat revisions bring in the first
+  three and latest three later turns each, in message time order. Absence of
+  a reply in this sample cannot justify a reminder.
+- At write time, refresh up to 20 related cards, prioritizing the update
+  target and shared source revisions ahead of other work in the same group.
+  Include dismissed and pinned cards. Sharing a source or project is a
+  retrieval hint. Separate outcomes from one meeting can warrant separate work.
+- The worker retrieves original graph evidence at intake and refreshes it at
+  write time. It can include up to eight records from direct links and up to
+  two related projects combined. Changes to the specific underlying issue
+  need citations for the request and its later answer or correction. A single
+  source cannot serve as both. A retirement must match an original citation
+  of the target. Manual edits, pins and dismissals remain protected.
+- The cheaper model can withhold a new card when all scores reach 0.95,
+  the candidate repeats evidence, the outcome duplicates existing work and
+  resolution is unchanged. This shortcut never edits an existing item or
+  handles a requested checklist. Otherwise a second smart-model pass reviews a proposed card for the owner's role,
+  sender, audience, fresh reason, supporting evidence and duplicate outcomes.
+  It separately judges what the card adds beyond its cited content. An open
+  question can remain open while a paraphrase of that question is withheld.
+  Exact copies of cited passages are blocked regardless of sender. A useful
+  transformation such as a checklist can reuse existing facts.
+  Only a new outcome or a material revision of the exact selected card can
+  pass. The controller checks cited indexes, the named recipient list against
+  the owner and the target's status and version. Unknown owner identity
+  suppresses outbound drafts. No message is sent.
+- Show a short summary and keep the artifact and citations separate. Copy
+  copies the artifact alone when present. **Create checklist** queues a
+  private revision of an offered card using the original evidence. An edit
+  pins the card and clears the generated presentation. New and historical
+  artifacts can be expanded inside the card.
+- A missing incoming citation blocks the arrival's effects and records
+  `uncited_arrival` for review or replay. The completion log includes the
+  outcome code and number of conversation turns retrieved. Inspect the
+  private activity view for evidence and compare false positives and misses
+  before changing the quick-review confidence threshold.
+
 ## Evaluation and recovery
 
 - Inspect **Following** to correct or pause a subject. **Wrong subject**
@@ -59,6 +104,21 @@ finish but cannot publish. Migration 0156 is required.
   after three attempts. Refresh keeps retrying. **Retry failures** includes
   inbox failures. Evidence removal can invalidate the trial under the
   existing brief erasure rules. If access is lost, stop and start fresh.
+- Filter system logs for `[work_resolution]` to inspect lookup yield by
+  evidence path, time spent, explicit reply routing, stale proof and committed
+  results. Lookup counts describe candidates, not verified completions.
+- Filter `[work_decision]` by stage. `vote` records selected labels, scores
+  and routing reasons, with batch timing on `batch`. `smart` separates
+  successful assessment, writing and review latency. `compare` records
+  independent review and agreement where the labels are comparable.
+  The trial routes eligible jobs whose ID is divisible by 20 to a blind
+  second opinion (`quiet_audit` or `duplicate_audit`). Check the fraction
+  of audited skips where Muse proposed work and whether it survived
+  `publish`. Compare `feedback` actions such as useful, dismissal, edit
+  or checklist request by original score and route. Published outcomes
+  and feedback carry the relevant labels without requiring user, source
+  or conversation identifiers. The audit sample can be small. Model agreement
+  measures consistency, and a dismissal alone does not establish error.
 - Filter system logs for `[proactive]` and `[top_of_mind]`. Compare due
   counts, oldest age, fan-out, screening rates, stage, attempt, latency,
   SQLSTATE and validation category. The inbox counts unprocessed source

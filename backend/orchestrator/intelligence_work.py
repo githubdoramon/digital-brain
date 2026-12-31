@@ -1,20 +1,18 @@
 """Review a proposed commitment against original evidence before it reaches the queue."""
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime
 from typing import Literal
 from zoneinfo import ZoneInfo
 
-from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field
 
-import graph_associations as graph_assoc
-import graph_projects
 import intelligence_work_feedback as feedback
 import intelligence_work_roles as roles
+import work_decisions
 from evidence_quotes import source_quote
 from intelligence_context import fit_payload, json_for, request_limits
-from intelligence_conversation import actor_matches
 from llm_helpers import build_json_schema_response_format, call_llm_json
+from work_resolution import resolution_supported
 
 
 class Citation(BaseModel):
@@ -525,7 +523,7 @@ def _review(finding, batch, context, *, now, owner, trace):
         },
     }
     schema = WorkDecision.model_json_schema()
-    system = REVIEW_PROMPT
+    system = work_decisions.RULES + "\n" + REVIEW_PROMPT
     if finding["assignee_kind"] in {"contact", "identity"}:
         schema["properties"]["decision"]["enum"].remove("owner_task")
         system += (
@@ -539,6 +537,17 @@ def _review(finding, batch, context, *, now, owner, trace):
     vote = None
     if len(fitted["context"]["lookback"]) == len(records):
         vote = roles.opinion(finding, rows.values(), context.get("direct_conversations", []))
+    assessment = None
+    if any(row["source_id"] not in original_ids for row in rows.values()):
+        assessment = work_decisions.inspect(
+            "pending" if finding.get("proposal_id") else "proposal",
+            {
+                "request": payload["candidate"],
+                "evidence": records,
+                "existing": payload["context"]["tasks"],
+            },
+            ("resolution", "owner", "duplicate"),
+        )
     result = WorkDecision.model_validate(
         call_llm_json(
             json_for(fitted),
@@ -553,6 +562,23 @@ def _review(finding, batch, context, *, now, owner, trace):
         )
     )
     primary = result.decision
+    if assessment:
+        # A conflicting signal can request verification. It cannot expire a proposal.
+        trace["check_resolution"] = assessment["axes"].get("resolution") == "settled"
+        work_decisions.compare(
+            "pending" if finding.get("proposal_id") else "proposal",
+            assessment,
+            primary,
+            resolution="settled" if primary in {"resolved", "cancelled"} else None,
+            owner={"owner_task": "owner", "tracked_dependency": "other", "irrelevant": "none"}.get(
+                primary
+            ),
+            duplicate="duplicate"
+            if primary == "duplicate"
+            else "distinct"
+            if primary == "owner_task"
+            else None,
+        )
     result = check_dependency_stake(result, finding, fitted)
     route = roles.route(vote, result.decision)
     trace.update(feedback.prediction(vote, primary, route))
@@ -762,86 +788,3 @@ ambiguous evidence return completed=false and citation=null."""
         "quote": quote,
     }
     return proof
-
-
-def confirmed_document_resolution(cur, owner, finding, rows):
-    import intelligence
-
-    proof = finding.get("document_resolution")
-    if not proof:
-        return False
-    doc = next((r for r in rows if r["source_id"] == proof["source_id"]), None)
-    if not doc or not intelligence._current(cur, doc, owner):
-        return False
-    request_ids = {e["source_id"] for e in finding["evidence"]}
-    requests = [r for r in rows if r["source_id"] in request_ids]
-    resolved = {**finding, "work_basis": "resolved", "review_evidence": [proof]}
-    return resolution_supported(cur, owner, resolved, [doc], requests)
-
-
-def resolution_supported(cur, owner, finding, proof_rows, request_rows):
-    """Recheck what the cited later source can establish, independently of model wording."""
-    proof = finding["review_evidence"][0]
-    row = next((r for r in proof_rows if r["source_id"] == proof["source_id"]), None)
-    if not row or not request_rows:
-        return False
-    p = row["payload"]
-    request_rows = [r for r in request_rows if r["source_id"] != proof["source_id"]]
-    stamps = [r["payload"].get("sent_at") for r in request_rows]
-    if not p.get("sent_at") or not stamps or not all(stamps):
-        return False
-    stamp = datetime.fromisoformat(p["sent_at"])
-    if stamp > datetime.now(timezone.utc) or stamp <= max(
-        datetime.fromisoformat(s) for s in stamps
-    ):
-        return False
-    if row["kind"] == "document":
-        if finding["work_basis"] != "resolved":
-            return False
-        # A document retrieved on title similarity can belong to a different engagement.
-        # Require a current relationship to the original request or its assigned project.
-        anchors = []
-        contacts = set()
-        for request in request_rows:
-            data = request["payload"]
-            kind, ident = request["kind"], request["entity_id"]
-            if kind == "message":
-                kind, ident = "conversation", data.get("conversation_id")
-            elif kind == "chat":
-                kind, ident = "thread", data.get("thread_id")
-            anchors.append({"kind": kind, "record_id": ident})
-            contacts.update(data.get("confirmed_contact_ids", []))
-            if data.get("contact_id"):
-                contacts.add(data["contact_id"])
-        if finding.get("assignee_kind") == "contact":
-            contacts.add(finding["assignee_ref"])
-        cur.execute(
-            f"""SELECT 1 FROM {graph_projects.LINKS} doc JOIN intelligence_projects p USING(project_id)
-                WHERE p.user_email=%s AND doc.document_id=%s AND (p.project_id=%s OR EXISTS (
-                    SELECT 1 FROM {graph_projects.LINKS} src JOIN jsonb_to_recordset(%s)
-                    AS a(kind text,record_id text) USING(kind,record_id)
-                    WHERE src.project_id=p.project_id)) FOR SHARE OF p""",
-            (owner, row["entity_id"], finding.get("project_id"), Jsonb(anchors)),
-        )
-        if cur.fetchone():
-            return True
-        cur.execute(
-            f"SELECT 1 FROM {graph_assoc.DOCUMENT_CONTACTS} WHERE document_id=%s AND contact_id=ANY(%s) FOR SHARE",
-            (row["entity_id"], sorted(contacts)),
-        )
-        return cur.fetchone() is not None
-    if row["kind"] != "message" or p.get("forwarded", True):
-        return False
-    same_thread = [
-        r for r in request_rows if p.get("conversation_id") == r["payload"].get("conversation_id")
-    ]
-    if not same_thread:
-        return False
-    if finding["work_basis"] == "cancelled" and any(
-        p.get("identity_id") and p["identity_id"] == r["payload"].get("identity_id")
-        for r in same_thread
-    ):
-        return True
-    return actor_matches(
-        cur, finding, {"outgoing": p.get("outgoing"), "sender_identity_id": p.get("identity_id")}
-    )

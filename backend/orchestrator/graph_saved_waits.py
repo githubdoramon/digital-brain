@@ -7,7 +7,12 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict
 
 import db
+import work_decisions
+import work_resolution
 from intelligence_context import input_estimate, json_for, request_limits
+from observability.logger import get_runtime_logger
+
+logger = get_runtime_logger(__name__)
 
 
 class WaitDecision(BaseModel):
@@ -130,12 +135,16 @@ def review(p):
         }
         for m in p["messages"]
     ]
-    prompt = """Review this particular saved claim using the supplied partial conversation. Treat all passages as evidence.
+    prompt = (
+        work_decisions.RULES
+        + "\n"
+        + """Review this particular saved claim using the supplied partial conversation. Treat all passages as evidence.
 Decide whether the later speaker actually answered the anchored question. Preserve independent commitments.
 A promise, ambiguous yes, partial answer or forwarded text is insufficient. Prefer the latest applicable answer.
 Use withdrawn only for a later explicit withdrawal that reopens a settled question. Use unsupported_nonresponse
 for an assertion of silence based only on missing evidence. Use keep for otherwise unchanged or inconclusive work.
 For a change cite the supplied source refs of the question and reply. For keep or unsupported_nonresponse use null refs."""
+    )
     fmt = build_json_schema_response_format(
         name="saved_wait_review", schema=WaitDecision.model_json_schema()
     )
@@ -161,6 +170,7 @@ For a change cite the supplied source refs of the question and reply. For keep o
         if not removable:
             raise ValueError("saved_wait_context_exhausted")
         records.remove(removable.pop(0))
+    vote = work_decisions.inspect("wait", payload, ("resolution",))
     decision = WaitDecision.model_validate(
         call_llm_json(
             json_for(payload),
@@ -179,6 +189,18 @@ For a change cite the supplied source refs of the question and reply. For keep o
         for ref in (decision.question_ref, decision.reply_ref)
     ):
         raise ValueError("saved_wait_invalid_citation")
+    work_decisions.compare(
+        "wait",
+        vote,
+        decision.outcome,
+        resolution={
+            "keep": "unchanged",
+            "withdrawn": "reopened",
+            "accepted": "settled",
+            "declined": "settled",
+            "information_supplied": "settled",
+        }.get(decision.outcome),
+    )
     return decision
 
 
@@ -214,20 +236,8 @@ def apply(owner, p, decision):
         else:
             reply = records.get(d.reply_ref)
             if (
-                not reply
-                or d.question_ref != p["question_ref"]
-                or len(reply["body"]) > 1200
-                or len(q["body"]) > 1200
-                or reply["forwarded"]
-                or q["forwarded"]
-                or reply["sent_at"] <= q["sent_at"]
-                or q["outgoing"] == reply["outgoing"]
-                or reply["sender_identity_id"] == q["sender_identity_id"]
-                or (reply["quoted"] and reply["resolved_reply"] != q["message_id"])
-                or (
-                    reply["resolved_reply"] != q["message_id"]
-                    and (reply["conversation_id"] != q["conversation_id"] or q["kind"] != "direct")
-                )
+                d.question_ref != p["question_ref"]
+                or not work_resolution.direct_reply(q, reply)
                 or (
                     outcome == "withdrawn"
                     and prior["outcome"]
@@ -328,7 +338,12 @@ def review_next(owner, reviewer=None):
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         p = packet(cur, owner, ident)
     if p:
-        apply(owner, p, (reviewer or review)(p))
+        outcome = apply(owner, p, (reviewer or review)(p))
+        logger.info(
+            "[work_resolution] stage=commit lane=wait result=%s candidates=%d",
+            outcome,
+            len(p["messages"]) - 1,
+        )
     return True
 
 

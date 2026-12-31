@@ -7,6 +7,7 @@ import graph_associations as graph_assoc
 import graph_knowledge
 import graph_projects
 import graph_tasks
+import work_resolution
 from db import CHAT_MESSAGES
 from evidence_provenance import is_app_generated
 from observability import learning_activity
@@ -275,9 +276,9 @@ def original_sources(cur, owner, records, current, *, query, chunk_size, limit=2
         return []
     learning_activity.execute(
         cur, "context_original_sources",
-        """SELECT s.*,r.project_id FROM ROWS FROM (
-            jsonb_to_recordset(%s) AS (kind text,id text,project_id text)
-        ) WITH ORDINALITY AS r(kind,id,project_id,rank)
+        """SELECT s.*,r.project_id,r.expected_source FROM ROWS FROM (
+            jsonb_to_recordset(%s) AS (kind text,id text,project_id text,expected_source bigint)
+        ) WITH ORDINALITY AS r(kind,id,project_id,expected_source,rank)
         CROSS JOIN LATERAL (SELECT * FROM intelligence_sources
             WHERE kind=r.kind AND entity_id=r.id AND (owner_email IS NULL OR owner_email=%s)
             ORDER BY source_id DESC LIMIT 1) s
@@ -289,7 +290,8 @@ def original_sources(cur, owner, records, current, *, query, chunk_size, limit=2
     for row in cur.fetchall():
         p = row["payload"]
         if (
-            row["source_id"] in seen
+            (row.get("expected_source") and row["expected_source"] != row["source_id"])
+            or row["source_id"] in seen
             or p.get("deleted")
             or p.get("excluded")
             or is_app_generated(row)
@@ -464,7 +466,8 @@ def expand(
         if e.get("kind") and e.get("entity_id")
     )
     priority = [{"kind": "message", "id": m["message_id"]} for m in lookback[:6]]
-    records = priority + records + [{"kind": r["kind"], "id": r["id"]} for r in related]
+    resolutions = work_resolution.related_sources(cur, owner, [r["source_id"] for r in batch])
+    records = resolutions + priority + records + [{"kind": r["kind"], "id": r["id"]} for r in related]
     records += [{"kind": "message", "id": m["message_id"]} for m in lookback[6:18]]
     graph_sources = original_sources(
         cur, owner, records, current, query=query, chunk_size=chunk_size

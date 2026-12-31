@@ -14,6 +14,8 @@ import proactive as store
 import proactive_model as model
 import project_brief_evidence as evidence
 import project_brief_trials as trials
+import work_decisions
+import work_resolution
 from observability.logger import get_runtime_logger
 
 logger = get_runtime_logger(__name__)
@@ -49,6 +51,26 @@ def superseded(cur, packet):
     return cur.fetchone()["newer"]
 
 
+def reply_subjects(cur, tid, parent):
+    parent_ref = f"source:{parent['source_id']}"
+    cur.execute(
+        """SELECT ref FROM proactive_subjects WHERE trial_id=%s AND active AND NOT note?'paused'
+        AND record->>'kind'<>'proposal' AND NOT coalesce(note->'excluded','[]') ? %s
+        AND (ref=%s OR record->'citations' @> %s OR proactive_source_refs(note->'basis') @> %s::text[]
+             OR ref IN (SELECT w.ref FROM proactive_work w WHERE w.trial_id=%s AND proactive_source_refs(w.basis) @> %s::text[]))""",
+        (
+            tid,
+            parent_ref,
+            parent_ref,
+            Jsonb([{"source_id": parent["source_id"]}]),
+            [parent_ref],
+            tid,
+            [parent_ref],
+        ),
+    )
+    return [x["ref"] for x in cur.fetchall()]
+
+
 def route(cur, t, arrival):
     tid = t["trial_id"]
     packet, context = evidence.arrival_context(
@@ -81,6 +103,23 @@ def route(cur, t, arrival):
             f"{packet['kind']}:{packet['entity_id']}",
             *("project:" + p for p in packet.get("linked_projects", [])),
         ]
+        parent = (
+            work_resolution.reply_parent(cur, t["owner_email"], packet["source_id"])
+            if packet["kind"] == "message"
+            else None
+        )
+        if parent:
+            parent_ref = f"source:{parent['source_id']}"
+            direct.extend(reply_subjects(cur, tid, parent))
+            if not any(x["ref"] == parent_ref for x in context):
+                cur.execute(
+                    f"""{evidence.SOURCE_NODES} WHERE s.source_id=%s AND s.owner_email=graph_session_owner()
+                    AND {evidence.READABLE.format(node="o.node_id")}""",
+                    (parent["source_id"],),
+                )
+                original = cur.fetchone()
+                if original and evidence.usable(original):
+                    context = [*context, evidence.source_packet(original)]
         cur.execute(
             """SELECT ref,terms,note->'links' links,note->'basis' basis FROM proactive_subjects
             WHERE trial_id=%s AND active AND NOT note?'paused' AND record->>'kind'<>'proposal'
@@ -97,13 +136,9 @@ def route(cur, t, arrival):
         )
         for s in cur.fetchall():
             ref = s["ref"]
-            linked = (
-                ref == packet["ref"]
-                or ref == f"{packet['kind']}:{packet['entity_id']}"
-                or (
-                    [membership, container] in (s["links"] or [])
-                    or ref in {"project:" + p for p in packet.get("linked_projects", [])}
-                )
+            linked = ref in direct or (
+                [membership, container] in (s["links"] or [])
+                or ref in {"project:" + p for p in packet.get("linked_projects", [])}
             )
             known = any(
                 p.get("container") == container or p.get("entity_id") == packet["entity_id"]
@@ -135,6 +170,11 @@ def route(cur, t, arrival):
                 (tid, ref, Jsonb(record)),
             )
             targets[ref] = {"standalone": True}
+        if parent:
+            logger.info(
+                "[work_resolution] stage=route lane=trial explicit_reply=true candidates=%d",
+                len(targets),
+            )
         evidence.remember_inputs(cur, tid, [packet, *context])
         for ref, hint in targets.items():
             store.enqueue(
@@ -220,6 +260,17 @@ def record_pin(r):
             )
             if r.get(k) is not None
         },
+        **(
+            {
+                "assignee": "owner"
+                if "self" in r.get("subjects", [])
+                else "other"
+                if any(x.startswith(("contact:", "identity:")) for x in r.get("subjects", []))
+                else "unknown"
+            }
+            if r["kind"] == "task"
+            else {}
+        ),
         "citations": r.get("citations", [])[:3],
     }
 
@@ -233,6 +284,7 @@ def excerpt(packet):
                 "title",
                 "kind",
                 "speaker",
+                "forwarded",
                 "context_only",
                 "occurred_at",
                 "container",
@@ -241,8 +293,193 @@ def excerpt(packet):
             )
             if k in packet
         },
+        **(
+            {"speaker": "owner"}
+            if packet["kind"] == "chat" and not packet.get("context_only")
+            else {}
+        ),
         "text": "\n".join(packet["passages"])[:1250],
     }
+
+
+def owner_names(cur):
+    cur.execute("""SELECT display_name,aliases FROM contacts
+        WHERE EXISTS(SELECT FROM unnest(emails) addr WHERE lower(addr)=lower(graph_session_owner()))""")
+    return list(
+        dict.fromkeys(
+            name
+            for row in cur.fetchall()
+            for name in [row["display_name"], *(row["aliases"] or [])]
+            if name
+        )
+    )
+
+
+def sources(pins):
+    ids = {}
+    for pin in pins:
+        ref = pin.get("ref", "")
+        if ref.startswith("source:") and ref[7:].isdigit():
+            ids[int(ref[7:])] = None
+        for c in pin.get("citations", []):
+            if c.get("source_id"):
+                ids[int(c["source_id"])] = None
+    return list(ids)
+
+
+def related_work(cur, tid, record, pins, target=None):
+    # Sibling claims can be learned separately from one message. Rank by
+    # original source before shared project, never by title similarity.
+    ref = record["id"]
+    refs = {ref, record.get("root", ref)}
+    refs.update(x for x in record.get("subjects", []) if x.startswith(("project:", "event:")))
+    refs.update(x["subject"] for x in pins if x.get("subject"))
+    refs = list(refs)
+    source_refs = [f"source:{i}" for i in sources(pins)]
+    cur.execute(
+        """SELECT id::text,title,kind,status,pinned,left(body,500) body,version,links,proactive_source_refs(basis) AS sources,
+          jsonb_path_query_array(basis,'$[*].subject') AS cited
+        FROM proactive_work w WHERE trial_id=%s AND (
+          id=%s OR proactive_source_refs(basis) && %s::text[] OR links && %s OR
+          ref IN (SELECT ref FROM proactive_subjects WHERE trial_id=%s AND record->>'root'=ANY(%s)))
+        ORDER BY (id IS NOT DISTINCT FROM %s::uuid) DESC,
+          (proactive_source_refs(basis) && %s::text[]) DESC,(ref=%s) DESC,updated_at DESC,id LIMIT 20""",
+        (tid, target, source_refs, refs, tid, refs, target, source_refs, ref),
+    )
+    works = cur.fetchall()
+    visible = set()
+    for w in works:
+        visible.update(w.pop("links"))
+        visible.update(w.pop("cited"))
+    store.visible(cur, tid, visible)
+    return works
+
+
+def turns(cur, basis, excluded):
+    # The next few replies and the most recent turns can settle an old
+    # request. Use message time, including on out-of-order imports.
+    ids = sources(basis)[:3]
+    if not ids:
+        return []
+    cur.execute(
+        f"""WITH anchors AS MATERIALIZED (
+        SELECT source_id,kind,learning_context_id,learning_at FROM intelligence_sources
+        WHERE owner_email=graph_session_owner() AND source_id=ANY(%s)
+          AND kind IN ('message','chat') AND learning_context_id IS NOT NULL
+    ), relevant AS MATERIALIZED (
+        SELECT source_id FROM anchors UNION
+        SELECT next.source_id FROM anchors a CROSS JOIN LATERAL (
+            (SELECT source_id FROM intelligence_sources n
+             WHERE n.owner_email=graph_session_owner() AND n.kind=a.kind
+             AND n.learning_context_id=a.learning_context_id AND n.duplicate_of_source_id IS NULL
+             AND (n.learning_at,n.source_id)>(a.learning_at,a.source_id)
+             ORDER BY n.learning_at,n.source_id LIMIT 3)
+            UNION ALL
+            (SELECT source_id FROM intelligence_sources n
+             WHERE n.owner_email=graph_session_owner() AND n.kind=a.kind
+             AND n.learning_context_id=a.learning_context_id AND n.duplicate_of_source_id IS NULL
+             AND (n.learning_at,n.source_id)>(a.learning_at,a.source_id)
+             ORDER BY n.learning_at DESC,n.source_id DESC LIMIT 3)
+        ) next
+    )
+    {evidence.SOURCE_NODES} JOIN relevant USING(source_id)
+    WHERE s.owner_email=graph_session_owner() AND {evidence.READABLE.format(node="o.node_id")}
+    AND NOT EXISTS (SELECT FROM intelligence_sources newer WHERE newer.owner_email=s.owner_email
+         AND newer.kind=s.kind AND newer.entity_id=s.entity_id AND newer.source_id>s.source_id)
+    ORDER BY s.learning_at,s.source_id""",
+        (ids,),
+    )
+    return [
+        evidence.source_packet(row)
+        for row in cur.fetchall()
+        if evidence.usable(row) and f"source:{row['source_id']}" not in excluded
+    ]
+
+
+def resolution_packets(cur, owner, basis, excluded, record=None):
+    """Exact graph neighbors first, then other original sources in linked projects."""
+    import intelligence
+    import intelligence_graph
+
+    linked = work_resolution.related_sources(cur, owner, sources(basis))
+    projects = []
+    query = ""
+    if record:
+        query = intelligence._query(record.get("title") or "")
+        projects = [
+            {"project_id": ref.partition(":")[2]}
+            for ref in dict.fromkeys([record["id"], *record.get("subjects", [])])
+            if ref.startswith("project:")
+        ][:2]
+    if projects:
+        _, _, records = intelligence_graph.project_context(cur, owner, projects, query)
+        linked.extend(records)
+    if not linked:
+        return []
+    rows = intelligence_graph.original_sources(
+        cur,
+        owner,
+        linked,
+        lambda c, r, o: intelligence._current(c, r, o, lock=False),
+        query=query,
+        chunk_size=intelligence.CHUNK_SIZE,
+        limit=8,
+    )
+    ids = [
+        r["source_id"]
+        for r in rows
+        if evidence.usable(r) and f"source:{r['source_id']}" not in excluded
+    ]
+    if not ids:
+        return []
+    cur.execute(
+        f"""{evidence.SOURCE_NODES} WHERE s.source_id=ANY(%s) AND s.owner_email=graph_session_owner()
+        AND {evidence.READABLE.format(node="o.node_id")} ORDER BY array_position(%s::bigint[],s.source_id)""",
+        (ids, ids),
+    )
+    return [evidence.source_packet(row, query) for row in cur.fetchall()]
+
+
+def extend_evidence(pins, packets, more):
+    known = {pin.get("ref") for pin in pins}
+    for packet in more:
+        if packet["ref"] not in known:
+            known.add(packet["ref"])
+            pins.append(excerpt(packet))
+            packets.append(packet)
+
+
+def writing_context(cur, t, j, s):
+    tid, p = t["trial_id"], j["payload"]
+    req = p["request"].copy()
+    op = req["opportunity"]
+    if s["version"] != p["version"]:
+        return None
+    if p.get("checklist"):
+        cur.execute(
+            """SELECT 1 FROM proactive_work WHERE trial_id=%s AND id=%s AND version=%s
+            AND status='ready' AND NOT pinned AND presentation->>'form'='offer_checklist'""",
+            (tid, p["checklist"], op["target_version"]),
+        )
+        if not cur.fetchone():
+            return None
+    pins = list(req["evidence"])
+    store.visible(cur, tid, [x["subject"] for x in pins if x.get("subject")])
+    excluded = s["note"].get("excluded", [])
+    packets = []
+    extend_evidence(pins, packets, turns(cur, op["basis"], excluded))
+    extend_evidence(
+        pins, packets, resolution_packets(cur, t["owner_email"], op["basis"], excluded, s["record"])
+    )
+    # Refresh here, not just when planning. Other queued writes may have landed.
+    req.update(
+        work=related_work(cur, tid, s["record"], op["basis"], op["target"]),
+        owner_names=owner_names(cur),
+        evidence=pins,
+        requested_checklist=bool(p.get("checklist")),
+        now=datetime.now(ZoneInfo(t["state"]["zone"])).isoformat(),
+    )
+    return req, packets
 
 
 def context(cur, t, j, s):
@@ -279,19 +516,17 @@ def context(cur, t, j, s):
             :10
         ]
         pins.extend(excerpt(x) for x in packets)
-    cur.execute(
-        """SELECT id::text,title,kind,status,pinned,left(body,1200) body,version FROM proactive_work
-        WHERE trial_id=%s AND (ref=%s OR %s=ANY(links) OR ref=ANY(%s)) ORDER BY updated_at DESC LIMIT 10""",
-        (tid, ref, ref, [x["id"] for x in related]),
-    )
-    works = cur.fetchall()
+    anchors = [pins[0], *(pin for pin in pins if pin.get("ref"))]
+    extend_evidence(pins, packets, turns(cur, anchors, excluded))
+    extend_evidence(pins, packets, resolution_packets(cur, t["owner_email"], anchors, excluded))
     data = {
+        "work": related_work(cur, tid, r, pins),
+        "owner_names": owner_names(cur),
         "now": datetime.now(ZoneInfo(t["state"]["zone"])).isoformat(),
         "trigger": j["trigger_kind"],
         "subject": ref,
         "prior": s["note"].get("text", ""),
         "correction": s["correction"],
-        "work": works,
         "unconfirmed": [x["title"] for x in related if x["kind"] == "proposal"],
         "evidence": pins,
     }
@@ -320,12 +555,7 @@ def load(t, j):
             )
             return cur.fetchone()
         if kind == "write":
-            if s["version"] != p["version"]:
-                return None
-            store.visible(
-                cur, tid, [x["subject"] for x in p["request"]["evidence"] if x.get("subject")]
-            )
-            return p["request"]
+            return writing_context(cur, t, j, s)
         return context(cur, t, j, s)
 
 
@@ -360,26 +590,36 @@ def screen(t, j):
           WHERE j.trial_id=%s AND j.trigger_kind='initial' AND j.finished_at IS NULL AND j.payload='{}'
             AND j.due<=now() AND s.version=1 AND s.active AND s.record->>'section'='following'
             AND s.ref=s.record->>'root' AND s.record->>'kind'='knowledge'
-          ORDER BY j.id LIMIT 8""",
+          ORDER BY j.id LIMIT 4""",
             (t["trial_id"],),
         )
         rows = cur.fetchall()
         if len(rows) < 2 or rows[0]["id"] != j["id"]:
             return None
         store.visible(cur, t["trial_id"], [row["ref"] for row in rows])
-    decisions = model.screen([record_pin(row["record"]) for row in rows])
-    return {"screened": rows, "quiet": decisions}
+        # Do not silently drop a saved answer or a correction during inexpensive screening.
+        records = []
+        for row in rows:
+            pin = record_pin(row["record"])
+            pins = [pin]
+            packets = []
+            extend_evidence(pins, packets, turns(cur, [pin], []))
+            extend_evidence(pins, packets, resolution_packets(cur, t["owner_email"], [pin], []))
+            records.append({"evidence": pins, "subject": pin["subject"]})
+    decisions = model.screen(records)
+    return {"screened": rows, "votes": decisions}
 
 
 def save_screen(cur, t, out):
     rows = out["screened"]
     store.visible(cur, t["trial_id"], [row["ref"] for row in rows])
-    for i, row in enumerate(rows):
-        if i in out["quiet"]:
+    quiet = 0
+    for row, vote in zip(rows, out["votes"], strict=True):
+        if vote["route_reason"] == "quiet" and row["id"] % 20:
+            quiet += 1
             result = {
                 "route": "decision",
-                "vote": "quiet",
-                "confidence": out["quiet"][i],
+                **vote,
                 "reason": "No immediate work indicated by this standing subject.",
             }
             cur.execute(
@@ -393,13 +633,13 @@ def save_screen(cur, t, out):
         else:
             cur.execute(
                 "UPDATE proactive_jobs SET payload=%s WHERE id=%s",
-                (Jsonb({"screened": True}), row["id"]),
+                (Jsonb({"screened": True, "screen_vote": vote}), row["id"]),
             )
     logger.info(
         "[proactive] screening subjects=%d quiet=%d escalated=%d",
         len(rows),
-        len(out["quiet"]),
-        len(rows) - len(out["quiet"]),
+        quiet,
+        len(rows) - quiet,
     )
 
 
@@ -416,15 +656,24 @@ def run(t, j):
     if kind == "search":
         return discover(arg)
     if kind == "write":
-        return model.write(arg)
+        request, packets = arg
+        return {**model.write(request, audit=j["id"] % 20 == 0), "packets": packets}
     data, packets, links = arg
     force = (
         kind in {"manual", "correction", "discovery", "change"}
-        or j["payload"].get("screened")
+        or (j["payload"].get("screened") and not j["payload"].get("screen_vote"))
         or j["payload"].get("replay")
         or (kind == "initial" and data["evidence"][0]["kind"] == "project")
     )
-    result = model.assess(data, force)
+    try:
+        result = model.assess(
+            data,
+            force,
+            audit=j.get("id", 1) % 20 == 0,
+            screened=None if force else j["payload"].get("screen_vote"),
+        )
+    except model.UncitedArrival:
+        return {**model.silence("uncited_arrival"), "skip": True}
     if (
         kind == "arrival"
         and result.get("basis")
@@ -438,7 +687,7 @@ def run(t, j):
     return {**result, "request": data, "packets": packets, "links": links}
 
 
-def save_work(cur, j, op, body, basis):
+def save_work(cur, j, op, body, basis, presentation=None):
     tid, ref = j["trial_id"], j["ref"]
     target = op["target"]
     # Replaying a create must never overwrite a later edit or revive a dismissal.
@@ -475,12 +724,23 @@ def save_work(cur, j, op, body, basis):
     if cur.fetchone():
         return False
     cur.execute(
-        """INSERT INTO proactive_work(trial_id,id,ref,kind,title,body,links,basis,status)
-        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)
-        ON CONFLICT(trial_id,id) DO UPDATE SET title=excluded.title,body=excluded.body,basis=excluded.basis,
+        """INSERT INTO proactive_work(trial_id,id,ref,kind,title,body,links,basis,status,presentation)
+        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        ON CONFLICT(trial_id,id) DO UPDATE SET title=excluded.title,body=excluded.body,basis=excluded.basis,presentation=excluded.presentation,
            updated_at=now(),version=proactive_work.version+1,
            links=ARRAY(SELECT DISTINCT unnest(proactive_work.links||excluded.links))""",
-        (tid, target or op["id"], ref, kind, op["title"], body, links, Jsonb(basis), status),
+        (
+            tid,
+            target or op["id"],
+            ref,
+            kind,
+            op["title"],
+            body,
+            links,
+            Jsonb(basis),
+            status,
+            Jsonb(presentation or {}),
+        ),
     )
     return True
 
@@ -502,13 +762,52 @@ def apply(cur, t, j, out):
         if cur.rowcount and out["stories"]:
             store.enqueue(cur, tid, ref, "discovery", {"stories": out["stories"]})
         return {"stories": out["stories"], "found": len(out["stories"])}
+    if out.get("resolution_refs") and not work_resolution.current_pair(
+        cur, t["owner_email"], [int(ref.removeprefix("source:")) for ref in out["resolution_refs"]]
+    ):
+        logger.info("[work_resolution] stage=guard lane=trial result=stale_pair")
+        if kind != "manual":
+            store.enqueue(cur, tid, ref, "manual")
+        return {"skip": True, "outcome": "superseded", "reason": "The supporting evidence changed."}
+    if out.get("packets"):
+        cur.execute(
+            """SELECT EXISTS(SELECT FROM jsonb_to_recordset(%s) AS a(kind text, entity_id text,source_id bigint)
+            JOIN intelligence_sources newer ON newer.kind=a.kind AND newer.entity_id=a.entity_id
+            AND newer.owner_email=graph_session_owner() AND newer.source_id>a.source_id) AS stale""",
+            (
+                Jsonb(
+                    [{k: x[k] for k in ("kind", "entity_id", "source_id")} for x in out["packets"]]
+                ),
+            ),
+        )
+        if cur.fetchone()["stale"]:
+            if kind != "manual":
+                store.enqueue(cur, tid, ref, "manual")
+            return {
+                "skip": True,
+                "outcome": "superseded",
+                "reason": "Evidence changed during review.",
+            }
     if kind == "write":
-        op = p["request"]["opportunity"]
+        packets = out.pop("packets")
+        evidence.remember_inputs(cur, tid, packets)
+        if packets:
+            store.readable(cur, tid)
+        out["turns"] = len(packets)
+        if out.get("saved") is False:
+            return out
+        op = {**p["request"]["opportunity"], "title": out["title"]}
         for pin in op["basis"]:
             if pin not in out["basis"]:
                 out["basis"].append(pin)
-        saved = save_work(cur, j, op, out["text"], out["basis"])
-        return {**out, "saved": saved, "title": op["title"]}
+        out["presentation"]["decisions"] = {
+            "intake": work_decisions.signal(p.get("intake_vote")),
+            "candidate": work_decisions.signal(out.get("review_vote")),
+        }
+        out["saved"] = save_work(cur, j, op, out["text"], out["basis"], out["presentation"])
+        if not out["saved"]:
+            out.update(outcome="duplicate_or_protected", reason="Existing work kept.")
+        return out
     request = out.pop("request")
     packets = out.pop("packets")
     links = out.pop("links")
@@ -553,7 +852,11 @@ def apply(cur, t, j, out):
                 tid,
                 ref,
                 "write",
-                {"version": version, "request": {**request, "opportunity": op}},
+                {
+                    "version": version,
+                    "request": {**request, "opportunity": op},
+                    "intake_vote": work_decisions.signal(out),
+                },
             )
         else:
             op["saved"] = save_work(cur, j, op, op["query"], op["basis"])
@@ -640,8 +943,24 @@ def tick():
                 (t["trial_id"],),
             )
             counts = cur.fetchone()
+        if j["trigger_kind"] == "write":
+            logger.info(
+                "[work_decision] stage=publish saved=%s outcome=%s intake=%s candidate=%s elapsed_ms=%d",
+                result.get("saved", False),
+                result.get("outcome", "skipped"),
+                work_decisions.signal(j["payload"].get("intake_vote")),
+                work_decisions.signal(result.get("review_vote")),
+                result["elapsed_ms"],
+            )
+        elif result.get("resolution"):
+            logger.info(
+                "[work_resolution] stage=commit lane=trial result=%s proof_count=%d actions=%d",
+                result["resolution"],
+                len(result.get("resolution_refs", [])),
+                len(result.get("actions", [])),
+            )
         logger.info(
-            "[proactive] completed trigger=%s route=%s vote=%s score=%s opportunities=%d saved=%s found=%s elapsed_ms=%d pending=%d oldest_s=%s subjects=%s changed=%s",
+            "[proactive] completed trigger=%s route=%s vote=%s score=%s opportunities=%d saved=%s found=%s elapsed_ms=%d pending=%d oldest_s=%s subjects=%s changed=%s outcome=%s turns=%s",
             j["trigger_kind"],
             result.get("route"),
             result.get("vote"),
@@ -654,6 +973,8 @@ def tick():
             counts["oldest_seconds"],
             result.get("subjects"),
             result.get("changed"),
+            result.get("outcome"),
+            result.get("turns"),
         )
     except llm_admission.BackgroundDeferred as exc:
         with store.session(t["owner_email"]) as cur:

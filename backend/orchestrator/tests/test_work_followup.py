@@ -324,3 +324,28 @@ def test_requester_delivery_cannot_erase_owner_work(database, monkeypatch, targe
     with database() as conn:
         row = conn.execute("SELECT status FROM intelligence_proposals").fetchone()
         assert row["status"] == ("expired" if withdrawn else "pending")
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_scheduled_disagreement_requires_independent_proof(database, monkeypatch, confirmed):
+    """The inexpensive signal can trigger review but cannot close a task by itself."""
+    save(database)
+    completion(database)
+    monkeypatch.setattr(work.roles, "opinion", lambda *_: None)
+    monkeypatch.setattr(
+        work.work_decisions, "inspect", lambda *_: {"axes": {"resolution": "settled"}}
+    )
+    monkeypatch.setattr(work, "call_llm_json", lambda *a, **k: answer("uncertain", []))
+    checks = []
+
+    def verify(prompt, **kwargs):
+        later = json.loads(prompt)["context"]["lookback"][0]
+        checks.append(later["message_id"])
+        return {"completed": confirmed, "message_id": later["message_id"], "quote": later["body"]}
+
+    monkeypatch.setattr(model, "call_llm_json", verify)
+    assert pending.review_next(run(database))
+    assert len(checks) == 1
+    with database() as conn:
+        row = conn.execute("SELECT status FROM intelligence_proposals").fetchone()
+        assert row["status"] == ("expired" if confirmed else "pending")

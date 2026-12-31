@@ -29,6 +29,7 @@ class Control(BaseModel):
         "correct",
         "pause",
         "approve",
+        "checklist",
         "edit",
         "pin",
         "dismissed",

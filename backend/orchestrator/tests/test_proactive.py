@@ -10,9 +10,19 @@ import proactive_worker as worker
 from project_brief_model import BriefRejection
 
 
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    monkeypatch.setattr(model.routing, "adapter", lambda: None)
+
+
 def assessment(**args):
     return model.Assessment.model_validate(
         {
+            "owner": "owner",
+            "value": "useful",
+            "resolution": "unchanged",
+            "request_index": None,
+            "proof_index": None,
             "relevant": True,
             "note": "Updated",
             "reason": "New evidence",
@@ -117,16 +127,363 @@ def test_research_private_query_rotation(monkeypatch, caplog):
 def test_screen_only_confident_quiet_rows(monkeypatch):
     from decision_adapter import DecisionResult
 
-    monkeypatch.setattr(model.decisions, "adapter", lambda: object())
-    monkeypatch.setattr(
-        model.decisions,
-        "typed",
-        Mock(
-            return_value=DecisionResult(
-                answers={"0": "quiet", "1": "quiet", "2": "uncertain", "3": "review", "4": "quiet"},
-                provider="openchoice",
-                scores={"0": 0.97, "1": 0.75, "2": 0.99, "3": 0.99},
-            )
-        ),
+    quiet = {"change": "unchanged", "resolution": "unchanged", "owner": "none", "value": "none"}
+    answers = {f"{i}_{key}": value for i in range(4) for key, value in quiet.items()}
+    answers["2_resolution"] = "uncertain"
+    scores = dict.fromkeys(answers, 0.98)
+    scores["1_owner"] = 0.94999
+    del scores["3_change"]
+    client = Mock()
+    client.openchoice.return_value = DecisionResult(
+        answers=answers, scores=scores, provider="openchoice"
     )
-    assert model.screen([{}] * 5) == {0: 0.97}
+    monkeypatch.setattr(model.routing, "adapter", lambda: client)
+    assert [r["route_reason"] for r in model.screen([{}] * 4)] == [
+        "quiet",
+        "low_score",
+        "uncertain",
+        "missing_score",
+    ]
+
+
+def candidate(**fields):
+    return model.Artifact.model_validate(
+        dict(
+            {
+                "form": "message",
+                "title": "Confirm venue access",
+                "summary": "Setup starts tomorrow. Confirm the access time.",
+                "recipients": ["Alex"],
+                "text": "Can I get in at nine tomorrow?",
+                "evidence": [0],
+            },
+            **fields,
+        )
+    )
+
+
+def verdict(**fields):
+    return model.Review.model_validate(
+        dict(
+            {
+                "actor": "owner",
+                "audience": "other",
+                "voice": "owner",
+                "contribution": "new_step",
+                "outcome": "new",
+                "existing": None,
+                "evidence": [0],
+            },
+            **fields,
+        )
+    )
+
+
+def writing(**fields):
+    return dict(
+        {
+            "owner_names": ["Sample Owner", "Sam"],
+            "evidence": [{"speaker": "owner", "text": "I need access"}],
+            "work": [{"id": "earlier"}],
+            "opportunity": {"target": None},
+        },
+        **fields,
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides,code",
+    [
+        ({"outcome": "already_handled"}, "already_handled"),
+        ({"outcome": "duplicate", "existing": 0}, "duplicate"),
+        ({"existing": 0}, "duplicate_or_wrong_target"),
+        ({"outcome": "no_trigger"}, "no_trigger"),
+        ({"actor": "other"}, "wrong_actor"),
+        ({"actor": "uncertain"}, "wrong_actor"),
+        ({"audience": "self"}, "wrong_audience_or_voice"),
+        ({"voice": "other"}, "wrong_audience_or_voice"),
+        ({"outcome": "unsupported"}, "unsupported"),
+    ],
+)
+def test_review_withholds_work(monkeypatch, overrides, code):
+    review = Mock(side_effect=[candidate(), verdict(**overrides)])
+    monkeypatch.setattr(model, "muse", review)
+    out = model.write(writing())
+    assert out["saved"] is False and out["outcome"] == code
+    assert "text" not in out
+    assert review.call_args.args[2]["candidate"]["text"] == candidate().text
+
+
+@pytest.mark.parametrize(
+    "fields,payload",
+    [
+        ({"recipients": ["Alex", " SAMPLE   OWNER "]}, {}),
+        ({"recipients": ["sam"]}, {}),
+        ({"recipients": []}, {}),
+        ({"text": "a" * 501}, {}),
+        ({}, {"owner_names": []}),
+        ({}, {"requested_checklist": True}),
+        ({"form": "summary", "recipients": []}, {}),
+        ({"form": "quiet"}, {}),
+    ],
+)
+def test_invalid_messages_never_reach_review(monkeypatch, fields, payload):
+    writer = Mock(return_value=candidate(**fields))
+    monkeypatch.setattr(model, "muse", writer)
+    assert model.write(writing(**payload))["saved"] is False
+    writer.assert_called_once()
+
+
+def test_first_person_message_with_separate_evidence(monkeypatch):
+    draft = candidate()
+    monkeypatch.setattr(model, "muse", Mock(side_effect=[draft, verdict(evidence=[1])]))
+    result = model.write(writing(evidence=[{"speaker": "owner"}, {"speaker": "other participant"}]))
+    assert len(result["basis"]) == 2 and result["text"] == draft.text
+    assert result["presentation"]["recipients"] == ["Alex"]
+    assert result["presentation"]["summary"] == draft.summary
+
+
+def test_update_must_match_exact_existing_item(monkeypatch):
+    for target in ("earlier", "elsewhere", None):
+        monkeypatch.setattr(
+            model,
+            "muse",
+            Mock(side_effect=[candidate(), verdict(outcome="material_update", existing=0)]),
+        )
+        result = model.write(writing(opportunity={"target": target}))
+        assert ("text" in result) == (target == "earlier")
+
+
+def test_review_cannot_use_assistant_as_proof(monkeypatch):
+    monkeypatch.setattr(model, "muse", Mock(side_effect=[candidate(), verdict(evidence=[1])]))
+    with pytest.raises(BriefRejection):
+        model.write(writing(evidence=[{}, {"context_only": True}]))
+
+
+def test_turn_and_assignment_provenance():
+    assert worker.sources(
+        [{"ref": "source:33"}, {"citations": [{"source_id": 33}, {"source_id": 40}]}]
+    ) == [33, 40]
+    assert worker.excerpt({"kind": "chat", "passages": []})["speaker"] == "owner"
+    assert "speaker" not in worker.excerpt({"kind": "chat", "context_only": True, "passages": []})
+    for refs, actor in [(["self"], "owner"), (["contact:7"], "other"), (["project:3"], "unknown")]:
+        assert (
+            worker.record_pin({"id": "task:55", "kind": "task", "subjects": refs})["assignee"]
+            == actor
+        )
+
+
+def test_uncited_arrival_does_not_update_subject_or_retry(monkeypatch):
+    arg = {"trigger": "arrival", "evidence": [{"subject": "task:1"}, {"incoming": True}]}
+    monkeypatch.setattr(worker, "load", lambda *_: (arg, [], []))
+    monkeypatch.setattr(model, "quick", lambda *_: {"vote": "review", "confidence": 0.9})
+    monkeypatch.setattr(model, "muse", Mock(return_value=assessment()))
+    result = worker.run({}, {"trigger_kind": "arrival", "payload": {}})
+    assert result["skip"] and result["outcome"] == "uncited_arrival" and "actions" not in result
+
+
+def test_exact_outgoing_copy_blocked_before_semantic_review(monkeypatch):
+    draft = candidate()
+    writer = Mock(return_value=draft)
+    monkeypatch.setattr(model, "muse", writer)
+    outgoing = {"kind": "message", "speaker": "owner", "text": "  " + draft.text.upper()}
+    assert model.write(writing(evidence=[outgoing]))["outcome"] == "already_sent"
+    writer.assert_called_once()
+
+
+@pytest.mark.parametrize("form", ["summary", "message"])
+def test_same_content_as_citation_is_quiet_without_delivery_metadata(monkeypatch, form):
+    body = "Which entrance is accessible?"
+    draft = candidate(
+        form=form,
+        summary=body,
+        recipients=[] if form == "summary" else ["Alex"],
+        text="" if form == "summary" else body,
+    )
+    writer = Mock(return_value=draft)
+    monkeypatch.setattr(model, "muse", writer)
+    source = {"kind": "knowledge", "citations": [{"quote": "  " + body.upper()}]}
+    assert model.write(writing(evidence=[source]))["outcome"] == "restatement"
+    writer.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("restatement", "restatement"),
+        ("uncertain", "unclear_benefit"),
+        ("usable_preparation", "new"),
+    ],
+)
+def test_open_question_is_independent_of_added_value(monkeypatch, value, expected):
+    source = {"state": "open question", "title": "Is entry permitted at 9am tomorrow?"}
+    draft = (
+        candidate()
+        if value != "usable_preparation"
+        else candidate(
+            form="checklist",
+            recipients=[],
+            text="- Confirm access time\n- Collect passes at reception",
+        )
+    )
+    reviewer = Mock(
+        side_effect=[
+            draft,
+            verdict(
+                contribution=value,
+                voice="owner" if draft.recipients else "private",
+                audience="other" if draft.recipients else "private",
+            ),
+        ]
+    )
+    monkeypatch.setattr(model, "muse", reviewer)
+    result = model.write(
+        writing(evidence=[source, {"text": "Pick up visitor passes at reception."}])
+    )
+    assert result["outcome"] == expected
+    assert reviewer.call_args.args[2]["evidence"][0] == source
+
+
+def test_quiet_audit_is_blind_and_can_recover_misses(monkeypatch, caplog):
+    caplog.set_level("INFO")
+    smart = Mock(return_value=assessment())
+    monkeypatch.setattr(model, "muse", smart)
+    vote = {"vote": "quiet", "confidence": 0.97, "axes": {"value": "none"}, "route_reason": "quiet"}
+    payload = {"trigger": "initial", "evidence": [{"title": "Private evidence"}]}
+    assert model.assess(payload, screened=vote)["route"] == "decision"
+    smart.assert_not_called()
+    result = model.assess(payload, screened=vote, audit=True)
+    assert result["route_reason"] == "quiet_audit" and result["note"] == "Updated"
+    assert smart.call_args.args[-1] == payload and "vote" not in payload
+    assert "disagree" in caplog.text and "Private evidence" not in caplog.text
+
+
+def test_duplicate_skip_is_reversible_and_auditable(monkeypatch):
+    vote = {
+        "vote": "review",
+        "confidence": 0.99,
+        "axes": {
+            "resolution": "unchanged",
+            "value": "repeat",
+            "owner": "owner",
+            "duplicate": "duplicate",
+        },
+    }
+    monkeypatch.setattr(model.routing, "inspect", lambda *_: vote)
+    smart = Mock(side_effect=[candidate(), candidate(), verdict(), candidate(), verdict()])
+    monkeypatch.setattr(model, "muse", smart)
+    assert model.write(writing())["route"] == "decision"
+    assert smart.call_count == 1
+    assert model.write(writing(), audit=True)["outcome"] == "new"
+    assert model.write(writing(work=[]))["outcome"] == "new"
+    assert not model.routing.suppress_duplicate(
+        vote, has_match=True, updating=True, requested=False
+    )
+    assert not model.routing.suppress_duplicate(
+        vote, has_match=True, updating=False, requested=True
+    )
+
+
+def retirement(monkeypatch, *, proof=None, source="source:1", resolution="settled", **kwargs):
+    op = {
+        "action": "retire",
+        "target": 0,
+        "title": "Previous question",
+        "purpose": "Answer received",
+        "links": [],
+        "query": "",
+        "evidence": [0, 1],
+    }
+    decision = assessment(
+        resolution=resolution,
+        request_index=0,
+        proof_index=1,
+        evidence=[0, 1],
+        opportunities=[op],
+        **kwargs,
+    )
+    monkeypatch.setattr(model, "muse", Mock(return_value=decision))
+    request = {
+        "ref": "source:1",
+        "kind": "message",
+        "occurred_at": "2026-01-02T10:00:00Z",
+        "speaker": "owner",
+        "forwarded": False,
+        "entity_id": "request",
+    }
+    reply = {
+        **request,
+        "ref": "source:2",
+        "entity_id": "response",
+        "speaker": "other participant",
+        "occurred_at": "2026-01-03T10:00:00Z",
+        **(proof or {}),
+    }
+    return model.assess(
+        {
+            "trigger": "manual",
+            "evidence": [request, reply],
+            "now": "2026-01-04T10:00:00Z",
+            "work": [{"id": "old", "sources": [source]}],
+        },
+        force=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "proof",
+    [
+        {"ref": "source:1"},
+        {"entity_id": "request"},
+        {"occurred_at": ""},
+        {"forwarded": True},
+        {"occurred_at": "2026-01-01T10:00:00Z"},
+        {"occurred_at": "2026-01-05T10:00:00Z"},
+        {"ref": "project:1"},
+        {"speaker": None},
+    ],
+)
+def test_unproved_resolution_does_not_change_note_or_retire(monkeypatch, proof):
+    result = retirement(monkeypatch, proof=proof)
+    assert result["outcome"] == "unsupported_resolution"
+    assert not result.get("actions") and not result.get("note")
+
+
+def test_retire_only_the_matching_card_not_the_whole_project(monkeypatch):
+    result = retirement(monkeypatch, value="none", owner="none")
+    assert result["resolution_refs"] == ["source:1", "source:2"]
+    assert result["actions"][0]["target"] == "old"
+    assert not retirement(monkeypatch, source="source:3")["actions"]
+    assert not retirement(monkeypatch, resolution="reopened")["actions"]
+
+
+@pytest.mark.parametrize(
+    "fields", [{"value": "repeat"}, {"value": "none"}, {"owner": "other"}, {"owner": "uncertain"}]
+)
+def test_update_without_repeating_evidence_or_preparing_for_someone_else(monkeypatch, fields):
+    op = {
+        "action": "prepare",
+        "target": None,
+        "title": "Ask again",
+        "purpose": "Request information",
+        "links": [],
+        "query": "",
+        "evidence": [0],
+    }
+    monkeypatch.setattr(model, "muse", Mock(return_value=assessment(opportunities=[op], **fields)))
+    result = model.assess(
+        {"trigger": "manual", "evidence": [{"text": "How is it validated?"}]}, True
+    )
+    assert result["note"] and not result["actions"]
+
+
+def test_smart_timing_keeps_both_inputs_and_outputs_private(monkeypatch, caplog):
+    caplog.set_level("INFO")
+    monkeypatch.setattr(model, "get_smart_model", lambda: "offline")
+    monkeypatch.setattr(model, "request_limits", lambda: (100000, 5000))
+    offline = Mock(return_value=assessment(reason="PRIVATE-RESULT").model_dump())
+    monkeypatch.setattr(model, "call_llm_json", offline)
+    model.muse(model.Assessment, model.PLAN, {"evidence": [{"text": "PRIVATE-SOURCE"}]})
+    assert offline.call_args.kwargs["sensitive_payload"]
+    assert "stage=smart operation=Assessment evidence=1" in caplog.text
+    assert "PRIVATE-" not in caplog.text

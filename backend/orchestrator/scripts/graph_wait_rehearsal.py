@@ -323,6 +323,27 @@ def run_case(case, order, index):
     if not p:
         raise AssertionError("missing_packet")
     check("owner_checks", packet(ident, "other-graph-wait@example.invalid") is None)
+    if case["case_id"] == "followup-competing":
+        import work_resolution
+
+        with db.get_conn() as conn, conn.cursor() as cur:
+            waits.viewer(cur, owner)
+            cur.execute(
+                """SELECT s.source_id FROM intelligence_sources s JOIN messaging_messages m ON m.message_id=s.entity_id
+                WHERE s.kind='message' AND m.account_id=%s AND m.external_id=%s""",
+                (acc["account_id"], next(m["ref"] for m in events if m["reply_to"])),
+            )
+            reply_source = cur.fetchone()["source_id"]
+            parent = work_resolution.reply_parent(cur, owner, reply_source)
+            check("explicit_parent", parent is not None)
+            matches = work_resolution.related_sources(cur, owner, [parent["source_id"]])
+            check("explicit_child", any(r["expected_source"] == reply_source for r in matches))
+            check(
+                "explicit_parent_scope",
+                not work_resolution.reply_parent(
+                    cur, "other-graph-wait@example.invalid", reply_source
+                ),
+            )
     if case["case_id"] == "followup-short-time" and order == "wait_first":
         with db.get_conn() as conn, conn.cursor() as cur:
             waits.viewer(cur, owner)

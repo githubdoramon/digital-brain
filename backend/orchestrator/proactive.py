@@ -13,6 +13,7 @@ import db
 import project_brief_evidence as evidence
 import project_brief_trials as trials
 import top_of_mind
+import work_decisions
 from intelligence_context import json_for
 from observability.logger import get_runtime_logger
 
@@ -221,7 +222,16 @@ def feed(owner, tid, before=None, ref=None, offset=0, search=""):
         subjects = cur.fetchall()
         cur.execute(
             """SELECT w.id,w.ref,w.kind,w.title,w.body,w.basis,w.links,w.version,w.status,w.pinned,
-           w.updated_at,w.search_at,s.record->>'title' subject FROM proactive_work w
+           w.updated_at,w.search_at,w.presentation,s.record->>'title' subject,
+           CASE WHEN w.presentation->>'form'='offer_checklist' AND NOT w.pinned AND w.status='ready'
+             AND s.active AND NOT s.note?'paused' THEN coalesce((
+               SELECT CASE WHEN j.finished_at IS NULL THEN 'pending'
+                  WHEN j.result?'error' THEN 'failed' ELSE 'declined' END
+               FROM proactive_jobs j WHERE j.trial_id=w.trial_id AND j.payload?'checklist'
+                  AND j.payload->>'checklist'=w.id::text
+                  AND j.payload->'request'->'opportunity'->>'target_version'=w.version::text
+               ORDER BY j.id DESC LIMIT 1),'available') END checklist
+           FROM proactive_work w
            JOIN proactive_subjects s USING(trial_id,ref)
            WHERE w.trial_id=%s AND (s.active OR w.pinned OR EXISTS(SELECT FROM proactive_subjects x WHERE
               x.trial_id=w.trial_id AND x.ref=ANY(w.links) AND x.active))
@@ -252,6 +262,55 @@ def feed(owner, tid, before=None, ref=None, offset=0, search=""):
             "more": len(history) > 40,
             "counts": summary(cur, tid),
         }
+
+
+def request_checklist(cur, tid, w):
+    cur.execute(
+        """SELECT version,correction FROM proactive_subjects WHERE trial_id=%s AND ref=%s
+        AND active AND NOT note?'paused'""",
+        (tid, w["ref"]),
+    )
+    subject = cur.fetchone()
+    if (
+        not subject
+        or w["presentation"].get("form") != "offer_checklist"
+        or w["pinned"]
+        or w["status"] != "ready"
+    ):
+        raise HTTPException(409, "This suggestion is no longer available.")
+    cur.execute(
+        """SELECT 1 FROM proactive_jobs WHERE trial_id=%s AND payload?'checklist'
+        AND payload->>'checklist'=%s AND finished_at IS NULL""",
+        (tid, str(w["id"])),
+    )
+    if cur.fetchone():
+        return
+    op = {
+        "action": w["kind"],
+        "title": w["title"],
+        "purpose": "Prepare the offered checklist for the owner.",
+        "target": str(w["id"]),
+        "target_version": w["version"],
+        "basis": w["basis"],
+        "links": w["links"],
+    }
+    enqueue(
+        cur,
+        tid,
+        w["ref"],
+        "write",
+        {
+            "checklist": str(w["id"]),
+            "version": subject["version"],
+            "request": {
+                "trigger": "checklist",
+                "subject": w["ref"],
+                "correction": subject["correction"],
+                "opportunity": op,
+                "evidence": w["basis"],
+            },
+        },
+    )
 
 
 def change(owner, tid, cmd):
@@ -365,7 +424,9 @@ def change(owner, tid, cmd):
             status = w["status"]
             body = w["body"]
             pinned = w["pinned"]
-            if action == "approve":
+            if action == "checklist":
+                request_checklist(cur, tid, w)
+            elif action == "approve":
                 cur.execute(
                     """SELECT 1 FROM proactive_subjects WHERE trial_id=%s AND ref=%s AND active AND NOT note?'paused'""",
                     (tid, w["ref"]),
@@ -389,15 +450,36 @@ def change(owner, tid, cmd):
                 pinned = not pinned
             else:
                 status = action
-            cur.execute(
-                """UPDATE proactive_work SET body=%s,status=%s,pinned=%s,version=version+1,
-                updated_at=now(),search_at=CASE WHEN %s THEN now() WHEN %s THEN search_at END
-                WHERE trial_id=%s AND id=%s""",
-                (body, status, pinned, action == "approve", status == "approved", tid, cmd.work),
-            )
+            if action != "checklist":
+                cur.execute(
+                    """UPDATE proactive_work SET body=%s,status=%s,pinned=%s,version=version+1,
+                    presentation=CASE WHEN %s THEN '{}' ELSE presentation END,
+                    updated_at=now(),search_at=CASE WHEN %s THEN now() WHEN %s THEN search_at END
+                    WHERE trial_id=%s AND id=%s""",
+                    (
+                        body,
+                        status,
+                        pinned,
+                        action == "edit",
+                        action == "approve",
+                        status == "approved",
+                        tid,
+                        cmd.work,
+                    ),
+                )
         cur.execute(
             "UPDATE project_brief_trials SET version=version+1,retry_at=now() WHERE trial_id=%s",
             (tid,),
+        )
+    if action in {"checklist", "useful", "dismissed", "edit", "pin", "approve"}:
+        signals = w["presentation"].get("decisions", {})
+        logger.info(
+            "[work_decision] stage=feedback action=%s kind=%s pinned_before=%s intake=%s candidate=%s",
+            action,
+            w["kind"],
+            w["pinned"],
+            work_decisions.signal(signals.get("intake")),
+            work_decisions.signal(signals.get("candidate")),
         )
     logger.info("[proactive] control action=%s", action)
     return {"ok": True}

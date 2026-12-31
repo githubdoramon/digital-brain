@@ -42,6 +42,12 @@ type Work = {
   links: string[];
   pinned: boolean;
   body: string;
+  presentation?: {
+    form?: "message" | "checklist" | "brief" | "summary" | "offer_checklist";
+    summary?: string;
+    recipients?: string[];
+  };
+  checklist?: "pending" | "available" | "failed" | "declined";
   basis: Evidence[];
   updated_at: string;
   search_at?: string;
@@ -145,11 +151,24 @@ function Artifact({
   const [edit, setEdit] = useState(false);
   const [text, setText] = useState(w.body);
   const search = ["monitor", "research"].includes(w.kind);
+  const { form, summary, recipients } = w.presentation || {};
+  const label =
+    form === "message"
+      ? "draft"
+      : form === "checklist"
+        ? "checklist"
+        : form === "brief"
+          ? "brief"
+          : "details";
   function act(action: string) {
-    send(action, { work: w.id, version: w.version, text });
+    send(action, {
+      work: w.id,
+      version: w.version,
+      ...(["approve", "edit"].includes(action) ? { text } : {}),
+    });
   }
   return (
-    <article>
+    <article className={s.work}>
       <div className={s.line}>
         <button className={s.link} onClick={() => inspect(w.ref)}>
           {w.subject} ↗
@@ -158,9 +177,18 @@ function Artifact({
       </div>
       <h2>{w.title}</h2>
       <div className={s.tag}>
-        {w.kind} · {w.status}
+        {w.kind === "prepare"
+          ? label === "details"
+            ? "Suggestion"
+            : label
+          : w.kind}{" "}
+        · {w.status}
         {w.pinned ? " · Pinned" : ""}
       </div>
+      {!edit && summary && <p>{summary}</p>}
+      {!edit && !!recipients?.length && (
+        <small>To {recipients.join(", ")}</small>
+      )}
       {edit || w.status === "proposed" ? (
         <>
           <textarea
@@ -193,22 +221,34 @@ function Artifact({
             {edit && <button onClick={() => setEdit(false)}>Cancel</button>}
           </div>
         </>
-      ) : (
-        <div className={s.prose}>
-          <ReactMarkdown
-            remarkPlugins={[remarkGfm]}
-            components={{
-              img: () => null,
-              a: ({ href, children }) => (
-                <a href={href} target="_blank" rel="noreferrer">
-                  {children}
-                </a>
-              ),
-            }}
-          >
-            {w.body}
-          </ReactMarkdown>
-        </div>
+      ) : search ? (
+        <p>{w.body}</p>
+      ) : w.body !== summary ? (
+        <details>
+          <summary>View {label}</summary>
+          <div className={s.prose}>
+            <ReactMarkdown
+              remarkPlugins={[remarkGfm]}
+              components={{
+                img: () => null,
+                a: ({ href, children }) => (
+                  <a href={href} target="_blank" rel="noreferrer">
+                    {children}
+                  </a>
+                ),
+              }}
+            >
+              {w.body}
+            </ReactMarkdown>
+          </div>
+        </details>
+      ) : null}
+      {w.checklist === "pending" && <p role="status">Preparing checklist…</p>}
+      {w.checklist === "failed" && (
+        <p>Checklist failed. Use Retry failures to try again.</p>
+      )}
+      {w.checklist === "declined" && (
+        <p>Checklist skipped. See the latest review in Activity.</p>
       )}
       {w.search_at && <p>Next check {date(w.search_at)}</p>}
       <Proof items={w.basis} />
@@ -225,8 +265,13 @@ function Artifact({
       <div className={s.buttons}>
         {!search && !edit && (
           <>
+            {w.checklist === "available" && (
+              <button className={s.primary} onClick={() => act("checklist")}>
+                Create checklist
+              </button>
+            )}
             <button onClick={() => navigator.clipboard.writeText(w.body)}>
-              Copy
+              {form === "message" ? "Copy draft" : "Copy"}
             </button>
             <button onClick={() => setEdit(true)}>Edit</button>
             <button onClick={() => act("pin")}>
@@ -599,7 +644,7 @@ export default function Page() {
                 [c.pending, "Due"],
                 [c.inbox, "Arrivals"],
                 [c.quick, "Quick reviews"],
-                [c.smart, "Smart calls"],
+                [c.smart, "Smart reviews"],
                 [c.retrying, "Retrying"],
                 [c.failed + (c.inbox_failed || 0), "Failed"],
               ].map(([n, k]) => (

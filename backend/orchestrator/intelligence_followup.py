@@ -1,6 +1,6 @@
 """Coalesce changes for one existing commitment. Discovery never grants authority."""
 
-from datetime import datetime, timedelta
+from datetime import timedelta
 from uuid import uuid4
 
 import db
@@ -9,6 +9,7 @@ import graph_knowledge
 import graph_projects
 import intelligence
 import llm_admission
+import work_resolution
 from evidence_provenance import is_app_generated
 from job_leases import LEASE_INTERVAL_SQL, lease_heartbeat
 
@@ -277,7 +278,7 @@ def review_task(job, proposal, task, requests, arrivals):
             or r["payload"].get("outgoing")
         )
         and r["payload"].get("sent_at")
-        and task["created_at"] < datetime.fromisoformat(r["payload"]["sent_at"]) <= job["cutoff"]
+        and work_resolution.later(r["payload"]["sent_at"], [task["created_at"]], now=job["cutoff"])
     ]
     verified = None
     if eligible and task["assignee_kind"] in ("user", "contact", "identity"):
@@ -325,11 +326,20 @@ def review_task(job, proposal, task, requests, arrivals):
             else:
                 cur.execute("SELECT set_config('brain.intelligence_write','on',true)")
                 outcome = (
-                    intelligence._complete_task(cur, owner, verified, task, eligible, context)
+                    intelligence._complete_task(
+                        cur, owner, verified, task, eligible, context, cutoff=job["cutoff"]
+                    )
                     or "open"
                 )
         if finish(cur, job, outcome):
             conn.commit()
+            intelligence.logger.info(
+                "[work_resolution] stage=commit lane=accepted candidates=%d eligible=%d verified=%s result=%s",
+                len(arrivals),
+                len(eligible),
+                bool(verified),
+                outcome,
+            )
         else:
             conn.rollback()
             graph_projects.bind(cur, owner)

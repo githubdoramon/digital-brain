@@ -184,3 +184,30 @@
     padding: 0.45rem 0.6rem;
   }
 }
+.work h2 {
+  font-size: 1.25rem;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+}
+.work .line button {
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 0.88rem;
+}
+.work .prose :is(h1, h2, h3, h4, h5, h6) {
+  font-weight: 600;
+  font-family: inherit;
+  font-size: 1.05rem;
+  line-height: 1.35;
+  letter-spacing: normal;
+  margin: 0.75rem 0;
+}
+.work details {
+  margin: 0.45rem 0;
+}
+.work .buttons {
+  margin-top: 0.75rem;
+  font-size: 0.9rem;
+}

@@ -10,6 +10,7 @@ import intelligence
 import intelligence_followup as followup
 import intelligence_work
 import intelligence_work_feedback as feedback
+import work_resolution
 from intelligence_context import json_for
 from llm_helpers import LLMEmptyContentError, LLMOutputExhaustedError
 from llm_policy import LLMRequestRejected
@@ -103,7 +104,7 @@ def review_next(run, *, targeted=False):
                 r for r in context["graph_sources"] if r["ref"] not in extra
             ]
         review_key = intelligence.key(
-            "work-review-v4",
+            "work-review-v5",
             candidate["statement"],
             candidate.get("event_date"),
             json_for(
@@ -135,16 +136,17 @@ def review_next(run, *, targeted=False):
                 if targeted and outcome == "event" and not arrivals:
                     # A learned fact alone cannot create a new attendance proposal.
                     outcome = "uncertain"
-                if (
-                    outcome in {"irrelevant", "cancelled"}
-                    and not intelligence_work.dismissal_supported(candidate, outcome, decision, rows)
-                ):
+                if outcome in {
+                    "irrelevant",
+                    "cancelled",
+                } and not intelligence_work.dismissal_supported(candidate, outcome, decision, rows):
                     outcome = "uncertain"
+                candidates = arrivals if targeted else context["graph_sources"]
                 if (
-                    targeted
+                    (targeted or (prediction or {}).get("check_resolution"))
                     and proposal["kind"] == "task"
                     and outcome in {"owner_task", "tracked_dependency", "uncertain"}
-                    and any(r["kind"] == "message" for r in arrivals)
+                    and any(r["kind"] == "message" for r in candidates)
                 ):
                     import intelligence_model
 
@@ -155,7 +157,7 @@ def review_next(run, *, targeted=False):
                         later = next(
                             (
                                 r
-                                for r in arrivals
+                                for r in candidates
                                 if r["kind"] == "message"
                                 and r["entity_id"] == proof["message_id"]
                                 and proof["quote"] in r["text"]
@@ -218,10 +220,10 @@ def review_next(run, *, targeted=False):
                 followup.finish(cur, run, "stale")
                 conn.commit()
                 return True
-            if not followup.finish(cur, run, outcome):
-                conn.commit()
-                return True
         if not live_proposal or live_proposal["status"] != "pending":
+            if targeted:
+                followup.finish(cur, run, "closed")
+                conn.commit()
             return True
         proof = decision.get("review_evidence", [])
         all_rows = rows + context.get("graph_sources", [])
@@ -236,8 +238,6 @@ def review_next(run, *, targeted=False):
             review_key = None
         if any(not intelligence._current(cur, r, owner) for r in rows):
             outcome = "stale"
-        if prediction and review_key and outcome != "stale":
-            feedback.record(cur, owner, proposal["proposal_id"], "followup" if targeted else "scheduled", prediction)
         expire = outcome in ("irrelevant", "duplicate", "stale")
         if outcome == "duplicate":
             duplicate = decision["duplicate_id"]
@@ -252,16 +252,25 @@ def review_next(run, *, targeted=False):
                 (duplicate, duplicate, owner, owner, duplicate, owner, proposal["proposal_id"]),
             )
             expire = cur.fetchone()["present"]
-        if outcome in ("resolved", "cancelled"):
-            expire = intelligence_work.resolution_supported(cur, owner, decision, all_rows, rows)
-            if decision.get("verified_resolution"):
-                expire = expire and intelligence.resolution_is_current(cur, owner, decision, rows)
-        if outcome in {
-            "owner_task",
-            "tracked_dependency",
-        } and intelligence_work.confirmed_document_resolution(cur, owner, decision, all_rows):
-            expire = True
-            proof = [decision["document_resolution"]]
+        if outcome in {"resolved", "cancelled", "owner_task", "tracked_dependency"}:
+            verified = work_resolution.proposal_proof(cur, owner, decision, all_rows, rows)
+            if verified:
+                expire = True
+                proof = verified
+            elif outcome in {"resolved", "cancelled"}:
+                review_key = None
+                outcome = "uncertain"
+        if targeted and not followup.finish(cur, run, outcome):
+            conn.commit()
+            return True
+        if prediction and review_key and outcome != "stale":
+            feedback.record(
+                cur,
+                owner,
+                proposal["proposal_id"],
+                "followup" if targeted else "scheduled",
+                prediction,
+            )
         if outcome == "event":
             changed = any(
                 candidate.get(k) != decision.get(k) for k in ("kind", "event_date", "event_time")
@@ -291,4 +300,11 @@ def review_next(run, *, targeted=False):
             ),
         )
         conn.commit()
+        intelligence.logger.info(
+            "[work_resolution] stage=commit lane=%s result=%s expired=%s proof_count=%d",
+            "targeted" if targeted else "pending",
+            outcome,
+            expire,
+            len(proof),
+        )
         return True

@@ -25,11 +25,11 @@ import graph_task_link_reads as task_links
 import graph_tasks
 import intelligence_events
 import intelligence_graph
-import intelligence_work
 import intelligence_work_feedback as work_feedback
 import knowledge_prose
 import messenger_reads
 import projects as project_store
+import work_resolution
 from db import bounded_graph_reads, get_conn
 from evidence_provenance import is_app_generated
 from intelligence_conversation import (
@@ -1230,19 +1230,19 @@ def apply_batch(owner, run, batch, context, findings, *, review=False, advance_r
                 outcome = contact_learning.save(cur, owner, f)
             elif f["kind"] == "complete":
                 outcome = _complete_task(
-                    cur, owner, f, tasks[f["existing_id"]], evidence_rows, context
+                    cur, owner, f, tasks[f["existing_id"]], evidence_rows, context, cutoff=run.get("cutoff")
                 )
             elif f.get("work_basis") in {"resolved", "cancelled"}:
                 request_ids = {e["source_id"] for e in f["evidence"]}
                 requests = [r for r in evidence_rows if r["source_id"] in request_ids]
-                if intelligence_work.resolution_supported(cur, owner, f, evidence_rows, requests):
+                if work_resolution.proposal_proof(cur, owner, f, evidence_rows, requests):
                     outcome = "proposals_suppressed"
                 else:
                     # An unproved resolution is never grounds to persist unreviewed work.
                     outcome = "findings_skipped"
             elif f["kind"] == "task" and (
                 resolution_is_current(cur, owner, f, batch)
-                or intelligence_work.confirmed_document_resolution(cur, owner, f, evidence_rows)
+                or work_resolution.proposal_proof(cur, owner, f, evidence_rows, batch)
             ):
                 outcome = "proposals_suppressed"
             else:
@@ -1676,7 +1676,7 @@ def proposal_revision_id(cur, owner, dedupe, replaces):
     return "intel_" + key(owner, dedupe)
 
 
-def _complete_task(cur, owner, f, task, batch, _context):
+def _complete_task(cur, owner, f, task, batch, _context, *, cutoff=None):
     """Require explicit completion, an actor match and a fresh task version."""
     if not f.get("explicit_completion") or not f.get("verified_completion"):
         return
@@ -1702,8 +1702,7 @@ def _complete_task(cur, owner, f, task, batch, _context):
         ):
             stamp = datetime.fromisoformat(p["sent_at"])
             if (
-                stamp <= boundary
-                or stamp > utcnow()
+                not work_resolution.later(stamp, [boundary], now=utcnow())
                 or (task.get("intelligence_manual_at") and stamp <= task["intelligence_manual_at"])
             ):
                 continue
@@ -1718,7 +1717,7 @@ def _complete_task(cur, owner, f, task, batch, _context):
         if row["kind"] != "message" or not row["actionable"] or p.get("forwarded", True):
             continue
         matches = actor_matches(cur, task, {"outgoing": p.get("outgoing"), "sender_identity_id": p.get("identity_id")})
-        if matches and datetime.fromisoformat(p["sent_at"]) >= boundary:
+        if matches and work_resolution.later(p.get("sent_at"), [boundary], now=cutoff or utcnow()):
             # A manual reopening/edit after this evidence takes precedence.
             if (
                 not task.get("intelligence_manual_at")

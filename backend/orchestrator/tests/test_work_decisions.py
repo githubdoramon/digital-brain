@@ -1,0 +1,147 @@
+"""Offline checks for attribution, original proof, escalation and privacy."""
+
+from unittest.mock import Mock
+
+import pytest
+
+import work_decisions as routing
+import work_resolution as resolution
+from decision_adapter import DecisionResult, InvalidDecision
+
+EARLY = "2026-01-01T10:00:00Z"
+LATE = "2026-01-02T10:00:00Z"
+NOW = "2026-01-03T10:00:00Z"
+
+
+@pytest.mark.parametrize(
+    "stamp,anchors,expected",
+    [
+        (LATE, [EARLY], True),
+        (EARLY, [LATE], False),
+        (LATE, [EARLY, LATE], False),
+        (LATE, [None, EARLY], False),
+        ("2026-01-04T10:00:00Z", [EARLY], False),
+        ("2026-01-01T12:00:00+02:00", [EARLY], False),
+        ("bad", [EARLY], False),
+        (LATE, [], False),
+    ],
+)
+def test_resolution_requires_chronology(stamp, anchors, expected):
+    assert resolution.later(stamp, anchors, now=NOW) == expected
+
+
+def test_direct_reply_not_topic_overlap():
+    q = {
+        "body": "Does this work?",
+        "forwarded": False,
+        "sent_at": EARLY,
+        "conversation_id": "first",
+        "outgoing": True,
+        "sender_identity_id": "a",
+        "kind": "direct",
+        "message_id": "question",
+    }
+    r = {
+        "body": "Yes",
+        "forwarded": False,
+        "sent_at": LATE,
+        "conversation_id": "different",
+        "outgoing": False,
+        "sender_identity_id": "b",
+        "resolved_reply": None,
+        "quoted": False,
+    }
+    assert not resolution.direct_reply(q, r)
+    r["resolved_reply"] = "question"
+    assert resolution.direct_reply(q, r)
+    assert not resolution.direct_reply(q, {**r, "forwarded": True})
+    assert not resolution.direct_reply(q, {**r, "outgoing": True})
+
+
+@pytest.mark.parametrize(
+    "axis,value,quiet",
+    [
+        ("owner", "other", True),
+        ("owner", "owner", False),
+        ("owner", "uncertain", False),
+        ("change", "changed", False),
+        ("resolution", "settled", False),
+        ("resolution", "reopened", False),
+        ("resolution", "open", False),
+        ("value", "useful", False),
+        ("value", "repeat", True),
+    ],
+)
+def test_quiet_requires_independent_agreement(monkeypatch, caplog, axis, value, quiet):
+    caplog.set_level("INFO")
+    client = Mock()
+    answers = {"change": "unchanged", "resolution": "unchanged", "owner": "none", "value": "none"}
+    answers[axis] = value
+    client.openchoice.return_value = DecisionResult(
+        answers, "openchoice", scores=dict.fromkeys(answers, 0.96)
+    )
+    monkeypatch.setattr(routing, "adapter", lambda: client)
+    result = routing.inspect("intake", {"evidence": "PRIVATE-EVIDENCE"})
+    assert (result["route_reason"] == "quiet") == quiet
+    assert client.openchoice.call_args.kwargs == {"trust_env": False}
+    routing.compare("intake", result, "quiet", owner="none", value="none")
+    assert "stage=compare" in caplog.text and "stage=vote" in caplog.text
+    assert "PRIVATE-EVIDENCE" not in caplog.text
+
+
+def test_unavailable_invalid_and_oversize_never_suppress(monkeypatch, caplog):
+    caplog.set_level("INFO")
+    client = Mock()
+    client.openchoice.side_effect = InvalidDecision("PRIVATE-ERROR")
+    monkeypatch.setattr(routing, "adapter", lambda: client)
+    assert routing.inspect("wait", {}, ("resolution",))["route_reason"] == "invalid"
+    assert routing.inspect("wait", {"text": "x" * routing.MAX_BYTES})["route_reason"] == "oversize"
+    assert client.openchoice.call_count == 1
+    monkeypatch.setattr(routing, "adapter", lambda: None)
+    assert routing.inspect("wait", {})["vote"] == "unresolved"
+    assert "PRIVATE-ERROR" not in caplog.text
+
+
+def test_feedback_signals_never_copy_content():
+    sig = routing.signal(
+        {
+            "axes": {"owner": "private", "value": "none", "notes": "private"},
+            "scores": {"value": "private"},
+            "route_reason": "private",
+            "reason": "private",
+        }
+    )
+    assert sig == {"axes": {"value": "none"}, "scores": {}, "route_reason": "required"}
+
+
+def test_cross_thread_requires_exact_parent_and_matching_actor(monkeypatch):
+    request = {
+        "source_id": 1,
+        "kind": "message",
+        "payload": {"sent_at": EARLY, "conversation_id": "first"},
+    }
+    proof = {
+        "source_id": 2,
+        "kind": "message",
+        "payload": {
+            "sent_at": LATE,
+            "conversation_id": "second",
+            "forwarded": False,
+            "outgoing": True,
+        },
+    }
+    finding = {
+        "assignee_kind": "user",
+        "work_basis": "resolved",
+        "review_evidence": [{"source_id": 2}],
+    }
+
+    def check():
+        return resolution.proposal_proof(None, "owner", finding, [request, proof], [request])
+
+    monkeypatch.setattr(resolution, "reply_parent", lambda *_: {"source_id": 3})
+    assert not check()
+    monkeypatch.setattr(resolution, "reply_parent", lambda *_: {"source_id": 1})
+    assert check() == finding["review_evidence"]
+    proof["payload"]["outgoing"] = False
+    assert not check()
