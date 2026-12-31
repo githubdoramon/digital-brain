@@ -790,12 +790,7 @@ def summarize_once(owners):
         conn.commit()
     retry_delay = 300
     started = time.monotonic()
-    logger.info(
-        "[knowledge] summary_started owner=%s subject_ref=%s version=%s",
-        row["user_email"],
-        row["subject_ref"],
-        row["version"],
-    )
+    logger.info("[knowledge] summary_started")
     stage = "inputs"
     try:
         facts = []
@@ -879,6 +874,8 @@ def summarize_once(owners):
             )[0]["summary"]
             stage = "validate_basis"
             if db.GRAPH_TASK_SCHEMA:
+                # Yield to graph writers. The next claim must read and validate fresh pins.
+                cur.execute("SET LOCAL lock_timeout = '1s'")
                 graph_knowledge.validate_summary_basis(cur, pins)
             stage = "publish"
             basis = ",basis_snapshot=%s::pg_snapshot" if db.GRAPH_TASK_SCHEMA else ""
@@ -924,6 +921,12 @@ def summarize_once(owners):
         code = exc.reason
         retry_delay = exc.delay
         logger.info("[knowledge] summary_deferred reason=%s delay_s=%d", code, retry_delay)
+    except LockNotAvailable:
+        code = "summary_lock_busy"
+        retry_delay = 10
+        if stage in {"validate_basis", "publish", "pin_inputs", "commit"} and reusable and digest and not reused:
+            summary_reuse.deferred(row, digest, reusable)
+        logger.info("[knowledge] summary_deferred reason=%s delay_s=%d stage=%s", code, retry_delay, stage)
     except Exception as exc:
         code = (
             exc.code

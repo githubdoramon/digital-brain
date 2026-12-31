@@ -36,10 +36,18 @@ def lookup(row, digest):
 
 def published(row, digest, text, *, reused):
     """Call only after commit. Re-publication never extends the original lifetime."""
+    _remember(_key(row), row["version"], digest, text, reused)
+
+
+def deferred(row, digest, text):
+    """Keep generated text private until a new claim can verify and publish it."""
+    _remember(_key(row), row["rendered_version"], digest, text, False)
+
+
+def _remember(key, version, digest, text, reused):
     with _lock:
-        key = _key(row)
         old = _recent.get(key)
-        if old and old[1] > row["version"]:
+        if old and old[1] > version:
             return
         _recent.pop(key, None)
         now = time.monotonic()
@@ -47,6 +55,6 @@ def published(row, digest, text, *, reused):
             return
         expiry = old[0] if reused else now + 900
         if text and expiry > now:
-            _recent[key] = (expiry, row["version"], digest, text)
+            _recent[key] = (expiry, version, digest, text)
         while len(_recent) > 256:
             _recent.popitem(last=False)

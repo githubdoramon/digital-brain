@@ -66,3 +66,58 @@ def test_personal_timing_is_content_free_and_preserves_errors(monkeypatch, fail)
     assert "private" not in line
     assert "embedding_ms=10 connect_ms=10 bind_ms=10 query_ms=470" in line
     assert ("status=failed stage=query" if fail else "status=ok stage=fetch") in line
+
+
+def test_locked_summary_rechecks_current_basis_before_publishing(monkeypatch):
+    from unittest.mock import MagicMock
+
+    import knowledge_jobs as jobs
+    import user_rules
+
+    monkeypatch.setattr(reuse, "_recent", reuse.OrderedDict())
+    conn = MagicMock()
+    cur = conn.cursor.return_value.__enter__.return_value
+    cur.fetchone.return_value = {
+        "user_email": "one",
+        "subject_ref": "self",
+        "subject_node": 1,
+        "version": 2,
+        "rendered_version": 1,
+        "read_snapshot": "1:2:",
+        "repeat_15m": False,
+        "history_dirty": False,
+    }
+    monkeypatch.setattr(jobs, "get_conn", lambda: nullcontext(conn))
+    monkeypatch.setattr(jobs.llm_admission, "provider_paused", lambda: False)
+    monkeypatch.setattr(jobs, "_heartbeat", lambda *a, **k: nullcontext())
+    monkeypatch.setattr(jobs.db, "GRAPH_TASK_SCHEMA", True)
+    monkeypatch.setattr(jobs.graph_knowledge, "bind", Mock())
+    monkeypatch.setattr(user_rules, "get_rules_context", Mock(return_value=None))
+    monkeypatch.setattr(jobs.knowledge_prose, "clean_rows", lambda c, u, rows, **k: rows)
+    fact = {
+        "statement": "Fact",
+        "inferred": False,
+        "status": "current",
+        "knowledge_id": "fact",
+        "assertion_id": 6,
+        "graph_version": 7,
+        "graph_manifest": "first",
+    }
+    monkeypatch.setattr(knowledge, "list_items", Mock(return_value=[fact]))
+    generate = Mock(return_value={"summary": "Brief"})
+    monkeypatch.setattr(jobs, "_summary_response", generate)
+    validate = Mock(side_effect=[jobs.LockNotAvailable(), None])
+    monkeypatch.setattr(jobs.graph_knowledge, "validate_summary_basis", validate)
+    pin = Mock()
+    monkeypatch.setattr(jobs.graph_knowledge, "pin_summary", pin)
+
+    assert jobs.summarize_once(["one"])
+    assert cur.execute.call_args.args[1][:2] == ("summary_lock_busy", 10)
+    assert any("lock_timeout" in c.args[0] for c in cur.execute.call_args_list)
+    assert not any("SET summary=" in c.args[0] for c in cur.execute.call_args_list)
+    pin.assert_not_called()
+    fact["graph_manifest"] = "fresh"
+    assert jobs.summarize_once(["one"])
+    generate.assert_called_once()
+    assert validate.call_count == 2
+    assert validate.call_args.args[1] == pin.call_args.args[2] == [("fact", 6, 7, "fresh")]
