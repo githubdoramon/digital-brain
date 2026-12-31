@@ -16,6 +16,7 @@ from time import perf_counter
 
 from psycopg.types.json import Jsonb
 
+import feedback
 import graph_archive_links as graph_archive
 import graph_associations
 import graph_contacts
@@ -1654,6 +1655,8 @@ def _save_proposal(cur, owner, f, *, replaces=None):
     )
     if not cur.rowcount:
         return None
+    if f["kind"] in feedback.PROPOSALS:
+        feedback.origin(cur, owner, proposal_id)
     if f["kind"] == "task":
         work_feedback.record(cur, owner, proposal_id, "initial", f.get("_work_prediction"))
     if f["kind"] in {"task", "event"}:
@@ -1766,6 +1769,7 @@ def list_proposals(owner):
         return [
             {
                 **dict(r),
+                "feedback_version": feedback.version(r),
                 "payload": {**r["payload"], "assignee_name": r["assignee_name"]},
                 "suggested_value": r["payload"]["statement"],
                 "confidence": r["payload"].get("confidence", "high"),
@@ -1820,7 +1824,7 @@ def pending_reviews(cur, owner, *, count_only=False):
     return reviews[:100]
 
 
-def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None, event_edits=None, task_assignee=None, dismissal_reason=None):
+def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None, event_edits=None, task_assignee=None, dismissal_reason=None, feedback_version=None):
     with get_conn() as conn, conn.cursor() as cur:
         graph_projects.bind(cur,owner)
         # Serialize the workflow on its owner-scoped record. The graph view also
@@ -1855,6 +1859,9 @@ def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None, ev
                 "reason": "already_resolved",
                 "id": row["accepted_id"],
             }
+        if feedback_version and feedback_version != feedback.version(row):
+            feedback.changed()
+        original = row
         ident = None
         if accept:
             # Verify each cited revision still exists and is the current observed source.
@@ -2003,6 +2010,10 @@ def resolve_proposal(owner, proposal_id, *, accept, contact_resolutions=None, ev
                 cur, owner, proposal_id, accepted=accept,
                 assignee=row["payload"].get("assignee_kind"), reason=dismissal_reason,
             )
+        feedback.proposal_action(
+            cur, owner, original, "accepted" if accept else "dismissed", reason=dismissal_reason or "",
+            changes={"assignee": task_assignee, "event": event_edits.model_dump(mode="json") if event_edits else None} if accept else {},
+        )
         conn.commit()
         if accept and row["kind"] == "event":
             from events import _enqueue_event_tag_enrichment

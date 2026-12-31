@@ -19,6 +19,7 @@ import document_enhancement_jobs
 import document_tag_jobs
 import emergency_stock_jobs
 import event_tag_jobs
+import feedback_capture
 import google_calendar_sync_jobs
 import graph_search_jobs
 import intelligence_jobs
@@ -44,6 +45,8 @@ from routes.daily_briefing import create_daily_briefing_router
 from routes.documents import create_documents_router
 from routes.evals import create_evals_router
 from routes.events import create_events_router
+from routes.feedback import router as feedback_router
+from routes.feedback import submit as submit_feedback
 from routes.generated_pdfs import create_generated_pdfs_router
 from routes.glasses_chat import create_glasses_chat_router
 from routes.glasses_commands import create_glasses_commands_router
@@ -193,6 +196,7 @@ async def lifespan(_app: FastAPI):
     teams_media.start_worker()
     intelligence_jobs.start_worker()
     project_brief_trials.start_worker()
+    feedback_capture.start_worker()
     knowledge_jobs.start_worker()
     # Optional model readiness must never hold ASGI startup or other workers.
     warmup_task = asyncio.create_task(_warm_chat_models_in_background(), name="chat-model-warmup")
@@ -204,6 +208,7 @@ async def lifespan(_app: FastAPI):
         with suppress(asyncio.CancelledError):
             await warmup_task
         knowledge_jobs.stop_worker()
+        feedback_capture.stop_worker()
         project_brief_trials.stop_worker()
         intelligence_jobs.stop_worker()
         teams_sync.stop_worker()
@@ -240,6 +245,8 @@ api.include_router(slack_router)
 api.include_router(create_intelligence_router())
 api.include_router(project_brief_trial_router)
 api.include_router(proactive_router)
+api.include_router(feedback_router)
+api.add_api_route("/mobile/feedback", submit_feedback, methods=["POST"])
 api.include_router(create_knowledge_router())
 api.include_router(create_rules_router())
 api.include_router(create_places_router())

@@ -1,5 +1,6 @@
 "use client";
 
+import { Feedback } from "../proactive/Feedback";
 import type { ReactNode } from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -726,6 +727,9 @@ export default function TimelinePage() {
                   </p>
                   {proposal.suggested_summary ? <p>{proposal.suggested_summary}</p> : null}
                   {proposal.reason ? <p>Why suggested: {proposal.reason}</p> : null}
+                  {proposal.status === "pending" && proposal.feedback_version && (
+                    <Feedback key={proposal.feedback_version} kind="visit" target={proposal.proposal_id} version={proposal.feedback_version} />
+                  )}
                 </div>
                 <span className="status-pill good">{proposal.status}</span>
               </div>

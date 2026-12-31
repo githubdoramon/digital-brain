@@ -182,6 +182,15 @@ def database(monkeypatch, request):
             conn.execute((root / "0107_messaging_media_evidence.sql").read_text())
             conn.execute((root / "0153_work_context.sql").read_text().split(";", 1)[1].split("-- This preference")[0])
             conn.execute((root / "0154_work_feedback.sql").read_text().split(";", 1)[1].split("ALTER TABLE intelligence_work_predictions ENABLE")[0])
+            # Supply lightweight targets for foreign keys in the shared feedback migration.
+            conn.execute("""
+                CREATE TABLE proposed_events(proposal_id text PRIMARY KEY,user_email text,status text,expires_at timestamptz);
+                CREATE TABLE feedback_trial_fixture(trial_id uuid PRIMARY KEY);
+                CREATE TABLE proactive_work(trial_id uuid,id uuid,PRIMARY KEY(trial_id,id));
+                CREATE TABLE proactive_subjects(trial_id uuid,ref text,PRIMARY KEY(trial_id,ref));
+                CREATE TABLE proactive_jobs(id bigint PRIMARY KEY);
+            """)
+            conn.execute((root / "0159_feedback.sql").read_text().split(";",1)[1].split("ALTER TABLE feedback_cases ENABLE")[0].replace("project_brief_trials","feedback_trial_fixture"))
             if getattr(request, "param", None) not in {"pre_fairness", "pre_command_ownership"}:
                 install_waits(conn)
         import knowledge
@@ -1820,3 +1829,90 @@ def test_knowledge_only_context_does_not_read_work_queues(database, monkeypatch)
     assert not {"context_tasks", "context_proposals", "context_proposal_sources"}.intersection(calls)
     store.context_for(OWNER, batch, work_graph=True)
     assert {"context_tasks", "context_proposals"}.issubset(calls)
+
+
+def test_feedback_preserves_shown_task_and_retries_private_capture(database, monkeypatch):
+    from fastapi import HTTPException
+
+    import feedback_capture as capture
+    import feedback_trace as trace
+    from routes import feedback as api
+
+    setup_owner(database)
+    ingest(database)
+    batch = store.next_batch(OWNER, FUTURE)
+    ctx = context(batch)
+    fs = [reviewed_task(f) for f in store.validate_findings(
+        {"findings": [finding(batch[0], kind="task")]}, batch, ctx)]
+    payload = {"model": "test", "messages": [{"role": "user", "content": "sample"}]}
+    response = {"choices": [{"message": {"content": "draft"}}]}
+    with trace.operation("extract"):
+        trace.headers({}, payload)
+        trace.received(response)
+        store.apply_batch(OWNER, run(database), batch, ctx, fs)
+    p = store.list_proposals(OWNER)[0]
+    user = {"email": OWNER}
+    other = {"email": OTHER}
+    monkeypatch.setattr(capture.db, "get_conn", database)
+    monkeypatch.setattr(capture.db, "bind_graph_owner", lambda cur, owner: None)
+    cmd = api.Submit(kind="proposal", target=p["proposal_id"], version=p["feedback_version"],
+                     reason="duplicate", expected="Leave this alone.")
+    for who, request in [(other, cmd), (user, cmd.model_copy(update={"version": "old"}))]:
+        with pytest.raises(HTTPException) as exc:
+            api.submit(request, who)
+        assert exc.value.status_code == 409
+    ident = api.submit(cmd, user)["id"]
+    assert store.list_proposals(OWNER) == [p]
+    with pytest.raises(HTTPException) as exc:
+        store.resolve_proposal(OWNER, p["proposal_id"], accept=False, feedback_version="old")
+    assert exc.value.status_code == 409
+    assert api.detail(ident, user)["original"]["payload"]["statement"] == p["suggested_value"]
+    with pytest.raises(HTTPException) as exc:
+        api.detail(ident, other)
+    assert exc.value.status_code == 404
+    review = api.Review(revision=1, selected=True, position=1, expected=cmd.expected, verdict="bad")
+    with pytest.raises(HTTPException) as exc:
+        api.review(ident, review, user)
+    assert exc.value.status_code == 422
+    responses = iter([(None, "http_403"), ({"request": payload, "response": response, "gateway": {}}, None)])
+    monkeypatch.setattr(capture, "retrieve", lambda ref: next(responses))
+    assert capture.tick()
+    assert api.detail(ident, user)["calls"][0]["state"] == "pending"
+    with database() as conn:
+        conn.execute("UPDATE feedback_calls SET due=now()")
+    assert capture.tick()
+    assert not capture.tick()
+    assert api.review(ident, review, user)["revision"] == 2
+    with pytest.raises(HTTPException) as exc:
+        api.review(ident, review, user)
+    assert exc.value.status_code == 409
+    case = api.export_case(ident, user)
+    assert case["scope"] == "model" and case["request"] == payload and case["response"] == response
+    assert case["review"]["expected"] == cmd.expected
+    assert not api.delete(ident, other)["deleted"]
+    assert api.delete(ident, user)["deleted"]
+    assert store.resolve_proposal(OWNER, p["proposal_id"], accept=True)["accepted"]
+    assert store.resolve_proposal(OWNER, p["proposal_id"], accept=True)["accepted"]
+    with database() as conn:
+        signal, = conn.execute("SELECT action,review FROM feedback_cases").fetchall()
+        assert signal == {"action": "accepted", "review": None}
+        assert conn.execute("SELECT count(*) n FROM feedback_calls").fetchone()["n"] == 1
+
+
+def test_unlinked_miss_is_an_outcome_only(database, monkeypatch):
+    from fastapi import HTTPException
+
+    import db
+    from routes import feedback as api
+
+    user = {"email": OWNER}
+    monkeypatch.setattr(db, "get_conn", database)
+    monkeypatch.setattr(db, "bind_graph_owner", lambda cur, owner: None)
+    ident = api.submit(api.Missed(kind="missed_event", expected="Offer an event"), user)["id"]
+    assert api.inbox(None, "notes", "event", user)["items"][0]["id"] == ident
+    assert not api.inbox(None, "all", "task", user)["items"]
+    with pytest.raises(HTTPException):
+        api.export_case(ident, user)
+    api.review(ident, api.Review(revision=1, selected=True, expected="Offer an event"), user)
+    sample = api.export_case(ident, user)
+    assert sample["scope"] == "outcome" and "request" not in sample

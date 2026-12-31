@@ -20,7 +20,6 @@ def client(database, monkeypatch):  # noqa: F811
     with database() as conn:
         conn.execute("""
             ALTER TABLE events ADD COLUMN raw jsonb DEFAULT '{}', ADD COLUMN end_date timestamptz;
-            CREATE TABLE proposed_events(proposal_id text,user_email text,status text,expires_at timestamptz);
             CREATE TABLE contact_enrichment_proposals(user_email text,status text,expires_at timestamptz,contact_id text,kind text DEFAULT 'profession',related_contact_id text);
             INSERT INTO events(id,title,start_date,end_date,raw) VALUES
               ('overnight','Overnight','2026-03-28T23:00Z','2026-03-29T02:00Z','{}'),

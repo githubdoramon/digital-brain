@@ -5,6 +5,8 @@ import json
 from psycopg.types.json import Jsonb
 from pydantic import ValidationError
 
+import feedback as capture
+import feedback_trace
 import graph_projects
 import intelligence
 import intelligence_followup as followup
@@ -16,6 +18,7 @@ from llm_helpers import LLMEmptyContentError, LLMOutputExhaustedError
 from llm_policy import LLMRequestRejected
 
 
+@feedback_trace.operation('pending_review')
 def review_next(run, *, targeted=False):
     owner = run["user_email"]
     with intelligence.get_conn() as conn, conn.cursor() as cur:
@@ -299,6 +302,8 @@ def review_next(run, *, targeted=False):
                 proposal["proposal_id"],
             ),
         )
+        if not expire:
+            capture.origin(cur, owner, proposal["proposal_id"], review=True)
         conn.commit()
         intelligence.logger.info(
             "[work_resolution] stage=commit lane=%s result=%s expired=%s proof_count=%d",

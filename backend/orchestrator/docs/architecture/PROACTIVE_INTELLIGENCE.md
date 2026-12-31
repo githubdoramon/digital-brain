@@ -5,6 +5,8 @@ Given a change in the owner's life, recognize what now needs attention, do usefu
 preparation before being asked, and close the loop when the situation changes.
 Success includes keeping quiet when the work is already handled.
 
+See [feedback and private evaluation cases](FEEDBACK.md) for recording and reviewing outcomes.
+
 ## What good assistance looks like
 
 | Incoming context | Useful response | When to stay quiet |

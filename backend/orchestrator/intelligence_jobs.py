@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from psycopg.errors import LockNotAvailable, QueryCanceled
 
 import db
+import feedback_trace
 import graph_saved_waits
 import intelligence
 import intelligence_followup
@@ -201,6 +202,7 @@ def process_once(owners, *, prefer_followup=False):
         with (
             learning_activity.stage("process_batch", cutoff=run["cutoff"], batches_at_claim=run.get("batches")),
             _heartbeat(run),
+            feedback_trace.operation('intelligence'),
         ):
             return _process_run(run)
     except llm_admission.BackgroundDeferred as exc:

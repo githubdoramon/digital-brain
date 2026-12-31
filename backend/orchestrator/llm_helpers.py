@@ -18,6 +18,7 @@ from typing import Any, Optional
 import httpx
 import requests
 
+import feedback_trace
 import llm_admission
 from llm_config import (
     get_chat_keep_alive,
@@ -579,7 +580,7 @@ def _post_chat_completion(
         try:
             response = requests.post(
                 request_url,
-                headers=get_llm_headers(),
+                headers=feedback_trace.headers(get_llm_headers(), payload),
                 json=payload,
                 timeout=resolved_timeout,
             )
@@ -608,6 +609,7 @@ def _post_chat_completion(
 
             response.raise_for_status()
             content = response.json()
+            feedback_trace.received(content)
             if sensitive_payload:
                 diagnostic(
                     "llm_response",
@@ -748,7 +750,7 @@ def _post_chat_completion_stream(
 
     response = requests.post(
         request_url,
-        headers=get_llm_headers(),
+        headers=feedback_trace.headers(get_llm_headers(), payload),
         json=payload,
         timeout=resolved_timeout,
         stream=True,
@@ -873,6 +875,7 @@ def _post_chat_completion_stream(
                 payload.get("model"),
                 finish_reason,
             )
+        feedback_trace.received(content)
         return content
 
     finally:
@@ -1163,7 +1166,7 @@ async def stream_llm_chat(
                     async with client.stream(
                         "POST",
                         request_url,
-                        headers=get_llm_headers(),
+                        headers=feedback_trace.headers(get_llm_headers(), payload),
                         json=payload,
                     ) as response:
                         logger.info(

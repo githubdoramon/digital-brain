@@ -10,6 +10,8 @@ from psycopg import errors
 from psycopg.types.json import Jsonb
 
 import db
+import feedback
+import feedback_trace
 import proactive_recovery as recovery
 import project_brief_evidence as evidence
 import project_brief_trials as trials
@@ -45,10 +47,10 @@ def start(owner, zone):
     return {"trial_id": tid}
 
 
-def enqueue(cur, tid, ref, kind, payload=None, *, input_refs=None):
+def enqueue(cur, tid, ref, kind, payload=None, *, input_refs=None, calls=None):
     cur.execute(
-        "INSERT INTO proactive_jobs(trial_id,ref,trigger_kind,payload,input_refs) VALUES (%s,%s,%s,%s,%s)",
-        (tid, ref, kind, Jsonb(payload or {}), input_refs),
+        "INSERT INTO proactive_jobs(trial_id,ref,trigger_kind,payload,input_refs,model_calls) VALUES (%s,%s,%s,%s,%s,%s)",
+        (tid, ref, kind, Jsonb(payload or {}), input_refs, Jsonb(calls or [])),
     )
 
 
@@ -270,6 +272,8 @@ def _page(cur, tid, row, before, ref, offset, search):
         (tid, before, before, ref, ref),
     )
     history = cur.fetchall()
+    for item in history:
+        item["feedback_version"] = feedback_trace.digest(item["result"])
     refs = {x["ref"] for x in [*subjects, *history, *work] if x["ref"]}
     for card in work:
         refs.update(card["links"])
@@ -308,7 +312,7 @@ def request_checklist(cur, tid, w):
         (tid, str(w["id"])),
     )
     if cur.fetchone():
-        return
+        return False
     op = {
         "action": w["kind"],
         "title": w["title"],
@@ -335,7 +339,9 @@ def request_checklist(cur, tid, w):
             },
         },
         input_refs=w["input_refs"],
+        calls=w["model_calls"],
     )
+    return True
 
 
 def change(owner, tid, cmd):
@@ -362,21 +368,23 @@ def change(owner, tid, cmd):
                 enqueue(cur, tid, None, "refresh")
         elif action == "exclude":
             cur.execute(
-                """SELECT ref,payload->'incoming' packet FROM proactive_jobs
+                """SELECT *,payload->'incoming' packet FROM proactive_jobs
                 WHERE trial_id=%s AND NOT withheld AND id=%s AND trigger_kind='arrival' AND finished_at IS NOT NULL""",
                 (tid, cmd.job),
             )
             match = cur.fetchone()
             if not match or not match["packet"] or match["ref"].startswith("source:"):
                 raise HTTPException(409, "Choose an arrival tied to an existing subject.")
+            feedback.trial_action(cur, owner, tid, "activity", match, action, reason="wrong_subject")
             packet, ref = match["packet"], match["ref"]
             pin = Jsonb([{"ref": packet["ref"]}])
             cur.execute(
                 """UPDATE proactive_subjects SET version=version+1,
+                model_calls=CASE WHEN note->'basis' @> %s THEN '[]' ELSE model_calls END,
                 note=(CASE WHEN note->'basis' @> %s THEN note-'basis'-'text' ELSE note END)
                   || jsonb_build_object('excluded',coalesce(note->'excluded','[]')||%s::jsonb)
                  WHERE trial_id=%s AND ref=%s""",
-                (pin, Jsonb([packet["ref"]]), tid, ref),
+                (pin, pin, Jsonb([packet["ref"]]), tid, ref),
             )
             cur.execute(
                 """UPDATE proactive_work SET status='retired',search_at=NULL,version=version+1,updated_at=now()
@@ -412,6 +420,10 @@ def change(owner, tid, cmd):
                     input_refs=job["input_refs"],
                 )
         elif action in {"correct", "pause", "check"}:
+            if action == "correct":
+                cur.execute("SELECT * FROM proactive_subjects WHERE trial_id=%s AND ref=%s AND active AND version=%s", (tid,cmd.ref,cmd.version))
+                if subject := cur.fetchone():
+                    feedback.trial_action(cur, owner, tid, "subject", subject, action, changes={"correction":cmd.text})
             cur.execute(
                 """UPDATE proactive_subjects SET version=version+1,
                  correction=CASE WHEN %s THEN %s ELSE correction END,
@@ -451,7 +463,8 @@ def change(owner, tid, cmd):
             body = w["body"]
             pinned = w["pinned"]
             if action == "checklist":
-                request_checklist(cur, tid, w)
+                if not request_checklist(cur, tid, w):
+                    return {"ok": True}
             elif action == "approve":
                 cur.execute(
                     """SELECT 1 FROM proactive_subjects WHERE trial_id=%s AND ref=%s AND active AND NOT note?'paused'""",
@@ -476,6 +489,9 @@ def change(owner, tid, cmd):
                 pinned = not pinned
             else:
                 status = action
+            feedback.trial_action(cur, owner, tid, "work", w, action, changes={
+                "body": body if body != w["body"] else None, "status": status, "pinned": pinned,
+            })
             if action != "checklist":
                 cur.execute(
                     """UPDATE proactive_work SET body=%s,status=%s,pinned=%s,version=version+1,

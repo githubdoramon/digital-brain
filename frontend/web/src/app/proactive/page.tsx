@@ -1,5 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
+import Link from "next/link";
+import { Feedback } from "./Feedback";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { api } from "@/lib/api";
@@ -54,6 +56,7 @@ type Work = {
   version: number;
 };
 type Step = {
+  feedback_version: string;
   id: number;
   trigger_kind: string;
   subject?: string;
@@ -140,10 +143,12 @@ function Proof({ items }: { items?: Evidence[] }) {
 }
 type Send = (action: string, data?: Record<string, unknown>) => void;
 function Artifact({
+  trial,
   w,
   send,
   inspect,
 }: {
+  trial: string;
   w: Work;
   send: Send;
   inspect: (ref: string) => void;
@@ -288,14 +293,17 @@ function Artifact({
           </button>
         )}
       </div>
+      <Feedback trial={trial} kind="work" target={w.id} version={w.version} />
     </article>
   );
 }
 function Following({
+  trial,
   x,
   send,
   inspect,
 }: {
+  trial: string;
   x: Subject;
   send: Send;
   inspect: (ref: string) => void;
@@ -343,10 +351,11 @@ function Following({
           </div>
         </>
       )}
+      <Feedback trial={trial} kind="subject" target={x.ref} version={x.version} />
     </article>
   );
 }
-function StepCard({ x, send }: { x: Step; send: Send }) {
+function StepCard({ trial, x, send }: { trial: string; x: Step; send: Send }) {
   const r = x.result;
   return (
     <article>
@@ -410,6 +419,7 @@ function StepCard({ x, send }: { x: Step; send: Send }) {
           Replay with current context
         </button>
       )}
+      {x.finished_at && <Feedback trial={trial} kind="activity" target={String(x.id)} version={x.feedback_version} />}
     </article>
   );
 }
@@ -531,7 +541,10 @@ export default function Page() {
   return (
     <main className={s.page}>
       <header>
-        <span className={s.tag}>Private trial</span>
+        <div className={s.line}>
+          <span className={s.tag}>Private trial</span>
+          <Link className={s.link} href="/proactive/feedback">Review feedback ↗</Link>
+        </div>
         <h1>Proactive Brain</h1>
         <p>
           See what Brain follows, what it prepares and where it needs your
@@ -591,7 +604,7 @@ export default function Page() {
             <button
               disabled={busy}
               onClick={() => {
-                if (confirm("Delete this trial and its private work?"))
+                if (confirm("Delete this trial, its private work and linked feedback, including saved evaluation cases?"))
                   send("delete");
               }}
             >
@@ -709,6 +722,7 @@ export default function Page() {
                 </form>
                 {feed.subjects.map((x) => (
                   <Following
+                    trial={id}
                     key={x.ref + x.version}
                     x={x}
                     send={send}
@@ -725,7 +739,7 @@ export default function Page() {
                   </button>
                 )}
                 {feed.history.map((x) => (
-                  <StepCard key={x.id} x={x} send={send} />
+                  <StepCard trial={id} key={x.id+x.feedback_version} x={x} send={send} />
                 ))}
                 {!feed.history.length && <p>No reviews here yet.</p>}
               </>
@@ -733,6 +747,7 @@ export default function Page() {
               <>
                 {list(tab).map((w) => (
                   <Artifact
+                    trial={id}
                     key={w.id + w.version}
                     w={w}
                     send={send}

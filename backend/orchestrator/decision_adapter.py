@@ -7,6 +7,8 @@ from typing import Any, Literal, TypedDict
 
 import httpx
 
+import feedback_trace
+
 
 class ChoiceQuestion(TypedDict):
     type: Literal["choice"]
@@ -121,15 +123,19 @@ class DecisionAdapter:
     ) -> DecisionResult:
         """One typed decision, without substituting a chat model on failure."""
         try:
+            payload = {"model": self.model, "state": state, "questions": questions}
+            base = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else None
             response = httpx.post(
                 self.endpoint,
-                json={"model": self.model, "state": state, "questions": questions},
-                headers={"Authorization": f"Bearer {self.api_key}"} if self.api_key else None,
+                json=payload,
+                headers=feedback_trace.headers(base, payload, "systemone"),
                 timeout=self.timeout,
                 trust_env=trust_env,
             )
             response.raise_for_status()
-            return _parse_openchoice(response.json(), questions, confidence_question)
+            data = response.json()
+            feedback_trace.received(data)
+            return _parse_openchoice(data, questions, confidence_question)
         except (httpx.HTTPError, httpx.InvalidURL, ValueError):
             raise InvalidDecision("OpenChoice unavailable or invalid") from None
 

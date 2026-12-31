@@ -396,6 +396,7 @@ export type TimelineSegment = {
 };
 
 export type TimelineProposal = {
+  feedback_version?: string;
   proposal_id: string;
   status: string;
   source: string;

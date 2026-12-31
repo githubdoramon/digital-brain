@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 from psycopg.types.json import Jsonb
 
 import db
+import feedback_trace
 import llm_admission
 import news_feeds
 import proactive as store
@@ -637,6 +638,7 @@ def save_screen(cur, t, out):
     store.visible(cur, t["trial_id"], [row["ref"] for row in rows])
     quiet = 0
     for row, vote in zip(rows, out["votes"], strict=True):
+        cur.execute("UPDATE proactive_jobs SET model_calls=%s WHERE id=%s", (Jsonb(out["model_calls"]),row["id"]))
         if vote["route_reason"] == "quiet" and row["id"] % 20:
             quiet += 1
             result = {
@@ -731,8 +733,8 @@ def save_work(cur, j, op, body, basis, presentation=None):
         if kind == "retire":
             cur.execute(
                 """UPDATE proactive_work SET status='retired',search_at=NULL,updated_at=now(),
-                    version=version+1 WHERE trial_id=%s AND id=%s""",
-                (tid, target),
+                    version=version+1,model_calls=%s WHERE trial_id=%s AND id=%s""",
+                (Jsonb(j["model_calls"]),tid, target),
             )
             return True
         if old["kind"] != kind or old["status"] == "approved":
@@ -746,10 +748,10 @@ def save_work(cur, j, op, body, basis, presentation=None):
     if cur.fetchone():
         return False
     cur.execute(
-        """INSERT INTO proactive_work(trial_id,id,ref,kind,title,body,links,basis,status,presentation,input_refs)
-        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        """INSERT INTO proactive_work(trial_id,id,ref,kind,title,body,links,basis,status,presentation,input_refs,model_calls)
+        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
         ON CONFLICT(trial_id,id) DO UPDATE SET title=excluded.title,body=excluded.body,basis=excluded.basis,presentation=excluded.presentation,
-           updated_at=now(),version=proactive_work.version+1,input_refs=excluded.input_refs,
+           updated_at=now(),version=proactive_work.version+1,input_refs=excluded.input_refs,model_calls=excluded.model_calls,
            links=ARRAY(SELECT DISTINCT unnest(proactive_work.links||excluded.links))""",
         (
             tid,
@@ -763,6 +765,7 @@ def save_work(cur, j, op, body, basis, presentation=None):
             status,
             Jsonb(presentation or {}),
             j["input_refs"],
+            Jsonb(j.get("model_calls", [])),
         ),
     )
     return True
@@ -847,10 +850,11 @@ def apply(cur, t, j, out):
     if out.get("note"):
         note.update(text=out["note"], basis=out["basis"])
     cur.execute(
-        """UPDATE proactive_subjects SET note=note||%s,note_refs=CASE WHEN %s THEN %s ELSE note_refs END,
+        """UPDATE proactive_subjects SET model_calls=CASE WHEN %s THEN %s ELSE model_calls END,note=note||%s,note_refs=CASE WHEN %s THEN %s ELSE note_refs END,
         review_at=%s,active=active OR %s,version=version+1
         WHERE trial_id=%s AND ref=%s RETURNING version""",
         (
+            bool(out.get("note")), Jsonb(j.get("model_calls", [])),
             Jsonb(note),
             bool(out.get("note")),
             j["input_refs"],
@@ -883,6 +887,7 @@ def apply(cur, t, j, out):
                     "intake_vote": work_decisions.signal(out),
                 },
                 input_refs=j["input_refs"],
+                calls=j.get("model_calls"),
             )
         else:
             op["saved"] = save_work(cur, j, op, op["query"], op["basis"])
@@ -930,7 +935,10 @@ def tick():
             j["attempts"] + 1,
             bool(j["payload"].get("replay")),
         )
-        with llm_admission.background_work("proactive", poll_seconds=5):
+        with llm_admission.background_work("proactive", poll_seconds=5), feedback_trace.operation(
+            stage, j["model_calls"]
+        ) as calls:
+            j["model_calls"] = calls
             out = run(t, j)
         stage = "save"
         with store.session(t["owner_email"]) as cur:
@@ -943,7 +951,7 @@ def tick():
                 release(cur, t)
                 return True
             if "screened" in out:
-                save_screen(cur, t, out)
+                save_screen(cur, t, {**out, "model_calls": calls})
                 release(cur, t)
                 return True
             if j["trigger_kind"] != "refresh":
@@ -964,8 +972,8 @@ def tick():
             result = apply(cur, t, j, out)
             result["elapsed_ms"] = round((time.monotonic() - started) * 1000)
             cur.execute(
-                "UPDATE proactive_jobs SET finished_at=now(),result=%s,input_refs=%s WHERE id=%s",
-                (Jsonb(result), j["input_refs"], j["id"]),
+                "UPDATE proactive_jobs SET finished_at=now(),result=%s,input_refs=%s,model_calls=%s WHERE id=%s",
+                (Jsonb(result), j["input_refs"], Jsonb(calls), j["id"]),
             )
             release(cur, t)
             cur.execute(
@@ -1040,11 +1048,12 @@ def tick():
                 if j:
                     retry = j["trigger_kind"] == "refresh" or j["attempts"] < 2
                     cur.execute(
-                        """UPDATE proactive_jobs SET attempts=attempts+1,result=%s,
+                        """UPDATE proactive_jobs SET attempts=attempts+1,result=%s,model_calls=%s,
                         due=now()+make_interval(secs=>%s),finished_at=CASE WHEN %s THEN NULL ELSE now() END
                         WHERE id=%s AND NOT withheld""",
                         (
                             Jsonb({"stage": stage, "error": detail}),
+                            Jsonb(j["model_calls"]),
                             min(600, 15 * (j["attempts"] + 1)),
                             retry,
                             j["id"],

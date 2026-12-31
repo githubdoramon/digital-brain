@@ -13,12 +13,14 @@ from routes.proposal_reads import read_proposals
 
 
 class ContactProposalAcceptance(BaseModel):
+    feedback_version: str | None = Field(default=None, max_length=80)
     event: EventEdits | None = None
     contact_resolutions: dict[str, str] = Field(default_factory=dict, max_length=10)
     task_assignee: dict[str, str | None] | None = None
 
 
 class TaskDismissal(BaseModel):
+    feedback_version: str | None = Field(default=None, max_length=80)
     reason: Literal["not_mine", "already_done", "not_task"] | None = None
 
 
@@ -52,6 +54,7 @@ def create_proposals_router() -> APIRouter:
                 _user_email(user),
                 proposal_id,
                 accept=True,
+                **({"feedback_version": body.feedback_version} if body and body.feedback_version else {}),
                 contact_resolutions=body.contact_resolutions if body else None,
                 event_edits=body.event if body else None,
                 task_assignee=body.task_assignee if body else None,
@@ -85,7 +88,8 @@ def create_proposals_router() -> APIRouter:
     ):
         dismissed = (
             intelligence.resolve_proposal(
-                _user_email(user), proposal_id, accept=False, dismissal_reason=body.reason if body else None
+                _user_email(user), proposal_id, accept=False, dismissal_reason=body.reason if body else None,
+                **({"feedback_version": body.feedback_version} if body and body.feedback_version else {}),
             )
             if proposal_id.startswith("intel_")
             else contact_enrichment_proposals.dismiss_proposal(_user_email(user), proposal_id)

@@ -167,7 +167,7 @@ def quarantine(cur, tid, stage, refs, nodes, denied_count, start):
     refs.update(x["ref"] for x in cur.fetchall() if x["ref"])
     cur.execute(
         """UPDATE proactive_subjects SET active=false,review_at=NULL,version=version+1,
-           record=record||'{"unavailable":true}' WHERE trial_id=%s AND
+           model_calls='[]',record=record||'{"unavailable":true}' WHERE trial_id=%s AND
            (ref=ANY(%s) OR proactive_source_refs(jsonb_build_array(record)) && %s::text[])
            RETURNING ref""",
         (tid, list(refs), list(refs)),
@@ -226,7 +226,7 @@ def quarantine(cur, tid, stage, refs, nodes, denied_count, start):
     copied = cur.fetchall()
     affected.update(j["ref"] for j in copied)
     cur.execute(
-        """UPDATE proactive_subjects SET note=note-'text'-'basis'-'links',note_refs=NULL,version=version+1
+        """UPDATE proactive_subjects SET note=note-'text'-'basis'-'links',note_refs=NULL,model_calls='[]',version=version+1
         WHERE trial_id=%(tid)s AND note ?| ARRAY['text','basis','links']
           AND (ref=ANY(%(refs)s) OR note_refs && %(refs)s::text[]
           OR (note_refs IS NULL AND ref=ANY(%(legacy)s))

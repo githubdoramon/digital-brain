@@ -351,7 +351,7 @@ def test_accept_update_changes_existing_event_without_replacing_other_fields(mon
     start = segment.start_at - timedelta(minutes=15)
     end = segment.end_at + timedelta(minutes=30)
     snapshot = {"id": "event:lunch", "start_at": start.isoformat(), "end_at": end.isoformat(), "place_id": None}
-    proposal = {"status": "pending", "evidence": {"event_update": snapshot,
+    proposal = {"proposal_id":"proposal:1","status": "pending", "evidence": {"event_update": snapshot,
                 "time_context": proposed_events._build_time_context(segment.start_at, segment.end_at, "UTC")},
                 "start_at": start, "end_at": end, "timezone": "UTC"}
     monkeypatch.setattr(proposed_events, "_get_owned_proposal", lambda *_: proposal)
@@ -363,12 +363,15 @@ def test_accept_update_changes_existing_event_without_replacing_other_fields(mon
     monkeypatch.setattr(proposed_events.events_service, "update_event", update)
     connection = MagicMock()
     cursor = connection.__enter__.return_value.cursor.return_value.__enter__.return_value
-    cursor.fetchone.return_value = {"proposal_id": "proposal:1", "evidence": proposal["evidence"]}
+    cursor.fetchone.side_effect = [{"proposal_id": "proposal:1", "evidence": proposal["evidence"]}, None, {"id": 42}]
     monkeypatch.setattr(proposed_events, "get_conn", lambda: connection)
     monkeypatch.setattr(proposed_events.event_media_suggestions, "list_proposal_media", lambda _: [])
     edited = segment.start_at + timedelta(minutes=manual_end) if manual_end else None
     result = proposed_events.accept_proposal("user@example.test", "proposal:1", end_at=edited)
     assert result["event_id"] == "event:lunch"
+    original = cursor.execute.call_args.args[1][3].obj
+    assert original["start_at"] == segment.start_at.isoformat()
+    assert original["end_at"] == segment.end_at.isoformat()
     patch = update.call_args.args[1]
     assert patch["start_date"] == segment.start_at
     assert patch["end_date"] == (edited or segment.end_at)

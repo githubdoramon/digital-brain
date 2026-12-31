@@ -15,6 +15,8 @@ import contacts as contacts_service
 import event_media_suggestions
 import event_photos as event_photos_service
 import events as events_service
+import feedback
+import feedback_trace
 import google_place_cache
 import google_places
 import graph_associations as graph_assoc
@@ -157,31 +159,32 @@ def _analyze_segments(
             continue
         candidate_segments = _proposal_candidate_segments(segment, timezone_name=timezone_name)
         for candidate_segment in candidate_segments:
-            overlaps = _find_blocking_overlapping_events(segment=candidate_segment, user_email=user_email)
-            if len(overlaps) > 1:
-                skipped += 1
-                skip_reasons["overlapping_event"] = skip_reasons.get("overlapping_event", 0) + 1
-                continue
-            candidate = _build_candidate(
-                user_email=user_email,
-                segment=candidate_segment,
-                local_date=local_date or candidate_segment.start_at.astimezone(tz).date(),
-                timezone_name=timezone_name,
-                ignores=ignores,
-                **({"enrich": False} if overlaps else {}),
-            )
-            if not candidate:
-                skipped += 1
-                reason = _segment_skip_reason(candidate_segment, ignores)
-                skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
-                continue
-            if overlaps:
-                candidate = _candidate_for_event_update(candidate, candidate_segment, overlaps[0])
-                if candidate is None:
+            with feedback_trace.operation("visit"):
+                overlaps = _find_blocking_overlapping_events(segment=candidate_segment, user_email=user_email)
+                if len(overlaps) > 1:
                     skipped += 1
                     skip_reasons["overlapping_event"] = skip_reasons.get("overlapping_event", 0) + 1
                     continue
-            proposal = _insert_proposal(candidate)
+                candidate = _build_candidate(
+                    user_email=user_email,
+                    segment=candidate_segment,
+                    local_date=local_date or candidate_segment.start_at.astimezone(tz).date(),
+                    timezone_name=timezone_name,
+                    ignores=ignores,
+                    **({"enrich": False} if overlaps else {}),
+                )
+                if not candidate:
+                    skipped += 1
+                    reason = _segment_skip_reason(candidate_segment, ignores)
+                    skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
+                    continue
+                if overlaps:
+                    candidate = _candidate_for_event_update(candidate, candidate_segment, overlaps[0])
+                    if candidate is None:
+                        skipped += 1
+                        skip_reasons["overlapping_event"] = skip_reasons.get("overlapping_event", 0) + 1
+                        continue
+                proposal = _insert_proposal(candidate)
             if proposal:
                 created += 1
                 proposals.append(proposal)
@@ -432,6 +435,8 @@ def ignore_proposal(user_email: str, proposal_id: str) -> dict[str, Any]:
             (user_email, proposal_id),
         )
         row = cur.fetchone()
+        if row:
+            feedback.proposal_action(cur, user_email, proposal, "ignored", visit=True)
         conn.commit()
     if not row:
         raise LookupError("Pending proposal not found")
@@ -497,6 +502,9 @@ def accept_proposal(
                 (event_id, selected_place, user_email, proposal_id),
             )
             row = cur.fetchone()
+            if row:
+                feedback.proposal_action(cur, user_email, proposal, "accepted", visit=True,
+                    changes={"start_at": resolved_start, "end_at": resolved_end, "place_id": selected_place})
             conn.commit()
         if not row:
             raise LookupError("Pending proposal not found")
@@ -607,6 +615,10 @@ def accept_proposal(
             (event_id, selected_place_id, user_email, proposal_id),
         )
         row = cur.fetchone()
+        if row:
+            feedback.proposal_action(cur, user_email, proposal, "accepted", visit=True,
+                changes={"title": event.title, "summary": event.summary, "start_at": resolved_start_at,
+                         "end_at": resolved_end_at, "place_id": selected_place_id, "contacts": resolved_contacts})
         conn.commit()
     if not row:
         raise LookupError("Pending proposal not found")
@@ -1081,6 +1093,8 @@ def _insert_proposal(candidate: dict[str, Any]) -> dict[str, Any] | None:
             {**candidate, "evidence": json.dumps(candidate["evidence"])},
         )
         row = cur.fetchone()
+        if row:
+            feedback.origin(cur, candidate["user_email"], row["proposal_id"], visit=True)
         if row and graph_assoc.ENABLED:
             bind_graph_viewer(cur,candidate["user_email"])
             cur.execute("SELECT graph_normalize_event_draft(%s,false)",(row["proposal_id"],))
@@ -1169,14 +1183,13 @@ def _enrich_candidate_with_history(
 
     try:
         logger.info(
-            "[proposed_events] enrichment_start place_id=%s place_name=%s linked_contacts=%s recent_events=%s",
-            candidate.get("place_id"),
-            candidate.get("place_name"),
+            "[proposed_events] enrichment_start linked_contacts=%s recent_events=%s",
             len(context["linked_contacts"]),
             len(context["recent_events"]),
         )
         enriched = call_llm_json(
             _build_enrichment_prompt(candidate, context),
+            sensitive_payload=True,
             system_prompt=(
                 "You are a careful personal-memory analyst. Your job is to turn a location stay into a useful "
                 "event proposal using only the evidence in the JSON payload. Distinguish observed facts from "
@@ -1196,13 +1209,11 @@ def _enrich_candidate_with_history(
             ),
         )
     except Exception as exc:
-        logger.warning("[proposed_events] LLM enrichment unavailable: %s", exc)
+        logger.warning("[proposed_events] enrichment_unavailable error=%s", type(exc).__name__)
         return _apply_deterministic_history_enrichment(candidate, context, allowed_contact_ids)
 
     logger.info(
-        "[proposed_events] enrichment_complete place_id=%s title=%s confidence=%s suggested_contacts=%s",
-        candidate.get("place_id"),
-        enriched.get("suggested_title"),
+        "[proposed_events] enrichment_complete confidence=%s suggested_contacts=%s",
         enriched.get("confidence"),
         len(enriched.get("suggested_contact_ids") or []),
     )
@@ -2111,6 +2122,7 @@ def _event_blocks_location_segment(segment: StaySegment, event: dict[str, Any]) 
     try:
         decision = call_llm_json(
             _build_overlap_disambiguation_prompt(segment, event),
+            sensitive_payload=True,
             system_prompt=(
                 "You decide whether an existing calendar/memory event should block creating a "
                 "location-derived proposed event. Return schema-valid JSON only."
@@ -2125,7 +2137,7 @@ def _event_blocks_location_segment(segment: StaySegment, event: dict[str, Any]) 
             ),
         )
     except Exception as exc:
-        logger.warning("[proposed_events] overlap_disambiguation_unavailable event_id=%s error=%s", event.get("id"), exc)
+        logger.warning("[proposed_events] overlap_disambiguation_unavailable error=%s", type(exc).__name__)
         return {
             "blocks_proposal": True,
             "confidence": "low",
@@ -2248,8 +2260,8 @@ def _get_owned_proposal(user_email: str, proposal_id: str) -> dict[str, Any]:
         extra = f", {DRAFT_COLUMNS}" if graph_assoc.ENABLED else ""
         cur.execute(
             f"""
-            SELECT pe.*{extra}
-            FROM proposed_events pe
+            SELECT pe.*{extra},p.name AS canonical_place_name
+            FROM proposed_events pe LEFT JOIN places p ON p.place_id=pe.place_id
             WHERE pe.user_email = %s AND pe.proposal_id = %s {DRAFT_VISIBLE}
             LIMIT 1
             """,
@@ -2267,6 +2279,7 @@ def get_owned_proposal(user_email: str, proposal_id: str) -> dict[str, Any]:
 
 
 def _set_status(user_email: str, proposal_id: str, status: str) -> dict[str, Any]:
+    proposal = _get_owned_proposal(user_email, proposal_id)
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             """
@@ -2278,6 +2291,8 @@ def _set_status(user_email: str, proposal_id: str, status: str) -> dict[str, Any
             (status, user_email, proposal_id),
         )
         row = cur.fetchone()
+        if row:
+            feedback.proposal_action(cur, user_email, proposal, status, visit=True)
         conn.commit()
     if not row:
         raise LookupError("Pending proposal not found")
@@ -2575,6 +2590,7 @@ def _serialize_proposal(row: dict[str, Any]) -> dict[str, Any]:
             output["selected_place_candidate_id"] = (
                 selected_id if selected_id in visible_candidate_ids else None
             )
+    output["feedback_version"] = feedback.version(output, visit=True)
     proposal_id = str(output.get("proposal_id") or "").strip()
     if proposal_id and "media_suggestions" not in output:
         try:

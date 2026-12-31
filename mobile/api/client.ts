@@ -160,7 +160,7 @@ export async function apiFetch(path: string, options: FetchOptions = {}) {
     ) as ApiFetchError;
     error.status = response.status;
     error.contentType = contentType;
-    error.bodyPreview = message.slice(0, 200);
+    if (path !== '/mobile/feedback') error.bodyPreview = message.slice(0, 200);
     error.requestUrl = requestUrl;
     error.tokenPresent = Boolean(resolvedToken);
     error.authDiagnostics = authDiagnostics;
@@ -170,7 +170,7 @@ export async function apiFetch(path: string, options: FetchOptions = {}) {
     console.error('[apiFetch] error', {
       path,
       status: response.status,
-      message: message || response.statusText,
+      message: path === '/mobile/feedback' ? response.statusText : message || response.statusText,
       durationMs: Date.now() - startTime,
       tokenPresent: Boolean(resolvedToken),
       retryOnAuthExpired,

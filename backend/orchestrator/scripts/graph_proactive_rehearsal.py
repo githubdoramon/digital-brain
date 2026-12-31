@@ -12,6 +12,7 @@ def exercise_proactive(owner, other):
     import proactive_model as model
     import proactive_worker as worker
     import project_brief_trials
+    from routes import feedback as cases
     from routes.proactive import Control
 
     with db.get_conn() as conn, conn.cursor() as cur:
@@ -115,6 +116,15 @@ def exercise_proactive(owner, other):
             assert worker.tick()
             card = feed()["work"][0]
             assert card["body"] == "Compare materials" and card["checklist"] == "available"
+            user = {"email": owner}
+            cmd = cases.Submit(kind="work", trial=tid, target=str(card["id"]),
+                               version=str(card["version"]), reason="too_verbose")
+            example = cases.submit(cmd, user)["id"]
+            try:
+                cases.detail(example, {"email": other})
+                raise AssertionError("Owner boundary on private feedback")
+            except HTTPException as exc:
+                assert exc.status_code == 404
             for _ in range(2):
                 change(action="checklist", work=card["id"], version=card["version"])
             assert feed()["work"][0]["checklist"] == "pending"
@@ -145,6 +155,16 @@ def exercise_proactive(owner, other):
             (second,) = feed()["work"]
             assert second["body"] == "- Review materials" and second["id"] == card["id"]
             assert second["checklist"] is None and feed()["counts"]["pending"] == 0
+            assert cases.detail(example, user)["original"]["body"] == card["body"]
+            try:
+                cases.submit(cmd, user)
+                raise AssertionError("Feedback targeted an outdated card")
+            except HTTPException as exc:
+                assert exc.status_code == 409
+            assert cases.delete(example, user)["deleted"]
+            with proactive.session(owner) as cur:
+                cur.execute("SELECT count(*) n FROM feedback_cases WHERE trial_id=%s AND action='checklist'", (tid,))
+                assert cur.fetchone()["n"] == 1
             with proactive.session(owner) as cur:
                 # The workspace rehearsal has a user correction after the original request.
                 cur.execute("""SELECT source_id FROM intelligence_sources WHERE kind='chat'

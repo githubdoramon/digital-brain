@@ -58,6 +58,7 @@ import {
 import { ProposalContactQuestionSheet } from '@/components/ProposalContactQuestionSheet';
 
 type ProposedEvent = {
+  feedback_version?: string;
   proposal_id: string;
   status: 'pending' | 'accepted' | 'dismissed' | 'ignored' | 'expired';
   start_at: string;
@@ -97,6 +98,7 @@ type PlaceCandidate = {
 };
 
 type ProposedEnrichment = {
+  feedback_version?: string;
   proposal_id: string;
   kind:
     | 'profession'
@@ -138,7 +140,11 @@ type ProposedEnrichment = {
   source_evidence?: ArchiveSource[];
 };
 
-function formatTimeRange(startValue: string, endValue?: string | null, zone?: string | null): string {
+function formatTimeRange(
+  startValue: string,
+  endValue?: string | null,
+  zone?: string | null,
+): string {
   const start = new Date(startValue);
   if (Number.isNaN(start.getTime())) return 'Time unknown';
   const timeZone = zone || 'UTC';
@@ -154,13 +160,17 @@ function formatTimeRange(startValue: string, endValue?: string | null, zone?: st
   const end = new Date(endValue);
   if (Number.isNaN(end.getTime())) return `${from} · End unknown`;
   const endDate = date.format(end);
-  const until = endDate === date.format(start) ? time.format(end) : `${endDate}, ${time.format(end)}`;
+  const until =
+    endDate === date.format(start) ? time.format(end) : `${endDate}, ${time.format(end)}`;
   return `${from} – ${until}`;
 }
 
 // Preserve the detected instant, including seconds and UTC offset, until edited.
 function proposedTime(value: string, draft: string | undefined, proposal: ProposedEvent) {
-  if (!draft || (proposal.event_update && draft === proposalWallClockValue(value, proposal.timezone))) {
+  if (
+    !draft ||
+    (proposal.event_update && draft === proposalWallClockValue(value, proposal.timezone))
+  ) {
     return value;
   }
   return draft;
@@ -209,6 +219,174 @@ function placeOptionLabel(place: EventPlaceOption): string {
 export default function ProposedEventsScreen() {
   const { email } = useAuth();
   return <ProposalList key={email} />;
+}
+
+const feedbackReasons = [
+  ['useful', 'Useful'],
+  ['already_done', 'Already handled'],
+  ['duplicate', 'Duplicate'],
+  ['not_mine', 'Not mine'],
+  ['wrong_subject', 'Wrong project or person'],
+  ['wrong_details', 'Wrong details'],
+  ['timing', 'Wrong timing'],
+  ['irrelevant', 'Unnecessary'],
+  ['missed', 'Missed something'],
+];
+
+function ProposalFeedback({ proposal }: { proposal?: ProposedEvent | ProposedEnrichment }) {
+  const [miss, setMiss] = React.useState('missed_task');
+  const { token } = useAuth();
+  const [open, setOpen] = React.useState(false);
+  const [reason, setReason] = React.useState('');
+  const [note, setNote] = React.useState('');
+  const [expected, setExpected] = React.useState('');
+  const [error, setError] = React.useState('');
+  const [saving, setSaving] = React.useState(false);
+  const [saved, setSaved] = React.useState(false);
+  if (proposal && !proposal.feedback_version) return null;
+  if (saved)
+    return (
+      <View>
+        <Text style={styles.reasonText}>Feedback saved</Text>
+        {!proposal && (
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => {
+              setNote('');
+              setExpected('');
+              setSaved(false);
+            }}
+          >
+            <Text style={styles.feedbackLink}>Report another miss</Text>
+          </Pressable>
+        )}
+      </View>
+    );
+
+  async function save() {
+    setSaving(true);
+    setError('');
+    try {
+      await apiFetch('/mobile/feedback', {
+        token,
+        method: 'POST',
+        body: JSON.stringify(
+          proposal
+            ? {
+                kind: 'kind' in proposal ? 'proposal' : 'visit',
+                target: proposal.proposal_id,
+                version: proposal.feedback_version,
+                reason,
+                note,
+                expected,
+              }
+            : { kind: miss, note, expected },
+        ),
+      });
+      setSaved(true);
+    } catch (e) {
+      setError(
+        (e as { status?: number }).status === 409
+          ? 'This suggestion changed. Refresh and review it again.'
+          : 'Couldn’t save feedback. Try again.',
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <View>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded: open }}
+        style={styles.reasonToggle}
+        onPress={() => setOpen(!open)}
+      >
+        <Text style={styles.feedbackLink}>
+          {open ? 'Close feedback' : proposal ? 'Give feedback' : 'Report a miss'}
+        </Text>
+      </Pressable>
+      {open && (
+        <View style={styles.feedbackForm}>
+          <Text style={styles.fieldLabel}>
+            {proposal ? 'How did Brain do?' : 'What did Brain miss?'}
+          </Text>
+          <View style={styles.chipRow}>
+            {(proposal
+              ? feedbackReasons
+              : [
+                  ['missed_task', 'A task'],
+                  ['missed_event', 'An event'],
+                ]
+            ).map(([key, label]) => (
+              <Pressable
+                key={key}
+                accessibilityRole="button"
+                accessibilityState={{ selected: (proposal ? reason : miss) === key }}
+                style={[
+                  styles.chip,
+                  styles.reasonChip,
+                  (proposal ? reason : miss) === key && styles.chosenReason,
+                ]}
+                disabled={saving}
+                onPress={() => (proposal ? setReason(reason === key ? '' : key) : setMiss(key))}
+              >
+                <Text style={styles.chipText}>
+                  {(proposal ? reason : miss) === key ? '✓ ' : ''}
+                  {label}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+          <TextInput
+            accessibilityLabel="Feedback"
+            placeholder={
+              proposal
+                ? 'What did Brain get right or miss?'
+                : 'Which conversation or meeting, and when?'
+            }
+            placeholderTextColor={theme.colors.mutedInk}
+            style={[styles.input, styles.summaryInput]}
+            value={note}
+            onChangeText={setNote}
+            multiline
+            maxLength={4000}
+            editable={!saving}
+          />
+          <TextInput
+            accessibilityLabel="Expected behavior"
+            placeholder="What should Brain have done?"
+            placeholderTextColor={theme.colors.mutedInk}
+            style={[styles.input, styles.summaryInput]}
+            value={expected}
+            onChangeText={setExpected}
+            multiline
+            maxLength={12000}
+            editable={!saving}
+          />
+          <Text style={styles.helperText}>
+            {proposal
+              ? 'Feedback leaves this proposal unchanged.'
+              : 'This saves feedback without creating a task or event.'}
+          </Text>
+          {!!error && (
+            <Text accessibilityRole="alert" style={styles.reasonText}>
+              {error}
+            </Text>
+          )}
+          <Button
+            label="Save feedback"
+            variant="secondary"
+            onPress={() => void save()}
+            loading={saving}
+            disabled={
+              saving || (proposal ? !(reason || note.trim() || expected.trim()) : !expected.trim())
+            }
+          />
+        </View>
+      )}
+    </View>
+  );
 }
 
 function ProposalList() {
@@ -481,7 +659,11 @@ function ProposalList() {
                   proposal.suggested_title ||
                   'Untitled event',
                 summary: draftSummaryById[proposal.proposal_id] ?? proposal.suggested_summary ?? '',
-                startAt: proposedTime(proposal.start_at, draftStartById[proposal.proposal_id], proposal),
+                startAt: proposedTime(
+                  proposal.start_at,
+                  draftStartById[proposal.proposal_id],
+                  proposal,
+                ),
                 endAt: proposedTime(proposal.end_at, draftEndById[proposal.proposal_id], proposal),
                 contactIds: draftContactIdsById[proposal.proposal_id] || [],
                 placeId: draftPlaceIdById[proposal.proposal_id] || '',
@@ -569,7 +751,11 @@ function ProposalList() {
   );
 
   const updateEnrichmentProposal = React.useCallback(
-    async (proposal: ProposedEnrichment, action: 'accept' | 'dismiss', reason?: TaskDismissalReason) => {
+    async (
+      proposal: ProposedEnrichment,
+      action: 'accept' | 'dismiss',
+      reason?: TaskDismissalReason,
+    ) => {
       if (action === 'accept' && !proposalAction(proposal).supported) {
         showError('This suggestion needs review before it can be applied.');
         return;
@@ -601,20 +787,16 @@ function ProposalList() {
         await apiFetch(`/mobile/proposals/${encodeURIComponent(proposal.proposal_id)}/${action}`, {
           method: 'POST',
           token,
-          ...(action === 'dismiss' && proposal.kind === 'task' && reason
-            ? { body: JSON.stringify({ reason }) }
-            : {}),
-          ...(action === 'accept' && (proposal.kind === 'contact_change' || task)
-            ? {
-                body: JSON.stringify({
-                  ...(task
-                    ? { task_assignee: { kind: assignee?.kind, ref: assignee?.ref } }
-                    : {
-                        contact_resolutions: contactResolutions[proposal.proposal_id] || {},
-                      }),
-                }),
-              }
-            : {}),
+          body: JSON.stringify({
+            feedback_version: proposal.feedback_version,
+            ...(action === 'dismiss' && task ? { reason } : {}),
+            ...(action === 'accept' && task
+              ? { task_assignee: { kind: assignee?.kind, ref: assignee?.ref } }
+              : {}),
+            ...(action === 'accept' && proposal.kind === 'contact_change'
+              ? { contact_resolutions: contactResolutions[proposal.proposal_id] || {} }
+              : {}),
+          }),
         });
         setEnrichmentProposals((current) =>
           current.filter((item) => item.proposal_id !== proposal.proposal_id),
@@ -652,6 +834,7 @@ function ProposalList() {
         method: 'POST',
         token,
         body: JSON.stringify({
+          feedback_version: attendance.feedback_version,
           event: {
             title: draft.title,
             summary: draft.summary,
@@ -798,7 +981,8 @@ function ProposalList() {
                     </Text>
                     {proposal.event_update?.start_at ? (
                       <Text style={styles.proposalMeta}>
-                        Original · {formatTimeRange(
+                        Original ·{' '}
+                        {formatTimeRange(
                           proposal.event_update.start_at,
                           proposal.event_update.end_at,
                           proposal.timezone,
@@ -1088,6 +1272,7 @@ function ProposalList() {
                         <Text style={styles.reasonText}>{proposal.reason}</Text>
                       </>
                     ) : null}
+                    <ProposalFeedback key={proposal.feedback_version} proposal={proposal} />
                     <EventMediaSuggestionCard
                       suggestions={(proposal.media_suggestions || []).filter((media) =>
                         (selectedMediaIdsById[proposal.proposal_id] || []).includes(media.asset_id),
@@ -1384,6 +1569,9 @@ function ProposalList() {
                         style={styles.secondaryAction}
                       />
                     </View>
+                    {['task', 'task_change', 'event'].includes(proposal.kind) ? (
+                      <ProposalFeedback key={proposal.feedback_version} proposal={proposal} />
+                    ) : null}
                     {proposal.kind === 'task' ? (
                       <View>
                         <Pressable
@@ -1391,12 +1579,16 @@ function ProposalList() {
                           accessibilityState={{ expanded: dismissOptions === proposal.proposal_id }}
                           disabled={isSaving}
                           onPress={() =>
-                            setDismissOptions((id) => (id === proposal.proposal_id ? null : proposal.proposal_id))
+                            setDismissOptions((id) =>
+                              id === proposal.proposal_id ? null : proposal.proposal_id,
+                            )
                           }
                           style={styles.reasonToggle}
                         >
                           <Text style={styles.proposalMeta}>
-                            {dismissOptions === proposal.proposal_id ? 'Hide reasons' : 'Dismiss with a reason'}
+                            {dismissOptions === proposal.proposal_id
+                              ? 'Hide reasons'
+                              : 'Dismiss with a reason'}
                           </Text>
                         </Pressable>
                         {dismissOptions === proposal.proposal_id ? (
@@ -1408,7 +1600,9 @@ function ProposalList() {
                                 accessibilityLabel={`Dismiss suggestion. ${label}`}
                                 disabled={isSaving}
                                 style={[styles.chip, styles.reasonChip]}
-                                onPress={() => void updateEnrichmentProposal(proposal, 'dismiss', reason)}
+                                onPress={() =>
+                                  void updateEnrichmentProposal(proposal, 'dismiss', reason)
+                                }
                               >
                                 <Text style={styles.chipText}>{label}</Text>
                               </Pressable>
@@ -1422,6 +1616,7 @@ function ProposalList() {
               })}
             </>
           ) : null}
+          <ProposalFeedback />
         </Animated.ScrollView>
 
         <ProposalContactQuestionSheet
@@ -1692,6 +1887,9 @@ const styles = StyleSheet.create({
     fontSize: 14,
     color: theme.colors.ink,
   },
+  feedbackLink: { color: theme.colors.teal, fontWeight: '600', fontSize: 14 },
+  feedbackForm: { gap: 10, paddingBottom: 16 },
+  chosenReason: { borderWidth: 1, borderColor: theme.colors.teal },
   reasonToggle: { minHeight: 44, alignItems: 'center', justifyContent: 'center' },
   reasonChip: { minHeight: 44, maxWidth: '100%' },
   chipRow: {
