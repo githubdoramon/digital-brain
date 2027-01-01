@@ -1,6 +1,8 @@
 """Compile a bounded decision into OpenChoice or structured chat requests."""
 
 import json
+import math
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypedDict
@@ -8,6 +10,11 @@ from typing import Any, Literal, TypedDict
 import httpx
 
 import feedback_trace
+from llm_policy import request_rejection
+from observability.logger import get_runtime_logger
+
+logger = get_runtime_logger(__name__)
+DEFAULT_DECISION_TIMEOUT = 4.0
 
 
 class ChoiceQuestion(TypedDict):
@@ -115,11 +122,36 @@ def _chat_schema(questions: DecisionQuestions, confidence_question: str | None) 
     }
 
 
+def configured_adapter() -> "DecisionAdapter | None":
+    """Resolve the shared decision model and gateway for every runtime caller."""
+    model = os.getenv("DECISION_MODEL", "").strip()
+    if not model:
+        return None
+
+    endpoint = os.getenv("DECISION_MODEL_URL", "").strip()
+    key = os.getenv("DECISION_MODEL_API_KEY", "").strip()
+    if not endpoint:
+        base = os.getenv("LLM_BASE_URL", "").strip().rstrip("/")
+        if not base:
+            return None
+        endpoint = base + "/systemone"
+        # Never forward the primary gateway key to a custom endpoint.
+        key = key or os.getenv("LLM_API_KEY", "")
+    try:
+        timeout = float(os.getenv("DECISION_MODEL_TIMEOUT", "").strip() or DEFAULT_DECISION_TIMEOUT)
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError
+    except ValueError:
+        logger.warning("[decision] Invalid DECISION_MODEL_TIMEOUT, using %s seconds", DEFAULT_DECISION_TIMEOUT)
+        timeout = DEFAULT_DECISION_TIMEOUT
+    return DecisionAdapter(endpoint=endpoint, model=model, timeout=timeout, api_key=key)
+
+
 @dataclass(frozen=True)
 class DecisionAdapter:
     endpoint: str = ""
     model: str = ""
-    timeout: float = 1.0
+    timeout: float = DEFAULT_DECISION_TIMEOUT
     api_key: str = ""
 
     def openchoice(
@@ -145,6 +177,14 @@ class DecisionAdapter:
         except httpx.TimeoutException:
             raise InvalidDecision(reason="timeout") from None
         except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in {400, 413, 422}:
+                rejected = request_rejection(exc.response)
+                fields = getattr(rejected, "provider_fields", {})
+                logger.info(
+                    "[decision] gateway_rejected status=%d reason=%s provider_code=%s param=%s",
+                    exc.response.status_code, rejected.code,
+                    fields.get("provider_code"), fields.get("provider_param"),
+                )
             raise InvalidDecision(reason="http_error", status=exc.response.status_code) from None
         except (httpx.HTTPError, httpx.InvalidURL):
             raise InvalidDecision(reason="transport_error") from None

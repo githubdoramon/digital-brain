@@ -501,7 +501,7 @@ independently classifies the action as owner, other, closed or none. It sees
 the proposed action and up to twelve complete, unforwarded messages in time
 order with sender and recipient roles. Linked documents and other threads
 stay in the main review. This uses the same gateway, limits and
-`KNOWLEDGE_DECISION_MODEL` switch as [knowledge review](KNOWLEDGE.md).
+`DECISION_MODEL` switch as [knowledge review](KNOWLEDGE.md).
 An invalid or unavailable vote leaves the standard review in place.
 
 Muse still checks the work against the original sources. When ownership is

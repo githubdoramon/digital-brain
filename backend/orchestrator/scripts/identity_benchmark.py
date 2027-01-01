@@ -380,7 +380,7 @@ def evaluate(case, *, routed=False):
 
         client = decisions.adapter()
         if not client:
-            raise SystemExit("Set KNOWLEDGE_DECISION_MODEL and LLM_BASE_URL.")
+            raise SystemExit("Set DECISION_MODEL and either DECISION_MODEL_URL or LLM_BASE_URL.")
         assessment = knowledge_routing.assess(client, source, claim, [source])
         return {
             "route": assessment.route,
@@ -394,7 +394,7 @@ def evaluate_opinion(case):
     source, claim, _ = inputs(case)
     vote = decisions.second_opinion(source, claim, [source])
     if vote is None:
-        raise SystemExit("Set KNOWLEDGE_DECISION_MODEL and LLM_BASE_URL for the typed benchmark.")
+        raise SystemExit("Set DECISION_MODEL and either DECISION_MODEL_URL or LLM_BASE_URL for the typed benchmark.")
     return {
         "case": case.key,
         "support": vote.support,

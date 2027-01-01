@@ -174,7 +174,7 @@ def test_router_preserves_all_requested_messenger_sources_on_followup(monkeypatc
         import json
         return {"choices": [{"message": {"content": json.dumps(answers)}}]}
 
-    monkeypatch.delenv("INTENT_ROUTER_DECISION_URL", raising=False)
+    monkeypatch.delenv("DECISION_MODEL", raising=False)
     monkeypatch.setattr("llm_helpers.call_llm_chat", classify)
     result = IntentRouter()._llm_classify("Use the meetings, WhatsApp and Telegram too.",
                                           [{"role": "user", "content": "Research the Lantern release."}])

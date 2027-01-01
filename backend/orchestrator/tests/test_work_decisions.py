@@ -183,6 +183,29 @@ def test_decision_failure_category_without_content(monkeypatch, caplog, failure,
         assert "http_status=503" in caplog.text
 
 
+@pytest.mark.parametrize("param", ["model", "questions", "state", "PRIVATE-PARAM"])
+def test_gateway_rejection_has_allowlisted_diagnostics(monkeypatch, caplog, param):
+    import httpx
+
+    from decision_adapter import DecisionAdapter
+
+    caplog.set_level("INFO")
+    response = httpx.Response(
+        400, request=httpx.Request("POST", "https://example.invalid"),
+        json={"error": {"code": "model_not_found", "param": param, "message": "PRIVATE-ERROR"}},
+    )
+    monkeypatch.setattr(httpx, "post", Mock(return_value=response))
+    monkeypatch.setattr(routing, "adapter", DecisionAdapter)
+    monkeypatch.setenv("DECISION_MODEL", "PRIVATE-ALIAS")
+    vote = routing.inspect("intake", {"text": "PRIVATE-SOURCE"})
+    assert vote["vote"] == "unresolved" and vote["route_reason"] == "http_error"
+    assert "model_source=DECISION_MODEL" in caplog.text
+    assert "reason=model_not_found" in caplog.text
+    assert "provider_code=model_not_found" in caplog.text
+    assert f"param={param if param != 'PRIVATE-PARAM' else None}" in caplog.text
+    assert "PRIVATE-" not in caplog.text
+
+
 def test_screening_uses_duplicate_axis_only_where_needed(monkeypatch):
     client = Mock()
     answers = {

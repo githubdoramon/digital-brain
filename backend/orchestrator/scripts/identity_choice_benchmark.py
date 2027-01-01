@@ -197,7 +197,7 @@ def evaluate(client, case):
 if __name__ == "__main__":
     client = decisions.adapter()
     if not client:
-        raise SystemExit("Set KNOWLEDGE_DECISION_MODEL and LLM_BASE_URL.")
+        raise SystemExit("Set DECISION_MODEL and either DECISION_MODEL_URL or LLM_BASE_URL.")
     for split, cases in (("development", DEVELOPMENT), ("challenge", CHALLENGE)):
         rows = [evaluate(client, case) for case in cases]
         print(

@@ -4,7 +4,7 @@ import json
 from time import monotonic
 
 from decision_adapter import InvalidDecision
-from knowledge_review_decisions import adapter
+from decision_adapter import configured_adapter as adapter
 from observability.logger import get_runtime_logger
 
 logger = get_runtime_logger(__name__)
@@ -74,7 +74,7 @@ def _request(payload, questions):
     except InvalidDecision as exc:
         reason = exc.reason if exc.reason in FAILURES else "invalid"
         logger.info(
-            "[work_decision] stage=request reason=%s http_status=%s questions=%d bytes=%d",
+            "[work_decision] stage=request reason=%s http_status=%s questions=%d bytes=%d model_source=DECISION_MODEL",
             reason, exc.status if type(exc.status) is int else None, len(questions), size,
         )
         return None, reason, size

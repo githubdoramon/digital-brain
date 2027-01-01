@@ -215,9 +215,9 @@ def test_typed_review_is_opt_in_bounded_private_and_no_cloud_fallback(monkeypatc
     import httpx
 
     source, claim, _ = benchmark.inputs(benchmark.CASES[1])
-    monkeypatch.delenv("KNOWLEDGE_DECISION_MODEL", raising=False)
+    monkeypatch.delenv("DECISION_MODEL", raising=False)
     assert decisions.second_opinion(source, claim, [source]) is None
-    monkeypatch.setenv("KNOWLEDGE_DECISION_MODEL", "openchoice")
+    monkeypatch.setenv("DECISION_MODEL", "openchoice")
     monkeypatch.setenv("LLM_BASE_URL", "http://localhost:9000/v1/")
     monkeypatch.setenv("LLM_API_KEY", "test")
 

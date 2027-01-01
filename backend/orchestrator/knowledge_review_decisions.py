@@ -1,11 +1,11 @@
 """Separate the disputed reference from support and lasting value of the proposition."""
 
 import json
-import os
 from dataclasses import dataclass
 
 import knowledge_review_focus as focus
-from decision_adapter import DecisionAdapter, DecisionQuestions, InvalidDecision
+from decision_adapter import DecisionQuestions, InvalidDecision
+from decision_adapter import configured_adapter as adapter
 from llm_helpers import build_json_schema_response_format
 
 
@@ -148,21 +148,6 @@ QUESTIONS: DecisionQuestions = {
         },
     },
 }
-
-
-def adapter():
-    # Share the primary gateway only. An explicit empty model disables typed calls.
-    default = "openchoice" if focus.muse_deployment() and focus.intake_enabled() else ""
-    model = os.getenv("KNOWLEDGE_DECISION_MODEL", default).strip()
-    base = os.getenv("LLM_BASE_URL", "").strip().rstrip("/")
-    if not model or not base:
-        return None
-    return DecisionAdapter(
-        endpoint=base + "/systemone",
-        model=model,
-        api_key=os.getenv("LLM_API_KEY", ""),
-        timeout=4,
-    )
 
 
 def typed(client, request, questions):

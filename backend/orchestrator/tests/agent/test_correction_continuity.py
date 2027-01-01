@@ -53,7 +53,7 @@ def route(
         }
 
     monkeypatch.setattr("llm_helpers.call_llm_chat", classify)
-    monkeypatch.delenv("INTENT_ROUTER_DECISION_URL", raising=False)
+    monkeypatch.delenv("DECISION_MODEL", raising=False)
     result = IntentRouter()._llm_classify(question, history)
     return result, observed
 

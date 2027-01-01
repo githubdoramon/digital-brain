@@ -941,11 +941,16 @@ question. Only a missing-context wait with no further deferrals qualifies.
 Preserve the claim and normal wake/expiry rules. A subsequent review must
 establish the link again. Never fill in a human answer from this path.
 
-With intake enabled, Muse Glimmer defaults to `KNOWLEDGE_DECISION_MODEL=openchoice`.
-An explicitly empty value disables all typed requests.
-Use only a trusted gateway. The typed request goes to `LLM_BASE_URL/systemone`
-using `LLM_API_KEY` with environment proxies and redirects disabled. It has a
-four-second timeout and a 12,000-byte state limit. For a fact vote only the proposition,
+`DECISION_MODEL` selects one served model alias for intent routing, knowledge
+review, scheduled intelligence and Proactive Brain. An unset or blank value
+disables all typed requests, including when Muse Glimmer is configured.
+Use only a trusted gateway. Set `DECISION_MODEL_URL` to the complete endpoint
+including `/v1/systemone` and `DECISION_MODEL_API_KEY` to its bearer key.
+When the URL is blank, Brain uses `LLM_BASE_URL/systemone` with the decision
+key or, if that key is blank, `LLM_API_KEY`. An explicit URL never inherits
+the primary key. `DECISION_MODEL_TIMEOUT` applies to every typed request and
+defaults to four seconds. Knowledge review disables environment proxies and
+redirects and limits state to 12,000 bytes. For a fact vote only the proposition,
 primary spans and supporting text are supplied. No candidate profiles, prior
 votes or answer labels are included. An unavailable or invalid response
 provides no vote. Never substitute another model for this check.

@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from agent.contact_resolution import FAMILY_RELATIONSHIP_PATTERN, THIRD_PARTY_REFERENCE_PATTERN
 from agent.router_decisions import routing_evidence, routing_questions
-from decision_adapter import DecisionAdapter
+from decision_adapter import DecisionAdapter, configured_adapter
 from memory_graph_terms import contains_personal_document_term
 from observability import trace
 from observability.instrumentation import timed_workflow_stage
@@ -173,14 +173,7 @@ class IntentRouter:
         self.rule_high_confidence_threshold = float(
             os.getenv("INTENT_ROUTER_RULE_HIGH_CONFIDENCE", "0.85")
         )
-        decision_url = os.getenv("INTENT_ROUTER_DECISION_URL", "").strip()
-        decision_model = os.getenv("INTENT_ROUTER_DECISION_MODEL", "").strip()
-        self.decision_adapter = DecisionAdapter(
-            endpoint=decision_url if decision_model else "",
-            model=decision_model,
-            timeout=float(os.getenv("INTENT_ROUTER_DECISION_TIMEOUT", "1.0")),
-            api_key=os.getenv("INTENT_ROUTER_DECISION_API_KEY", ""),
-        )
+        self.decision_adapter = configured_adapter() or DecisionAdapter()
 
     def confidence_tier(self, confidence: float) -> str:
         """Map confidence into coarse routing tiers."""

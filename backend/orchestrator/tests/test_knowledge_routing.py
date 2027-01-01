@@ -513,25 +513,27 @@ def test_search_can_find_spelling_before_directory_has_a_match(monkeypatch):
 
 
 def test_muse_routing_uses_primary_gateway_and_respects_overrides(monkeypatch):
-    for key in ("KNOWLEDGE_INTAKE_REVIEW", "KNOWLEDGE_DECISION_ROUTING", "KNOWLEDGE_DECISION_MODEL"):
+    for key in ("KNOWLEDGE_INTAKE_REVIEW", "KNOWLEDGE_DECISION_ROUTING", "DECISION_MODEL"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("LLM_CHAT_MODEL_SMART", "other")
     monkeypatch.setenv("LLM_BASE_URL", "http://localhost:9000/v1/")
     monkeypatch.setenv("LLM_API_KEY", "synthetic")
     assert not routing.enabled() and not focus.intake_enabled() and decisions.adapter() is None
     monkeypatch.setenv("LLM_CHAT_MODEL_SMART", "gateway/muse-glimmer")
+    assert focus.intake_enabled() and not routing.configuration()["decision_routing"]
+    monkeypatch.setenv("DECISION_MODEL", "compact")
     assert all(routing.configuration().values())
     client = decisions.adapter()
     assert client.endpoint == "http://localhost:9000/v1/systemone"
-    assert client.model == "openchoice" and client.api_key == "synthetic"
+    assert client.model == "compact" and client.api_key == "synthetic"
     monkeypatch.setenv("KNOWLEDGE_DECISION_ROUTING", "false")
     assert not routing.enabled() and focus.intake_enabled()
     monkeypatch.setenv("KNOWLEDGE_INTAKE_REVIEW", "false")
-    assert not focus.intake_enabled() and decisions.adapter() is None
+    assert not focus.intake_enabled() and decisions.adapter() == client
     monkeypatch.setenv("KNOWLEDGE_INTAKE_REVIEW", "true")
     monkeypatch.setenv("KNOWLEDGE_DECISION_ROUTING", "true")
-    monkeypatch.setenv("KNOWLEDGE_DECISION_MODEL", "")
+    monkeypatch.setenv("DECISION_MODEL", "")
     assert not routing.configuration()["decision_routing"] and decisions.adapter() is None
-    monkeypatch.setenv("KNOWLEDGE_DECISION_MODEL", "openchoice")
+    monkeypatch.setenv("DECISION_MODEL", "openchoice")
     monkeypatch.delenv("LLM_BASE_URL")
     assert not routing.configuration()["decision_routing"] and decisions.adapter() is None

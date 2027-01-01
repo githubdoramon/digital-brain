@@ -229,7 +229,11 @@ This means:
 
 ### 7. Intent Router Model
 
-The intent router can use a separate, faster model:
+The router and background reviews share `DECISION_MODEL`, `DECISION_MODEL_URL`,
+`DECISION_MODEL_API_KEY` and `DECISION_MODEL_TIMEOUT`. See [knowledge review](KNOWLEDGE.md)
+for gateway defaults.
+When typed decisions are disabled or unavailable, the router uses structured
+chat. The following settings configure that chat fallback.
 
 ```bash
 INTENT_ROUTER_MODEL=llama-3.1-8b  # Smaller model for speed

@@ -109,7 +109,9 @@ def request_rejection(response):
     input_limit = context_limit = None
     if getattr(response, "status_code", None) == 413:
         return LLMRequestRejected("context_length_exceeded", response=response)
-    if any(
+    if "invalid model name passed in model=" in body or "model_not_found" in body:
+        code = "model_not_found"
+    elif any(
         s in body
         for s in (
             "context_length_exceeded",
@@ -159,7 +161,8 @@ def request_rejection(response):
         rejected.provider_fields = {}
         for key, allowed in (
             ("param", {"messages", "model", "response_format", "max_tokens", "max_completion_tokens",
-                       "reasoning_effort", "reasoning", "temperature", "stream", "tools"}),
+                       "reasoning_effort", "reasoning", "temperature", "stream", "tools",
+                       "state", "questions"}),
             ("code", {"invalid_value", "unsupported_value", "unsupported_parameter",
                       "invalid_request_error", "context_length_exceeded", "invalid_json_schema",
                       "model_not_found", "string_above_max_length", "content_filter"}),

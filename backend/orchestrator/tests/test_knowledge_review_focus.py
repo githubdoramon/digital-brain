@@ -207,7 +207,8 @@ def test_hint_is_reused_on_repair(monkeypatch, routed):
         import knowledge_routing as routing
 
         monkeypatch.setenv("LLM_CHAT_MODEL_SMART", "muse-glimmer")
-        for key in ("KNOWLEDGE_INTAKE_REVIEW", "KNOWLEDGE_DECISION_ROUTING", "KNOWLEDGE_DECISION_MODEL"):
+        monkeypatch.setenv("DECISION_MODEL", "openchoice")
+        for key in ("KNOWLEDGE_INTAKE_REVIEW", "KNOWLEDGE_DECISION_ROUTING"):
             monkeypatch.delenv(key, raising=False)
         assert routing.configuration()["decision_routing"]
 

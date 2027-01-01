@@ -86,7 +86,7 @@ if __name__ == "__main__":
         raise SystemExit("Run synthetic fixtures without GRAPH_TASK_SCHEMA.")
     client = decisions.adapter()
     if not client:
-        raise SystemExit("Set KNOWLEDGE_DECISION_MODEL and LLM_BASE_URL.")
+        raise SystemExit("Set DECISION_MODEL and either DECISION_MODEL_URL or LLM_BASE_URL.")
     for links in (False, True):
         rows = [evaluate(client, c, links=links) for c in CASES]
         print(

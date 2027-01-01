@@ -18,10 +18,67 @@ from agent.router import (
 from agent.tool_visibility_policy import confidence_tier
 
 
+def test_shared_decision_model_across_runtime_features(monkeypatch):
+    import intelligence_work_roles
+    import knowledge_review_decisions
+    import work_decisions
+
+    monkeypatch.setenv("DECISION_MODEL", "  served-choice  ")
+    monkeypatch.setenv("LLM_BASE_URL", "https://gateway.test/v1/")
+    monkeypatch.setenv("LLM_API_KEY", "synthetic")
+    router = IntentRouter().decision_adapter
+    reviews = [knowledge_review_decisions.adapter(), intelligence_work_roles.decisions.adapter(),
+               work_decisions.adapter()]
+    for client in [router, *reviews]:
+        assert client.model == "served-choice"
+        assert client.endpoint == "https://gateway.test/v1/systemone"
+        assert client.api_key == "synthetic"
+        assert client.timeout == 4
+
+    monkeypatch.setenv("DECISION_MODEL_API_KEY", "decision-only")
+    assert work_decisions.adapter().api_key == "decision-only"
+    monkeypatch.setenv("DECISION_MODEL_URL", " https://choice.test/v1/systemone ")
+    monkeypatch.setenv("DECISION_MODEL_TIMEOUT", "2.5")
+    monkeypatch.delenv("LLM_BASE_URL")
+    for client in (IntentRouter().decision_adapter, knowledge_review_decisions.adapter(),
+                   intelligence_work_roles.decisions.adapter(), work_decisions.adapter()):
+        assert client.model == "served-choice"
+        assert client.endpoint == "https://choice.test/v1/systemone"
+        assert client.api_key == "decision-only"
+        assert client.timeout == 2.5
+
+    monkeypatch.delenv("DECISION_MODEL_API_KEY")
+    assert IntentRouter().decision_adapter.api_key == ""
+    assert work_decisions.adapter().api_key == ""
+
+
+@pytest.mark.parametrize("timeout", ["", "invalid", "0", "-1", "inf", "nan"])
+def test_decision_timeout_stays_bounded(monkeypatch, timeout):
+    monkeypatch.setenv("DECISION_MODEL", "compact")
+    monkeypatch.setenv("DECISION_MODEL_TIMEOUT", timeout)
+    assert IntentRouter().decision_adapter.timeout == 4
+
+
+@pytest.mark.parametrize("model", [None, "", "   "])
+def test_no_implicit_decision_model_even_for_muse(monkeypatch, model):
+    import knowledge_review_decisions
+    import work_decisions
+
+    monkeypatch.setenv("LLM_CHAT_MODEL_SMART", "muse-glimmer")
+    monkeypatch.setenv("DECISION_MODEL_URL", "https://router.test/v1/systemone")
+    if model is not None:
+        monkeypatch.setenv("DECISION_MODEL", model)
+    assert not IntentRouter().decision_adapter.endpoint
+    assert knowledge_review_decisions.adapter() is None
+    assert work_decisions.adapter() is None
+
+
 @pytest.fixture
 def decision_router(monkeypatch):
-    monkeypatch.setenv("INTENT_ROUTER_DECISION_URL", "http://openchoice.test/v1/systemone")
-    monkeypatch.setenv("INTENT_ROUTER_DECISION_MODEL", "compact")
+    monkeypatch.setenv("DECISION_MODEL_URL", "http://openchoice.test/v1/systemone")
+    monkeypatch.setenv("DECISION_MODEL", "compact")
+    monkeypatch.setenv("DECISION_MODEL_API_KEY", "decision-only")
+    monkeypatch.setenv("DECISION_MODEL_TIMEOUT", "1.5")
     return IntentRouter(llm_base_url="http://chat.test/v1", llm_model="qwen")
 
 
@@ -35,8 +92,10 @@ async def test_standalone_decision_uses_same_contract_on_fallback(
 
     def post(url, *, json, **kwargs):
         sent.update(json)
-        assert url.endswith("/v1/systemone")
-        assert kwargs["timeout"] == 1
+        assert json["model"] == "compact"
+        assert url == "http://openchoice.test/v1/systemone"
+        assert kwargs["headers"]["Authorization"] == "Bearer decision-only"
+        assert kwargs["timeout"] == 1.5
         if native_failure == "timeout":
             raise httpx.ReadTimeout("unavailable")
         request = httpx.Request("POST", url)

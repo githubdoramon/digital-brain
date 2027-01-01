@@ -72,7 +72,7 @@ async def test_main_owns_every_turn_and_only_continuations_load_checkpoint(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("needs_notes", [False, True])
 async def test_default_router_only_reads_notes_on_request(monkeypatch, needs_notes):
-    monkeypatch.delenv("INTENT_ROUTER_DECISION_URL", raising=False)
+    monkeypatch.delenv("DECISION_MODEL", raising=False)
     captured = []
 
     def provider(messages, **kwargs):
