@@ -1040,7 +1040,7 @@ def test_extract_people_splits_selector_prompt(monkeypatch):
         for selector in selectors
     )
     assert len(prompts) == 2
-    assert "extract all person references" in prompts[0].lower()
+    assert "extract only people relevant" in prompts[0].lower()
     assert "collective group selectors" not in prompts[0].lower()
     assert "extract collective participant selectors" in prompts[1].lower()
 
@@ -1609,6 +1609,18 @@ def test_extract_people_normalizes_object_items(monkeypatch):
     people = resolver.extract_people_from_text("I met Jordan Example")
 
     assert people == ["Jordan Example", "user"]
+
+
+def test_people_extraction_prompt_distinguishes_incidental_and_central_people():
+    prompt = prompt_builders.build_people_extraction_prompt(
+        text="I bought shoes. The clerk recommended a size that was too small.",
+        conversation_block="",
+        user_facts_block="",
+    )
+
+    assert "Omit incidental people" in prompt
+    assert 'too dim." -> {"people":["user"]}' in prompt
+    assert 'weekly chess game." -> {"people":["user","the guy at the counter"]}' in prompt
 
 
 def test_people_extraction_prompt_forbids_alternate_properties():

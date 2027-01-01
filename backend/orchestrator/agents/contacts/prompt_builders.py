@@ -9,7 +9,7 @@ def build_people_extraction_prompt(
     conversation_block: str,
     user_facts_block: str,
 ) -> str:
-    return f"""Extract all person references from this text.
+    return f"""Extract only people relevant to the current request or event for contact resolution.
 
 Text: \"{text}\"
 
@@ -27,13 +27,18 @@ IMPORTANT CONTEXT USAGE:
 - Exclude identities found only in unrelated history or suggested by the assistant.
 - First decide whether the request asks to discover an unknown person. If it does and supplies no target identity, return {{"people":[]}} immediately. The speaker supplies the search scope in this type of question.
 
-Extract ONLY people references including:
+Relevant people may be identified by:
 - Proper names (e.g., \"John Smith\")
 - Relational terms (e.g., \"my daughter\", \"the doctor\")
 - A chain of relationships identifies one person. Output the whole phrase as one mention. Include an intermediate relative only if the request also targets that relative.
-- Include "user" for a described event or interaction in which the speaker participates. A first-person possessive in a lookup only describes whose relationship to follow.
+- A first-person possessive in a lookup only describes whose relationship to follow.
 
 Event participant extraction:
+- Include the speaker as "user" when participating. It is valid to return only "user".
+- For other people, ask whether remembering who they were matters to the event. Omit incidental people even if they spoke, gave advice or provided a service. Their actions can remain part of the story without a contact link.
+- Keep people central to the interaction or needed for follow-up, even when identified only by a role or description. Respect explicit participant lists.
+- "I bought a lamp. The guy at the counter said it was bright, but it was too dim." -> {{"people":["user"]}}
+- "I met the guy at the counter for our weekly chess game." -> {{"people":["user","the guy at the counter"]}}
 - When the text says an event happened "with X", "with X and Y", "along with X", or similar, treat each listed person as an event participant and include every listed name.
 - Explicit participant lists may contain lowercase nicknames; keep them as person references when they are list items.
 - Do NOT drop one listed participant just because another participant is more strongly related to the user.

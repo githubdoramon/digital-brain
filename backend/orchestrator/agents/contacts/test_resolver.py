@@ -26,7 +26,7 @@ def mock_call_llm_json(prompt: str, **kwargs) -> dict[str, Any]:
     prompt_lower = prompt.lower()
 
     # Mock person extraction
-    if "extract all person references" in prompt_lower:
+    if "extract only people relevant" in prompt_lower:
         # Extract the actual text being analyzed from the prompt
         # Look for Text: "..." pattern
         import re
