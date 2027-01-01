@@ -200,8 +200,8 @@ def writing(**fields):
         ({"outcome": "no_trigger"}, "no_trigger"),
         ({"actor": "other"}, "wrong_actor"),
         ({"actor": "uncertain"}, "wrong_actor"),
-        ({"audience": "self"}, "wrong_audience_or_voice"),
-        ({"voice": "other"}, "wrong_audience_or_voice"),
+        ({"audience": "self"}, "wrong_audience"),
+        ({"voice": "other"}, "wrong_voice"),
         ({"outcome": "unsupported"}, "unsupported"),
     ],
 )
@@ -211,6 +211,8 @@ def test_review_withholds_work(monkeypatch, overrides, code):
     out = model.write(writing())
     assert out["saved"] is False and out["outcome"] == code
     assert "text" not in out
+    assert out["writer_form"] == "message"
+    assert out["reviewer"] == verdict(**overrides).model_dump(exclude={"evidence", "existing"})
     assert review.call_args.args[2]["candidate"]["text"] == candidate().text
 
 
@@ -241,6 +243,29 @@ def test_first_person_message_with_separate_evidence(monkeypatch):
     assert len(result["basis"]) == 2 and result["text"] == draft.text
     assert result["presentation"]["recipients"] == ["Alex"]
     assert result["presentation"]["summary"] == draft.summary
+
+
+def test_private_advice_has_private_audience_and_voice(monkeypatch, caplog):
+    caplog.set_level("INFO")
+    draft = candidate(form="summary", text="", recipients=[], summary="Compare PRIVATE-OPTIONS.")
+    review = verdict(audience="private", voice="private", contribution="usable_preparation")
+    monkeypatch.setattr(model, "muse", Mock(side_effect=[draft, review]))
+    result = model.write(writing())
+    assert result["text"] == draft.summary
+    assert result["writer_form"] == "summary"
+    assert result["reviewer"]["voice"] == "private"
+    assert "stage=writer form=summary" in caplog.text
+    assert "stage=review form=summary actor=owner audience=private voice=private" in caplog.text
+    assert "PRIVATE-OPTIONS" not in caplog.text
+
+
+def test_decline_records_no_fabricated_reviewer(monkeypatch):
+    draft = candidate(form="quiet", decline_reason="insufficient_evidence")
+    monkeypatch.setattr(model, "muse", Mock(return_value=draft))
+    result = model.write(writing())
+    assert result["decline_reason"] == "insufficient_evidence"
+    assert result["writer_form"] == "quiet" and result["outcome"] == "writer_declined"
+    assert "reviewer" not in result and "text" not in result
 
 
 def test_update_must_match_exact_existing_item(monkeypatch):
@@ -536,3 +561,40 @@ def test_recovery_logs_denial_categories_without_identifiers(monkeypatch, caplog
     assert "evidence_recovery stage=load invalid_inputs=1" in caplog.text
     for secret in ("private-trial", "923456", "856789", "765432"):
         assert secret not in caplog.text
+
+
+def test_screen_retains_related_context_for_each_subject(monkeypatch):
+    from contextlib import nullcontext
+
+    cur = Mock()
+    rows = [{"id": n, "ref": f"knowledge:{n}"} for n in (1, 2)]
+    cur.fetchall.return_value = rows
+    monkeypatch.setattr(worker.store, "session", lambda *_: nullcontext(cur))
+    monkeypatch.setattr(worker.store, "visible", Mock())
+    monkeypatch.setattr(worker, "current_job", lambda *_: True)
+
+    def inputs(cur, t, j, s):
+        return (
+            {
+                "subject": s["ref"],
+                "evidence": [{"subject": s["ref"]}, {"ref": f"source:{s['id']}"}],
+                "work": [{"title": "Existing", "status": "dismissed"}],
+            },
+            [{"node_id": s["id"]}],
+            [],
+        )
+
+    monkeypatch.setattr(worker, "context", inputs)
+    vote = Mock(return_value=[{"route_reason": "quiet"}, {"route_reason": "review"}])
+    monkeypatch.setattr(model, "screen", vote)
+    job = {**rows[0], "payload": {}, "attempts": 0, "trigger_kind": "initial"}
+    t = {"trial_id": 1, "owner_email": "owner@example.invalid"}
+    result = worker.screen(t, job)
+    assert len(result["packets"]) == 2
+    assert result["input_refs"] == ["knowledge:1", "knowledge:2", "source:1", "source:2"]
+    first, second = vote.call_args.args[0]
+    assert second["subject"] == rows[1]["ref"] and first["evidence"][1]["ref"] == "source:1"
+    assert first["work"][0]["status"] == "dismissed"
+    for override in [{"attempts": 1}, {"payload": {"replay": 1}}, {"trigger_kind": "arrival"}]:
+        assert worker.screen(t, {**job, **override}) is None
+    vote.assert_called_once()

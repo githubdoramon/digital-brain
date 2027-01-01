@@ -195,36 +195,63 @@ def trial(cur, owner, tid, *, writable=False):
 
 
 def summary(cur, tid):
+    # Materialize only small scalars once. Never fetch historical payloads or
+    # full results into Python for counts on the polling path.
     cur.execute(
-        """SELECT count(*) FILTER(WHERE finished_at IS NULL AND due<=now()) pending,
-        count(*) FILTER(WHERE result->>'error' IS NOT NULL AND finished_at IS NOT NULL AND NOT result?'retried') failed,
-        count(*) FILTER(WHERE result->>'route'='decision') quick,
-        count(*) FILTER(WHERE result->>'route'='smart') smart,
-        count(*) FILTER(WHERE finished_at IS NULL AND attempts>0) retrying,
-        extract(epoch FROM now()-min(created_at) FILTER(WHERE finished_at IS NULL AND due<=now()))::int oldest_seconds
-      FROM proactive_jobs WHERE trial_id=%s AND NOT withheld""",
-        (tid,),
+        """WITH jobs AS MATERIALIZED (
+          SELECT trigger_kind, created_at, finished_at, finished_at IS NULL AND due<=now() AS ready,
+            CASE WHEN finished_at IS NULL THEN nullif(split_part(ref,':',1),'') END AS kind,
+            finished_at IS NULL AND attempts>0 AS retrying, result->>'route' AS route,
+            CASE WHEN attempts>0 THEN result->>'stage' END AS stage,
+            CASE WHEN result?'error' AND NOT result?'retried' THEN result->>'error' END AS error,
+            CASE WHEN trigger_kind='write' AND finished_at IS NOT NULL THEN
+              CASE WHEN result?'error' THEN 'failed' WHEN result->>'saved'='true' THEN 'saved'
+                   ELSE coalesce(result->>'outcome','skipped') END END AS outcome
+          FROM proactive_jobs WHERE trial_id=%s AND NOT withheld
+        ), inbox AS MATERIALIZED (
+          SELECT outcome,failure_reason FROM project_brief_arrivals
+          WHERE trial_id=%s AND (outcome IS NULL OR outcome='failed')
+        ), backlog AS (
+          SELECT trigger_kind,kind,count(*) AS due,count(*) FILTER(WHERE retrying) AS retries,
+            extract(epoch FROM now()-min(created_at))::int AS oldest_seconds
+          FROM jobs WHERE ready GROUP BY trigger_kind,kind
+        ), issues AS (
+          SELECT trigger_kind,stage,error,retrying,count(*) AS n FROM jobs
+          WHERE error IS NOT NULL GROUP BY trigger_kind,stage,error,retrying
+          UNION ALL SELECT 'inbox','routing',coalesce(failure_reason,'Unknown routing error'),false,count(*)
+          FROM inbox WHERE outcome='failed' GROUP BY failure_reason
+        ), writing AS (
+          SELECT outcome,count(*) AS n FROM jobs WHERE outcome IS NOT NULL GROUP BY outcome
+        )
+        SELECT count(*) FILTER(WHERE ready) pending,
+          count(*) FILTER(WHERE error IS NOT NULL AND finished_at IS NOT NULL) failed,
+          count(*) FILTER(WHERE route='decision') quick,
+          count(*) FILTER(WHERE route='smart') smart,
+          count(*) FILTER(WHERE retrying) retrying,
+          extract(epoch FROM now()-min(created_at) FILTER(WHERE ready))::int oldest_seconds,
+          count(*) FILTER(WHERE created_at>=now()-interval '1 hour') created_hour,
+          count(*) FILTER(WHERE finished_at>=now()-interval '1 hour') finished_hour,
+          count(*) FILTER(WHERE trigger_kind='write' AND finished_at IS NULL) writing_pending,
+          (SELECT count(*) FROM proactive_work WHERE trial_id=%s AND withheld) withheld,
+          (SELECT count(*) FROM inbox WHERE outcome IS NULL) inbox,
+          (SELECT count(*) FROM inbox WHERE outcome='failed') inbox_failed,
+          coalesce((SELECT jsonb_agg(b ORDER BY due DESC,trigger_kind,kind) FROM backlog b),'[]') backlog,
+          coalesce((SELECT jsonb_agg(i ORDER BY retrying,n DESC,trigger_kind,error) FROM issues i),'[]') issues,
+          coalesce((SELECT jsonb_object_agg(outcome,n) FROM writing),'{}') writing
+        FROM jobs""",
+        (tid, tid, tid),
     )
-    counts = cur.fetchone()
-    cur.execute("SELECT count(*) n FROM proactive_work WHERE trial_id=%s AND withheld", (tid,))
-    counts["withheld"] = cur.fetchone()["n"]
-    cur.execute(
-        """SELECT count(*) FILTER(WHERE outcome IS NULL) n,count(*) FILTER(WHERE outcome='failed') failed
-          FROM project_brief_arrivals WHERE trial_id=%s AND (outcome IS NULL OR outcome='failed')""",
-        (tid,),
-    )
-    inbox = cur.fetchone()
-    return {**counts, "inbox": inbox["n"], "inbox_failed": inbox["failed"]}
+    return cur.fetchone()
 
 
-def feed(owner, tid, before=None, ref=None, offset=0, search=""):
+def feed(owner, tid, before=None, ref=None, offset=0, search="", activity="all"):
     with session(owner) as cur:
         row = trial(cur, owner, tid)
         recovery.recover(cur, tid, "feed")
         # A removed subject can also appear on older pages and linked cards.
         # If a page fails, check the remaining records together, then reread once.
         try:
-            return _page(cur, tid, row, before, ref, offset, search)
+            return _page(cur, tid, row, before, ref, offset, search, activity)
         except SubjectUnavailable as exc:
             cur.execute(
                 "SELECT ref FROM proactive_subjects WHERE trial_id=%s AND NOT record?'unavailable'",
@@ -232,10 +259,10 @@ def feed(owner, tid, before=None, ref=None, offset=0, search=""):
             )
             denied = denied_subjects(cur, tid, [x["ref"] for x in cur.fetchall()])
             recovery.recover(cur, tid, "subjects", denied | exc.refs)
-            return _page(cur, tid, row, before, ref, offset, search)
+            return _page(cur, tid, row, before, ref, offset, search, activity)
 
 
-def _page(cur, tid, row, before, ref, offset, search):
+def _page(cur, tid, row, before, ref, offset, search, activity="all"):
     cur.execute(
         """SELECT ref,record,note,correction,version,review_at,count(*) OVER() AS total
        FROM proactive_subjects WHERE trial_id=%s AND active
@@ -268,8 +295,11 @@ def _page(cur, tid, row, before, ref, offset, search):
         j.payload->'hint' hint,j.payload->'incoming' incoming,j.payload->'replay' replay,
         s.record->>'title' subject FROM proactive_jobs j LEFT JOIN proactive_subjects s USING(trial_id,ref)
         WHERE j.trial_id=%s AND NOT j.withheld AND (%s::bigint IS NULL OR j.id<%s) AND (%s::text IS NULL OR j.ref=%s)
-        AND (j.finished_at IS NOT NULL OR j.attempts>0) ORDER BY j.id DESC LIMIT 41""",
-        (tid, before, before, ref, ref),
+        AND (j.finished_at IS NOT NULL OR j.attempts>0)
+        AND CASE %s WHEN 'writing' THEN j.trigger_kind='write'
+          WHEN 'issues' THEN j.result?'error' AND NOT j.result?'retried'
+          ELSE true END ORDER BY j.id DESC LIMIT 41""",
+        (tid, before, before, ref, ref, activity),
     )
     history = cur.fetchall()
     for item in history:
@@ -355,8 +385,10 @@ def change(owner, tid, cmd):
                 (tid,),
             )
             cur.execute(
-                """UPDATE proactive_jobs SET finished_at=NULL,attempts=0,due=now(),result=NULL
-                WHERE trial_id=%s AND NOT withheld AND result?'error' AND NOT result?'retried'""",
+                """UPDATE proactive_jobs SET finished_at=NULL,attempts=0,due=now(),result=NULL,
+                payload=payload||'{"retry_requested":true}'::jsonb
+                WHERE trial_id=%s AND NOT withheld AND finished_at IS NOT NULL
+                AND result?'error' AND NOT result?'retried'""",
                 (tid,),
             )
         elif action == "refresh":

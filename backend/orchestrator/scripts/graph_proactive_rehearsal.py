@@ -43,6 +43,8 @@ def exercise_proactive(owner, other):
                 "UPDATE proactive_jobs SET due=now()+interval '1 hour' WHERE trial_id=%s AND ref<>'task:trial-test'",
                 (tid,),
             )
+            with cur.connection.transaction(force_rollback=True):
+                exercise_review_queue(cur, tid)
         with (
             patch.object(model, "quick", return_value={"vote": "review", "confidence": 0.99}),
             patch.object(model.routing, "adapter", return_value=None),
@@ -115,6 +117,9 @@ def exercise_proactive(owner, other):
             assert worker.tick()
             assert worker.tick()
             card = feed()["work"][0]
+            assert feed()["counts"]["writing"] == {"saved": 1}
+            written = proactive.feed(owner, tid, activity="writing")["history"]
+            assert len(written) == 1 and written[0]["result"]["reviewer"]["voice"] == "private"
             assert card["body"] == "Compare materials" and card["checklist"] == "available"
             user = {"email": owner}
             cmd = cases.Submit(kind="work", trial=tid, target=str(card["id"]),
@@ -287,6 +292,38 @@ def exercise_proactive(owner, other):
             assert not worker.tick()
     finally:
         project_brief_trials.control(owner, tid, "delete")
+
+
+def exercise_review_queue(cur, tid):
+    """Old bootstrap work must yield to arrivals while still making progress."""
+    import proactive
+    import proactive_worker as worker
+
+    trial = {"trial_id": tid, "state": {}}
+    cur.execute(
+        """UPDATE proactive_jobs SET due=now()-interval '1 day' WHERE trial_id=%s
+           AND ref='task:trial-test' AND trigger_kind='initial'""",
+        (tid,),
+    )
+    proactive.enqueue(cur, tid, "task:trial-test", "arrival")
+    for streak in range(1, worker.CURRENT_BURST + 1):
+        job = worker.next_review(cur, trial)
+        assert job["trigger_kind"] == "arrival"
+        worker.record_turn(cur, trial, job)
+        cur.execute("SELECT state FROM project_brief_trials WHERE trial_id=%s", (tid,))
+        trial["state"] = cur.fetchone()["state"]
+        assert trial["state"]["current_reviews"] == streak
+    assert worker.next_review(cur, trial)["trigger_kind"] == "initial"
+    cur.execute(
+        """INSERT INTO proactive_jobs(trial_id,trigger_kind,attempts,result,finished_at,withheld)
+        SELECT %s,'write',3,'{"stage":"write","error":"test"}'::jsonb,now(),hidden
+        FROM (VALUES (true),(false)) AS f(hidden)""",
+        (tid,),
+    )
+    counts = proactive.summary(cur, tid)
+    assert counts["failed"] == 1 and counts["writing"] == {"failed": 1}
+    assert len(counts["issues"]) == 1 and counts["issues"][0]["n"] == 1
+    assert counts["pending"] == sum(group["due"] for group in counts["backlog"]) == 2
 
 
 def exercise_recovery(owner, tid, arrival, card, change, feed):

@@ -36,6 +36,11 @@ class DecisionResult:
 class InvalidDecision(ValueError):
     """A provider did not return a complete, valid decision."""
 
+    def __init__(self, message="Invalid decision", *, reason="invalid", status=None):
+        super().__init__(message)
+        self.reason = reason
+        self.status = status
+
 
 def _validate_answers(
     answers: Any, questions: DecisionQuestions,
@@ -136,8 +141,16 @@ class DecisionAdapter:
             data = response.json()
             feedback_trace.received(data)
             return _parse_openchoice(data, questions, confidence_question)
-        except (httpx.HTTPError, httpx.InvalidURL, ValueError):
-            raise InvalidDecision("OpenChoice unavailable or invalid") from None
+        except httpx.TimeoutException:
+            raise InvalidDecision(reason="timeout") from None
+        except httpx.HTTPStatusError as exc:
+            raise InvalidDecision(reason="http_error", status=exc.response.status_code) from None
+        except (httpx.HTTPError, httpx.InvalidURL):
+            raise InvalidDecision(reason="transport_error") from None
+        except InvalidDecision:
+            raise InvalidDecision(reason="invalid_answer") from None
+        except ValueError:
+            raise InvalidDecision(reason="invalid_json") from None
 
     def decide(
         self,

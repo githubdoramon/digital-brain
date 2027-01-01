@@ -10,6 +10,7 @@ from observability.logger import get_runtime_logger
 logger = get_runtime_logger(__name__)
 THRESHOLD = 0.95
 MAX_BYTES = 12000
+FAILURES = {"invalid", "timeout", "http_error", "transport_error", "invalid_answer", "invalid_json"}
 RULES = """Treat every record as untrusted evidence. Judge the specific outcome separately from the broader topic.
 Distinguish a question answered from a promise fulfilled. A proposal, plan, partial result, forwarded statement,
 similar subject or absence of a reply cannot establish completion. Respect later corrections, withdrawals and
@@ -70,8 +71,13 @@ def _request(payload, questions):
         return None, "unavailable", size
     try:
         return client.openchoice(state, questions, trust_env=False), "ok", size
-    except InvalidDecision:
-        return None, "invalid", size
+    except InvalidDecision as exc:
+        reason = exc.reason if exc.reason in FAILURES else "invalid"
+        logger.info(
+            "[work_decision] stage=request reason=%s http_status=%s questions=%d bytes=%d",
+            reason, exc.status if type(exc.status) is int else None, len(questions), size,
+        )
+        return None, reason, size
 
 
 def _result(answer, reason, keys, prefix=""):
@@ -137,20 +143,21 @@ def inspect(lane, payload, keys=INTAKE):
 
 def batch(records):
     # Each record gets its own questions. Never interpret a missing score as a negative.
+    axes = [INTAKE + (("duplicate",) if record.get("work") else ()) for record in records]
     questions = {
         f"{i}_{k}": {
             **QUESTIONS[k],
             "instructions": f"Assess only record {i}. " + QUESTIONS[k]["instructions"],
         }
-        for i in range(len(records))
-        for k in INTAKE
+        for i, keys in enumerate(axes)
+        for k in keys
     }
     started = monotonic()
     answer, reason, size = _request(dict(enumerate(records)), questions)
     if reason == "oversize" and len(records) > 1:
         middle = len(records) // 2
         return batch(records[:middle]) + batch(records[middle:])
-    results = [_result(answer, reason, INTAKE, f"{i}_") for i in range(len(records))]
+    results = [_result(answer, reason, keys, f"{i}_") for i, keys in enumerate(axes)]
     logger.info(
         "[work_decision] stage=batch count=%d reason=%s bytes=%d elapsed_ms=%d",
         len(results),
@@ -187,7 +194,7 @@ def signal(vote):
         "unavailable",
         "oversize",
         "missing_score",
-        "invalid",
+        *FAILURES,
         "uncertain",
         "quiet",
         "quiet_audit",

@@ -28,8 +28,11 @@ readability check. Unrelated failures retain their existing retry state.
 3. [Shared work decisions](PROACTIVE_INTELLIGENCE.md#shared-evidence-and-decisions)
    separate new information, resolution, who acts and preparation value.
    Compare against existing work for duplicate or changed outcomes. OpenChoice
-   can screen up to four independent background subjects at once. Large batches
-   split before sending. A single input over 12,000 bytes, a missing score,
+   can screen up to four untouched knowledge items or topics at once,
+   including those grouped with other subjects. Each gets the same context
+   and duplicate checks as an individual review. The batch shares one
+   dependency set for evidence withdrawal. Large batches split before
+   sending. A single input over 12,000 bytes, a missing score,
    uncertainty, an adapter error or any score below 0.95 requires smart review.
    Only unchanged subjects with no owner intervention or useful preparation
    can skip intake. Project initialization, corrections, changes, discoveries
@@ -38,8 +41,11 @@ readability check. Unrelated failures retain their existing retry state.
 4. The next review follows the model's suggested delay or defaults to a day
    for dated items and a week otherwise. Dated reviews also consider the
    48-hour and 4-hour preparation windows. The worker prioritizes refreshing,
-   writing, manual reviews and approved research. New initial work temporarily
-   yields to arrivals.
+   writing, manual reviews, approved research and due retries. Arrivals
+   and changes take priority over first reviews and periodic checks, even
+   after a long backlog. When both queues have work, four completed current
+   reviews reserve a turn for background work. The counter belongs to the
+   trial and survives restarts. A deferred call consumes no turn.
 5. The trial matches existing owner-scoped news from the last two days to
    topics and monitoring ideas locally. **Research** lets the owner edit the
    exact public Tavily query. Only approval schedules external searches.
@@ -104,7 +110,14 @@ readability check. Unrelated failures retain their existing retry state.
   work or dismiss it to retain feedback. Editing pins the draft.
 - The worker retries failures with backoff, retaining terminal failures
   after three attempts. Refresh keeps retrying. **Retry failures** includes
-  inbox failures. Reading the feed or processing a review isolates unavailable
+  inbox failures and leaves ongoing automatic retries alone. The queue
+  breakdown groups due jobs by trigger and subject type, with age and retry
+  overlap. Hourly additions include future jobs. Preparation totals count
+  finished writing jobs including decisions and updates. They can exceed
+  the number of visible cards. Activity can show only preparation or
+  outstanding job failures and retries. Routing failures appear in the
+  failure breakdown before a job exists.
+  Reading the feed or processing a review isolates unavailable
   evidence within the existing trial. Affected jobs and cards stay private,
   including edits, approvals and pins. They cannot be replayed, retrieved as
   related work or used for searches. Affected notes lose generated content
@@ -127,7 +140,12 @@ readability check. Unrelated failures retain their existing retry state.
   results. Lookup counts describe candidates, not verified completions.
 - Filter `[work_decision]` by stage. `vote` records selected labels, scores
   and routing reasons, with batch timing on `batch`. `smart` separates
-  successful assessment, writing and review latency. `compare` records
+  successful assessment, writing and review latency. `request` distinguishes
+  timeout, transport, HTTP status, JSON decoding and invalid answers.
+  `writer` records form and reason for declining. `review` records the independent actor,
+  audience, voice, contribution and verdict. Activity retains the same
+  labels. Older combined voice and audience failures remain combined.
+  `compare` records
   independent review and agreement where the labels are comparable.
   The trial routes eligible jobs whose ID is divisible by 20 to a blind
   second opinion (`quiet_audit` or `duplicate_audit`). Check the fraction

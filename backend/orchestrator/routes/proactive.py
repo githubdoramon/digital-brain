@@ -64,6 +64,7 @@ def start(timezone: str = Query("Europe/Lisbon", max_length=100), user=Depends(g
 
 
 class View(BaseModel):
+    activity: Literal["all", "writing", "issues"] = "all"
     before: int | None = None
     ref: str | None = None
     offset: int = Field(0, ge=0)

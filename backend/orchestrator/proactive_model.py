@@ -42,6 +42,10 @@ class Assessment(brief.Strict):
 
 class Artifact(brief.Strict):
     form: Literal["quiet", "summary", "offer_checklist", "message", "brief", "checklist"]
+    decline_reason: Literal[
+        "already_handled", "other_actor", "unclear_owner", "no_trigger",
+        "duplicate", "restatement", "insufficient_evidence", "no_added_value"
+    ] | None = None
     title: str = Field(max_length=90)
     summary: str = Field(max_length=240)
     recipients: list[str] = Field(max_length=8)
@@ -102,7 +106,8 @@ Skip opportunities with no concrete benefit now. Distinguish an offer to check w
 For a relevant arrival cite its incoming index even when only updating notes. Otherwise return relevant=false.
 decision only for an unresolved choice the owner must make. A draft does not mean delivery. Preserve independent commitments.
 monitor for material public developments on an active dependency. research for a one-time information gap.
-Only those two actions have a nonempty query: propose minimal generic public terms without personal or project details.
+For monitor and research supply a nonempty query with minimal generic public terms without personal or project details.
+If you cannot supply safe public terms omit that opportunity. For all other actions set query to the empty string.
 Do not repeat a search for the same results. Reuse existing work including dismissed or pinned work by leaving it alone.
 target is an existing work index for revisions or retirement, null for new work. Retire only with explicit evidence.
 links are related record evidence indexes for shared work. purpose is a specific brief for the writer.
@@ -112,9 +117,12 @@ WRITE = (
     RULES
     + """
 Independently decide whether opportunity still helps. Check original turns, later replies, corrections, and existing work.
-Use quiet with empty fields if stale, handled, speculative, someone else's task, repeated, or unsure who acts.
+Use quiet if stale, handled, speculative, someone else's task, repeated, or unsure who acts.
+For quiet set decline_reason to the main reason and leave all content fields empty. Otherwise set decline_reason to null.
 Otherwise give one short action title and a one or two sentence summary with the reason now and one concrete next step.
 Cite supporting evidence indexes in evidence only. No inline reference numbers, repeated heading, status, rationale appendix or placeholders.
+Default to a private, direct recommendation. For example, turn scattered constraints into a comparison of the
+available options and the next check. Use imperative wording in private notes. Never address a note as a letter.
 Use summary for a self-contained recommendation or owner decision. Use offer_checklist only when a specific multi-step
 owner action would benefit from a checklist. Both have empty text. If requested_checklist is true, produce only
 checklist or quiet. A checklist is short actionable Markdown bullets. Use brief for compact useful work beyond the summary.
@@ -134,8 +142,12 @@ by the writer adds nothing. Use new_step for a distinct, evidenced next action o
 for real work saved, such as a comparison across records or a checklist derived from scattered requirements.
 When the benefit beyond the source is unclear, choose uncertain.
 actor is the person who must take the proposed next step, not the person who benefits.
-For a message check actual body, signer, addressees and who originated the request. Require first-person owner
-voice, only evidenced external recipients, and a new useful ask. For nonmessages require private audience and voice.
+Classify the artifact itself. People mentioned in a recommendation or in its source are not its recipients.
+For a message inspect the sendable text and recipients separately from the private summary. Use audience=other
+only for evidenced external recipients, self for a message to the owner. Require voice=owner for a first-person
+message from the owner and a new useful ask. A message on someone else's behalf has voice=other.
+For a private summary, checklist, checklist offer or brief use audience=private and voice=private, including
+imperatives or advice to the owner. A recommendation to contact someone is private unless it contains a message.
 Reject disguised messages, unsupported status, placeholders, or citations in copyable text as unsupported.
 An earlier outgoing request paraphrased as a follow-up is already_handled unless a distinct new trigger is evidenced.
 A promise by someone else alone is no_trigger. For an active owner dependency a real new blocker can warrant a nudge.
@@ -155,6 +167,12 @@ def quick(payload):
 
 
 def muse(response, prompt, payload):
+    citeable = [i for i, pin in enumerate(payload["evidence"]) if not pin.get("context_only")]
+    prompt += (
+        f"\nAllowed evidence indexes in this request are {citeable}. "
+        "Use these positions for every citation and link. Never copy a source ID as an index. "
+        "If there is no support, return no action."
+    )
     schema = build_json_schema_response_format(
         schema=response.model_json_schema(), name=response.__name__
     )
@@ -317,9 +335,23 @@ def repeats_evidence(body, basis):
 
 def write(payload, *, audit=False):
     draft = muse(Artifact, WRITE, payload)
+    logger.info(
+        "[work_decision] stage=writer form=%s decline=%s",
+        draft.form, draft.decline_reason,
+    )
+    if draft.form == "quiet" or draft.decline_reason:
+        return {
+            **silence("writer_declined"),
+            "writer_form": draft.form,
+            "decline_reason": draft.decline_reason,
+        }
+    result = evaluate_draft(payload, draft, audit)
+    result["writer_form"] = draft.form
+    return result
+
+
+def evaluate_draft(payload, draft, audit):
     requested = payload.get("requested_checklist", False)
-    if draft.form == "quiet":
-        return silence("writer_declined")
     summary, text = draft.summary.strip(), draft.text.strip()
     if not summary or not draft.title.strip() or (requested and draft.form != "checklist"):
         return silence("incomplete")
@@ -365,6 +397,11 @@ def write(payload, *, audit=False):
             }
         vote = {**vote, "route_reason": "duplicate_audit"}
     review = muse(Review, CHECK, {**payload, "candidate": candidate})
+    verdict = review.model_dump(include={"actor", "audience", "voice", "contribution", "outcome"})
+    logger.info(
+        "[work_decision] stage=review form=%s actor=%s audience=%s voice=%s contribution=%s outcome=%s",
+        draft.form, review.actor, review.audience, review.voice, review.contribution, review.outcome,
+    )
     result = reviewed(payload, draft, review, basis)
     routing.compare(
         "candidate",
@@ -378,7 +415,7 @@ def write(payload, *, audit=False):
             review.outcome
         ),
     )
-    return {**result, "review_vote": vote}
+    return {**result, "review_vote": vote, "reviewer": verdict}
 
 
 def reviewed(payload, draft, review, basis):
@@ -390,10 +427,10 @@ def reviewed(payload, draft, review, basis):
         return silence("unclear_benefit")
     if review.actor != "owner":
         return silence("wrong_actor")
-    if review.audience != ("other" if message else "private") or review.voice != (
-        "owner" if message else "private"
-    ):
-        return silence("wrong_audience_or_voice")
+    if review.audience != ("other" if message else "private"):
+        return silence("wrong_audience")
+    if review.voice != ("owner" if message else "private"):
+        return silence("wrong_voice")
     if review.outcome not in {"new", "material_update"}:
         return silence(review.outcome)
     target = payload["opportunity"]["target"]

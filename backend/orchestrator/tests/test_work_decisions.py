@@ -145,3 +145,61 @@ def test_cross_thread_requires_exact_parent_and_matching_actor(monkeypatch):
     assert check() == finding["review_evidence"]
     proof["payload"]["outgoing"] = False
     assert not check()
+
+
+@pytest.mark.parametrize(
+    "failure,reason",
+    [
+        ("timeout", "timeout"),
+        ("connection", "transport_error"),
+        ("status", "http_error"),
+        ("json", "invalid_json"),
+        ("answer", "invalid_answer"),
+    ],
+)
+def test_decision_failure_category_without_content(monkeypatch, caplog, failure, reason):
+    import httpx
+
+    from decision_adapter import DecisionAdapter
+
+    caplog.set_level("INFO")
+    post = Mock()
+    if failure in {"timeout", "connection"}:
+        error = httpx.ReadTimeout if failure == "timeout" else httpx.ConnectError
+        post.side_effect = error("PRIVATE-ERROR")
+    else:
+        post.return_value = httpx.Response(
+            503 if failure == "status" else 200,
+            request=httpx.Request("POST", "https://example.invalid/PRIVATE-PATH"),
+            text="PRIVATE-ERROR" if failure == "json" else '{"answers":{"PRIVATE-ERROR":0}}',
+        )
+    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(routing, "adapter", DecisionAdapter)
+    vote = routing.inspect("intake", {"text": "PRIVATE-SOURCE"})
+    assert vote["vote"] == "unresolved" and vote["route_reason"] == reason
+    assert routing.signal(vote)["route_reason"] == reason
+    assert f"reason={reason}" in caplog.text and "PRIVATE-" not in caplog.text
+    if failure == "status":
+        assert "http_status=503" in caplog.text
+
+
+def test_screening_uses_duplicate_axis_only_where_needed(monkeypatch):
+    client = Mock()
+    answers = {
+        f"{i}_{key}": value
+        for i in range(2)
+        for key, value in {
+            "change": "unchanged",
+            "resolution": "unchanged",
+            "owner": "none",
+            "value": "none",
+        }.items()
+    }
+    answers["1_duplicate"] = "update"
+    client.openchoice.return_value = DecisionResult(
+        answers, "openchoice", scores=dict.fromkeys(answers, 0.99)
+    )
+    monkeypatch.setattr(routing, "adapter", lambda: client)
+    a, b = routing.batch([{}, {"work": [{"title": "Prior work"}]}])
+    assert client.openchoice.call_args.args[1].keys() == answers.keys()
+    assert a["vote"] == "quiet" and b["vote"] == "review"

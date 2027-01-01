@@ -211,3 +211,30 @@
   margin-top: 0.75rem;
   font-size: 0.9rem;
 }
+.progress {
+  margin-top: 1rem;
+}
+.progress details {
+  margin: 0;
+  padding: 0.65rem 0;
+  border-top: 1px solid #c1d4c7;
+}
+.progress summary {
+  font-size: 0.94rem;
+}
+.progress .line {
+  padding: 0.3rem 0;
+  gap: 0.25rem 1rem;
+  font-size: 0.92rem;
+}
+.progress .line span:first-child {
+  text-transform: capitalize;
+}
+.progress small {
+  display: block;
+  margin-top: 0.5rem;
+}
+.progress button,
+.metrics + button {
+  margin-top: 0.75rem;
+}

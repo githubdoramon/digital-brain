@@ -190,6 +190,46 @@ def route(cur, t, arrival):
     return len(targets)
 
 
+CURRENT_BURST = 4
+BACKGROUND = ("initial", "clock")
+
+
+def next_review(cur, t):
+    """Alternate live reviews and background work, regardless of backlog age."""
+    streak = t["state"].get("current_reviews", 0)
+    cur.execute(
+        """SELECT id FROM proactive_jobs WHERE trial_id=%s AND NOT withheld
+        AND finished_at IS NULL AND due<=now()
+        ORDER BY CASE WHEN trigger_kind='refresh' THEN 0
+            WHEN trigger_kind IN ('write','correction','manual','discovery','search') THEN 1
+            WHEN attempts>0 THEN 2
+            WHEN trigger_kind=ANY(%s) THEN
+                CASE WHEN payload?'retry_requested' OR payload?'replay' THEN 2 ELSE %s END
+            ELSE 4 END,due,id LIMIT 1""",
+        (t["trial_id"], list(BACKGROUND), 3 if streak >= CURRENT_BURST else 5),
+    )
+    first = cur.fetchone()
+    if not first:
+        return None
+    cur.execute("SELECT * FROM proactive_jobs WHERE id=%s", (first["id"],))
+    return cur.fetchone()
+
+
+def record_turn(cur, t, j):
+    # Advance only on commit. A busy gateway must not consume a reserved turn.
+    kind = j["trigger_kind"]
+    if kind not in (*BACKGROUND, "arrival", "change"):
+        return
+    streak = t["state"].get("current_reviews", 0)
+    new = 0 if kind in BACKGROUND else min(CURRENT_BURST, streak + 1)
+    if new != streak:
+        cur.execute(
+            """UPDATE project_brief_trials SET state=jsonb_set(state,'{current_reviews}',to_jsonb(%s::int))
+            WHERE trial_id=%s""",
+            (new, t["trial_id"]),
+        )
+
+
 def schedule(cur, t):
     tid = t["trial_id"]
     cur.execute(
@@ -231,18 +271,7 @@ def schedule(cur, t):
                 )
         if arrivals:
             logger.info("[proactive] inbox arrivals=%d candidates=%d", len(arrivals), routed)
-    cur.execute(
-        """SELECT id FROM proactive_jobs WHERE trial_id=%s AND finished_at IS NULL AND due<=now()
-        ORDER BY CASE WHEN trigger_kind='refresh' THEN 0
-            WHEN trigger_kind IN ('write','correction','manual','discovery','search') THEN 1
-            WHEN trigger_kind='initial' AND due>now()-interval '2 hours' THEN 3 ELSE 2 END,due,id LIMIT 1""",
-        (tid,),
-    )
-    first = cur.fetchone()
-    if not first:
-        return None
-    cur.execute("SELECT * FROM proactive_jobs WHERE id=%s", (first["id"],))
-    return cur.fetchone()
+    return next_review(cur, t)
 
 
 def record_pin(r):
@@ -602,43 +631,65 @@ def discover(search):
 
 
 def screen(t, j):
-    """Only batch first looks at standalone, unedited background knowledge."""
-    if j["trigger_kind"] != "initial" or not j["ref"].startswith("knowledge:") or j["payload"]:
+    """Batch first looks with the same evidence and duplicate checks as single intake."""
+    if (
+        j["trigger_kind"] != "initial"
+        or not j["ref"].startswith(("knowledge:", "topic:"))
+        or j["payload"]
+        or j["attempts"]
+    ):
         return None
     with store.session(t["owner_email"]) as cur:
         if not current_job(cur, t, j):
             return None
         cur.execute(
-            """SELECT j.id,s.ref,s.record FROM proactive_jobs j JOIN proactive_subjects s USING(trial_id,ref)
-          WHERE j.trial_id=%s AND j.trigger_kind='initial' AND j.finished_at IS NULL AND j.payload='{}'
-            AND j.due<=now() AND s.version=1 AND s.active AND s.record->>'section'='following'
-            AND s.ref=s.record->>'root' AND s.record->>'kind'='knowledge'
-          ORDER BY j.id LIMIT 4""",
+            """WITH candidates AS MATERIALIZED (
+              SELECT id,trial_id,ref,due FROM proactive_jobs
+              WHERE trial_id=%s AND trigger_kind='initial' AND finished_at IS NULL
+                AND NOT withheld AND attempts=0 AND payload='{}' AND due<=now()
+              ORDER BY due,id LIMIT 16
+            )
+            SELECT j.id,s.ref,s.record,s.note,s.correction FROM candidates j
+            JOIN proactive_subjects s USING(trial_id,ref)
+            WHERE s.version=1 AND s.active AND s.correction='' AND s.note='{}'
+              AND s.record->>'kind' IN ('knowledge','topic')
+            ORDER BY j.due,j.id LIMIT 4""",
             (t["trial_id"],),
         )
         rows = cur.fetchall()
         if len(rows) < 2 or rows[0]["id"] != j["id"]:
             return None
         store.visible(cur, t["trial_id"], [row["ref"] for row in rows])
-        # Do not silently drop a saved answer or a correction during inexpensive screening.
-        records = []
+        records, packets = [], []
+        refs = set()
         for row in rows:
-            pin = record_pin(row["record"])
-            pins = [pin]
-            packets = []
-            extend_evidence(pins, packets, turns(cur, [pin], []))
-            extend_evidence(pins, packets, resolution_packets(cur, t["owner_email"], [pin], []))
-            records.append({"evidence": pins, "subject": pin["subject"]})
+            data, sources, _ = context(cur, t, j, row)
+            records.append(work_decisions.compact(data))
+            packets.extend(sources)
+            refs.update(recovery.references(data["evidence"]))
+    # All rows reference the same private model call. Retain all its dependencies.
+    j["input_refs"] = sorted(refs)
     decisions = model.screen(records)
-    return {"screened": rows, "votes": decisions}
+    return {"screened": rows, "votes": decisions, "packets": packets, "input_refs": j["input_refs"]}
 
 
 def save_screen(cur, t, out):
     rows = out["screened"]
     store.visible(cur, t["trial_id"], [row["ref"] for row in rows])
+    cur.execute(
+        """SELECT count(*) AS n FROM proactive_jobs j JOIN proactive_subjects s USING(trial_id,ref)
+        WHERE j.trial_id=%s AND j.id=ANY(%s) AND NOT j.withheld AND j.finished_at IS NULL
+          AND s.version=1 AND s.active AND s.correction='' AND s.note='{}'""",
+        (t["trial_id"], [row["id"] for row in rows]),
+    )
+    if cur.fetchone()["n"] != len(rows):
+        return
     quiet = 0
     for row, vote in zip(rows, out["votes"], strict=True):
-        cur.execute("UPDATE proactive_jobs SET model_calls=%s WHERE id=%s", (Jsonb(out["model_calls"]),row["id"]))
+        cur.execute(
+            "UPDATE proactive_jobs SET model_calls=%s,input_refs=%s WHERE id=%s",
+            (Jsonb(out["model_calls"]), out["input_refs"], row["id"]),
+        )
         if vote["route_reason"] == "quiet" and row["id"] % 20:
             quiet += 1
             result = {
@@ -687,6 +738,7 @@ def run(t, j):
         kind in {"manual", "correction", "discovery", "change"}
         or (j["payload"].get("screened") and not j["payload"].get("screen_vote"))
         or j["payload"].get("replay")
+        or j["payload"].get("retry_requested")
         or (kind == "initial" and data["evidence"][0]["kind"] == "project")
     )
     try:
@@ -950,15 +1002,16 @@ def tick():
             ):
                 release(cur, t)
                 return True
-            if "screened" in out:
-                save_screen(cur, t, {**out, "model_calls": calls})
-                release(cur, t)
-                return True
             if j["trigger_kind"] != "refresh":
                 recovery.remember(cur, t["trial_id"], out.get("packets", []))
                 if recovery.recover(cur, t["trial_id"], "save"):
                     release(cur, t)
                     return True
+            record_turn(cur, t, j)
+            if "screened" in out:
+                save_screen(cur, t, {**out, "model_calls": calls})
+                release(cur, t)
+                return True
             if j["ref"] and not out.get("skip"):
                 req = out.get("request", j["payload"].get("request", {}))
                 store.visible(
@@ -978,7 +1031,7 @@ def tick():
             release(cur, t)
             cur.execute(
                 """SELECT count(*) pending,extract(epoch FROM now()-min(created_at))::int oldest_seconds
-                FROM proactive_jobs WHERE trial_id=%s AND finished_at IS NULL AND due<=now()""",
+                FROM proactive_jobs WHERE trial_id=%s AND NOT withheld AND finished_at IS NULL AND due<=now()""",
                 (t["trial_id"],),
             )
             counts = cur.fetchone()

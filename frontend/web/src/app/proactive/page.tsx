@@ -2,6 +2,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { Feedback } from "./Feedback";
+import { TrialProgress, type TrialCounts, type ActivityFilter } from "./TrialProgress";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { api } from "@/lib/api";
@@ -72,6 +73,15 @@ type Step = {
     text?: string;
     reason?: string;
     error?: string;
+    writer_form?: string;
+    decline_reason?: string;
+    reviewer?: {
+      actor: string;
+      audience: string;
+      voice: string;
+      contribution: string;
+      outcome: string;
+    };
     excluded?: boolean;
     basis?: Evidence[];
     stories?: Evidence[];
@@ -88,9 +98,10 @@ type Feed = {
   history: Step[];
   more: boolean;
   working: boolean;
-  counts: Record<string, number>;
+  counts: TrialCounts;
 };
 type Params = {
+  activity?: ActivityFilter;
   before?: number;
   ref?: string;
   offset?: number;
@@ -384,6 +395,20 @@ function StepCard({ trial, x, send }: { trial: string; x: Step; send: Send }) {
         </p>
       )}
       {r?.reason && <p>{r.reason}</p>}
+      {r?.writer_form && (
+        <p>
+          Writer · {r.writer_form.replaceAll("_", " ")}
+          {r.decline_reason && " · " + r.decline_reason.replaceAll("_", " ")}
+          {r.reviewer && (
+            <>
+              <br />
+              Reviewer · {r.reviewer.outcome.replaceAll("_", " ")} · {r.reviewer.contribution.replaceAll("_", " ")}
+              <br />
+              Action by {r.reviewer.actor} · Audience {r.reviewer.audience} · Voice {r.reviewer.voice}
+            </>
+          )}
+        </p>
+      )}
       {r?.actions?.map((a, i) => (
         <p key={i}>
           <strong>{a.title}</strong> · {a.purpose}
@@ -527,6 +552,11 @@ export default function Page() {
     setQuery("");
   }
   const inspect = (ref: string) => open("Activity", ref);
+  const inspectReviews = (activity: ActivityFilter) => {
+    setTab("Activity");
+    setParams({ activity });
+    setQuery("");
+  };
   const list = (tab: Tab) =>
     feed?.work.filter((w) =>
       ["dismissed", "useful", "retired", "searched"].includes(w.status)
@@ -684,11 +714,7 @@ export default function Page() {
                 Retry failures
               </button>
             )}
-            {c.oldest_seconds > 60 && (
-              <small>
-                Oldest pending review · {Math.floor(c.oldest_seconds / 60)} min
-              </small>
-            )}
+            {c.backlog && <TrialProgress counts={c} inspect={inspectReviews} />}
           </section>
           <nav>
             {tabs.map((name) => (
@@ -733,11 +759,24 @@ export default function Page() {
               </>
             ) : tab === "Activity" ? (
               <>
+                <div className={s.line}>
+                  <label>
+                    Show{" "}
+                    <select
+                      value={params.activity || "all"}
+                      onChange={(e) => setParams({ ref: params.ref, activity: e.target.value as ActivityFilter })}
+                    >
+                      <option value="all">All reviews</option>
+                      <option value="issues">Failures and retries</option>
+                      <option value="writing">Preparation reviews</option>
+                    </select>
+                  </label>
                 {params.ref && (
-                  <button onClick={() => open("Activity")}>
+                  <button onClick={() => inspectReviews(params.activity || "all")}>
                     Show all subjects
                   </button>
                 )}
+                </div>
                 {feed.history.map((x) => (
                   <StepCard trial={id} key={x.id+x.feedback_version} x={x} send={send} />
                 ))}
@@ -809,7 +848,7 @@ export default function Page() {
             {tab === "Activity" && (
               <>
                 {params.before && (
-                  <button onClick={() => setParams({ ref: params.ref })}>
+                  <button onClick={() => setParams({ ref: params.ref, activity: params.activity })}>
                     Latest
                   </button>
                 )}
