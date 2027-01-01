@@ -99,6 +99,17 @@ readability check. Unrelated failures retain their existing retry state.
 
 ## Evaluation and recovery
 
+- Listing and viewing a trial use read-only repeatable-read snapshots.
+  A denied input or subject discards the snapshot and triggers a new check
+  under the trial lock before recovery. The web page retries a transient
+  server error once after three seconds for reads only. Use `[proactive]`
+  events `page_evidence`, `page_loaded` and `page_failed` to distinguish
+  validation cost, total read time and the failing code location.
+- Relevant news must cite both the current discovery and the exact tracked
+  subject. A missing citation gets one targeted reassessment. If still
+  unsupported, the result stays in Activity as `uncited_discovery` without
+  updating the worknote or preparing anything. Check `stage=citation` for
+  the missing group on each attempt.
 - Inspect **Following** to correct or pause a subject. **Wrong subject**
   excludes that revision from the selected subject, clears the affected note,
   retires unpinned work based on it and requests a fresh review. Other
@@ -142,6 +153,10 @@ readability check. Unrelated failures retain their existing retry state.
   and routing reasons, with batch timing on `batch`. `smart` separates
   successful assessment, writing and review latency. `request` distinguishes
   timeout, transport, HTTP status, JSON decoding and invalid answers.
+  The shared `DECISION_MODEL` selects the served alias. When unset or blank,
+  quick reviews report `unavailable` and the normal review path continues.
+  For gateway rejections, `[decision] gateway_rejected` reports only
+  allowlisted codes and parameter names. No response text is logged.
   `writer` records form and reason for declining. `review` records the independent actor,
   audience, voice, contribution and verdict. Activity retains the same
   labels. Older combined voice and audience failures remain combined.

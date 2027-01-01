@@ -524,11 +524,11 @@ def context(cur, t, j, s):
     if p.get("incoming"):
         pins.append({**excerpt(p["incoming"]), "incoming": True})
         pins.extend(excerpt(x) for x in p["context"][-5:] if x["ref"] not in excluded)
-    pins.extend(p.get("stories", []))
+    pins.extend({**story, "discovery": True} for story in p.get("stories", []))
     # Prior claims aren't evidence. Carry forward only their original source excerpts.
     for pin in s["note"].get("basis", []):
         if pin.get("ref") and pin.get("ref") != p.get("incoming", {}).get("ref"):
-            pins.append({k: v for k, v in pin.items() if k != "incoming"})
+            pins.append({k: v for k, v in pin.items() if k not in {"incoming", "discovery"}})
     cur.execute(
         """SELECT record FROM proactive_subjects WHERE trial_id=%s AND active AND ref<>%s
            AND NOT note?'paused' AND (ref=ANY(%s) OR record->'subjects' ? %s OR record->>'root'=%s)

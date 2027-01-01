@@ -24,8 +24,10 @@ logger = get_runtime_logger(__name__)
 
 
 @contextmanager
-def session(owner):
+def session(owner, *, snapshot=False):
     with db.bounded_graph_reads(), db.get_conn() as conn, conn.cursor() as cur:
+        if snapshot:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         db.bind_graph_owner(cur, owner)
         yield cur
         conn.commit()
@@ -185,8 +187,8 @@ def visible(cur, tid, refs):
         raise SubjectUnavailable(denied)
 
 
-def trial(cur, owner, tid, *, writable=False):
-    row = trials.read_trial(cur, owner, tid, lock=True)
+def trial(cur, owner, tid, *, writable=False, lock=True):
+    row = trials.read_trial(cur, owner, tid, lock=lock or writable)
     if not row["state"].get("proactive"):
         raise HTTPException(404, "Trial not found")
     if writable and row["stopped_at"]:
@@ -244,7 +246,58 @@ def summary(cur, tid):
     return cur.fetchone()
 
 
+@contextmanager
+def page_request(operation):
+    """Keep SQL, private content and request identifiers out of support exports."""
+    started = monotonic()
+    try:
+        yield
+    except HTTPException:
+        raise
+    except Exception as exc:
+        trace = exc.__traceback__
+        location = operation
+        while trace:
+            if trace.tb_frame.f_globals.get("__name__") in {__name__, recovery.__name__}:
+                location = f"{trace.tb_frame.f_code.co_name}:{trace.tb_lineno}"
+            trace = trace.tb_next
+        transient = isinstance(exc, (errors.LockNotAvailable, errors.QueryCanceled,
+                                     errors.DeadlockDetected, errors.SerializationFailure))
+        logger.warning(
+            "[proactive] page_failed operation=%s location=%s error=%s sqlstate=%s status=%d elapsed_ms=%d",
+            operation, location, type(exc).__name__, getattr(exc, "sqlstate", None),
+            503 if transient else 500, round((monotonic() - started) * 1000),
+        )
+        if transient:
+            raise HTTPException(
+                503, "Brain is busy. Please try again in a moment.", headers={"Retry-After": "3"}
+            ) from None
+        raise
+    else:
+        logger.info("[proactive] page_loaded operation=%s elapsed_ms=%d", operation,
+                    round((monotonic() - started) * 1000))
+
+
 def feed(owner, tid, before=None, ref=None, offset=0, search="", activity="all"):
+    # Check permissions and read the page from one consistent snapshot. Ordinary
+    # polling must never queue behind (or block) the worker's trial row lock.
+    with session(owner, snapshot=True) as cur:
+        row = trial(cur, owner, tid, lock=False)
+        recovery.check_scope(cur, "feed")
+        started = monotonic()
+        problems = recovery.unavailable(cur, tid)
+        logger.info(
+            "[proactive] page_evidence denied=%d elapsed_ms=%d",
+            len(problems), round((monotonic() - started) * 1000),
+        )
+        if not problems:
+            try:
+                return _page(cur, tid, row, before, ref, offset, search, activity)
+            except SubjectUnavailable:
+                pass
+
+    # A denial may have changed since the snapshot. Recheck under the write lock
+    # before quarantining anything, and never return the failed snapshot.
     with session(owner) as cur:
         row = trial(cur, owner, tid)
         recovery.recover(cur, tid, "feed")

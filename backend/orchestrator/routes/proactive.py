@@ -44,7 +44,7 @@ class Control(BaseModel):
 
 @router.get("")
 def listing(user=Depends(get_current_user)):
-    with proactive.session(user["email"]) as cur:
+    with proactive.page_request("listing"), proactive.session(user["email"], snapshot=True) as cur:
         cur.execute(
             """SELECT trial_id,started_at,stopped_at,state?'proactive' AS proactive
         FROM project_brief_trials WHERE owner_email=%s AND (state?'proactive' OR stopped_at IS NULL)
@@ -73,7 +73,8 @@ class View(BaseModel):
 
 @router.post("/{tid}/view")
 def get(tid: UUID, view: View, user=Depends(get_current_user)):
-    return proactive.feed(user["email"], tid, **view.model_dump())
+    with proactive.page_request("view"):
+        return proactive.feed(user["email"], tid, **view.model_dump())
 
 
 @router.post("/{tid}")

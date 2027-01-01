@@ -192,21 +192,29 @@ def baseline_rows(cur, phase, missing, query, params):
 
 
 def baseline_sources(cur, phase, missing, candidates, params, owner):
+    # Rank narrow revision keys before checking graph dependencies. Walk in
+    # rank order until 32 authorized hits, continuing past any hidden heads.
     return baseline_rows(
         cur,
         phase,
         missing,
-        f"""WITH candidates AS MATERIALIZED ({candidates})
-        SELECT hit.*,o.node_id FROM (SELECT DISTINCT kind,id FROM candidates) c
-        CROSS JOIN LATERAL (
-            SELECT * FROM intelligence_sources
-            WHERE kind=c.kind AND entity_id=c.id AND (owner_email IS NULL OR owner_email=%s)
-            ORDER BY source_id DESC LIMIT 1
-        ) hit
-        JOIN graph_node_origins o ON o.relation='intelligence_sources'
-          AND o.row_key=jsonb_build_array(hit.source_id::text)
-        WHERE {READABLE.format(node="o.node_id")}
-        ORDER BY hit.observed_at DESC,hit.source_id DESC LIMIT 32""",
+        f"""WITH candidates AS MATERIALIZED ({candidates}), authorized AS MATERIALIZED (
+            SELECT hit.source_id,o.node_id FROM (
+                SELECT head.source_id,head.observed_at FROM (SELECT DISTINCT kind,id FROM candidates) c
+                CROSS JOIN LATERAL (
+                    SELECT source_id,observed_at FROM intelligence_sources
+                    WHERE kind=c.kind AND entity_id=c.id AND (owner_email IS NULL OR owner_email=%s)
+                    ORDER BY source_id DESC LIMIT 1
+                ) head
+                ORDER BY head.observed_at DESC,head.source_id DESC OFFSET 0
+            ) hit CROSS JOIN LATERAL (
+                SELECT g.node_id FROM graph_node_origins g WHERE g.relation='intelligence_sources'
+                  AND g.row_key=jsonb_build_array(hit.source_id::text)
+                  AND {READABLE.format(node="g.node_id")} OFFSET 0
+            ) o ORDER BY hit.observed_at DESC,hit.source_id DESC LIMIT 32
+        )
+        SELECT s.*,a.node_id FROM authorized a JOIN intelligence_sources s USING(source_id)
+        ORDER BY s.observed_at DESC,s.source_id DESC""",
         (*params, owner),
     )
 
@@ -311,8 +319,13 @@ def baseline(cur, project):
         UNION ALL
         SELECT 'message',m.message_id FROM members l
         CROSS JOIN LATERAL (
-            SELECT message_id FROM graph_reader_messages WHERE conversation_id=l.id AND NOT deleted
-            ORDER BY sent_at DESC,message_id DESC LIMIT 16
+            SELECT c.message_id FROM (
+                SELECT message_id,sent_at FROM messaging_messages
+                WHERE conversation_id=l.id AND NOT deleted
+                ORDER BY sent_at DESC,message_id DESC OFFSET 0
+            ) c CROSS JOIN LATERAL (
+                SELECT FROM graph_reader_messages WHERE message_id=c.message_id OFFSET 0
+            ) visible ORDER BY c.sent_at DESC,c.message_id DESC LIMIT 16
         ) m WHERE l.kind='conversation'
         UNION ALL
         SELECT 'chat',m.message_id::text FROM members l

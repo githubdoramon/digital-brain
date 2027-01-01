@@ -108,15 +108,19 @@ def dependency_causes(cur, denied):
     return {row.pop("root"): row for row in cur.fetchall()}
 
 
-def recover(cur, tid, stage, denied_subjects=()):
-    """Caller holds the trial row lock. Return True if in-flight inputs must be discarded."""
-    start = monotonic()
+def check_scope(cur, stage):
     cur.execute(
         "SELECT EXISTS(SELECT FROM graph_scopes WHERE owner_email=graph_session_owner()) AS ok"
     )
     if not cur.fetchone()["ok"]:
         logger.warning("[proactive] evidence_denied stage=%s reason=owner_scope", stage)
         raise HTTPException(409, "Couldn’t verify access to this trial. Reload to try again.")
+
+
+def recover(cur, tid, stage, denied_subjects=()):
+    """Caller holds the trial row lock. Return True if in-flight inputs must be discarded."""
+    start = monotonic()
+    check_scope(cur, stage)
     problems = unavailable(cur, tid) if not denied_subjects else []
     if not problems and not denied_subjects:
         return False

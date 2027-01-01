@@ -37,7 +37,10 @@ def exercise_proactive(owner, other):
         except HTTPException as exc:
             assert exc.status_code == 404
         assert worker.tick()
-        assert feed()["captured"]
+        # A concurrent worker can be holding the trial lock throughout a poll.
+        with proactive.session(owner) as locked:
+            proactive.trial(locked, owner, tid)
+            assert feed()["captured"]
         with proactive.session(owner) as cur:
             cur.execute(
                 "UPDATE proactive_jobs SET due=now()+interval '1 hour' WHERE trial_id=%s AND ref<>'task:trial-test'",

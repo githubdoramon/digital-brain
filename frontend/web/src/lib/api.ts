@@ -152,6 +152,12 @@ export interface MeetingIn {
   tags?: string[];
 }
 
+export class ApiRequestError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
+
 /**
  * Make an authenticated request via the Next.js API routes.
  */
@@ -175,7 +181,7 @@ async function apiRequest<T = unknown>(
 
   if (!response.ok) {
     const errorBody = (await response.json().catch(() => undefined)) as { detail?: string } | undefined;
-    throw new Error(errorBody?.detail || `Request failed (HTTP ${response.status})`);
+    throw new ApiRequestError(errorBody?.detail || `Request failed (HTTP ${response.status})`, response.status);
   }
 
   if (response.status === 204) {

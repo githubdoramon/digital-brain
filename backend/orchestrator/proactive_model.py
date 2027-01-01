@@ -213,6 +213,57 @@ class UncitedArrival(brief.BriefRejection):
     """No effect can be attributed to this arrival."""
 
 
+def plan(payload):
+    """Keep the triggering source distinct from prior citations and related subjects."""
+    prompt = PLAN
+    available = {
+        i: pin for i, pin in enumerate(payload["evidence"]) if not pin.get("context_only")
+    }
+    if payload["trigger"] == "arrival":
+        incoming = [i for i, pin in available.items() if pin.get("incoming")]
+        prompt += (
+            f"\nThe new arrival is at {incoming}. A relevant assessment must cite it in the "
+            "top-level evidence array. If it has no direct bearing, return relevant=false."
+        )
+    if payload["trigger"] != "discovery":
+        return muse(Assessment, prompt, payload)
+
+    stories = [i for i, pin in available.items() if pin.get("discovery") and pin.get("url")]
+    subjects = [
+        i for i, pin in available.items()
+        if pin.get("subject") and pin["subject"] == payload.get("subject")
+    ]
+    if not stories or not subjects:
+        raise brief.BriefRejection("Missing news or subject in review inputs")
+    prompt += (
+        f"\nCurrent news indexes are {stories}. The tracked subject is at {subjects}. "
+        "For relevant=true include one index from EACH group in the top-level evidence array. "
+        "Citations inside an opportunity alone do not count. A shared topic is insufficient. "
+        "If the news has no material effect for this owner, return relevant=false."
+    )
+    for attempt in (1, 2):
+        data = muse(Assessment, prompt, payload)
+        if not data.relevant:
+            return data
+        missing_news = not set(stories).intersection(data.evidence)
+        missing_subject = not set(subjects).intersection(data.evidence)
+        if not missing_news and not missing_subject:
+            return data
+        logger.info(
+            "[work_decision] stage=citation lane=discovery attempt=%d missing_news=%s missing_subject=%s",
+            attempt, missing_news, missing_subject,
+        )
+        if attempt == 1:
+            missing = "the news citation" if missing_news else "the subject citation"
+            if missing_news and missing_subject:
+                missing = "both citations"
+            prompt += (
+                f"\nThe previous assessment omitted {missing}. Reassess the connection "
+                "independently. Only cite evidence that supports it."
+            )
+    return None
+
+
 def assess(payload, force=False, *, audit=False, screened=None):
     vote = screened or (quick(payload) if not force else {"vote": "required", "confidence": 1})
     if vote["vote"] == "quiet" and vote["confidence"] >= routing.THRESHOLD and not force:
@@ -224,7 +275,13 @@ def assess(payload, force=False, *, audit=False, screened=None):
                 **vote,
                 "reason": "No useful preparation or material change identified.",
             }
-    data = muse(Assessment, PLAN, payload)
+    data = plan(payload)
+    if data is None:
+        routing.compare("intake", vote, "uncited_discovery")
+        return {
+            **silence("uncited_discovery"), **vote, "skip": True,
+            "reason": "Brain couldn’t verify the connection between this news and the tracked subject.",
+        }
     result = {"route": "smart", **vote, "reason": data.reason}
     if not data.relevant:
         routing.compare("intake", vote, "irrelevant", change="unchanged", value="none")
@@ -233,10 +290,6 @@ def assess(payload, force=False, *, audit=False, screened=None):
     basis = pins(data.evidence, evidence)
     if payload["trigger"] == "arrival" and not any(p.get("incoming") for p in basis):
         raise UncitedArrival("Missing arrival citation")
-    if payload["trigger"] == "discovery" and not (
-        any(p.get("url") for p in basis) and any(p.get("subject") for p in basis)
-    ):
-        raise brief.BriefRejection("Missing discovery or subject citation")
     pair = [data.request_index, data.proof_index]
     if data.resolution in {"settled", "reopened"}:
         if (

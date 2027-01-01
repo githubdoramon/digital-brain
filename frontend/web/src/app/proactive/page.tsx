@@ -5,8 +5,24 @@ import { Feedback } from "./Feedback";
 import { TrialProgress, type TrialCounts, type ActivityFilter } from "./TrialProgress";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { api } from "@/lib/api";
+import { api, ApiRequestError } from "@/lib/api";
 import s from "./page.module.css";
+
+// Only retry reads. The view endpoint uses POST to keep filters out of URLs.
+async function readTrial<T>(read: () => Promise<T>, current: () => boolean) {
+  try {
+    return await read();
+  } catch (error) {
+    if (
+      !current() ||
+      !(error instanceof ApiRequestError) ||
+      ![500, 502, 503, 504].includes(error.status)
+    ) throw error;
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    if (!current()) throw error;
+    return read();
+  }
+}
 
 type Trial = {
   trial_id: string;
@@ -474,8 +490,7 @@ export default function Page() {
   }
   useEffect(() => {
     let live = true;
-    api
-      .get<{ trials: Trial[] }>(endpoint)
+    readTrial(() => api.get<{ trials: Trial[] }>(endpoint), () => live)
       .then((r) => {
         if (live) {
           setTrials(r.trials);
@@ -500,9 +515,9 @@ export default function Page() {
     let timer: ReturnType<typeof setTimeout>;
     async function load() {
       try {
-        const data = await api.post<Feed>(
-          endpoint + "/" + id + "/view",
-          params,
+        const data = await readTrial(
+          () => api.post<Feed>(endpoint + "/" + id + "/view", params),
+          () => live,
         );
         if (live) {
           setFeed(data);

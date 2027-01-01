@@ -1,6 +1,7 @@
 """Anonymous controller cases. No provider, account or browser needed."""
 
-from unittest.mock import Mock
+from contextlib import nullcontext
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -69,6 +70,82 @@ def test_untrusted_basis(monkeypatch, trigger, pins):
     monkeypatch.setattr(model, "muse", Mock(return_value=assessment()))
     with pytest.raises(BriefRejection):
         model.assess({"trigger": trigger, "evidence": pins}, True)
+
+
+@pytest.mark.parametrize("corrected", [True, False])
+def test_discovery_requires_current_story_and_exact_subject(monkeypatch, caplog, corrected):
+    caplog.set_level("INFO")
+    evidence = [
+        {"subject": "topic:1"},
+        {"subject": "topic:2"},
+        {"url": "https://example.invalid/old"},
+        {"discovery": True, "url": "https://example.invalid/PRIVATE-NEWS"},
+    ]
+    review = Mock(side_effect=[
+        assessment(evidence=[1, 2]),
+        assessment(evidence=[0, 3] if corrected else [0, 2]),
+    ])
+    monkeypatch.setattr(model, "muse", review)
+    result = model.assess({"trigger": "discovery", "subject": "topic:1", "evidence": evidence}, True)
+    assert review.call_count == 2
+    correction = review.call_args.args[1]
+    assert "both citations" in correction and "[3]" in correction and "[0]" in correction
+    assert "missing_news=True missing_subject=True" in caplog.text
+    assert "PRIVATE-NEWS" not in caplog.text
+    if corrected:
+        assert result["basis"] == [evidence[0], evidence[3]]
+    else:
+        assert result["skip"] and result["outcome"] == "uncited_discovery"
+        assert "note" not in result and "actions" not in result
+
+
+def test_irrelevant_discovery_needs_no_correction(monkeypatch):
+    review = Mock(return_value=assessment(relevant=False, evidence=[]))
+    monkeypatch.setattr(model, "muse", review)
+    model.assess({
+        "trigger": "discovery", "subject": "topic:1",
+        "evidence": [{"subject": "topic:1"}, {"discovery": True, "url": "https://example.invalid"}],
+    }, True)
+    review.assert_called_once()
+
+
+@pytest.mark.parametrize("denial", [None, "input", "subject"])
+def test_feed_uses_snapshot_and_rechecks_denials_under_lock(monkeypatch, denial):
+    store = worker.store
+    snapshot, locked = Mock(), Mock()
+    session = Mock(side_effect=[nullcontext(snapshot), nullcontext(locked)])
+    trial = Mock(side_effect=[{"version": 1}, {"version": 2}])
+    scope, recover = Mock(), Mock()
+    page = Mock(return_value="checked")
+    if denial == "subject":
+        page.side_effect = [store.SubjectUnavailable({"topic:1"}), "checked"]
+    monkeypatch.setattr(store, "session", session)
+    monkeypatch.setattr(store, "trial", trial)
+    monkeypatch.setattr(store, "_page", page)
+    monkeypatch.setattr(store.recovery, "check_scope", scope)
+    monkeypatch.setattr(store.recovery, "unavailable", Mock(return_value=[{}] if denial == "input" else []))
+    monkeypatch.setattr(store.recovery, "recover", recover)
+    assert store.feed("owner", "trial") == "checked"
+    scope.assert_called_once_with(snapshot, "feed")
+    assert session.call_args_list[0] == call("owner", snapshot=True)
+    assert trial.call_args_list[0] == call(snapshot, "owner", "trial", lock=False)
+    if denial:
+        assert session.call_args_list[1] == call("owner")
+        assert trial.call_args_list[1] == call(locked, "owner", "trial")
+        recover.assert_called_once_with(locked, "trial", "feed")
+        assert page.call_args.args[:3] == (locked, "trial", {"version": 2})
+    else:
+        recover.assert_not_called()
+        assert page.call_args.args[0] == snapshot
+
+
+def test_page_failure_reports_safe_stage_and_status(caplog):
+    store = worker.store
+    with pytest.raises(store.HTTPException) as error, store.page_request("view"):
+        raise store.errors.LockNotAvailable("PRIVATE-QUERY")
+    assert error.value.status_code == 503 and error.value.headers["Retry-After"] == "3"
+    assert "page_failed operation=view" in caplog.text and "LockNotAvailable" in caplog.text
+    assert "PRIVATE-QUERY" not in caplog.text
 
 
 def test_basis_and_existing_work(monkeypatch):
@@ -564,8 +641,6 @@ def test_recovery_logs_denial_categories_without_identifiers(monkeypatch, caplog
 
 
 def test_screen_retains_related_context_for_each_subject(monkeypatch):
-    from contextlib import nullcontext
-
     cur = Mock()
     rows = [{"id": n, "ref": f"knowledge:{n}"} for n in (1, 2)]
     cur.fetchall.return_value = rows
