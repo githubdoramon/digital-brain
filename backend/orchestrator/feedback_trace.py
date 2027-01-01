@@ -5,7 +5,7 @@ import json
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from observability.diagnostics import suppress_diagnostics
 
@@ -58,6 +58,29 @@ def headers(base, payload, endpoint="chat"):
         }
     )
     return {**(base or {}), "x-litellm-call-id": ident, "x-litellm-trace-id": trace}
+
+
+def acknowledged(response):
+    """Use the gateway receipt when present. Never persist arbitrary headers."""
+    current = _active.get()
+    if not current or not current[2]:
+        return
+    ref = current[2][-1]
+    value = (getattr(response, "headers", None) or {}).get("x-litellm-call-id")
+    if not isinstance(value, str) or not value:
+        ref["receipt"] = "missing"
+        return
+    try:
+        actual = str(UUID(value))
+    except ValueError:
+        ref["receipt"] = "invalid"
+        return
+    if actual == ref["call"]:
+        ref["receipt"] = "matched"
+    else:
+        ref["receipt"] = "changed"
+        ref["requested_call"] = ref["call"]
+        ref["call"] = actual
 
 
 def output_hash(endpoint, response):

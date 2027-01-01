@@ -76,3 +76,25 @@ delay. A configuration failure means the logs key or HTTPS origin is missing.
 Repeated 403 responses can indicate missing, expired or inaccessible records.
 An input or response mismatch can indicate masking or a changed gateway format.
 These diagnostics omit content, owner identifiers and credentials.
+
+### Persistent 403 responses
+
+Brain compares the requested call UUID to the gateway's returned
+`x-litellm-call-id` and uses the returned UUID when present. After the last
+403 it checks `/spend/logs/v2` for the original trace using the same read-only
+credential and a bounded UTC time window. The `[feedback] detail_http=403`
+entry includes the receipt comparison and trace outcome. An older reference
+has receipt `unknown`.
+
+- `same_credentials` means the inference and retrieval keys are identical.
+- `trace_http_403` means the credential could not list the trace either.
+- `trace_empty` means no calls were visible. Check which key made the original
+  request, storage retention, and whether the gateway preserved the trace.
+- `call_listed_but_denied` means the list includes this ID but the detail
+  endpoint refused it. Check the gateway's detail permissions.
+- `recovered` means a single alternative UUID was verified against the trace,
+  original request and consumed answer. No alternate record is retained if
+  either fingerprint fails or the gateway already confirmed another ID.
+
+For a new deployment, use **Retry missing calls** to check an existing case.
+The retry only reads gateway records and never reruns inference.

@@ -137,6 +137,7 @@ class DecisionAdapter:
                 timeout=self.timeout,
                 trust_env=trust_env,
             )
+            feedback_trace.acknowledged(response)
             response.raise_for_status()
             data = response.json()
             feedback_trace.received(data)

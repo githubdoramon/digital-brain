@@ -3,6 +3,7 @@
 import json
 import os
 import threading
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -125,27 +126,88 @@ def extract(ref, data):
     return result, None
 
 
-def retrieve(ref):
+def _get(path, **options):
     config = gateway()
     if not config:
         return None, "configuration"
     base, key = config
-    call = UUID(ref["call"])
     try:
         response = httpx.get(
-            f"{base}/spend/logs/ui/{call}",
+            base + path,
             headers={"Authorization": f"Bearer {key}"},
             timeout=10,
             trust_env=False,
             follow_redirects=False,
+            **options,
         )
         if response.status_code != 200:
             return None, f"http_{response.status_code}"
-        return extract(ref, parsed(response.json()))
+        return response.json(), None
     except httpx.HTTPError:
         return None, "transport"
+    except ValueError:
+        return None, "invalid_record"
+
+
+def retrieve(ref):
+    try:
+        data, error = _get(f"/spend/logs/ui/{UUID(ref['call'])}")
+        if error:
+            return None, error
+        return extract(ref, parsed(data))
     except (ValueError, TypeError, AttributeError):
         return None, "invalid_record"
+
+
+def check_trace(ref):
+    """Diagnose a persistent 403 with the same restricted credential, once per retry cycle."""
+    config = gateway()
+    if not config:
+        return None, "configuration"
+    if config[1] == os.getenv("LLM_API_KEY", "").strip():
+        return None, "same_credentials"
+    try:
+        trace = str(UUID(ref["trace"]))
+        sent = datetime.fromisoformat(ref["sent"]).astimezone(timezone.utc)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return None, "invalid_reference"
+    data, error = _get(
+        "/spend/logs/v2",
+        params={
+            "session_id": trace,
+            "start_date": (sent - timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S"),
+            "end_date": (sent + timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S"),
+        },
+    )
+    if error:
+        return None, "trace_" + error
+    rows = data.get("data") if isinstance(data, dict) else data
+    if not isinstance(rows, list):
+        return None, "trace_invalid"
+    if not rows:
+        return None, "trace_empty"
+    # Never guess among batched calls or use unscoped list entries.
+    if any(not isinstance(row, dict) or row.get("session_id") != trace for row in rows):
+        return None, "trace_unverified"
+    if any(row.get("litellm_call_id") == ref["call"] for row in rows):
+        return None, "call_listed_but_denied"
+    if len(rows) != 1 or (
+        isinstance(data, dict) and (data.get("total_pages", 1) != 1 or data.get("total", 1) != 1)
+    ):
+        return None, "trace_ambiguous"
+    try:
+        actual = str(UUID(rows[0]["litellm_call_id"]))
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return None, "trace_invalid"
+    # Older captures only knew the requested ID. Require both fingerprints before
+    # retaining anything recovered under a different gateway-issued ID.
+    if ref.get("receipt") in {"matched", "changed"} or not ref.get("output_hash"):
+        return None, "trace_id_conflict"
+    exchange, error = retrieve({**ref, "call": actual})
+    if error:
+        return None, "trace_" + error
+    exchange["gateway"]["lookup"] = "verified_trace"
+    return exchange, None
 
 
 def tick():
@@ -162,6 +224,13 @@ def tick():
     ref = item["reference"]
     exchange, error = retrieve(ref)
     attempts = item["attempts"]
+    if error == "http_403" and attempts > len(DELAYS):
+        exchange, error = check_trace(ref)
+        logger.info(
+            "[feedback] detail_http=403 receipt=%s trace_result=%s",
+            ref.get("receipt", "unknown"),
+            error or "recovered",
+        )
     delay = 0
     if not error:
         state = "captured"

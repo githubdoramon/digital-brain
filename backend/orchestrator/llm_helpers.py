@@ -584,6 +584,7 @@ def _post_chat_completion(
                 json=payload,
                 timeout=resolved_timeout,
             )
+            feedback_trace.acknowledged(response)
             elapsed_ms = (time.perf_counter() - started_at) * 1000
             if response.status_code and _is_retryable_status(response.status_code):
                 last_exception = requests.HTTPError(
@@ -756,6 +757,7 @@ def _post_chat_completion_stream(
         stream=True,
     )
     try:
+        feedback_trace.acknowledged(response)
         if response.status_code in {400, 413, 422}:
             rejected = request_rejection(response)
             logger.warning(
@@ -1169,6 +1171,7 @@ async def stream_llm_chat(
                         headers=feedback_trace.headers(get_llm_headers(), payload),
                         json=payload,
                     ) as response:
+                        feedback_trace.acknowledged(response)
                         logger.info(
                             "[llm_helpers] LLM stream response status=%s attempt=%d/%d",
                             response.status_code,

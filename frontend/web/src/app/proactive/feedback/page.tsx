@@ -78,6 +78,26 @@ const stamp = (time: string) =>
     dateStyle: "medium",
     timeStyle: "short",
   });
+function captureIssue(reason: string) {
+  switch (reason) {
+    case "configuration":
+    case "same_credentials":
+    case "trace_http_401":
+    case "trace_http_403":
+    case "http_401":
+      return "Brain couldn’t access the saved calls. Check the connection before retrying.";
+    case "call_listed_but_denied":
+      return "Brain found this call but couldn’t open it.";
+    case "trace_empty":
+      return "No saved calls were visible for this review.";
+    case "trace_ambiguous":
+      return "Brain couldn’t tell which call belonged to this review.";
+    case "http_403":
+      return "Brain couldn’t access this call. Retry to check for it again.";
+    default:
+      return "Brain couldn’t verify the complete exchange.";
+  }
+}
 function describe(states: string[] = []) {
   if (!states.length) return "No linked calls";
   const n = states.filter((x) => x === "captured").length;
@@ -317,8 +337,7 @@ function Case({
                 .map((c) => (
                   <p key={c.position}>
                     <small>
-                      #{c.position} · {c.reference.stage} ·{" "}
-                      {c.failure?.replaceAll("_", " ")}
+                      Call {c.position} · {captureIssue(c.failure || "")}
                     </small>
                   </p>
                 ))}
