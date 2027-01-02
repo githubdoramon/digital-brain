@@ -191,9 +191,9 @@
 }
 .work .line button {
   flex: 1;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
   font-size: 0.88rem;
 }
 .work .prose :is(h1, h2, h3, h4, h5, h6) {
@@ -206,6 +206,32 @@
 }
 .work details {
   margin: 0.45rem 0;
+}
+.subjects {
+  margin: 0.5rem 0 1rem;
+  padding: 0 1rem;
+  list-style: none;
+  border-left: 3px solid #96b6a4;
+  background: #f3f6f3;
+}
+.subjects li {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.85rem 0;
+}
+.subjects li + li {
+  border-top: 1px solid var(--line);
+}
+.subjects small::first-letter {
+  text-transform: uppercase;
+}
+.subjects li p {
+  margin: 0;
+}
+.subjects button.link {
+  justify-self: start;
+  font-size: 0.9rem;
+  padding: 0.25rem 0;
 }
 .work .buttons {
   margin-top: 0.75rem;

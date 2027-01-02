@@ -82,8 +82,7 @@ def readable(cur, owner, rows):
         if tid := row["trial_id"]:
             trials.setdefault(tid, []).append(row)
     for tid, items in sorted(trials.items()):
-        proactive.trial(cur, owner, tid)
-        proactive.recovery.recover(cur, tid, "feedback")
+        proactive.check_trial(cur, owner, tid)
         cur.execute(
             """SELECT id,original->'links' links,original->>'ref' ref FROM feedback_cases
             WHERE owner_email=%s AND trial_id=%s AND id=ANY(%s)""",
@@ -107,17 +106,17 @@ def readable(cur, owner, rows):
     return allowed
 
 
-@router.get("")
-def inbox(
-    before: int | None = Query(None, gt=0),
-    view: Literal["all", "notes", "selected", "incomplete"] = "all",
-    source: Literal["all", "proactive", "task", "event"] = "all",
-    user=Depends(get_current_user),
-):
-    owner = user["email"]
+View = Literal["all", "notes", "selected", "incomplete"]
+Source = Literal["all", "proactive", "task", "event"]
+
+
+def filters(view, source):
     where = {
         "all": "true",
-        "notes": "(reason<>'' OR note<>'' OR expected<>'' OR action IN ('edit','correct'))",
+        "notes": (
+            "(reason<>'' OR note<>'' OR expected<>'' OR action IN ('edit','correct') "
+            "OR coalesce(review->>'note','')<>'' OR coalesce(review->>'expected','')<>'')"
+        ),
         "selected": "review->>'selected'='true'",
         "incomplete": "EXISTS(SELECT FROM feedback_calls c WHERE c.case_id=f.id AND c.state IN ('partial','unavailable'))",
     }[view]
@@ -127,13 +126,24 @@ def inbox(
         "task": "kind IN ('task','task_change','missed_task')",
         "event": "kind IN ('visit','event','missed_event')",
     }[source]
+    return f"({where}) AND ({group})"
+
+
+@router.get("")
+def inbox(
+    before: int | None = Query(None, gt=0),
+    view: View = "all",
+    source: Source = "all",
+    user=Depends(get_current_user),
+):
+    owner = user["email"]
     with proactive.session(owner) as cur:
         cur.execute(
             f"""SELECT f.id,trial_id,kind,title,action,reason,created_at,revision,
             review->'selected' AS selected,coalesce(review->>'expected',nullif(expected,''),note) AS comment,
             (SELECT jsonb_agg(state ORDER BY position) FROM feedback_calls WHERE case_id=f.id) states
             FROM feedback_cases f WHERE owner_email=%s AND (%s::bigint IS NULL OR id<%s)
-            AND {where} AND {group} ORDER BY id DESC LIMIT 26""",
+            AND {filters(view, source)} ORDER BY id DESC LIMIT 26""",
             (owner, before, before),
         )
         rows = cur.fetchall()
@@ -141,6 +151,54 @@ def inbox(
         return {
             "items": [r for r in rows[:25] if r["id"] in allowed],
             "next": rows[24]["id"] if len(rows) > 25 else None,
+        }
+
+
+class Download(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    view: View = "all"
+    source: Source = "all"
+    before: int | None = Field(default=None, gt=0)
+    exchanges: bool = Field(default=False, strict=True)
+
+
+@router.post("/export")
+def export_feedback(cmd: Download, user=Depends(get_current_user)):
+    """One bounded page of the filtered inbox, including unrated and missed examples."""
+    owner = user["email"]
+    size = 10 if cmd.exchanges else 100
+    with proactive.session(owner) as cur:
+        cur.execute(
+            f"""SELECT id,trial_id,kind,title,action,reason,note,expected,created_at,
+                       revision,original,changes,review
+            FROM feedback_cases f WHERE owner_email=%s AND (%s::bigint IS NULL OR id<%s)
+            AND {filters(cmd.view, cmd.source)} ORDER BY id DESC LIMIT %s""",
+            (owner, cmd.before, cmd.before, size + 1),
+        )
+        rows = cur.fetchall()
+        allowed = readable(cur, owner, rows[:size])
+        cases = {r["id"]: feedback.analysis_case(r) for r in rows[:size] if r["id"] in allowed}
+        if cases:
+            extra = ", CASE WHEN c.state='captured' THEN c.exchange END exchange" if cmd.exchanges else ""
+            cur.execute(
+                f"""SELECT c.case_id,c.position,c.state,c.failure,c.reference{extra}
+                FROM feedback_calls c JOIN feedback_cases f ON f.id=c.case_id
+                WHERE f.owner_email=%s AND c.case_id=ANY(%s) ORDER BY c.case_id,c.position""",
+                (owner, list(cases)),
+            )
+            for call in cur.fetchall():
+                info = feedback.fields(call, "position state failure")
+                info.update(feedback.fields(call["reference"], "stage endpoint model schema"))
+                if cmd.exchanges and call["state"] == "captured" and call.get("exchange"):
+                    info.update(feedback.fields(call["exchange"], "request response"))
+                cases[call["case_id"]]["calls"].append(info)
+        feedback.logger.info(
+            "[feedback] download_page cases=%d exchanges=%s more=%s",
+            len(cases), cmd.exchanges, len(rows) > size,
+        )
+        return {
+            "items": list(cases.values()),
+            "next": rows[size - 1]["id"] if len(rows) > size else None,
         }
 
 

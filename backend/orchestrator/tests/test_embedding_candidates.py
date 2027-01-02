@@ -325,3 +325,25 @@ def test_naming_preferences_filter_before_authorization_and_recheck_visibility(
     assert cur.execute("SELECT last_value FROM probes").fetchone()["last_value"] <= 3
     cur.execute("UPDATE graph_assertion_versions SET archived_snapshot=true WHERE assertion_id=1")
     assert not knowledge_naming._defaults(cur, "owner", {"alex"}, contacts)
+
+
+def test_summary_yields_immediately_to_graph_writer():
+    dsn = os.getenv("MESSAGING_TEST_DSN")
+    if not dsn:
+        pytest.skip("Requires a disposable PostgreSQL instance")
+    table = sql.Identifier("busy_" + uuid4().hex)
+    with psycopg.connect(dsn, autocommit=True) as setup:
+        setup.execute(sql.SQL("CREATE SCHEMA {}").format(table))
+        try:
+            setup.execute(sql.SQL("CREATE TABLE {}.graph_nodes(node_id bigint PRIMARY KEY)").format(table))
+            setup.execute(sql.SQL("INSERT INTO {}.graph_nodes VALUES(1),(2)").format(table))
+            with psycopg.connect(dsn) as writer, psycopg.connect(dsn, row_factory=dict_row) as pub:
+                writer.execute(sql.SQL("SELECT FROM {}.graph_nodes WHERE node_id=2 FOR UPDATE").format(table))
+                pub.execute(sql.SQL("SET LOCAL search_path TO {}, pg_catalog").format(table))
+                pub.execute("SET LOCAL statement_timeout = '2s'")
+                with pytest.raises(psycopg.errors.LockNotAvailable):
+                    graph_knowledge.validate_summary_basis(pub.cursor(), [("a", 1, 1, [[1, 1], [2, 1]])])
+                # SKIP LOCKED returns normally. A timeout would have aborted the transaction.
+                assert pub.execute("SELECT 1 AS ok").fetchone()["ok"] == 1
+        finally:
+            setup.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(table))

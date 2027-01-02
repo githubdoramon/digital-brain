@@ -110,6 +110,7 @@ type Step = {
 type Feed = {
   captured?: string;
   subjects: Subject[];
+  linked_subjects: Record<string, Evidence & { worknote?: string }>;
   work: Work[];
   history: Step[];
   more: boolean;
@@ -172,11 +173,13 @@ type Send = (action: string, data?: Record<string, unknown>) => void;
 function Artifact({
   trial,
   w,
+  linked = {},
   send,
   inspect,
 }: {
   trial: string;
   w: Work;
+  linked: Feed["linked_subjects"];
   send: Send;
   inspect: (ref: string) => void;
 }) {
@@ -286,12 +289,34 @@ function Artifact({
       <Proof items={w.basis} />
       {w.links.length > 1 && (
         <details>
-          <summary>Linked subjects</summary>
-          {w.links.map((ref) => (
-            <button key={ref} onClick={() => inspect(ref)}>
-              {ref}
-            </button>
-          ))}
+          <summary>Linked subjects ({w.links.length})</summary>
+          <ul className={s.subjects}>
+            {w.links.map((ref) => {
+              const subject = linked[ref];
+              if (!subject) {
+                return <li key={ref}>Subject unavailable</li>;
+              }
+              const { kind, title, state, day, worknote } = subject;
+              const detail = subject.detail || w.basis.find((e) => e.ref === ref)?.text;
+              return (
+                <li key={ref}>
+                  <small>{[kind, state, day].filter(Boolean).join(" · ")}</small>
+                  {title && <strong>{title}</strong>}
+                  {detail && detail !== title && <p>{detail}</p>}
+                  {worknote && worknote !== title && worknote !== detail && (
+                    <p><b>Current note</b> · {worknote}</p>
+                  )}
+                  <button
+                    className={s.link}
+                    aria-label={title ? `See activity for ${title}` : undefined}
+                    onClick={() => inspect(ref)}
+                  >
+                    See activity ↗
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
         </details>
       )}
       <div className={s.buttons}>
@@ -804,6 +829,7 @@ export default function Page() {
                     trial={id}
                     key={w.id + w.version}
                     w={w}
+                    linked={feed.linked_subjects}
                     send={send}
                     inspect={inspect}
                   />

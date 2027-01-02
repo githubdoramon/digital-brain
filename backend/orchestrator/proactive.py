@@ -196,6 +196,21 @@ def trial(cur, owner, tid, *, writable=False, lock=True):
     return row
 
 
+def check_trial(cur, owner, tid, *, mutation=False, writable=False):
+    """Do the expensive evidence read before serializing a change or repair."""
+    before = trial(cur, owner, tid, lock=False)
+    stage = "control" if mutation else "feedback"
+    recovery.check_scope(cur, stage)
+    denied = recovery.unavailable(cur, tid)
+    if not mutation and not denied:
+        return
+    current = trial(cur, owner, tid, writable=writable)
+    # Controls and repairs change version. A worker claim/release changes
+    # lease_token or retry_at, and can introduce additional inputs.
+    if denied or any(before[k] != current[k] for k in ("version", "lease_token", "retry_at")):
+        recovery.recover(cur, tid, stage)
+
+
 def summary(cur, tid):
     # Materialize only small scalars once. Never fetch historical payloads or
     # full results into Python for counts on the polling path.
@@ -315,6 +330,23 @@ def feed(owner, tid, before=None, ref=None, offset=0, search="", activity="all")
             return _page(cur, tid, row, before, ref, offset, search, activity)
 
 
+def _linked_subjects(cur, tid, work):
+    """Fetch each linked preview once, independently of the Following page and filters."""
+    links = {ref for card in work if len(card["links"]) > 1 for ref in card["links"]}
+    if not links:
+        return []
+    cur.execute(
+        """SELECT ref,record->>'kind' AS kind,record->>'title' AS title,
+              record->>'detail' AS detail,record->>'day' AS day,
+              CASE WHEN note?'paused' THEN 'Paused' ELSE record->>'state' END AS state,
+              note->>'text' AS worknote,note->'basis' AS basis
+           FROM proactive_subjects WHERE trial_id=%s AND ref=ANY(%s)
+             AND NOT record?'unavailable'""",
+        (tid, sorted(links)),
+    )
+    return cur.fetchall()
+
+
 def _page(cur, tid, row, before, ref, offset, search, activity="all"):
     cur.execute(
         """SELECT ref,record,note,correction,version,review_at,count(*) OVER() AS total
@@ -343,6 +375,7 @@ def _page(cur, tid, row, before, ref, offset, search, activity="all"):
         (tid,),
     )
     work = cur.fetchall()
+    linked = _linked_subjects(cur, tid, work)
     cur.execute(
         """SELECT j.id,j.ref,j.trigger_kind,j.attempts,j.created_at,j.finished_at,j.result,
         j.payload->'hint' hint,j.payload->'incoming' incoming,j.payload->'replay' replay,
@@ -360,14 +393,18 @@ def _page(cur, tid, row, before, ref, offset, search, activity="all"):
     refs = {x["ref"] for x in [*subjects, *history, *work] if x["ref"]}
     for card in work:
         refs.update(card["links"])
-    for entry in [*(x["note"] for x in subjects), *(x["result"] or {} for x in history), *work]:
-        refs.update(pin["subject"] for pin in entry.get("basis", []) if pin.get("subject"))
+    for entry in [*(x["note"] for x in subjects), *(x["result"] or {} for x in history), *work, *linked]:
+        refs.update(pin["subject"] for pin in entry.get("basis") or [] if pin.get("subject"))
     visible(cur, tid, refs)
     return {
         "captured": row["state"].get("captured"),
         "working": row["working"],
         "stopped": row["stopped_at"],
         "subjects": subjects,
+        "linked_subjects": {
+            entry["ref"]: {k: v for k, v in entry.items() if k not in {"ref", "basis"} and v}
+            for entry in linked
+        },
         "work": work,
         "history": history[:40],
         "more": len(history) > 40,
@@ -429,8 +466,7 @@ def request_checklist(cur, tid, w):
 
 def change(owner, tid, cmd):
     with session(owner) as cur:
-        trial(cur, owner, tid, writable=True)
-        recovery.recover(cur, tid, "control")
+        check_trial(cur, owner, tid, mutation=True, writable=True)
         action = cmd.action
         if action == "retry":
             cur.execute(

@@ -3,14 +3,14 @@
 from time import monotonic
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 import project_brief_model as brief
 import work_decisions as routing
 import work_resolution
 from intelligence_context import input_estimate, json_for, request_limits
 from llm_config import get_smart_model
-from llm_helpers import build_json_schema_response_format, call_llm_json
+from llm_helpers import LLMOutputExhaustedError, build_json_schema_response_format, call_llm_json
 from observability.logger import get_runtime_logger
 
 logger = get_runtime_logger(__name__)
@@ -46,10 +46,10 @@ class Artifact(brief.Strict):
         "already_handled", "other_actor", "unclear_owner", "no_trigger",
         "duplicate", "restatement", "insufficient_evidence", "no_added_value"
     ] | None = None
-    title: str = Field(max_length=90)
-    summary: str = Field(max_length=240)
+    title: str = Field(max_length=180)
+    summary: str = Field(max_length=1000)
     recipients: list[str] = Field(max_length=8)
-    text: str = Field(max_length=1600)
+    text: str = Field(max_length=8000)
     evidence: list[int]
 
 
@@ -173,9 +173,13 @@ def muse(response, prompt, payload):
         "Use these positions for every citation and link. Never copy a source ID as an index. "
         "If there is no support, return no action."
     )
-    schema = build_json_schema_response_format(
-        schema=response.model_json_schema(), name=response.__name__
-    )
+    contract = response.model_json_schema()
+    if response is Artifact:
+        # Constrained decoding can close a JSON string mid-sentence exactly
+        # at maxLength. Enforce these three bounds on the complete response.
+        for field in ("title", "summary", "text"):
+            contract["properties"][field].pop("maxLength", None)
+    schema = build_json_schema_response_format(schema=contract, name=response.__name__)
     available, output = request_limits()
     if input_estimate(payload, prompt, schema) > available:
         raise brief.BriefRejection("Preparation context exceeds the model limit")
@@ -186,7 +190,7 @@ def muse(response, prompt, payload):
         model=get_smart_model(),
         timeout=100,
         temperature=0.1,
-        max_tokens=min(output, 5000),
+        max_tokens=min(output, 8192 if response is Artifact else 5000),
         response_format=schema,
         sensitive_payload=True,
     )
@@ -387,10 +391,23 @@ def repeats_evidence(body, basis):
 
 
 def write(payload, *, audit=False):
-    draft = muse(Artifact, WRITE, payload)
+    for attempt in (1, 2):
+        try:
+            draft = muse(Artifact, WRITE, payload)
+            break
+        except ValidationError as exc:
+            errors = exc.errors(include_input=False)
+            if not all(e["type"] == "string_too_long" for e in errors):
+                raise
+            reason = "field_limit"
+        except LLMOutputExhaustedError:
+            reason = "token_limit"
+        logger.info("[work_decision] stage=writer_incomplete reason=%s attempt=%d", reason, attempt)
+    else:
+        return silence("incomplete")
     logger.info(
-        "[work_decision] stage=writer form=%s decline=%s",
-        draft.form, draft.decline_reason,
+        "[work_decision] stage=writer form=%s decline=%s summary_chars=%d body_chars=%d",
+        draft.form, draft.decline_reason, len(draft.summary), len(draft.text),
     )
     if draft.form == "quiet" or draft.decline_reason:
         return {

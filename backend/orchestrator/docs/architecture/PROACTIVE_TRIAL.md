@@ -63,9 +63,16 @@ readability check. Unrelated failures retain their existing retry state.
   work. Up to three cited message or chat revisions bring in the first
   three and latest three later turns each, in message time order. Absence of
   a reply in this sample cannot justify a reminder.
+- The controller validates complete writer output after generation. Titles
+  allow 180 characters, summaries 1,000 and bodies 8,000. The separate message
+  limit stays at 500. The writer schema leaves these strings unconstrained
+  during decoding so a field limit cannot force a sentence to end early.
+  A field overflow or exhausted generation budget gets one retry, then an
+  incomplete outcome. Existing saved cards are unchanged.
 - At write time, refresh up to 20 related cards, prioritizing the update
   target and shared source revisions ahead of other work in the same group.
-  Include dismissed and pinned cards. Sharing a source or project is a
+  Include the full update target and previews of other cards, including
+  dismissed and pinned cards. Sharing a source or project is a
   retrieval hint. Separate outcomes from one meeting can warrant separate work.
 - The worker retrieves original graph evidence at intake and refreshes it at
   write time. It can include up to eight records from direct links and up to
@@ -105,6 +112,14 @@ readability check. Unrelated failures retain their existing retry state.
   server error once after three seconds for reads only. Use `[proactive]`
   events `page_evidence`, `page_loaded` and `page_failed` to distinguish
   validation cost, total read time and the failing code location.
+- Job context loads use a read-only snapshot and verify the worker lease.
+  On publication, check the existing evidence before taking the trial lock.
+  Under the lock, recheck lease and version, validate newly remembered packets
+  and recheck any denial before quarantine. Normal feedback reads need no
+  trial lock. Controls validate before locking and check for intervening
+  trial or lease changes. Worker and control writes that preserve the trial
+  key use `FOR NO KEY UPDATE` so new arrivals can check their foreign key
+  while those writes are in progress.
 - Relevant news must cite both the current discovery and the exact tracked
   subject. A missing citation gets one targeted reassessment. If still
   unsupported, the result stays in Activity as `uncited_discovery` without

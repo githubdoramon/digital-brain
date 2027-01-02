@@ -387,6 +387,11 @@ from processing the same subject. Malformed, empty or reasoning-only responses g
 one schema-focused retry at low reasoning; failures retain a static reason and a
 five-minute delay. Completion logs distinguish published output from stale output
 discarded after a concurrent change.
+Before publishing, the worker takes shared locks on the exact input set in
+node order with `SKIP LOCKED`. Any busy input defers the entire publication
+for ten seconds. `summary_basis_busy` reports requested and skipped counts.
+Missing inputs count as a changed basis. The canonical graph validator still
+checks the complete manifest before publication, including on retries.
 Generated summaries are never sources for extraction. Known validity expiry moves
 current facts to historical and schedules a refreshed summary.
 

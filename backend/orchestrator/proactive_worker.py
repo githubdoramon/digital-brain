@@ -34,7 +34,7 @@ def claim():
                 OR EXISTS(SELECT FROM project_brief_arrivals WHERE trial_id=t.trial_id AND outcome IS NULL)
                 OR EXISTS(SELECT FROM proactive_subjects WHERE trial_id=t.trial_id AND active AND review_at<=now())
                 OR EXISTS(SELECT FROM proactive_work WHERE trial_id=t.trial_id AND search_at<=now()))
-            ORDER BY retry_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+            ORDER BY retry_at LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED)
             UPDATE project_brief_trials t SET lease_token=%s,lease_until=now()+interval '8 minutes'
             FROM candidate c WHERE c.trial_id=t.trial_id RETURNING t.*""",
             (owners, uuid4()),
@@ -368,14 +368,16 @@ def related_work(cur, tid, record, pins, target=None):
     refs = list(refs)
     source_refs = [f"source:{i}" for i in sources(pins)]
     cur.execute(
-        """SELECT id::text,title,kind,status,pinned,left(body,500) body,version,links,proactive_source_refs(basis) AS sources,
+        """SELECT id::text,title,kind,status,pinned,
+          CASE WHEN id=%s THEN body ELSE left(body,500) END body,
+          version,links,proactive_source_refs(basis) AS sources,
           jsonb_path_query_array(basis,'$[*].subject') AS cited
         FROM proactive_work w WHERE trial_id=%s AND NOT withheld AND (
           id=%s OR proactive_source_refs(basis) && %s::text[] OR links && %s OR
           ref IN (SELECT ref FROM proactive_subjects WHERE trial_id=%s AND record->>'root'=ANY(%s)))
         ORDER BY (id IS NOT DISTINCT FROM %s::uuid) DESC,
           (proactive_source_refs(basis) && %s::text[]) DESC,(ref=%s) DESC,updated_at DESC,id LIMIT 20""",
-        (tid, target, source_refs, refs, tid, refs, target, source_refs, ref),
+        (target, tid, target, source_refs, refs, tid, refs, target, source_refs, ref),
     )
     works = cur.fetchall()
     visible = set()
@@ -564,12 +566,17 @@ def context(cur, t, j, s):
     return data, packets, links
 
 
+class InputsUnavailable(Exception):
+    """Leave the read snapshot before rechecking and repairing the trial."""
+
+
 def current_job(cur, t, j):
-    current = locked(cur, t)
+    current = lease(cur, t, lock=False)
     if not current or current["version"] != t["version"]:
         return False
-    if recovery.recover(cur, t["trial_id"], "load"):
-        return False
+    recovery.check_scope(cur, "load")
+    if recovery.unavailable(cur, t["trial_id"]):
+        raise InputsUnavailable
     cur.execute(
         "SELECT 1 FROM proactive_jobs WHERE trial_id=%s AND id=%s AND NOT withheld AND finished_at IS NULL",
         (t["trial_id"], j["id"]),
@@ -579,7 +586,7 @@ def current_job(cur, t, j):
 
 def load(t, j):
     tid, ref, kind, p = t["trial_id"], j["ref"], j["trigger_kind"], j["payload"]
-    with store.session(t["owner_email"]) as cur:
+    with store.session(t["owner_email"], snapshot=True) as cur:
         if not current_job(cur, t, j):
             return None
         cur.execute("SELECT * FROM proactive_subjects WHERE trial_id=%s AND ref=%s", (tid, ref))
@@ -639,7 +646,7 @@ def screen(t, j):
         or j["attempts"]
     ):
         return None
-    with store.session(t["owner_email"]) as cur:
+    with store.session(t["owner_email"], snapshot=True) as cur:
         if not current_job(cur, t, j):
             return None
         cur.execute(
@@ -946,13 +953,19 @@ def apply(cur, t, j, out):
     return out
 
 
-def locked(cur, t):
+def lease(cur, t, *, lock):
+    # Serialize writers while allowing new arrivals to check their trial FK.
     cur.execute(
         """SELECT version FROM project_brief_trials WHERE trial_id=%s AND owner_email=%s
-        AND lease_token=%s AND lease_until>now() AND stopped_at IS NULL FOR UPDATE""",
+        AND lease_token=%s AND lease_until>clock_timestamp() AND stopped_at IS NULL"""
+        + (" FOR NO KEY UPDATE" if lock else ""),
         (t["trial_id"], t["owner_email"], t["lease_token"]),
     )
     return cur.fetchone()
+
+
+def locked(cur, t):
+    return lease(cur, t, lock=True)
 
 
 def release(cur, t, delay=0):
@@ -994,6 +1007,14 @@ def tick():
             out = run(t, j)
         stage = "save"
         with store.session(t["owner_email"]) as cur:
+            # Only the leased worker adds inputs. Validate the existing set
+            # before locking the trial, then check the lease/version and any
+            # new or reactivated packets inside the publication transaction.
+            tid = t["trial_id"]
+            refresh = j["trigger_kind"] == "refresh"
+            if not refresh:
+                recovery.check_scope(cur, "save")
+                problems = recovery.unavailable(cur, tid)
             current = locked(cur, t)
             if not current:
                 return True
@@ -1002,9 +1023,11 @@ def tick():
             ):
                 release(cur, t)
                 return True
-            if j["trigger_kind"] != "refresh":
-                recovery.remember(cur, t["trial_id"], out.get("packets", []))
-                if recovery.recover(cur, t["trial_id"], "save"):
+            if not refresh:
+                packets = out.get("packets", [])
+                recovery.remember(cur, tid, packets)
+                nodes = None if problems else {p["node_id"] for p in packets}
+                if (problems or nodes) and recovery.recover(cur, tid, "save", nodes=nodes):
                     release(cur, t)
                     return True
             record_turn(cur, t, j)
@@ -1068,6 +1091,11 @@ def tick():
             result.get("outcome"),
             result.get("turns"),
         )
+    except InputsUnavailable:
+        with store.session(t["owner_email"]) as cur:
+            if locked(cur, t):
+                recovery.recover(cur, t["trial_id"], "load")
+                release(cur, t)
     except store.SubjectUnavailable as exc:
         # A stale subject in a related card must not strand the current job.
         with store.session(t["owner_email"]) as cur:

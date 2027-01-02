@@ -4,6 +4,7 @@ from collections import Counter
 from time import perf_counter
 
 from psycopg import Error
+from psycopg.errors import LockNotAvailable
 
 import db
 from graph_projects import bind
@@ -307,7 +308,7 @@ class SummaryBasisChanged(Exception):
 
 
 def validate_summary_basis(cur, pins):
-    """Lock the union of input nodes once, in graph_validate_packet's canonical order."""
+    """Take shared locks without queuing behind graph writers, then verify the exact proof."""
     from psycopg.types.json import Jsonb
 
     if not pins:
@@ -321,6 +322,26 @@ def validate_summary_basis(cur, pins):
         for node, generation in manifest:
             if generations.setdefault(node, generation) != generation:
                 raise SummaryBasisChanged
+    # Keep the canonical packet validator. Preclaim its exact lock set in the
+    # same order. A skipped row must abort publication, never shrink the proof.
+    locked = learning_activity.execute(
+        cur, "summary_claim_basis",
+        """WITH requested AS MATERIALIZED (
+             SELECT n.node_id FROM graph_nodes n WHERE n.node_id=ANY(%s::bigint[])
+           ), claimed AS MATERIALIZED (
+             SELECT n.node_id FROM requested r JOIN graph_nodes n USING(node_id)
+             ORDER BY n.node_id FOR SHARE OF n SKIP LOCKED
+           ) SELECT (SELECT count(*) FROM requested) present, count(*) claimed FROM claimed""",
+        (sorted(generations),),
+    ).fetchone()
+    if locked["present"] != len(generations):
+        raise SummaryBasisChanged
+    if locked["claimed"] != len(generations):
+        logger.info(
+            "[knowledge] summary_basis_busy requested=%d skipped=%d",
+            len(generations), len(generations) - locked["claimed"],
+        )
+        raise LockNotAvailable
     valid = learning_activity.execute(
         cur, "summary_validate_basis",
         "SELECT graph_validate_packet(%s::bigint[],%s) AS valid",

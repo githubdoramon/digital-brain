@@ -121,3 +121,25 @@ def test_locked_summary_rechecks_current_basis_before_publishing(monkeypatch):
     generate.assert_called_once()
     assert validate.call_count == 2
     assert validate.call_args.args[1] == pin.call_args.args[2] == [("fact", 6, 7, "fresh")]
+
+
+def test_summary_contended_input_yields_without_validating_partial_manifest(monkeypatch):
+    import graph_knowledge as graph
+
+    execute = Mock()
+    monkeypatch.setattr(graph.learning_activity, "execute", execute)
+    pins = [("a", 3, 1, [[3, 1], [1, 2]]), ("b", 1, 2, [[1, 2]])]
+    execute.return_value.fetchone.return_value = {"present": 2, "claimed": 1}
+    with pytest.raises(graph.LockNotAvailable):
+        graph.validate_summary_basis(Mock(), pins)
+    assert execute.call_count == 1
+    _, stage, statement, params = execute.call_args.args
+    assert stage == "summary_claim_basis" and params == ([1, 3],)
+    assert "ORDER BY n.node_id FOR SHARE OF n SKIP LOCKED" in statement
+    execute.return_value.fetchone.return_value = {"present": 1, "claimed": 1}
+    with pytest.raises(graph.SummaryBasisChanged):
+        graph.validate_summary_basis(Mock(), pins)
+    execute.return_value.fetchone.side_effect = [{"present": 2, "claimed": 2}, {"valid": False}]
+    with pytest.raises(graph.SummaryBasisChanged):
+        graph.validate_summary_basis(Mock(), pins)
+    assert "graph_validate_packet" in execute.call_args.args[2]

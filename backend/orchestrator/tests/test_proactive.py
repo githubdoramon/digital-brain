@@ -148,6 +148,46 @@ def test_page_failure_reports_safe_stage_and_status(caplog):
     assert "PRIVATE-QUERY" not in caplog.text
 
 
+@pytest.mark.parametrize("denied", [False, True])
+def test_linked_previews_include_off_page_subjects_and_check_note_evidence(monkeypatch, denied):
+    store = worker.store
+    cur = Mock()
+    cards = [
+        {"ref": "project:one", "links": ["project:one", "task:two"]},
+        {"ref": "task:two", "links": ["task:two", "project:one"]},
+    ]
+    previews = [
+        {"ref": "project:one", "title": "Launch", "kind": "project", "basis": None},
+        {"ref": "task:two", "title": "Review draft", "detail": "Check the dates",
+         "worknote": "The release date changed.", "basis": [{"subject": "event:three"}]},
+    ]
+    # No Following results match the search. Both cards still share one lookup.
+    cur.fetchall.side_effect = [[], cards, previews, []]
+    check = Mock(side_effect=store.SubjectUnavailable({"event:three"}) if denied else None)
+    monkeypatch.setattr(store, "visible", check)
+    monkeypatch.setattr(store, "summary", Mock(return_value={}))
+    args = (cur, "trial", {"state": {}, "working": False, "stopped_at": None}, None, None, 0, "missing")
+    if denied:
+        with pytest.raises(store.SubjectUnavailable):
+            store._page(*args)
+    else:
+        page = store._page(*args)
+        assert page["subjects"] == []
+        assert page["linked_subjects"] == {
+            "project:one": {"title": "Launch", "kind": "project"},
+            "task:two": {"title": "Review draft", "detail": "Check the dates",
+                         "worknote": "The release date changed."},
+        }
+    check.assert_called_once_with(cur, "trial", {"project:one", "task:two", "event:three"})
+    assert cur.execute.call_args_list[2].args[1] == ("trial", ["project:one", "task:two"])
+
+
+def test_single_subject_card_does_not_require_a_preview_query():
+    cur = Mock()
+    assert worker.store._linked_subjects(cur, "trial", [{"links": ["task:one"]}]) == []
+    cur.execute.assert_not_called()
+
+
 def test_basis_and_existing_work(monkeypatch):
     item = {"subject": "event:1"}
     incoming = {"incoming": True}
@@ -644,7 +684,7 @@ def test_screen_retains_related_context_for_each_subject(monkeypatch):
     cur = Mock()
     rows = [{"id": n, "ref": f"knowledge:{n}"} for n in (1, 2)]
     cur.fetchall.return_value = rows
-    monkeypatch.setattr(worker.store, "session", lambda *_: nullcontext(cur))
+    monkeypatch.setattr(worker.store, "session", lambda *_, **kw: nullcontext(cur))
     monkeypatch.setattr(worker.store, "visible", Mock())
     monkeypatch.setattr(worker, "current_job", lambda *_: True)
 
@@ -673,3 +713,79 @@ def test_screen_retains_related_context_for_each_subject(monkeypatch):
     for override in [{"attempts": 1}, {"payload": {"replay": 1}}, {"trigger_kind": "arrival"}]:
         assert worker.screen(t, {**job, **override}) is None
     vote.assert_called_once()
+
+
+@pytest.mark.parametrize("form", ["summary", "brief"])
+def test_writer_preserves_complete_long_content_and_keeps_controller_limits(monkeypatch, form):
+    summary = "Choose the later slot. " + "This is a longer observation. " * 22 + "Confirm it."
+    body = "" if form == "summary" else "An entire section. " * 300 + "The final sentence."
+    draft = candidate(form=form, summary=summary, text=body, recipients=[])
+    review = verdict(audience="private", voice="private", contribution="usable_preparation")
+    offline = Mock(side_effect=[draft.model_dump(), review.model_dump()])
+    monkeypatch.setattr(model, "call_llm_json", offline)
+    monkeypatch.setattr(model, "get_smart_model", lambda: "offline")
+    monkeypatch.setattr(model, "request_limits", lambda: (100000, 9000))
+    result = model.write(writing())
+    assert result["text"] == (body or summary)
+    assert result["presentation"]["summary"] == summary
+    opts = offline.call_args_list[0].kwargs
+    properties = opts["response_format"]["json_schema"]["schema"]["properties"]
+    assert all("maxLength" not in properties[k] for k in ("title", "text", "summary"))
+    assert properties["recipients"]["maxItems"] == 8
+    assert opts["max_tokens"] == 8192
+    assert opts["system_prompt"].startswith(model.WRITE)
+
+
+@pytest.mark.parametrize("field,limit", [("summary", 1000), ("text", 8000), ("title", 180)])
+def test_overlong_writer_output_is_never_sliced_or_sent_to_review(monkeypatch, field, limit):
+    offline = Mock(return_value={**candidate().model_dump(), field: "x" * (limit + 1)})
+    monkeypatch.setattr(model, "call_llm_json", offline)
+    monkeypatch.setattr(model, "get_smart_model", lambda: "offline")
+    monkeypatch.setattr(model, "request_limits", lambda: (100000, 4000))
+    result = model.write(writing())
+    assert result["outcome"] == "incomplete" and "text" not in result
+    assert offline.call_count == 2
+    assert all(c.kwargs["max_tokens"] == 4000 for c in offline.call_args_list)
+
+
+def test_token_exhaustion_retries_writer_once_and_reviews_complete_answer(monkeypatch):
+    offline = Mock(side_effect=[model.LLMOutputExhaustedError(), candidate(), verdict()])
+    monkeypatch.setattr(model, "muse", offline)
+    assert model.write(writing())["text"] == candidate().text
+    assert [c.args[0] for c in offline.call_args_list] == [model.Artifact, model.Artifact, model.Review]
+
+
+def test_worker_load_validates_snapshot_without_trial_lock(monkeypatch):
+    cur = Mock()
+    cur.fetchone.return_value = {"version": 1}
+    session = Mock(return_value=nullcontext(cur))
+    monkeypatch.setattr(worker.store, "session", session)
+    monkeypatch.setattr(worker.recovery, "check_scope", Mock())
+    monkeypatch.setattr(worker.recovery, "unavailable", Mock(return_value=[{"node_id": 2}]))
+    trial = {"trial_id": 3, "owner_email": "owner", "lease_token": "lease", "version": 1}
+    with pytest.raises(worker.InputsUnavailable):
+        worker.load(trial, {"ref": "r", "trigger_kind": "initial", "payload": {}})
+    session.assert_called_once_with("owner", snapshot=True)
+    assert "UPDATE" not in cur.execute.call_args.args[0]
+    worker.locked(cur, trial)
+    sql = cur.execute.call_args.args[0]
+    assert "FOR NO KEY UPDATE" in sql and "lease_token" in sql and "clock_timestamp()" in sql
+
+
+def test_feedback_reads_do_not_lock_trial_and_controls_recheck_racing_changes(monkeypatch):
+    store = worker.store
+    cur = Mock()
+    row = {"version": 1, "lease_token": None, "retry_at": 1}
+    trial = Mock(return_value=row)
+    recover = Mock()
+    monkeypatch.setattr(store, "trial", trial)
+    monkeypatch.setattr(store.recovery, "check_scope", Mock())
+    monkeypatch.setattr(store.recovery, "unavailable", Mock(return_value=[]))
+    monkeypatch.setattr(store.recovery, "recover", recover)
+    store.check_trial(cur, "owner", "trial")
+    trial.assert_called_once_with(cur, "owner", "trial", lock=False)
+    store.check_trial(cur, "owner", "trial", mutation=True)
+    recover.assert_not_called()
+    trial.side_effect = [row, {**row, "retry_at": 2}]
+    store.check_trial(cur, "owner", "trial", mutation=True)
+    recover.assert_called_once_with(cur, "trial", "control")

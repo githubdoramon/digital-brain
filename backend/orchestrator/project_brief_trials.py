@@ -201,11 +201,16 @@ def get(owner, trial_id, *, before=None, project_id=None):
         }
 
 
-def read_trial(cur, owner, trial_id, *, lock=False):
+def read_trial(cur, owner, trial_id, *, lock=False, deleting=False):
+    # Ordinary trial changes never modify the primary key. Let concurrent
+    # source transactions take KEY SHARE to insert their arrival receipts.
+    clause = " FOR NO KEY UPDATE" if lock else ""
+    if deleting:
+        clause = " FOR UPDATE"
     cur.execute(
         """SELECT *,coalesce(lease_until>clock_timestamp(),false) AS working
            FROM project_brief_trials WHERE owner_email=%s AND trial_id=%s"""
-        + (" FOR UPDATE" if lock else ""),
+        + clause,
         (owner, trial_id),
     )
     trial = cur.fetchone()
@@ -216,7 +221,7 @@ def read_trial(cur, owner, trial_id, *, lock=False):
 
 def control(owner, trial_id, action):
     with db.get_conn() as conn, conn.cursor() as cur:
-        trial = read_trial(cur, owner, trial_id, lock=True)
+        trial = read_trial(cur, owner, trial_id, lock=True, deleting=action in {"delete", "discard"})
         if action == "stop":
             cur.execute(
                 """UPDATE project_brief_trials SET stopped_at=coalesce(stopped_at,clock_timestamp()),

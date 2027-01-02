@@ -128,6 +128,25 @@ def exercise_proactive(owner, other):
             cmd = cases.Submit(kind="work", trial=tid, target=str(card["id"]),
                                version=str(card["version"]), reason="too_verbose")
             example = cases.submit(cmd, user)["id"]
+            download = cases.Download(view="notes", source="proactive")
+            # A concurrent publication cannot block ordinary feedback reads.
+            with proactive.session(owner) as locked:
+                proactive.trial(locked, owner, tid)
+                with proactive.session(owner) as incoming:
+                    incoming.execute(
+                        "SELECT 1 FROM project_brief_trials WHERE trial_id=%s FOR KEY SHARE NOWAIT",
+                        (tid,),
+                    )
+                    assert incoming.fetchone()
+                page = cases.export_feedback(download, user)
+                item = next(r for r in page["items"] if r["id"] == example)
+                assert item["original"]["body"] == card["body"]
+                assert "basis" not in item["original"]
+                assert cases.detail(example, user)["reason"] == "too_verbose"
+            assert all(
+                r["id"] != example
+                for r in cases.export_feedback(download, {"email": other})["items"]
+            )
             try:
                 cases.detail(example, {"email": other})
                 raise AssertionError("Owner boundary on private feedback")

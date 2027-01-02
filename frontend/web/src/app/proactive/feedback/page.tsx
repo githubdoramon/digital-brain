@@ -1,7 +1,8 @@
 "use client";
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
+import { feedbackFile } from "./export";
 import { Feedback, reasons } from "../Feedback";
 import p from "../page.module.css";
 import s from "./feedback.module.css";
@@ -164,6 +165,75 @@ function Preview({ item }: { item: RecordData }) {
   );
 }
 
+function saveFile(file: Blob, name: string) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(file);
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+function ExportFeedback({ view, source }: { view: string; source: string }) {
+  const [exchanges, setExchanges] = useState(false);
+  const [progress, setProgress] = useState<number>();
+  const [status, setStatus] = useState("");
+  const active = useRef<AbortController | null>(null);
+  useEffect(() => () => active.current?.abort(), []);
+
+  async function download() {
+    const warning = exchanges
+      ? "This file includes saved model requests and answers. It may contain private messages and unrelated records. Download all matching feedback?"
+      : "This file includes suggestions, edits and your notes, which may contain private text. Download all matching feedback?";
+    if (!confirm(warning)) return;
+    const controller = new AbortController();
+    active.current = controller;
+    setProgress(0);
+    setStatus("");
+    try {
+      const { file, count } = await feedbackFile(
+        { view, source, exchanges },
+        (body) => api.post("/feedback/export", body, { signal: controller.signal }),
+        setProgress,
+      );
+      if (controller.signal.aborted) return;
+      if (!count) {
+        setStatus("No feedback matches these filters.");
+        return;
+      }
+      const date = new Date().toISOString().slice(0, 10);
+      saveFile(file, `brain-feedback-${date}${exchanges ? "-private" : ""}.json`);
+      setStatus(`Downloaded ${count} ${count === 1 ? "entry" : "entries"}.`);
+    } catch {
+      setStatus("Couldn’t download all matching feedback. Try again.");
+    } finally {
+      setProgress(undefined);
+      setExchanges(false);
+    }
+  }
+
+  return (
+    <details className={s.inline}>
+      <summary>Export feedback</summary>
+      <p>Save suggestions, edits and notes from every page matching your filters.</p>
+      <div className={s.form}>
+        <label className={s.check}>
+          <input
+            type="checkbox"
+            checked={exchanges}
+            disabled={progress !== undefined}
+            onChange={(e) => setExchanges(e.target.checked)}
+          />
+          Include saved model requests and answers
+        </label>
+        <button disabled={progress !== undefined} onClick={download}>
+          {progress === undefined ? "Download JSON" : `Collecting feedback… ${progress}`}
+        </button>
+        <span role="status">{status}</span>
+      </div>
+    </details>
+  );
+}
+
 function Case({
   id,
   close,
@@ -293,13 +363,10 @@ function Case({
     setBusy(true);
     try {
       const data = await api.post(url + "/export");
-      const link = document.createElement("a");
-      link.href = URL.createObjectURL(
+      saveFile(
         new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }),
+        "brain-case-" + id + ".json",
       );
-      link.download = "brain-case-" + id + ".json";
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
     } catch {
       setError("Couldn’t download the saved case. Refresh and try again.");
     } finally {
@@ -545,6 +612,7 @@ export default function FeedbackPage() {
               Refresh
             </button>
           </div>
+          <ExportFeedback key={view + source} view={view} source={source} />
           {error ? (
             <p role="alert">Couldn’t load feedback. Try refreshing.</p>
           ) : !page ? (

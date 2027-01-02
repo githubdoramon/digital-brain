@@ -24,14 +24,17 @@ def references(pins):
     return refs
 
 
-def unavailable(cur, tid):
+def unavailable(cur, tid, *, nodes=None):
     """Same authority as brief reads. Expand once for the batch, attribute by input."""
+    if nodes is not None and not nodes:
+        return []
+    subset = "AND node_id=ANY(%s::bigint[])" if nodes is not None else ""
     learning_activity.execute(
         cur,
-        "proactive_validate_inputs",
+        "proactive_validate_inputs" if nodes is None else "proactive_validate_packets",
         f"""WITH pinned AS MATERIALIZED (
           SELECT node_id,source_id,context_only FROM project_brief_inputs
-          WHERE trial_id=%s AND withheld_reason IS NULL
+          WHERE trial_id=%s AND withheld_reason IS NULL {subset}
         ), deps AS MATERIALIZED (
           SELECT p.node_id,p.node_id AS dependency FROM pinned p
             WHERE source_id IS NULL AND NOT context_only
@@ -62,7 +65,7 @@ def unavailable(cur, tid):
           ORDER BY p.node_id,d.dependency
         ) SELECT f.*,CASE WHEN f.context_only THEN 'assistant' ELSE coalesce(s.kind,'record') END kind
           FROM failures f LEFT JOIN intelligence_sources s ON s.source_id=f.source_id""",
-        (tid,),
+        (tid,) if nodes is None else (tid, list(nodes)),
     )
     rows = cur.fetchall()
     denied = {r["dependency"] for r in rows if r["dependency"] is not None}
@@ -117,11 +120,13 @@ def check_scope(cur, stage):
         raise HTTPException(409, "Couldn’t verify access to this trial. Reload to try again.")
 
 
-def recover(cur, tid, stage, denied_subjects=()):
+def recover(cur, tid, stage, denied_subjects=(), *, nodes=None):
     """Caller holds the trial row lock. Return True if in-flight inputs must be discarded."""
     start = monotonic()
     check_scope(cur, stage)
-    problems = unavailable(cur, tid) if not denied_subjects else []
+    problems = []
+    if not denied_subjects:
+        problems = unavailable(cur, tid) if nodes is None else unavailable(cur, tid, nodes=nodes)
     if not problems and not denied_subjects:
         return False
 

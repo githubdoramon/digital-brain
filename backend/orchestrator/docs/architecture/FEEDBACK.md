@@ -27,6 +27,19 @@ information available in that input. A batch can include other items.
 Selecting one call evaluates the entire request, including the other items.
 Saving a review checks its revision and leaves the original feedback intact.
 
+**Export feedback → Download JSON** collects all accessible entries matching
+both inbox filters, including unrated feedback. Use **Reasons and corrections**
+for a first review. Each `brain.feedback.v1` file includes the filters, download
+time, case numbers, original suggestion text, edits, feedback, review and call
+status. The default omits raw evidence, account and trace identifiers, and model
+exchanges. Suggestion text and personal notes can still identify people.
+
+The optional checkbox adds verified requests and answers. These can contain
+unrelated private records from a batch. Partial or unavailable exchanges keep
+their status only. The browser requests descending pages from `POST /feedback/export`,
+rechecking access each time, and saves one local file after all pages succeed.
+Each page reflects saved state at read time. No automatic upload or rating occurs.
+
 **Keep as an evaluation case** requires expected behavior. **Download private
 case** saves one reviewed JSON file after confirmation. The
 `brain.private-case.v1` file separates observed output, actions and human

@@ -1,6 +1,8 @@
 """Private capture contracts. No live provider or personal records."""
 
 import json
+from contextlib import nullcontext
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import httpx
@@ -11,6 +13,7 @@ import feedback_capture as capture
 import feedback_trace as trace
 import llm_helpers
 from decision_adapter import DecisionAdapter
+from routes import feedback as routes
 from routes.feedback import Submit
 
 
@@ -197,3 +200,65 @@ def test_only_store_uuid_from_gateway_headers():
     assert refs[0]["call"] == requested["x-litellm-call-id"]
     assert refs[0]["receipt"] == "invalid"
     assert "private" not in str(refs)
+
+
+@pytest.mark.parametrize("include", [False, True])
+def test_bulk_feedback_respects_filters_access_and_exchange_opt_in(monkeypatch, include):
+    cur = Mock()
+    size = 10 if include else 100
+    rows = [
+        {
+            "id": i, "trial_id": "private-trial", "kind": "work", "action": "edit",
+            "original": {
+                "body": "before", "basis": ["private-source"], "links": ["private-ref"],
+                "presentation": {"summary": "summary", "form": "brief"},
+            },
+            "expected": "suggestion", "changes": {"body": "after", "unknown": "private-change"},
+            "review": {"note": "good example", "selected": False}, "note": "feedback",
+        }
+        for i in range(size + 1, 0, -1)
+    ]
+    calls = [
+        {"case_id": 2, "position": index, "reference": {"stage": "write", "trace": "private-trace"},
+         "state": state, "exchange": {"request": "context", "response": "answer", "gateway": "private-meta"}}
+        for index, state in enumerate(("captured", "partial"), 1)
+    ]
+    cur.fetchall.side_effect = [rows, calls]
+    session = Mock(return_value=nullcontext(cur))
+    readable = Mock(return_value={2})
+    monkeypatch.setattr(routes.proactive, "session", session)
+    monkeypatch.setattr(routes, "readable", readable)
+    cmd = routes.Download(view="notes", source="proactive", before=200, exchanges=include)
+    data = routes.export_feedback(cmd, {"email": "owner"})
+    session.assert_called_once_with("owner")
+    readable.assert_called_once_with(cur, "owner", rows[:-1])
+    sql, params = cur.execute.call_args_list[0].args
+    assert "trial_id IS NOT NULL" in sql and "note<>''" in sql
+    assert params == ("owner", 200, 200, size + 1)
+    sql, params = cur.execute.call_args_list[1].args
+    assert ("c.exchange" in sql) is include and params == ("owner", [2])
+    assert data["next"] == 2 and "private-" not in json.dumps(data)
+    item, = data["items"]
+    assert item["id"] == 2 and item["original"]["body"] == "before"
+    assert item["original"]["summary"] == "summary" and item["changes"] == {"body": "after"}
+    assert item["review"]["note"] == "good example" and item["note"] == "feedback"
+    first, partial = item["calls"]
+    assert ("request" in first) is include and ("response" in first) is include
+    assert "request" not in partial and partial["state"] == "partial"
+
+
+@pytest.mark.parametrize("kind,original,key", [
+    ("task", {"payload": {"statement": "Review", "existing_id": "private-id"}}, "statement"),
+    ("event", {"payload": {"due_date": "Friday", "evidence": "private-source"}}, "due_date"),
+    ("visit", {"suggested_summary": "Meeting", "place_id": "private-id"}, "suggested_summary"),
+    ("subject", {"record": {"detail": "Details", "node": "private-id"}}, "detail"),
+    ("activity", {"result": {"reason": "Quiet", "actions": [{"purpose": "Review", "basis": "private"}]}}, "reason"),
+    ("missed_work", {}, None),
+])
+def test_feedback_analysis_has_human_fields_without_underlying_records(kind, original, key):
+    case = routes.feedback.analysis_case({
+        "kind": kind, "original": original, "changes": {}, "review": None, "expected": "Do this",
+    })
+    if key:
+        assert case["original"][key]
+    assert case["expected"] == "Do this" and "private" not in json.dumps(case)

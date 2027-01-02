@@ -8,6 +8,7 @@ from psycopg.types.json import Jsonb
 
 import feedback_trace as trace
 import graph_projects
+import work_decisions
 from observability.logger import get_runtime_logger
 
 logger = get_runtime_logger(__name__)
@@ -207,8 +208,7 @@ def submit(cur, owner, cmd):
     tid = cmd.trial
     if not tid:
         changed()
-    proactive.trial(cur, owner, tid)
-    proactive.recovery.recover(cur, tid, "control")
+    proactive.check_trial(cur, owner, tid, mutation=True)
     if cmd.kind == "work":
         try:
             target = UUID(cmd.target)
@@ -238,3 +238,48 @@ def submit(cur, owner, cmd):
         changed()
     proactive.visible(cur, tid, row.get("links") or ([row["ref"]] if row["ref"] else []))
     return trial_action(cur, owner, tid, cmd.kind, row, "feedback", **options)
+
+
+def analysis_case(row):
+    """Export the observed suggestion and human edits, without evidence or raw identifiers."""
+    original = row["original"]
+    shown = fields(original, "kind title body status pinned correction trigger_kind reason")
+    if row["kind"] == "work":
+        presentation = original.get("presentation") or {}
+        shown.update(fields(presentation, "summary form recipients"))
+        decisions = presentation.get("decisions") or {}
+        shown["decisions"] = {
+            k: work_decisions.signal(decisions[k]) for k in ("intake", "candidate") if decisions.get(k)
+        }
+    elif row["kind"] == "subject":
+        shown.update(fields(original.get("record") or {}, "title kind state detail day"))
+        shown["note"] = (original.get("note") or {}).get("text")
+    elif row["kind"] == "activity":
+        result = original.get("result") or {}
+        shown.update(fields(
+            result, "title reason outcome owner value resolution note text saved route error "
+            "writer_form decline_reason contribution",
+        ))
+        shown.update(fields(result.get("presentation") or {}, "summary form recipients"))
+        shown["actions"] = [
+            fields(action, "action title purpose query") for action in result.get("actions") or []
+        ]
+    elif row["kind"] in PROPOSALS:
+        shown.update(fields(
+            original.get("payload") or {},
+            "statement due_date applicable_at valid_from valid_until requested_status assignee_kind confidence",
+        ))
+    elif row["kind"] == "visit":
+        shown.update(fields(original, "suggested_title suggested_summary timezone start_at end_at duration_minutes"))
+    changes = fields(row["changes"], "body status pinned correction title summary start_at end_at")
+    if event := row["changes"].get("event"):
+        changes["event"] = fields(event, "title summary start end tags types")
+    if row["changes"].get("assignee"):
+        changes["assignee_changed"] = True
+    return {
+        **fields(row, "id kind title created_at revision action reason note expected"),
+        "original": shown,
+        "changes": changes,
+        "review": fields(row["review"] or {}, "selected position verdict expected note"),
+        "calls": [],
+    }
