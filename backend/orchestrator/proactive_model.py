@@ -159,11 +159,7 @@ Return new only for a distinct, timely owner action. Cite the evidence indexes j
 
 
 def quick(payload):
-    return routing.inspect(
-        "intake",
-        routing.compact(payload),
-        routing.INTAKE + (("duplicate",) if payload.get("work") else ()),
-    )
+    return routing.inspect("intake", routing.compact(payload))
 
 
 def muse(response, prompt, payload):
@@ -269,11 +265,15 @@ def plan(payload):
 
 
 def assess(payload, force=False, *, audit=False, screened=None):
-    vote = screened or (quick(payload) if not force else {"vote": "required", "confidence": 1})
-    if vote["vote"] == "quiet" and vote["confidence"] >= routing.THRESHOLD and not force:
-        if audit:
-            vote = {**vote, "route_reason": "quiet_audit"}
-        else:
+    if force:
+        vote = {"vote": "required"}
+    elif screened:
+        # Batched skips were resolved when the batch was fresh. A stored vote
+        # (including a pre-upgrade one) must never suppress a later review.
+        vote = screened
+    else:
+        vote = routing.intake_policy(quick(payload), audit=audit)
+        if vote["route_reason"] == "quiet":
             return {
                 "route": "decision",
                 **vote,
@@ -281,19 +281,19 @@ def assess(payload, force=False, *, audit=False, screened=None):
             }
     data = plan(payload)
     if data is None:
-        routing.compare("intake", vote, "uncited_discovery")
         return {
             **silence("uncited_discovery"), **vote, "skip": True,
             "reason": "Brain couldn’t verify the connection between this news and the tracked subject.",
         }
     result = {"route": "smart", **vote, "reason": data.reason}
     if not data.relevant:
-        routing.compare("intake", vote, "irrelevant", change="unchanged", value="none")
-        return result
+        return {**result, "routing_outcome": "irrelevant"}
     evidence = payload["evidence"]
     basis = pins(data.evidence, evidence)
     if payload["trigger"] == "arrival" and not any(p.get("incoming") for p in basis):
-        raise UncitedArrival("Missing arrival citation")
+        if force:
+            raise UncitedArrival("Missing arrival citation")
+        return {**silence("uncited_arrival"), **vote, "skip": True}
     pair = [data.request_index, data.proof_index]
     if data.resolution in {"settled", "reopened"}:
         if (
@@ -304,7 +304,6 @@ def assess(payload, force=False, *, audit=False, screened=None):
                 evidence[pair[0]], evidence[pair[1]], payload.get("now")
             )
         ):
-            routing.compare("intake", vote, "unsupported_resolution")
             return {
                 **result,
                 "reason": "The original request and later proof could not be verified.",
@@ -346,17 +345,22 @@ def assess(payload, force=False, *, audit=False, screened=None):
                 "target": payload["work"][op.target]["id"] if op.target is not None else None,
             }
         )
-    routing.compare(
-        "intake",
-        vote,
-        "proposed" if actions else "note" if data.note else "quiet",
-        resolution=data.resolution if data.resolution != "uncertain" else None,
-        owner=data.owner if data.owner != "uncertain" else None,
-        value=data.value if data.value != "uncertain" else None,
-        change="changed" if data.note else None,
-    )
+    # Even without a new card, losing a note, resolution or future check matters.
+    if actions:
+        outcome = "proposed"
+    elif data.resolution in {"settled", "reopened", "open"}:
+        outcome = "resolution"
+    elif data.note:
+        outcome = "note"
+    elif data.review_hours:
+        outcome = "followup"
+    elif "uncertain" in (data.owner, data.value, data.resolution):
+        outcome = "unverified"
+    else:
+        outcome = "quiet"
     return {
         **result,
+        "routing_outcome": outcome,
         "owner": data.owner,
         "value": data.value,
         "note": data.note,

@@ -26,18 +26,19 @@ readability check. Unrelated failures retain their existing retry state.
    indexes. Related subjects can share an artifact. One review can fail or
    be replayed independently.
 3. [Shared work decisions](PROACTIVE_INTELLIGENCE.md#shared-evidence-and-decisions)
-   separate new information, resolution, who acts and preparation value.
-   Compare against existing work for duplicate or changed outcomes. OpenChoice
-   can screen up to four untouched knowledge items or topics at once,
-   including those grouped with other subjects. Each gets the same context
-   and duplicate checks as an individual review. The batch shares one
+   ask one routing question per eligible subject. OpenChoice predicts
+   `skip`, `review` or `uncertain` and supplies the selected probability.
+   A reason to update existing work or change a future check counts as a
+   reason to review. Muse receives the independent evidence without this vote.
+   Intake starts in shadow mode. Batch screening groups up to four untouched
+   knowledge items or topics with one question per item and one shared
    dependency set for evidence withdrawal. Large batches split before
-   sending. A single input over 12,000 bytes, a missing score,
-   uncertainty, an adapter error or any score below 0.95 requires smart review.
-   Only unchanged subjects with no owner intervention or useful preparation
-   can skip intake. Project initialization, corrections, changes, discoveries
-   and explicit reviews go directly to the smart model. Writing is a separate
-   background job. There is no model-facing mutation tool.
+   sending. Single inputs over 12,000 bytes, errors, uncertain votes and
+   missing probabilities always go to Muse. Project initialization, corrections,
+   changes, discoveries, retries requested by the owner and explicit reviews
+   go directly to Muse. A changed batch input or calendar day gets an
+   independent review and is excluded from paired measurements.
+   Writing is a separate background job. There is no model-facing mutation tool.
 4. The next review follows the model's suggested delay or defaults to a day
    for dated items and a week otherwise. Dated reviews also consider the
    48-hour and 4-hour preparation windows. The worker prioritizes refreshing,
@@ -103,6 +104,41 @@ readability check. Unrelated failures retain their existing retry state.
   outcome code and number of conversation turns retrieved. Inspect the
   private activity view for evidence and compare false positives and misses
   before changing the quick-review confidence threshold.
+
+## Measuring intake routing
+
+Leave `DECISION_MODEL_INTAKE_SKIP_THRESHOLD` unset for measurement. During
+shadow mode even a 100% skip gets a full review. The existing trial can
+continue running. Manual replay bypasses this experiment. In Activity open
+**Review details** to compare `axes.routing`, `scores.routing` and
+`routing_outcome`. Feedback exports retain the routing signal for new
+activity and work, including research and monitoring proposals.
+
+Run this from the repository root with a single System Logs text export.
+The report reads only completed `[work_decision] stage=intake_v1` events and
+prints aggregate counts locally.
+
+```sh
+python3 backend/orchestrator/scripts/intake_report.py /path/to/system-logs.txt
+```
+
+- `shadow_reviews` counts automatic intake comparisons, including fallbacks.
+  Each threshold simulates bypassing one Muse assessment for an explicit
+  scored skip, reserving the same audit sample as live operation.
+- `potential_misses` counts proposed work (including retirement), resolution
+  findings, note updates and follow-up checks. Each review counts once, in
+  that order. `unverified` includes unsupported evidence. Inspect those
+  separately. A proposal can later fail writing or be dismissed.
+- Check examples of useful work and reported misses as well as quiet traffic.
+  A sample containing only irrelevant inputs cannot establish skip safety.
+  The report covers the export window. Repeated or overlapping exports
+  should be analyzed separately.
+- After calibration, an explicit finite threshold above 0 and at most 1
+  enables skipping for that score or higher. Missing, blank or invalid values
+  retain shadow mode. Eligible jobs with IDs divisible by 20 always receive
+  a blind Muse review. The report separates live skips and audit outcomes
+  from shadow comparisons. Removing the setting returns to shadow mode.
+  Candidate duplicate suppression keeps its independent 0.95 threshold.
 
 ## Evaluation and recovery
 
@@ -175,8 +211,8 @@ readability check. Unrelated failures retain their existing retry state.
   `writer` records form and reason for declining. `review` records the independent actor,
   audience, voice, contribution and verdict. Activity retains the same
   labels. Older combined voice and audience failures remain combined.
-  `compare` records
-  independent review and agreement where the labels are comparable.
+  `compare` records agreement for detailed questions. `intake_v1` pairs
+  the routing prediction with the independent outcome after commit.
   The trial routes eligible jobs whose ID is divisible by 20 to a blind
   second opinion (`quiet_audit` or `duplicate_audit`). Check the fraction
   of audited skips where Muse proposed work and whether it survived

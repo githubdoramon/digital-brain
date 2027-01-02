@@ -260,6 +260,9 @@ def analysis_case(row):
             result, "title reason outcome owner value resolution note text saved route error "
             "writer_form decline_reason contribution",
         ))
+        if "intake_threshold" in result:
+            shown["decisions"] = {"intake": work_decisions.signal(result)}
+            shown.update(fields(result, "routing_outcome intake_threshold"))
         shown.update(fields(result.get("presentation") or {}, "summary form recipients"))
         shown["actions"] = [
             fields(action, "action title purpose query") for action in result.get("actions") or []

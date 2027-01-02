@@ -1,6 +1,7 @@
 """Independent, bounded work decisions. Confidence routes reversible work only."""
 
 import json
+import os
 from time import monotonic
 
 from decision_adapter import InvalidDecision
@@ -26,6 +27,16 @@ def choice(instructions, **criteria):
 
 
 QUESTIONS = {
+    "routing": choice(
+        "Given the subject, timing, incoming evidence, prior note and existing work, does this record "
+        "warrant deeper review now? Judge the value of reviewing it, even when nobody asked for a task. "
+        "Respect source direction and keep unrelated conversations and separate commitments distinct. "
+        "Silence alone cannot establish completion or an outstanding obligation.",
+        skip="Clearly unrelated, routine or already covered. No material update, resolution, timing change "
+             "or opportunity to save the owner work.",
+        review="A credible reason to investigate, update a note or existing work, settle or reopen an issue, "
+               "adjust follow-up, or prepare something useful such as a draft, comparison or targeted research.",
+    ),
     "change": choice(
         "Does this evidence materially change the subject or require updating existing work?",
         changed="A new fact, correction, dependency or retirement matters.",
@@ -57,7 +68,7 @@ QUESTIONS = {
         distinct="Different useful result, or no existing match.",
     ),
 }
-INTAKE = ("change", "resolution", "owner", "value")
+INTAKE = ("routing",)
 CARD = ("resolution", "owner", "value", "duplicate")
 
 
@@ -93,29 +104,17 @@ def _result(answer, reason, keys, prefix=""):
     scores = {k: round(answer.scores[prefix + k], 4) for k in keys if prefix + k in answer.scores}
     complete = len(scores) == len(keys)
     confidence = min((answer.scores[prefix + k] for k in keys), default=0) if complete else 0
-    quiet = all(
-        axes.get(k) in allowed
-        for k, allowed in (
-            ("change", {"unchanged"}),
-            ("resolution", {"unchanged"}),
-            ("owner", {"none", "other"}),
-            ("value", {"none", "repeat"}),
+    if keys == INTAKE:
+        # Keep the original probability for routing and threshold replay, including near boundaries.
+        vote = axes["routing"]
+        scores = {"routing": confidence} if complete else {}
+        route = vote if complete else "missing_score"
+    else:
+        vote = "uncertain" if "uncertain" in axes.values() else "review"
+        route = (
+            "missing_score" if not complete else "uncertain" if vote == "uncertain"
+            else "low_score" if confidence < THRESHOLD else "review"
         )
-    )
-    if "duplicate" in axes and axes["duplicate"] == "update":
-        quiet = False
-    vote = "uncertain" if "uncertain" in axes.values() else "quiet" if quiet else "review"
-    route = (
-        "missing_score"
-        if not complete
-        else "uncertain"
-        if vote == "uncertain"
-        else "low_score"
-        if confidence < THRESHOLD
-        else "quiet"
-        if quiet
-        else "review"
-    )
     return {
         "vote": vote,
         "confidence": confidence,
@@ -143,21 +142,20 @@ def inspect(lane, payload, keys=INTAKE):
 
 def batch(records):
     # Each record gets its own questions. Never interpret a missing score as a negative.
-    axes = [INTAKE + (("duplicate",) if record.get("work") else ()) for record in records]
+    question = QUESTIONS["routing"]
     questions = {
-        f"{i}_{k}": {
-            **QUESTIONS[k],
-            "instructions": f"Assess only record {i}. " + QUESTIONS[k]["instructions"],
+        f"{i}_routing": {
+            **question,
+            "instructions": f"Assess only record {i}. " + question["instructions"],
         }
-        for i, keys in enumerate(axes)
-        for k in keys
+        for i in range(len(records))
     }
     started = monotonic()
     answer, reason, size = _request(dict(enumerate(records)), questions)
     if reason == "oversize" and len(records) > 1:
         middle = len(records) // 2
         return batch(records[:middle]) + batch(records[middle:])
-    results = [_result(answer, reason, keys, f"{i}_") for i, keys in enumerate(axes)]
+    results = [_result(answer, reason, INTAKE, f"{i}_") for i in range(len(records))]
     logger.info(
         "[work_decision] stage=batch count=%d reason=%s bytes=%d elapsed_ms=%d",
         len(results),
@@ -198,12 +196,71 @@ def signal(vote):
         "uncertain",
         "quiet",
         "quiet_audit",
+        "skip",
+        "shadow",
         "duplicate_audit",
         "review",
         "duplicate",
     }:
         route = "required"
     return {"axes": axes, "scores": scores, "route_reason": route}
+
+
+def intake_policy(vote, *, audit=False):
+    """Default to blind comparison. Only a fresh, scored skip can bypass planning."""
+    raw = os.getenv("DECISION_MODEL_INTAKE_SKIP_THRESHOLD", "").strip()
+    threshold = None
+    if raw:
+        try:
+            value = float(raw)
+            if 0 < value <= 1:
+                threshold = value
+        except ValueError:
+            pass
+        if threshold is None:
+            logger.warning("[work_decision] invalid intake skip threshold, using shadow mode")
+    prediction = signal(vote)
+    score = prediction["scores"].get("routing")
+    reason = prediction["route_reason"]
+    if reason in {"quiet", "skip"}:
+        if reason != "skip" or prediction["axes"].get("routing") != "skip" or vote.get("vote") != "skip":
+            reason = "required"
+        elif score is None:
+            reason = "missing_score"
+        elif threshold is None:
+            reason = "shadow"
+        elif score < threshold:
+            reason = "low_score"
+        elif audit:
+            reason = "quiet_audit"
+        else:
+            reason = "quiet"
+    return {**vote, "route_reason": reason, "intake_threshold": threshold}
+
+
+def log_intake(result, trigger, audit):
+    """Report one completed automatic intake, without private evidence or identifiers."""
+    if "intake_threshold" not in result:
+        return
+    prediction = signal(result)
+    outcome = result.get("routing_outcome")
+    if result.get("route") == "decision":
+        outcome = "skipped"
+    if outcome not in {"irrelevant", "quiet", "proposed", "note", "resolution", "followup", "skipped"}:
+        outcome = "unverified"
+    threshold = result["intake_threshold"]
+    mode = threshold if type(threshold) in (float, int) and 0 < threshold <= 1 else "shadow"
+    logger.info(
+        "[work_decision] stage=intake_v1 mode=%s trigger=%s prediction=%s score=%s "
+        "reason=%s outcome=%s audit_sample=%d",
+        mode,
+        trigger if trigger in {"arrival", "clock", "initial"} else "other",
+        prediction["axes"].get("routing", "unresolved"),
+        prediction["scores"].get("routing", "missing"),
+        prediction["route_reason"],
+        outcome,
+        int(audit),
+    )
 
 
 def suppress_duplicate(vote, *, has_match, requested, updating):

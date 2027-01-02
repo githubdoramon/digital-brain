@@ -38,7 +38,9 @@ shared project, person or topic can suggest where to look. A change to a
 record does not imply that every commitment mentioned in it has changed.
 
 `work_decisions.py` asks the configured decision model independent, bounded
-questions. Each consumer chooses the relevant questions about material change,
+questions. [Trial intake](PROACTIVE_TRIAL.md#measuring-intake-routing) uses
+one decision about whether deeper review would help. It compares with
+independent Muse assessments by default. Detailed evaluations still cover material change,
 resolution, the owner's next action, added value and duplication. For example,
 the owner has already asked for a review. Rewording that request adds nothing
 even if the question is open. An answer can settle the question while leaving

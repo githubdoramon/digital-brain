@@ -262,3 +262,19 @@ def test_feedback_analysis_has_human_fields_without_underlying_records(kind, ori
     if key:
         assert case["original"][key]
     assert case["expected"] == "Do this" and "private" not in json.dumps(case)
+
+
+def test_activity_export_preserves_private_routing_comparison_only():
+    case = routes.feedback.analysis_case({
+        "kind": "activity", "original": {"result": {
+            "axes": {"routing": "skip", "unexpected": "private"},
+            "scores": {"routing": 0.90001, "unexpected": 1},
+            "route_reason": "shadow", "routing_outcome": "proposed", "intake_threshold": None,
+            "basis": ["private"],
+        }}, "changes": {}, "review": None,
+    })
+    shown = case["original"]
+    assert shown["decisions"]["intake"] == {
+        "axes": {"routing": "skip"}, "scores": {"routing": 0.90001}, "route_reason": "shadow",
+    }
+    assert shown["routing_outcome"] == "proposed" and "private" not in json.dumps(case)

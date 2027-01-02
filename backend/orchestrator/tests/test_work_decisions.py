@@ -58,35 +58,22 @@ def test_direct_reply_not_topic_overlap():
     assert not resolution.direct_reply(q, {**r, "outgoing": True})
 
 
-@pytest.mark.parametrize(
-    "axis,value,quiet",
-    [
-        ("owner", "other", True),
-        ("owner", "owner", False),
-        ("owner", "uncertain", False),
-        ("change", "changed", False),
-        ("resolution", "settled", False),
-        ("resolution", "reopened", False),
-        ("resolution", "open", False),
-        ("value", "useful", False),
-        ("value", "repeat", True),
-    ],
-)
-def test_quiet_requires_independent_agreement(monkeypatch, caplog, axis, value, quiet):
+@pytest.mark.parametrize("label", ["skip", "review", "uncertain"])
+def test_intake_one_routing_question(monkeypatch, caplog, label):
     caplog.set_level("INFO")
     client = Mock()
-    answers = {"change": "unchanged", "resolution": "unchanged", "owner": "none", "value": "none"}
-    answers[axis] = value
     client.openchoice.return_value = DecisionResult(
-        answers, "openchoice", scores=dict.fromkeys(answers, 0.96)
+        {"routing": label}, "openchoice", scores={"routing": 0.94999}
     )
     monkeypatch.setattr(routing, "adapter", lambda: client)
     result = routing.inspect("intake", {"evidence": "PRIVATE-EVIDENCE"})
-    assert (result["route_reason"] == "quiet") == quiet
+    assert result["vote"] == label and result["confidence"] == 0.94999
+    assert result["scores"] == {"routing": 0.94999}
     assert client.openchoice.call_args.kwargs == {"trust_env": False}
-    routing.compare("intake", result, "quiet", owner="none", value="none")
-    assert "stage=compare" in caplog.text and "stage=vote" in caplog.text
-    assert "PRIVATE-EVIDENCE" not in caplog.text
+    questions = client.openchoice.call_args.args[1]
+    assert list(questions) == ["routing"]
+    assert set(questions["routing"]["criteria"]) == {"skip", "review", "uncertain"}
+    assert "stage=vote" in caplog.text and "PRIVATE-EVIDENCE" not in caplog.text
 
 
 def test_unavailable_invalid_and_oversize_never_suppress(monkeypatch, caplog):
@@ -206,23 +193,47 @@ def test_gateway_rejection_has_allowlisted_diagnostics(monkeypatch, caplog, para
     assert "PRIVATE-" not in caplog.text
 
 
-def test_screening_uses_duplicate_axis_only_where_needed(monkeypatch):
+def test_screening_routes_each_record_independently(monkeypatch):
     client = Mock()
-    answers = {
-        f"{i}_{key}": value
-        for i in range(2)
-        for key, value in {
-            "change": "unchanged",
-            "resolution": "unchanged",
-            "owner": "none",
-            "value": "none",
-        }.items()
-    }
-    answers["1_duplicate"] = "update"
+    answers = {"0_routing": "skip", "1_routing": "review"}
     client.openchoice.return_value = DecisionResult(
         answers, "openchoice", scores=dict.fromkeys(answers, 0.99)
     )
     monkeypatch.setattr(routing, "adapter", lambda: client)
     a, b = routing.batch([{}, {"work": [{"title": "Prior work"}]}])
     assert client.openchoice.call_args.args[1].keys() == answers.keys()
-    assert a["vote"] == "quiet" and b["vote"] == "review"
+    assert a["vote"] == "skip" and b["vote"] == "review"
+
+
+@pytest.mark.parametrize("threshold", ["", "-1", "nan", "garbage", "1.1", "0"])
+def test_bad_or_missing_threshold_stays_in_shadow(monkeypatch, threshold):
+    monkeypatch.setenv("DECISION_MODEL_INTAKE_SKIP_THRESHOLD", threshold)
+    answer = DecisionResult({"routing": "skip"}, "openchoice", scores={"routing": 1})
+    vote = routing.intake_policy(routing._result(answer, "ok", routing.INTAKE))
+    assert vote["route_reason"] == "shadow" and vote["intake_threshold"] is None
+
+
+def test_replay_routing_log_counts_only_eligible_skips(caplog):
+    from scripts.intake_report import report
+
+    caplog.set_level("INFO")
+    base = {
+        "axes": {"routing": "skip", "PRIVATE": "PRIVATE"}, "scores": {"routing": 0.80},
+        "intake_threshold": None, "route_reason": "shadow", "reason": "PRIVATE",
+    }
+    for outcome in ("irrelevant", "proposed", "resolution", "note", "followup", "PRIVATE"):
+        routing.log_intake({**base, "routing_outcome": outcome}, "PRIVATE", False)
+    routing.log_intake({**base, "routing_outcome": "proposed"}, "clock", True)
+    routing.log_intake({**base, "intake_threshold": 0.7, "route": "decision"}, "clock", False)
+    routing.log_intake({
+        **base, "intake_threshold": 0.7, "route_reason": "quiet_audit",
+        "routing_outcome": "note",
+    }, "initial", True)
+    routing.log_intake({"vote": "required"}, "manual", False)
+    assert "PRIVATE" not in caplog.text
+    data = report(caplog.text.splitlines())
+    cuts = {r["threshold"]: r for r in data["shadow_thresholds"]}
+    assert data["shadow_reviews"] == 7
+    assert cuts[0.8]["would_skip"] == 6 and cuts[0.85]["would_skip"] == 0
+    assert cuts[0.8]["potential_misses"] == 4 and cuts[0.8]["unverified"] == 1
+    assert data["live_skips"] == 1 and data["live_audit_outcomes"] == {"note": 1}

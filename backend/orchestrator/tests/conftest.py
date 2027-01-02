@@ -183,7 +183,7 @@ def mock_requests(monkeypatch):
 @pytest.fixture(autouse=True)
 def setup_test_env(monkeypatch):
     """Set up environment variables for testing."""
-    for key in ("DECISION_MODEL", "DECISION_MODEL_URL", "DECISION_MODEL_API_KEY", "DECISION_MODEL_TIMEOUT"):
+    for key in ("DECISION_MODEL", "DECISION_MODEL_URL", "DECISION_MODEL_API_KEY", "DECISION_MODEL_TIMEOUT", "DECISION_MODEL_INTAKE_SKIP_THRESHOLD"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("LLM_BASE_URL", "http://localhost:11434/v1")
     monkeypatch.setenv("LLM_CHAT_MODEL_FAST", "llama3.2:3b")

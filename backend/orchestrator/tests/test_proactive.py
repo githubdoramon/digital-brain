@@ -35,25 +35,34 @@ def assessment(**args):
     )
 
 
+def intake_vote(label="skip", score=0.99):
+    return {"vote": label, "confidence": score, "route_reason": label,
+            "axes": {"routing": label}, "scores": {"routing": score}}
+
+
 @pytest.mark.parametrize(
-    "vote,score,escalate",
+    "vote,score,threshold,escalate",
     [
-        ("quiet", 0.99, False),
-        ("quiet", 0.6, True),
-        ("review", 0.99, True),
-        ("uncertain", 1, True),
-        ("unresolved", 0, True),
+        ("skip", 0.99, "", True),
+        ("skip", 0.95, ".95", False),
+        ("skip", 0.94999, ".95", True),
+        ("review", 0.99, ".7", True),
+        ("uncertain", 1, ".7", True),
+        ("unresolved", 0, ".7", True),
     ],
 )
-def test_routing(monkeypatch, vote, score, escalate):
-    monkeypatch.setattr(model, "quick", Mock(return_value={"vote": vote, "confidence": score}))
+def test_routing(monkeypatch, vote, score, threshold, escalate):
+    monkeypatch.setenv("DECISION_MODEL_INTAKE_SKIP_THRESHOLD", threshold)
+    quick = Mock(return_value=intake_vote(vote, score))
+    monkeypatch.setattr(model, "quick", quick)
     smart = Mock(return_value=assessment())
     monkeypatch.setattr(model, "muse", smart)
     result = model.assess({"trigger": "clock", "evidence": [{"title": "Upcoming"}]})
     assert smart.called == escalate
     assert result["route"] == ("smart" if escalate else "decision")
-    model.assess({"trigger": "manual", "evidence": [{}]}, True)
-    assert smart.called
+    forced = model.assess({"trigger": "manual", "evidence": [{}]}, True)
+    assert smart.called and "intake_threshold" not in forced
+    quick.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -241,26 +250,34 @@ def test_research_private_query_rotation(monkeypatch, caplog):
     assert "approved phrase" not in caplog.text
 
 
-def test_screen_only_confident_quiet_rows(monkeypatch):
+def test_screen_applies_same_threshold_and_audit_to_each_row(monkeypatch):
     from decision_adapter import DecisionResult
 
-    quiet = {"change": "unchanged", "resolution": "unchanged", "owner": "none", "value": "none"}
-    answers = {f"{i}_{key}": value for i in range(4) for key, value in quiet.items()}
-    answers["2_resolution"] = "uncertain"
+    answers = {f"{i}_routing": "skip" for i in range(5)}
+    answers["2_routing"] = "uncertain"
     scores = dict.fromkeys(answers, 0.98)
-    scores["1_owner"] = 0.94999
-    del scores["3_change"]
+    scores["1_routing"] = 0.94999
+    del scores["3_routing"]
     client = Mock()
-    client.openchoice.return_value = DecisionResult(
-        answers=answers, scores=scores, provider="openchoice"
-    )
+    client.openchoice.return_value = DecisionResult(answers, "openchoice", scores=scores)
     monkeypatch.setattr(model.routing, "adapter", lambda: client)
-    assert [r["route_reason"] for r in model.screen([{}] * 4)] == [
-        "quiet",
-        "low_score",
-        "uncertain",
-        "missing_score",
-    ]
+    votes = model.screen([{}] * 5)
+    rows = [{"id": i, "ref": f"topic:{i}", "screen_key": "test"} for i in range(16, 21)]
+    monkeypatch.setattr(worker.store, "visible", Mock())
+    for threshold, expected in [
+        ("", ["shadow", "shadow", "uncertain", "missing_score", "shadow"]),
+        (".95", ["low_score", "uncertain", "missing_score", "quiet_audit"]),
+    ]:
+        monkeypatch.setenv("DECISION_MODEL_INTAKE_SKIP_THRESHOLD", threshold)
+        cur = Mock()
+        cur.fetchone.return_value = {"n": len(rows)}
+        worker.save_screen(cur, {"trial_id": 1}, {
+            "screened": rows, "votes": votes, "model_calls": [], "input_refs": [],
+        })
+        queued = [c.args[1][0].obj["screen_vote"] for c in cur.execute.call_args_list
+                  if "SET payload=" in c.args[0]]
+        assert [r["route_reason"] for r in queued] == expected
+        assert sum("SET finished_at=" in c.args[0] for c in cur.execute.call_args_list) == 5 - len(expected)
 
 
 def candidate(**fields):
@@ -488,16 +505,41 @@ def test_open_question_is_independent_of_added_value(monkeypatch, value, expecte
 
 def test_quiet_audit_is_blind_and_can_recover_misses(monkeypatch, caplog):
     caplog.set_level("INFO")
+    monkeypatch.setenv("DECISION_MODEL_INTAKE_SKIP_THRESHOLD", ".8")
     smart = Mock(return_value=assessment())
     monkeypatch.setattr(model, "muse", smart)
-    vote = {"vote": "quiet", "confidence": 0.97, "axes": {"value": "none"}, "route_reason": "quiet"}
+    monkeypatch.setattr(model, "quick", Mock(return_value=intake_vote()))
     payload = {"trigger": "initial", "evidence": [{"title": "Private evidence"}]}
-    assert model.assess(payload, screened=vote)["route"] == "decision"
+    assert model.assess(payload)["route"] == "decision"
     smart.assert_not_called()
-    result = model.assess(payload, screened=vote, audit=True)
+    result = model.assess(payload, audit=True)
     assert result["route_reason"] == "quiet_audit" and result["note"] == "Updated"
     assert smart.call_args.args[-1] == payload and "vote" not in payload
-    assert "disagree" in caplog.text and "Private evidence" not in caplog.text
+    model.routing.log_intake(result, "initial", True)
+    assert "outcome=note" in caplog.text and "Private evidence" not in caplog.text
+    legacy = {"vote": "quiet", "confidence": 1, "route_reason": "quiet"}
+    assert model.assess(payload, screened=legacy)["route"] == "smart"
+
+
+@pytest.mark.parametrize("changes,outcome", [
+    ({"relevant": False}, "irrelevant"),
+    ({"note": "", "review_hours": 0}, "quiet"),
+    ({"note": "", "review_hours": 4}, "followup"),
+    ({"resolution": "open"}, "resolution"),
+    ({"note": "The original plan changed."}, "note"),
+    ({"opportunities": [{
+        "action": "prepare", "title": "Compare options", "purpose": "Prepare a comparison",
+        "target": None, "links": [], "query": "", "evidence": [0],
+    }]}, "proposed"),
+])
+def test_shadow_keeps_independent_result(monkeypatch, changes, outcome):
+    monkeypatch.delenv("DECISION_MODEL_INTAKE_SKIP_THRESHOLD", raising=False)
+    monkeypatch.setattr(model, "quick", Mock(return_value=intake_vote()))
+    monkeypatch.setattr(model, "muse", Mock(return_value=assessment(**changes)))
+    result = model.assess({"trigger": "clock", "evidence": [{"title": "Upcoming"}]})
+    assert result["route_reason"] == "shadow" and result["routing_outcome"] == outcome
+    if outcome == "proposed":
+        assert result["actions"][0]["action"] == "prepare"
 
 
 def test_duplicate_skip_is_reversible_and_auditable(monkeypatch):
@@ -789,3 +831,15 @@ def test_feedback_reads_do_not_lock_trial_and_controls_recheck_racing_changes(mo
     trial.side_effect = [row, {**row, "retry_at": 2}]
     store.check_trial(cur, "owner", "trial", mutation=True)
     recover.assert_called_once_with(cur, "trial", "control")
+
+def test_changed_batch_context_does_not_grade_a_stale_vote(monkeypatch):
+    arg = {"trigger": "initial", "evidence": [{"subject": "topic:1", "kind": "topic"}], "work": []}
+    vote = model.routing.intake_policy(intake_vote())
+    payload = {"screened": True, "screen_vote": vote, "screen_key": worker.screen_key(arg)}
+    job = {"id": 13, "trigger_kind": "initial", "ref": "topic:1", "payload": payload}
+    monkeypatch.setattr(worker, "load", lambda *_: (arg, [], []))
+    monkeypatch.setattr(model, "muse", Mock(return_value=assessment()))
+    assert worker.run({}, job)["route_reason"] == "shadow"
+    arg["work"].append({"title": "New preparation"})
+    result = worker.run({}, job)
+    assert result["route"] == "smart" and "intake_threshold" not in result

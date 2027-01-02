@@ -637,8 +637,14 @@ def discover(search):
     return {"stories": stories, "keys": keys, "monitor": search["kind"] == "monitor"}
 
 
+def screen_key(record):
+    # A queued batch may be reviewed on a later turn. Compare the same
+    # evidence, work and local calendar day without retaining a second copy.
+    return feedback_trace.digest({**record, "now": record.get("now", "")[:10]})
+
+
 def screen(t, j):
-    """Batch first looks with the same evidence and duplicate checks as single intake."""
+    """Batch first looks with the same evidence and routing question as single intake."""
     if (
         j["trigger_kind"] != "initial"
         or not j["ref"].startswith(("knowledge:", "topic:"))
@@ -672,6 +678,7 @@ def screen(t, j):
         for row in rows:
             data, sources, _ = context(cur, t, j, row)
             records.append(work_decisions.compact(data))
+            row["screen_key"] = screen_key(records[-1])
             packets.extend(sources)
             refs.update(recovery.references(data["evidence"]))
     # All rows reference the same private model call. Retain all its dependencies.
@@ -690,20 +697,21 @@ def save_screen(cur, t, out):
         (t["trial_id"], [row["id"] for row in rows]),
     )
     if cur.fetchone()["n"] != len(rows):
-        return
-    quiet = 0
+        return []
+    skipped = []
     for row, vote in zip(rows, out["votes"], strict=True):
         cur.execute(
             "UPDATE proactive_jobs SET model_calls=%s,input_refs=%s WHERE id=%s",
             (Jsonb(out["model_calls"]), out["input_refs"], row["id"]),
         )
-        if vote["route_reason"] == "quiet" and row["id"] % 20:
-            quiet += 1
+        vote = work_decisions.intake_policy(vote, audit=row["id"] % 20 == 0)
+        if vote["route_reason"] == "quiet":
             result = {
                 "route": "decision",
                 **vote,
                 "reason": "No immediate work indicated by this standing subject.",
             }
+            skipped.append(result)
             cur.execute(
                 "UPDATE proactive_jobs SET finished_at=now(),result=%s WHERE id=%s",
                 (Jsonb(result), row["id"]),
@@ -715,14 +723,15 @@ def save_screen(cur, t, out):
         else:
             cur.execute(
                 "UPDATE proactive_jobs SET payload=%s WHERE id=%s",
-                (Jsonb({"screened": True, "screen_vote": vote}), row["id"]),
+                (Jsonb({"screened": True, "screen_vote": vote, "screen_key": row["screen_key"]}), row["id"]),
             )
     logger.info(
         "[proactive] screening subjects=%d quiet=%d escalated=%d",
         len(rows),
-        quiet,
-        len(rows) - quiet,
+        len(skipped),
+        len(rows) - len(skipped),
     )
+    return skipped
 
 
 def run(t, j):
@@ -748,15 +757,21 @@ def run(t, j):
         or j["payload"].get("retry_requested")
         or (kind == "initial" and data["evidence"][0]["kind"] == "project")
     )
+    screened = j["payload"].get("screen_vote")
+    if screened and j["payload"].get("screen_key") != screen_key(work_decisions.compact(data)):
+        # No paired comparison for a superseded vote. Review current evidence independently.
+        force = True
     try:
         result = model.assess(
             data,
             force,
             audit=j.get("id", 1) % 20 == 0,
-            screened=None if force else j["payload"].get("screen_vote"),
+            screened=None if force else screened,
         )
     except model.UncitedArrival:
         return {**model.silence("uncited_arrival"), "skip": True}
+    if result.get("skip"):
+        return result
     if (
         kind == "arrival"
         and result.get("basis")
@@ -949,7 +964,10 @@ def apply(cur, t, j, out):
                 calls=j.get("model_calls"),
             )
         else:
-            op["saved"] = save_work(cur, j, op, op["query"], op["basis"])
+            op["saved"] = save_work(
+                cur, j, op, op["query"], op["basis"],
+                {"decisions": {"intake": work_decisions.signal(out)}},
+            )
     return out
 
 
@@ -1032,32 +1050,37 @@ def tick():
                     return True
             record_turn(cur, t, j)
             if "screened" in out:
-                save_screen(cur, t, {**out, "model_calls": calls})
+                skipped = save_screen(cur, t, {**out, "model_calls": calls})
                 release(cur, t)
-                return True
-            if j["ref"] and not out.get("skip"):
-                req = out.get("request", j["payload"].get("request", {}))
-                store.visible(
-                    cur,
-                    t["trial_id"],
-                    [
-                        j["ref"],
-                        *[x["subject"] for x in req.get("evidence", []) if x.get("subject")],
-                    ],
+            else:
+                if j["ref"] and not out.get("skip"):
+                    req = out.get("request", j["payload"].get("request", {}))
+                    store.visible(
+                        cur,
+                        t["trial_id"],
+                        [
+                            j["ref"],
+                            *[x["subject"] for x in req.get("evidence", []) if x.get("subject")],
+                        ],
+                    )
+                result = apply(cur, t, j, out)
+                result["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+                cur.execute(
+                    "UPDATE proactive_jobs SET finished_at=now(),result=%s,input_refs=%s,model_calls=%s WHERE id=%s",
+                    (Jsonb(result), j["input_refs"], Jsonb(calls), j["id"]),
                 )
-            result = apply(cur, t, j, out)
-            result["elapsed_ms"] = round((time.monotonic() - started) * 1000)
-            cur.execute(
-                "UPDATE proactive_jobs SET finished_at=now(),result=%s,input_refs=%s,model_calls=%s WHERE id=%s",
-                (Jsonb(result), j["input_refs"], Jsonb(calls), j["id"]),
-            )
-            release(cur, t)
-            cur.execute(
-                """SELECT count(*) pending,extract(epoch FROM now()-min(created_at))::int oldest_seconds
-                FROM proactive_jobs WHERE trial_id=%s AND NOT withheld AND finished_at IS NULL AND due<=now()""",
-                (t["trial_id"],),
-            )
-            counts = cur.fetchone()
+                release(cur, t)
+                cur.execute(
+                    """SELECT count(*) pending,extract(epoch FROM now()-min(created_at))::int oldest_seconds
+                    FROM proactive_jobs WHERE trial_id=%s AND NOT withheld AND finished_at IS NULL AND due<=now()""",
+                    (t["trial_id"],),
+                )
+                counts = cur.fetchone()
+        if "screened" in out:
+            for item in skipped:
+                work_decisions.log_intake(item, "initial", False)
+            return True
+        work_decisions.log_intake(result, j["trigger_kind"], j["id"] % 20 == 0)
         if j["trigger_kind"] == "write":
             logger.info(
                 "[work_decision] stage=publish saved=%s outcome=%s intake=%s candidate=%s elapsed_ms=%d",
