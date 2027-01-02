@@ -14,6 +14,7 @@ import news_feeds
 import proactive as store
 import proactive_model as model
 import proactive_recovery as recovery
+import proactive_research as research
 import project_brief_evidence as evidence
 import project_brief_trials as trials
 import work_decisions
@@ -195,13 +196,13 @@ BACKGROUND = ("initial", "clock")
 
 
 def next_review(cur, t):
-    """Alternate live reviews and background work, regardless of backlog age."""
+    """Finish planned writes before sibling discoveries can advance their subject version."""
     streak = t["state"].get("current_reviews", 0)
     cur.execute(
         """SELECT id FROM proactive_jobs WHERE trial_id=%s AND NOT withheld
         AND finished_at IS NULL AND due<=now()
-        ORDER BY CASE WHEN trigger_kind='refresh' THEN 0
-            WHEN trigger_kind IN ('write','correction','manual','discovery','search') THEN 1
+        ORDER BY CASE WHEN trigger_kind IN ('refresh','write') THEN 0
+            WHEN trigger_kind IN ('correction','manual','discovery','investigation','search') THEN 1
             WHEN attempts>0 THEN 2
             WHEN trigger_kind=ANY(%s) THEN
                 CASE WHEN payload?'retry_requested' OR payload?'replay' THEN 2 ELSE %s END
@@ -240,9 +241,13 @@ def schedule(cur, t):
     )
     cur.execute(
         """WITH due AS (UPDATE proactive_work SET search_at=NULL WHERE trial_id=%s
-        AND status='approved' AND search_at<=now() RETURNING id,ref,version)
-        INSERT INTO proactive_jobs(trial_id,ref,trigger_kind,payload)
-        SELECT %s,ref,'search',jsonb_build_object('id',id,'version',version) FROM due""",
+        AND NOT withheld AND status='approved' AND search_at<=now()
+        RETURNING id,ref,version,input_refs,model_calls)
+        INSERT INTO proactive_jobs(trial_id,ref,trigger_kind,payload,input_refs,model_calls)
+        SELECT %s,ref,'search',jsonb_build_object('id',id,'version',version),input_refs,
+          coalesce((SELECT jsonb_agg(c ORDER BY ord)
+           FROM jsonb_array_elements(model_calls) WITH ORDINALITY AS x(c,ord)
+           WHERE c->>'stage'<>'search'),'[]') FROM due""",
         (tid, tid),
     )
     if t["state"].get("captured"):
@@ -482,6 +487,27 @@ def extend_evidence(pins, packets, more):
             packets.append(packet)
 
 
+def investigate(cur, t, s, focus, pins, packets):
+    excluded = set(s["note"].get("excluded", []))
+    related, more, missing = research.investigate(
+        cur, t["trial_id"], t["owner_email"], focus, excluded,
+        {p["subject"] for p in pins if p.get("subject")},
+    )
+    store.visible(cur, t["trial_id"], [x["id"] for x in related])
+    for r in related:
+        if not recovery.references([record_pin(r)]) & excluded:
+            pin = record_pin(r)
+            if r["kind"] == "proposal":
+                pin["context_only"] = True
+            pins.append(pin)
+    before = len(packets)
+    extend_evidence(pins, packets, more)
+    counts = {"subjects": len(related), "sources": len(packets) - before, "partial": bool(missing)}
+    logger.info("[proactive] stage=investigate subjects=%d sources=%d partial=%s",
+                counts["subjects"], counts["sources"], counts["partial"])
+    return counts
+
+
 def writing_context(cur, t, j, s):
     tid, p = t["trial_id"], j["payload"]
     req = p["request"].copy()
@@ -505,8 +531,11 @@ def writing_context(cur, t, j, s):
         pins, packets, resolution_packets(cur, t["owner_email"], op["basis"], excluded, s["record"])
     )
     # Refresh here, not just when planning. Other queued writes may have landed.
+    req["investigation_counts"] = investigate(
+        cur, t, s, op.get("focus") or op["title"], pins, packets
+    )
     req.update(
-        work=related_work(cur, tid, s["record"], op["basis"], op["target"]),
+        work=related_work(cur, tid, s["record"], pins, op["target"]),
         owner_names=owner_names(cur),
         evidence=pins,
         requested_checklist=bool(p.get("checklist")),
@@ -527,6 +556,10 @@ def context(cur, t, j, s):
         pins.append({**excerpt(p["incoming"]), "incoming": True})
         pins.extend(excerpt(x) for x in p["context"][-5:] if x["ref"] not in excluded)
     pins.extend({**story, "discovery": True} for story in p.get("stories", []))
+    if p.get("investigation"):
+        for pin in p["investigation"].get("basis", []):
+            if pin not in pins and pin.get("ref") not in excluded:
+                pins.append(pin)
     # Prior claims aren't evidence. Carry forward only their original source excerpts.
     for pin in s["note"].get("basis", []):
         if pin.get("ref") and pin.get("ref") != p.get("incoming", {}).get("ref"):
@@ -552,12 +585,15 @@ def context(cur, t, j, s):
     anchors = [pins[0], *(pin for pin in pins if pin.get("ref"))]
     extend_evidence(pins, packets, turns(cur, anchors, excluded))
     extend_evidence(pins, packets, resolution_packets(cur, t["owner_email"], anchors, excluded))
+    if j["trigger_kind"] == "investigation":
+        investigate(cur, t, s, p["investigation"]["focus"], pins, packets)
     data = {
         "work": related_work(cur, tid, r, pins),
         "owner_names": owner_names(cur),
         "now": datetime.now(ZoneInfo(t["state"]["zone"])).isoformat(),
         "trigger": j["trigger_kind"],
         "subject": ref,
+        **({"investigation": p["investigation"]} if p.get("investigation") else {}),
         "prior": s["note"].get("text", ""),
         "correction": s["correction"],
         "unconfirmed": [x["title"] for x in related if x["kind"] == "proposal"],
@@ -599,13 +635,38 @@ def load(t, j):
         ):
             return None
         store.visible(cur, tid, [ref])
+        origin = p.get("investigation") or p.get("request", {}).get("investigation")
+        if origin:
+            cur.execute(
+                """SELECT 1 FROM proactive_work WHERE trial_id=%s AND id=%s AND NOT withheld
+                AND (status IN ('approved','searched') OR (status='blocked' AND %s))
+                AND coalesce(presentation->>'generation','')=%s""",
+                (tid, origin["id"], origin.get("internal", False), origin["generation"]),
+            )
+            if not cur.fetchone():
+                return None
         if kind == "search":
             cur.execute(
-                """SELECT body,kind,seen FROM proactive_work WHERE trial_id=%s AND NOT withheld AND id=%s
-                AND status='approved' AND version=%s""",
+                """SELECT body,kind,seen,title,basis,links,presentation FROM proactive_work
+                WHERE trial_id=%s AND NOT withheld AND id=%s AND status='approved' AND version=%s""",
                 (tid, p["id"], p["version"]),
             )
-            return cur.fetchone()
+            search = cur.fetchone()
+            if not search:
+                return None
+            store.visible(cur, tid, search["links"])
+            info = search["presentation"]
+            pins = [record_pin(s["record"]), *search["basis"]]
+            packets = []
+            extend_evidence(pins, packets, turns(cur, pins, s["note"].get("excluded", [])))
+            counts = investigate(cur, t, s, info.get("focus") or search["title"], pins, packets)
+            j["input_refs"] = sorted(recovery.references(pins) | set(j["input_refs"] or []))
+            return {
+                **search, "purpose": info.get("purpose") or search["title"],
+                "correction": s["correction"], "evidence": pins, "packets": packets,
+                "owner_names": owner_names(cur), "investigation_counts": counts,
+                "now": datetime.now(ZoneInfo(t["state"]["zone"])).isoformat(),
+            }
         arg = writing_context(cur, t, j, s) if kind == "write" else context(cur, t, j, s)
         if arg:
             request = arg[0]
@@ -617,24 +678,27 @@ def load(t, j):
         return arg
 
 
-def discover(search):
-    stories = []
-    keys = []
-    for article in news_feeds.trial_search(search["body"], monitor=search["kind"] == "monitor"):
-        key = news_feeds._story_fingerprint(article)
-        url = article["url"]
-        if key in search["seen"] or key in keys or not url.startswith(("https://", "http://")):
-            continue
-        keys.append(key)
-        stories.append(
-            {
-                "title": article["title"][:300],
-                "url": url,
-                "text": article["summary"][:1200],
-                "date": article.get("published_at"),
-            }
-        )
-    return {"stories": stories, "keys": keys, "monitor": search["kind"] == "monitor"}
+discover = research.discover
+
+
+def search_public(t, arg):
+    verdict = research.check(arg)
+    result = {
+        "guard": verdict, "purpose": arg["purpose"], "query": arg["body"],
+        "channel": research.channel(arg),
+        "investigation_counts": arg["investigation_counts"], "packets": arg["packets"],
+    }
+    if verdict != "public_gap":
+        return {**result, "outcome": "blocked"}
+    with store.session(t["owner_email"]) as cur:
+        # A pause, correction or redirect during review invalidates permission to dispatch.
+        current = locked(cur, t)
+        if not current or current["version"] != t["version"]:
+            return {"skip": True, "outcome": "superseded"}
+        state, cached = research.reserve(cur, t["trial_id"], research.cache_key(arg))
+    if state == "budget":
+        return {**result, "outcome": "budget"}
+    return {**result, **discover(arg, cached)}
 
 
 def screen_key(record):
@@ -745,13 +809,18 @@ def run(t, j):
     if not arg:
         return {"skip": True, "reason": "This work is paused, superseded or no longer active."}
     if kind == "search":
-        return discover(arg)
+        return search_public(t, arg)
     if kind == "write":
         request, packets = arg
-        return {**model.write(request, audit=j["id"] % 20 == 0), "packets": packets}
+        return {
+            **model.write(request, audit=j["id"] % 20 == 0), "packets": packets,
+            "investigation_counts": request["investigation_counts"],
+            "purpose": request["opportunity"]["purpose"],
+            "research": request.get("investigation", {}).get("purpose"),
+        }
     data, packets, links = arg
     force = (
-        kind in {"manual", "correction", "discovery", "change"}
+        kind in {"manual", "correction", "discovery", "investigation", "change"}
         or (j["payload"].get("screened") and not j["payload"].get("screen_vote"))
         or j["payload"].get("replay")
         or j["payload"].get("retry_requested")
@@ -782,6 +851,12 @@ def run(t, j):
         )
     ):
         raise model.brief.BriefRejection("Missing independent project connection")
+    if kind in {"discovery", "investigation"}:
+        result["research"] = data.get("investigation", {}).get("purpose")
+        result["found"] = len(j["payload"].get("stories", []))
+        logger.info("[proactive] stage=discovery origin=%s sources=%d outcome=%s actions=%d",
+                    data.get("investigation", {}).get("kind", "feed"), result["found"],
+                    result.get("routing_outcome", "withheld"), len(result.get("actions", [])))
     return {**result, "request": data, "packets": packets, "links": links}
 
 
@@ -794,7 +869,7 @@ def save_work(cur, j, op, body, basis, presentation=None):
         if cur.fetchone():
             return False
     kind = op["action"]
-    status = "proposed" if kind in {"monitor", "research"} else "ready"
+    status = "approved" if kind in research.SEARCHES else "ready"
     if target:
         cur.execute(
             """SELECT * FROM proactive_work WHERE trial_id=%s AND id=%s
@@ -811,9 +886,12 @@ def save_work(cur, j, op, body, basis, presentation=None):
                 (Jsonb(j["model_calls"]),tid, target),
             )
             return True
-        if old["kind"] != kind or old["status"] == "approved":
+        if old["kind"] != kind or kind in research.SEARCHES:
             return False
     links = list(dict.fromkeys([ref, *op["links"]]))
+    if kind == "task":
+        links.extend(p["subject"] for p in basis if p.get("kind") == "task"
+                     and p.get("subject") and p["subject"] not in links)
     cur.execute(
         """SELECT id FROM proactive_work WHERE trial_id=%s AND NOT withheld AND kind=%s AND links && %s
         AND (lower(title)=lower(%s) OR lower(body)=lower(%s)) AND (%s::uuid IS NULL OR id<>%s) LIMIT 1""",
@@ -822,8 +900,8 @@ def save_work(cur, j, op, body, basis, presentation=None):
     if cur.fetchone():
         return False
     cur.execute(
-        """INSERT INTO proactive_work(trial_id,id,ref,kind,title,body,links,basis,status,presentation,input_refs,model_calls)
-        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        """INSERT INTO proactive_work(trial_id,id,ref,kind,title,body,links,basis,status,presentation,input_refs,model_calls,search_at)
+        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,CASE WHEN %s THEN now() END)
         ON CONFLICT(trial_id,id) DO UPDATE SET title=excluded.title,body=excluded.body,basis=excluded.basis,presentation=excluded.presentation,
            updated_at=now(),version=proactive_work.version+1,input_refs=excluded.input_refs,model_calls=excluded.model_calls,
            links=ARRAY(SELECT DISTINCT unnest(proactive_work.links||excluded.links))""",
@@ -840,9 +918,48 @@ def save_work(cur, j, op, body, basis, presentation=None):
             Jsonb(presentation or {}),
             j["input_refs"],
             Jsonb(j.get("model_calls", [])),
+            kind in research.SEARCHES,
         ),
     )
     return True
+
+
+def save_search(cur, j, out):
+    tid, p = j["trial_id"], j["payload"]
+    out.pop("packets", None)
+    state = out["outcome"]
+    summary = {k: out[k] for k in ("outcome", "guard", "found", "received", "pages", "investigation_counts") if k in out}
+    summary["checked"] = datetime.now(ZoneInfo("UTC")).isoformat()
+    cur.execute(
+        """UPDATE proactive_work SET seen=(%s::text[]||seen)[1:300],
+         search_at=CASE WHEN %s='budget' THEN (date_trunc('day',now() AT TIME ZONE 'UTC')+interval '1 day') AT TIME ZONE 'UTC'
+             WHEN %s AND kind='monitor' THEN now()+interval '12 hours' END,
+         status=CASE WHEN %s='blocked' THEN 'blocked' WHEN %s='budget' OR kind='monitor' THEN status ELSE 'searched' END,
+         presentation=presentation||%s,model_calls=%s,input_refs=%s,version=version+1,updated_at=now()
+         WHERE trial_id=%s AND id=%s AND version=%s AND status='approved' AND NOT withheld
+         RETURNING basis,presentation,kind""",
+        (out.pop("keys", []), state, state != "blocked", state, state,
+         Jsonb({"last_run": summary}), Jsonb(j["model_calls"]), j["input_refs"], tid, p["id"], p["version"]),
+    )
+    row = cur.fetchone()
+    if not row:
+        return {"skip": True, "outcome": "superseded"}
+    internal = out["guard"] == "already_answered" and row["kind"] == "research"
+    if out.get("stories") or internal:
+        origin = {
+            "internal": internal, "focus": row["presentation"].get("focus") or out["purpose"],
+            "id": p["id"], "generation": row["presentation"].get("generation", ""),
+            "purpose": out["purpose"], "query": out["query"], "kind": row["kind"], "basis": row["basis"],
+        }
+        store.enqueue(cur, tid, j["ref"], "investigation" if internal else "discovery",
+                      {"stories": out.get("stories", []), "investigation": origin},
+                      input_refs=j["input_refs"], calls=j["model_calls"])
+    logger.info(
+        "[proactive] stage=research kind=%s channel=%s guard=%s outcome=%s received=%d fresh=%d pages=%d",
+        row["kind"], out.get("channel"), out["guard"], state,
+        out.get("received", 0), out.get("found", 0), out.get("pages", 0),
+    )
+    return out
 
 
 def apply(cur, t, j, out):
@@ -852,16 +969,7 @@ def apply(cur, t, j, out):
     if kind == "refresh":
         return store.reconcile(cur, tid, out["records"])
     if kind == "search":
-        cur.execute(
-            """UPDATE proactive_work SET seen=(%s::text[]||seen)[1:300],
-             search_at=CASE WHEN %s THEN now()+interval '12 hours' END,
-             status=CASE WHEN %s THEN status ELSE 'searched' END,version=version+1,updated_at=now()
-             WHERE trial_id=%s AND id=%s AND version=%s AND status='approved'""",
-            (out["keys"], out["monitor"], out["monitor"], tid, p["id"], p["version"]),
-        )
-        if cur.rowcount and out["stories"]:
-            store.enqueue(cur, tid, ref, "discovery", {"stories": out["stories"]})
-        return {"stories": out["stories"], "found": len(out["stories"])}
+        return save_search(cur, j, out)
     if out.get("resolution_refs") and not work_resolution.current_pair(
         cur, t["owner_email"], [int(ref.removeprefix("source:")) for ref in out["resolution_refs"]]
     ):
@@ -897,6 +1005,11 @@ def apply(cur, t, j, out):
         for pin in op["basis"]:
             if pin not in out["basis"]:
                 out["basis"].append(pin)
+        out["presentation"].update(
+            purpose=op["purpose"], investigation_counts=out["investigation_counts"],
+            attempt_history=out["attempt_history"], reviewer=out.get("reviewer"),
+            research=p["request"].get("investigation", {}).get("purpose"),
+        )
         out["presentation"]["decisions"] = {
             "intake": work_decisions.signal(p.get("intake_vote")),
             "candidate": work_decisions.signal(out.get("review_vote")),
@@ -949,7 +1062,7 @@ def apply(cur, t, j, out):
             op["target_version"] = next(
                 x["version"] for x in request["work"] if x["id"] == op["target"]
             )
-        if op["action"] in {"prepare", "decision"}:
+        if op["action"] in {"prepare", "decision", "task"}:
             store.enqueue(
                 cur,
                 tid,
@@ -966,7 +1079,9 @@ def apply(cur, t, j, out):
         else:
             op["saved"] = save_work(
                 cur, j, op, op["query"], op["basis"],
-                {"decisions": {"intake": work_decisions.signal(out)}},
+                {"decisions": {"intake": work_decisions.signal(out)},
+                 "purpose": op["purpose"], "focus": op.get("focus", ""),
+                 "channel": op.get("channel", "news") if op["action"] == "monitor" else "web"},
             )
     return out
 
@@ -1083,8 +1198,10 @@ def tick():
         work_decisions.log_intake(result, j["trigger_kind"], j["id"] % 20 == 0)
         if j["trigger_kind"] == "write":
             logger.info(
-                "[work_decision] stage=publish saved=%s outcome=%s intake=%s candidate=%s elapsed_ms=%d",
-                result.get("saved", False),
+                "[work_decision] stage=publish action=%s form=%s attempts=%d researched=%s saved=%s outcome=%s intake=%s candidate=%s elapsed_ms=%d",
+                j["payload"].get("request", {}).get("opportunity", {}).get("action"),
+                result.get("writer_form"), len(result.get("attempt_history", [])),
+                bool(j["payload"].get("request", {}).get("investigation")), result.get("saved", False),
                 result.get("outcome", "skipped"),
                 work_decisions.signal(j["payload"].get("intake_vote")),
                 work_decisions.signal(result.get("review_vote")),
@@ -1151,6 +1268,13 @@ def tick():
             if locked(cur, t):
                 if j:
                     retry = j["trigger_kind"] == "refresh" or j["attempts"] < 2
+                    if not retry and j["trigger_kind"] == "search":
+                        cur.execute(
+                            """UPDATE proactive_work SET search_at=now()+interval '12 hours'
+                            WHERE trial_id=%s AND id=%s AND version=%s AND kind='monitor'
+                              AND status='approved' AND NOT withheld""",
+                            (t["trial_id"], j["payload"]["id"], j["payload"]["version"]),
+                        )
                     cur.execute(
                         """UPDATE proactive_jobs SET attempts=attempts+1,result=%s,model_calls=%s,
                         due=now()+make_interval(secs=>%s),finished_at=CASE WHEN %s THEN NULL ELSE now() END

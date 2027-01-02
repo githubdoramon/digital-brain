@@ -11,8 +11,14 @@
 - If there is no item to point to, use **Report a miss** in the feedback inbox
   or Proposed items. Include when and where Brain could have noticed the need.
   These examples have no inferred source or model call.
+- In the trial, flag unfinished work, missed context, wrong research or noisy
+  monitoring on the affected card or activity. Search and downstream work
+  carry the relevant planning, screening, writing and review call references.
+  Each monitor check retains its own history. The default private export
+  includes the research goal, query when shown, result counts, attempts and
+  reviewer verdict where available. Raw page excerpts stay out of this export.
 - Ordinary actions such as accepting, dismissing, pinning, requesting a checklist,
-  editing and marking useful are recorded separately. An edit preserves both
+  editing, changing a search and marking useful are recorded separately. An edit preserves both
   versions. Actions can have many meanings and start unrated.
 
 ## Reviewing

@@ -68,6 +68,7 @@ const signals: Record<string, string> = {
   ignored: "Place ignored",
   edit: "Edited",
   approve: "Search approved",
+  redirect: "Search changed",
   checklist: "Checklist requested",
   correct: "Corrected",
   exclude: "Excluded",

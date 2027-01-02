@@ -1,6 +1,6 @@
 import s from "./page.module.css";
 
-export type ActivityFilter = "all" | "issues" | "writing";
+export type ActivityFilter = "all" | "issues" | "writing" | "research";
 export type TrialCounts = {
   pending: number;
   oldest_seconds: number | null;
@@ -14,6 +14,10 @@ export type TrialCounts = {
   created_hour: number;
   finished_hour: number;
   writing_pending: number;
+  searches: number;
+  cached: number;
+  blocked: number;
+  deferred: number;
   backlog: {
     trigger_kind: string;
     kind: string | null;
@@ -37,7 +41,8 @@ const stages: Record<string, string> = {
   inbox: "Incoming information",
   clock: "Scheduled check",
   change: "Subject update",
-  discovery: "News review",
+  discovery: "Review findings",
+  investigation: "Review private sources",
   manual: "Requested review",
   correction: "Correction",
   write: "Preparation",
@@ -59,6 +64,9 @@ const outcomes: Record<string, string> = {
   duplicate_or_wrong_target: "Duplicate or mismatched update",
   superseded: "Evidence changed",
   skipped: "No longer eligible",
+  missing_deliverable: "No usable work produced",
+  missing_research_basis: "Missing source or connection to your work",
+  wrong_task_target: "Task or owner mismatch",
 };
 
 function age(seconds: number) {
@@ -133,6 +141,11 @@ export function TrialProgress({
         {written > 0 && (
           <button onClick={() => inspect("writing")}>See preparation reviews</button>
         )}
+      </details>
+      <details>
+        <summary>Research · {c.searches} searches · {c.cached} reused</summary>
+        <p>{c.blocked} skipped after review · {c.deferred} postponed by the daily allowance</p>
+        <button onClick={() => inspect("research")}>See searches and findings</button>
       </details>
     </div>
   );

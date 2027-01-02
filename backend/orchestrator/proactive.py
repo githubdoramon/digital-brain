@@ -96,6 +96,12 @@ def reconcile(cur, tid, records):
         (tid, [r["id"] for r in records]),
     )
     suspended = cur.rowcount
+    if suspended:
+        cur.execute(
+            """UPDATE proactive_work w SET status='proposed',search_at=NULL,version=w.version+1
+            FROM proactive_subjects s WHERE w.trial_id=%s AND w.trial_id=s.trial_id AND w.ref=s.ref
+            AND NOT s.active AND NOT w.withheld AND w.status='approved'""", (tid,),
+        )
     cur.execute(
         """UPDATE project_brief_trials SET state=state||jsonb_build_object('captured',now()) WHERE trial_id=%s""",
         (tid,),
@@ -116,15 +122,17 @@ def reconcile(cur, tid, records):
 def local_news(cur, tid):
     """Reuse the owner's already ingested public news before requesting new searches."""
     cur.execute(
-        """SELECT ref,body FROM proactive_work w JOIN proactive_subjects s USING(trial_id,ref)
-      WHERE trial_id=%s AND NOT w.withheld AND active AND NOT note?'paused' AND kind='monitor' AND status IN ('approved','proposed')
-      UNION SELECT ref,record->>'title' FROM proactive_subjects WHERE trial_id=%s AND active
+        """SELECT ref,body,w.id::text AS label,w.presentation,w.title,w.basis,w.input_refs,w.model_calls
+      FROM proactive_work w JOIN proactive_subjects s USING(trial_id,ref)
+      WHERE trial_id=%s AND NOT w.withheld AND active AND NOT note?'paused' AND kind='monitor' AND status='approved'
+      UNION ALL SELECT ref,record->>'title',ref,NULL,NULL,NULL,NULL,NULL FROM proactive_subjects WHERE trial_id=%s AND active
         AND NOT note?'paused' AND record->>'kind'='topic'""",
         (tid, tid),
     )
+    watches = {x["label"]: x for x in cur.fetchall()}
     topics = [
-        {"label": x["ref"], "keywords": [x["body"], *sorted(evidence.words(x["body"]))]}
-        for x in cur.fetchall()
+        {"label": key, "keywords": [x["body"], *sorted(evidence.words(x["body"]))]}
+        for key, x in watches.items()
     ]
     if not topics:
         return 0
@@ -138,18 +146,30 @@ def local_news(cur, tid):
     for article in cur.fetchall():
         if not (article["url"] or "").startswith(("https://", "http://")):
             continue
-        for ref in news_feeds._match_topics(article, topics):
+        for key in news_feeds._match_topics(article, topics):
+            watch = watches[key]
+            ref = watch["ref"]
             story = {
                 "url": article["url"],
                 "title": article["title"],
                 "text": article["summary"],
                 "date": article["date"],
             }
+            payload = {"stories": [story]}
+            if watch["presentation"] is not None:
+                info = watch["presentation"]
+                payload["investigation"] = {
+                    "id": key, "generation": info.get("generation", ""), "kind": "monitor",
+                    "purpose": info.get("purpose") or watch["title"],
+                    "query": watch["body"], "basis": watch["basis"],
+                }
             cur.execute(
-                """INSERT INTO proactive_jobs(trial_id,ref,trigger_kind,payload)
-                SELECT %s,%s,'discovery',%s WHERE NOT EXISTS(SELECT FROM proactive_jobs
-                WHERE trial_id=%s AND ref=%s AND trigger_kind='discovery' AND payload->'stories' @> %s)""",
-                (tid, ref, Jsonb({"stories": [story]}), tid, ref, Jsonb([{"url": article["url"]}])),
+                """INSERT INTO proactive_jobs(trial_id,ref,trigger_kind,payload,input_refs,model_calls)
+                SELECT %s,%s,'discovery',%s,%s,%s WHERE NOT EXISTS(SELECT FROM proactive_jobs
+                WHERE trial_id=%s AND ref=%s AND trigger_kind='discovery' AND payload->'stories' @> %s
+                  AND coalesce(payload#>>'{investigation,id}',ref)=%s)""",
+                (tid, ref, Jsonb(payload), watch["input_refs"], Jsonb(watch["model_calls"] or []),
+                 tid, ref, Jsonb([{"url": article["url"]}]), key),
             )
             count += cur.rowcount
     return count
@@ -221,6 +241,7 @@ def summary(cur, tid):
             finished_at IS NULL AND attempts>0 AS retrying, result->>'route' AS route,
             CASE WHEN attempts>0 THEN result->>'stage' END AS stage,
             CASE WHEN result?'error' AND NOT result?'retried' THEN result->>'error' END AS error,
+            CASE WHEN trigger_kind='search' AND finished_at IS NOT NULL THEN result->>'outcome' END AS research,
             CASE WHEN trigger_kind='write' AND finished_at IS NOT NULL THEN
               CASE WHEN result?'error' THEN 'failed' WHEN result->>'saved'='true' THEN 'saved'
                    ELSE coalesce(result->>'outcome','skipped') END END AS outcome
@@ -249,6 +270,10 @@ def summary(cur, tid):
           count(*) FILTER(WHERE created_at>=now()-interval '1 hour') created_hour,
           count(*) FILTER(WHERE finished_at>=now()-interval '1 hour') finished_hour,
           count(*) FILTER(WHERE trigger_kind='write' AND finished_at IS NULL) writing_pending,
+          count(*) FILTER(WHERE research='searched') searches,
+          count(*) FILTER(WHERE research='blocked') blocked,
+          count(*) FILTER(WHERE research='cached') cached,
+          count(*) FILTER(WHERE research='budget') deferred,
           (SELECT count(*) FROM proactive_work WHERE trial_id=%s AND withheld) withheld,
           (SELECT count(*) FROM inbox WHERE outcome IS NULL) inbox,
           (SELECT count(*) FROM inbox WHERE outcome='failed') inbox_failed,
@@ -383,6 +408,7 @@ def _page(cur, tid, row, before, ref, offset, search, activity="all"):
         WHERE j.trial_id=%s AND NOT j.withheld AND (%s::bigint IS NULL OR j.id<%s) AND (%s::text IS NULL OR j.ref=%s)
         AND (j.finished_at IS NOT NULL OR j.attempts>0)
         AND CASE %s WHEN 'writing' THEN j.trigger_kind='write'
+          WHEN 'research' THEN j.trigger_kind IN ('search','discovery','investigation')
           WHEN 'issues' THEN j.result?'error' AND NOT j.result?'retried'
           ELSE true END ORDER BY j.id DESC LIMIT 41""",
         (tid, before, before, ref, ref, activity),
@@ -583,22 +609,24 @@ def change(owner, tid, cmd):
             status = w["status"]
             body = w["body"]
             pinned = w["pinned"]
+            if w["kind"] in {"monitor", "research"} and action not in {"redirect", "dismissed"}:
+                raise HTTPException(422, "Choose a search action.")
             if action == "checklist":
                 if not request_checklist(cur, tid, w):
                     return {"ok": True}
-            elif action == "approve":
+            elif action == "redirect":
                 cur.execute(
                     """SELECT 1 FROM proactive_subjects WHERE trial_id=%s AND ref=%s AND active AND NOT note?'paused'""",
                     (tid, w["ref"]),
                 )
                 if not cur.fetchone():
-                    raise HTTPException(409, "Resume this subject before approving a search.")
+                    raise HTTPException(409, "Resume this subject before changing a search.")
                 if (
-                    status != "proposed"
+                    status not in {"proposed", "approved", "blocked", "searched"}
                     or w["kind"] not in {"monitor", "research"}
                     or not 1 <= len(cmd.text.strip()) <= 180
                 ):
-                    raise HTTPException(422, "Review the proposed search first.")
+                    raise HTTPException(422, "Choose an active search and enter public terms.")
                 status = "approved"
                 body = cmd.text.strip()
             elif action == "edit":
@@ -616,7 +644,9 @@ def change(owner, tid, cmd):
             if action != "checklist":
                 cur.execute(
                     """UPDATE proactive_work SET body=%s,status=%s,pinned=%s,version=version+1,
-                    presentation=CASE WHEN %s THEN '{}' ELSE presentation END,
+                    presentation=CASE WHEN %s THEN '{}' WHEN %s THEN
+                       (presentation-'last_run')||jsonb_build_object('generation',version::text) ELSE presentation END,
+                    seen=CASE WHEN %s THEN '{}' ELSE seen END,
                     updated_at=now(),search_at=CASE WHEN %s THEN now() WHEN %s THEN search_at END
                     WHERE trial_id=%s AND id=%s""",
                     (
@@ -624,7 +654,9 @@ def change(owner, tid, cmd):
                         status,
                         pinned,
                         action == "edit",
-                        action == "approve",
+                        action == "redirect",
+                        action == "redirect" and body != w["body"],
+                        action == "redirect",
                         status == "approved",
                         tid,
                         cmd.work,
@@ -634,7 +666,7 @@ def change(owner, tid, cmd):
             "UPDATE project_brief_trials SET version=version+1,retry_at=now() WHERE trial_id=%s",
             (tid,),
         )
-    if action in {"checklist", "useful", "dismissed", "edit", "pin", "approve"}:
+    if action in {"checklist", "useful", "dismissed", "edit", "pin", "redirect"}:
         signals = w["presentation"].get("decisions", {})
         logger.info(
             "[work_decision] stage=feedback action=%s kind=%s pinned_before=%s intake=%s candidate=%s",

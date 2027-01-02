@@ -278,3 +278,25 @@ def test_activity_export_preserves_private_routing_comparison_only():
         "axes": {"routing": "skip"}, "scores": {"routing": 0.90001}, "route_reason": "shadow",
     }
     assert shown["routing_outcome"] == "proposed" and "private" not in json.dumps(case)
+
+
+def test_preparation_diagnostics_export_without_raw_search_records():
+    run = {"guard": "public_gap", "found": 2, "pages": 1, "outcome": "searched"}
+    case = routes.feedback.analysis_case({
+        "kind": "work", "original": {
+            "presentation": {"last_run": run, "purpose": "Compare options", "focus": "private focus"},
+            "basis": ["private evidence"],
+        },
+        "changes": {"body": "new public query"}, "reason": "wrong_research", "review": None,
+    })
+    assert case["original"] == {"last_run": run, "purpose": "Compare options", "decisions": {}}
+    assert case["changes"]["body"] == "new public query"
+    assert "private" not in json.dumps(case)
+    activity = routes.feedback.analysis_case({
+        "kind": "activity", "original": {"result": {
+            **run, "stories": [{"page": "private page"}], "cache_key": "private key",
+            "attempt_history": [{"outcome": "missing_deliverable"}],
+        }}, "changes": {}, "review": None,
+    })
+    assert activity["original"]["pages"] == 1 and activity["original"]["attempt_history"]
+    assert "private" not in json.dumps(activity)

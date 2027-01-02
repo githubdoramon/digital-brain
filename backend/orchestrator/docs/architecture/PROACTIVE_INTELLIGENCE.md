@@ -23,7 +23,7 @@ draft or a decision when the action itself is outside granted authority.
 ## Proactive web trial
 
 [Proactive Brain](PROACTIVE_TRIAL.md) connects private continuous attention,
-scheduled preparation, evidence changes and opt-in research. The existing live
+scheduled preparation, evidence changes and automatic public research. The existing live
 intelligence worker remains independent.
 
 ## Shared evidence and decisions

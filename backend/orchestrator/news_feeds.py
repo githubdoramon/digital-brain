@@ -532,7 +532,7 @@ def _search_tavily_key(query: str, api_key: str, max_results: int, *, trial_topi
         "max_results": max(1, min(max_results, 10)),
         "search_depth": "basic",
         "include_answer": False,
-        "include_raw_content": False,
+        "include_raw_content": bool(trial_topic),
     }
 
     if trial_topic:
@@ -654,6 +654,7 @@ def _search_tavily_key(query: str, api_key: str, max_results: int, *, trial_topi
                 "summary": str(item.get("content") or item.get("snippet") or "").strip(),
                 "source": source,
                 "provider": "tavily",
+                **({"page": str(item.get("raw_content") or "")[:3000]} if trial_topic else {}),
                 "published_at": item.get("published_date"),
                 "topic_matches": [],
             }
@@ -1105,7 +1106,7 @@ def _clean_html(text: str) -> str:
     return cleaned.strip()
 
 def trial_search(query, *, monitor):
-    """Only controller-approved queries. No shared topic, mention or cluster writes."""
+    """Only controller-screened public queries. No shared topic, mention or cluster writes."""
     keys = _tavily_keys()
     if not keys:
         raise RuntimeError("Missing search configuration")

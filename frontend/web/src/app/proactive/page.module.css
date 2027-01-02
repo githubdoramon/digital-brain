@@ -166,9 +166,6 @@
   max-height: 30rem;
   overflow: auto;
 }
-.prose {
-  overflow-x: auto;
-}
 .page [role="alert"] {
   color: #932f25;
 }
@@ -195,6 +192,22 @@
   white-space: normal;
   overflow-wrap: anywhere;
   font-size: 0.88rem;
+}
+.work .prose {
+  max-width: 100%;
+  overflow-x: auto;
+}
+.work .prose table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.94rem;
+}
+.work .prose :is(td, th) {
+  padding: 0.5rem;
+  min-width: 8rem;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
 }
 .work .prose :is(h1, h2, h3, h4, h5, h6) {
   font-weight: 600;

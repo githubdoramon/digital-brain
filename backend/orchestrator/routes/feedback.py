@@ -38,6 +38,10 @@ class Submit(BaseModel):
         "wrong_voice",
         "timing",
         "too_verbose",
+        "unfinished",
+        "wrong_research",
+        "monitor_noise",
+        "missed_context",
         "irrelevant",
         "missed",
         "other",
@@ -114,7 +118,7 @@ def filters(view, source):
     where = {
         "all": "true",
         "notes": (
-            "(reason<>'' OR note<>'' OR expected<>'' OR action IN ('edit','correct') "
+            "(reason<>'' OR note<>'' OR expected<>'' OR action IN ('edit','correct','redirect') "
             "OR coalesce(review->>'note','')<>'' OR coalesce(review->>'expected','')<>'')"
         ),
         "selected": "review->>'selected'='true'",

@@ -4,8 +4,8 @@ Open **Proactive Brain** at `/proactive`. Stop any previous project trial first.
 Start once per owner, in the browser timezone, and close the page. The existing
 project brief worker services the trial. A stopped trial retains its private history
 until deleted. Stopping invalidates the lease. A request already in flight can
-finish but cannot publish. Apply migrations through 0158. Keep the current trial
-running. The migration requeues active jobs that failed the old trial-wide
+finish but cannot publish. Apply migrations through 0159. Keep the current trial
+running. Migration 0158 requeues active jobs that failed the old trial-wide
 readability check. Unrelated failures retain their existing retry state.
 
 ## Durable flow
@@ -42,22 +42,64 @@ readability check. Unrelated failures retain their existing retry state.
 4. The next review follows the model's suggested delay or defaults to a day
    for dated items and a week otherwise. Dated reviews also consider the
    48-hour and 4-hour preparation windows. The worker prioritizes refreshing,
-   writing, manual reviews, approved research and due retries. Arrivals
+   writing, manual reviews, automatic research and due retries. Arrivals
    and changes take priority over first reviews and periodic checks, even
    after a long backlog. When both queues have work, four completed current
    reviews reserve a turn for background work. The counter belongs to the
    trial and survives restarts. A deferred call consumes no turn.
-5. The trial matches existing owner-scoped news from the last two days to
-   topics and monitoring ideas locally. **Research** lets the owner edit the
-   exact public Tavily query. Only approval schedules external searches.
-   Research runs once and monitoring repeats every 12 hours. The provider
-   receives the approved query and normal API parameters. The worker uses
-   up to five results, suppresses repeated discovery fingerprints and
-   assesses snippets against private evidence. Search results are untrusted.
-   The configured model gateways receive private context as in brief reviews.
-   Pausing a subject requires reapproval of its searches.
+5. A plan can update the worknote, request distinct private deliverables,
+   propose an owner task change and identify a public information gap. The
+   model supplies private retrieval terms separately from any public query.
+   Before writing or checking a query the worker searches active subjects,
+   indexed messages and recent event, chat and document revisions. It checks
+   current readable sources and respects exclusions. Proposals supply context
+   only. This is bounded retrieval. Missing hits cannot prove an issue is open.
+
+## Research and monitoring
+
+- New research runs automatically. The trial continues while the page is
+  closed. **Research** shows the purpose, query, last result and next check.
+  Change a query to redirect the search or dismiss it to stop. Changing it
+  invalidates queued findings and drafts from its previous generation. Old
+  unapproved proposals and searches paused with a subject stay paused until
+  restarted. No external message, live task, calendar or project edit follows.
+- A separate model pass checks the exact query with the private evidence and
+  current owner correction. The controller rejects malformed terms, owner
+  names and long numeric strings. Only a public information gap can proceed.
+  The check is probabilistic. Review skipped or inappropriate searches in
+  Activity. If the private records already answer a one-time question,
+  the worker reviews those records for useful work without a web request.
+- Tavily receives the screened terms and ordinary search parameters. The
+  configured private model gateways receive the context. The worker inspects
+  up to five results with snippets and, when available, up to 2,600 characters
+  of page content each. It does not navigate returned links. A finding cannot
+  request another search. The assessment and resulting artifact must cite
+  a current public finding and the exact private subject. Without a material
+  result the worker can stay quiet.
+- Monitors check public web pages or news every 12 hours. The worker also
+  matches existing owner-scoped news from the last two days locally. News
+  fingerprints suppress repeated stories. Web monitors compare returned
+  excerpts so an updated page at the same URL can trigger review. This is
+  polling of search results, with no guarantee of full site coverage.
+- Complete results for the same normalized query and channel can be reused
+  within the trial for six hours. The controller reserves a search in a short
+  transaction before dispatch. `PROACTIVE_SEARCHES_PER_DAY` defaults to 100
+  per trial per UTC day. Zero disables new dispatches. Failed dispatches
+  count. HTTP retries and key rotation are part of one dispatch. Deferred
+  jobs become eligible at the next UTC midnight. Terminal monitor failures
+  retain a future check. Search and inference run outside transactions.
 
 ## What reaches the owner
+
+- **Prepared** holds copyable work such as prompts, comparisons, checklists,
+  briefs and first-person drafts. **Decisions** requires an unresolved owner
+  choice, alternatives and a recommendation. **Task proposals** holds only
+  trial copies. An update must cite one owner-assigned task. The worker
+  never calls the live proposal, todo, calendar or messaging write paths.
+  Summary-only suggestions and promises to prepare something do not qualify.
+  If a draft lacks the deliverable or its public and private support, the writer
+  gets one repair within the same two-attempt limit. The reviewer must find
+  usable work. A suggested next step alone is insufficient.
 
 - The writer can decline an opportunity. It receives the owner's contact name
   and aliases, task assignment, source direction, corrections and existing
@@ -141,6 +183,20 @@ python3 backend/orchestrator/scripts/intake_report.py /path/to/system-logs.txt
   Candidate duplicate suppression keeps its independent 0.95 threshold.
 
 ## Evaluation and recovery
+
+- Use **Activity → Searches and findings** to inspect actual queries, guards,
+  source excerpts, relevance and the research goal. **Preparation reviews**
+  shows attempts, reviewer explanations, missing evidence and kept work.
+  Use **Give feedback** on any result, including withheld suggestions in
+  Activity, or report a miss from the feedback inbox. Evaluate whether the
+  actual deliverable saved work and compare that with skipped work and
+  unnecessary interruptions. Counting published cards alone misses both.
+- System logs use `[proactive]` stages `investigate`, `research` and
+  `discovery` for context counts, partial reads, disclosure decisions,
+  pages, new hits, cache and budget outcomes, and follow-on work. Use
+  `[work_decision]` stages `repair` and `publish` to see the form, attempts,
+  research involvement and saved outcome. Query text, evidence, page content
+  and reviewer explanations belong only in the private trial and feedback.
 
 - Listing and viewing a trial use read-only repeatable-read snapshots.
   A denied input or subject discards the snapshot and triggers a new check

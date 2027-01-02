@@ -246,7 +246,7 @@ def analysis_case(row):
     shown = fields(original, "kind title body status pinned correction trigger_kind reason")
     if row["kind"] == "work":
         presentation = original.get("presentation") or {}
-        shown.update(fields(presentation, "summary form recipients"))
+        shown.update(fields(presentation, "summary form recipients purpose channel research last_run investigation_counts attempt_history reviewer"))
         decisions = presentation.get("decisions") or {}
         shown["decisions"] = {
             k: work_decisions.signal(decisions[k]) for k in ("intake", "candidate") if decisions.get(k)
@@ -258,14 +258,15 @@ def analysis_case(row):
         result = original.get("result") or {}
         shown.update(fields(
             result, "title reason outcome owner value resolution note text saved route error "
-            "writer_form decline_reason contribution",
+            "writer_form decline_reason contribution purpose query research channel guard pages received found "
+            "investigation_counts attempt_history reviewer elapsed_ms",
         ))
         if "intake_threshold" in result:
             shown["decisions"] = {"intake": work_decisions.signal(result)}
             shown.update(fields(result, "routing_outcome intake_threshold"))
         shown.update(fields(result.get("presentation") or {}, "summary form recipients"))
         shown["actions"] = [
-            fields(action, "action title purpose query") for action in result.get("actions") or []
+            fields(action, "action title purpose query saved") for action in result.get("actions") or []
         ]
     elif row["kind"] in PROPOSALS:
         shown.update(fields(

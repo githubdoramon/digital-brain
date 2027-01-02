@@ -303,7 +303,7 @@ def verdict(**fields):
                 "actor": "owner",
                 "audience": "other",
                 "voice": "owner",
-                "contribution": "new_step",
+                "contribution": "usable_preparation",
                 "outcome": "new",
                 "existing": None,
                 "evidence": [0],
@@ -359,7 +359,7 @@ def test_review_withholds_work(monkeypatch, overrides, code):
         ({"text": "a" * 501}, {}),
         ({}, {"owner_names": []}),
         ({}, {"requested_checklist": True}),
-        ({"form": "summary", "recipients": []}, {}),
+        ({"form": "brief", "recipients": ["Alex"]}, {}),
         ({"form": "quiet"}, {}),
     ],
 )
@@ -381,15 +381,15 @@ def test_first_person_message_with_separate_evidence(monkeypatch):
 
 def test_private_advice_has_private_audience_and_voice(monkeypatch, caplog):
     caplog.set_level("INFO")
-    draft = candidate(form="summary", text="", recipients=[], summary="Compare PRIVATE-OPTIONS.")
+    draft = candidate(form="brief", text="Use B. It is the only one with access.", recipients=[], summary="Compare PRIVATE-OPTIONS.")
     review = verdict(audience="private", voice="private", contribution="usable_preparation")
     monkeypatch.setattr(model, "muse", Mock(side_effect=[draft, review]))
     result = model.write(writing())
-    assert result["text"] == draft.summary
-    assert result["writer_form"] == "summary"
+    assert result["text"] == draft.text
+    assert result["writer_form"] == "brief"
     assert result["reviewer"]["voice"] == "private"
-    assert "stage=writer form=summary" in caplog.text
-    assert "stage=review form=summary actor=owner audience=private voice=private" in caplog.text
+    assert "stage=writer form=brief" in caplog.text
+    assert "stage=review form=brief actor=owner audience=private voice=private" in caplog.text
     assert "PRIVATE-OPTIONS" not in caplog.text
 
 
@@ -450,14 +450,14 @@ def test_exact_outgoing_copy_blocked_before_semantic_review(monkeypatch):
     writer.assert_called_once()
 
 
-@pytest.mark.parametrize("form", ["summary", "message"])
+@pytest.mark.parametrize("form", ["brief", "message"])
 def test_same_content_as_citation_is_quiet_without_delivery_metadata(monkeypatch, form):
     body = "Which entrance is accessible?"
     draft = candidate(
         form=form,
-        summary=body,
-        recipients=[] if form == "summary" else ["Alex"],
-        text="" if form == "summary" else body,
+        summary="Access details",
+        recipients=[] if form == "brief" else ["Alex"],
+        text=body,
     )
     writer = Mock(return_value=draft)
     monkeypatch.setattr(model, "muse", writer)
@@ -757,10 +757,10 @@ def test_screen_retains_related_context_for_each_subject(monkeypatch):
     vote.assert_called_once()
 
 
-@pytest.mark.parametrize("form", ["summary", "brief"])
+@pytest.mark.parametrize("form", ["prompt", "brief"])
 def test_writer_preserves_complete_long_content_and_keeps_controller_limits(monkeypatch, form):
     summary = "Choose the later slot. " + "This is a longer observation. " * 22 + "Confirm it."
-    body = "" if form == "summary" else "An entire section. " * 300 + "The final sentence."
+    body = "An entire section. " * 300 + "The final sentence."
     draft = candidate(form=form, summary=summary, text=body, recipients=[])
     review = verdict(audience="private", voice="private", contribution="usable_preparation")
     offline = Mock(side_effect=[draft.model_dump(), review.model_dump()])
@@ -774,6 +774,7 @@ def test_writer_preserves_complete_long_content_and_keeps_controller_limits(monk
     properties = opts["response_format"]["json_schema"]["schema"]["properties"]
     assert all("maxLength" not in properties[k] for k in ("title", "text", "summary"))
     assert properties["recipients"]["maxItems"] == 8
+    assert set(properties["form"]["enum"]) == {"quiet", "brief", "checklist", "message", "prompt"}
     assert opts["max_tokens"] == 8192
     assert opts["system_prompt"].startswith(model.WRITE)
 
@@ -843,3 +844,233 @@ def test_changed_batch_context_does_not_grade_a_stale_vote(monkeypatch):
     arg["work"].append({"title": "New preparation"})
     result = worker.run({}, job)
     assert result["route"] == "smart" and "intake_threshold" not in result
+
+
+def work_request(action="prepare", **kw):
+    return writing(opportunity={"action": action, "target": None, "purpose": "Produce a prompt"}, **kw)
+
+
+def private_verdict(**kw):
+    return verdict(voice="private", audience="private", contribution="usable_preparation", **kw)
+
+
+def test_an_offer_is_repaired_into_copyable_work(monkeypatch, caplog):
+    caplog.set_level("INFO")
+    offer = candidate(form="offer_checklist", recipients=[], text="")
+    ready = candidate(form="prompt", recipients=[], text="PRIVATE: compare A and B against the stated requirements.")
+    smart = Mock(side_effect=[offer, ready, private_verdict()])
+    monkeypatch.setattr(model, "muse", smart)
+    result = model.write(work_request())
+    assert result["text"] == ready.text
+    assert result["attempt_history"] == [
+        {"form": "offer_checklist", "outcome": "missing_deliverable"},
+        {"form": "prompt", "outcome": "new"},
+    ]
+    assert "revision" in smart.call_args_list[1].args[2]
+    assert "stage=repair" in caplog.text and "PRIVATE" not in caplog.text
+
+
+def test_reviewer_does_not_pass_task_disguised_as_preparation(monkeypatch):
+    draft = candidate(form="brief", recipients=[], text="Make a comparison.")
+    review = verdict(audience="private", voice="private", contribution="new_step")
+    smart = Mock(side_effect=[draft, review, draft, review])
+    monkeypatch.setattr(model, "muse", smart)
+    result = model.write(work_request())
+    assert result["outcome"] == "missing_deliverable" and result["saved"] is False
+    assert smart.call_count == 4
+
+
+@pytest.mark.parametrize("action,form", [("task", "task_update"), ("decision", "decision")])
+def test_private_task_or_decision_requires_a_complete_distinct_card(monkeypatch, action, form):
+    draft = candidate(form=form, text="Use option B because it fits the approved size.", recipients=[])
+    task = {"kind": "task", "subject": "task:x", "assignee": "owner"}
+    monkeypatch.setattr(model, "muse", Mock(side_effect=[draft, private_verdict()]))
+    result = model.write(work_request(action, evidence=[task]))
+    assert result["presentation"]["form"] == form and result["basis"] == [task]
+    if action == "task":
+        task["assignee"] = "other"
+        assert model.evaluate_draft(work_request(action, evidence=[task]), draft, False)["outcome"] == "wrong_task_target"
+
+
+def search_arg(**kw):
+    return {
+        "body": "Public release changes", "owner_names": ["Sample Owner"],
+        "purpose": "PRIVATE upgrade analysis", "correction": "", "now": "2027-01-03",
+        "kind": "research", "seen": [], "packets": [], "investigation_counts": {},
+        "evidence": [{"subject": "project:test"}], **kw,
+    }
+
+
+@pytest.mark.parametrize("query", [
+    "private@example.invalid", "Sample Owner", "https://example.invalid/path?secret=123",
+    "phone 1234567890", "＋12345678900", "city\naddress", "ＰＲＩＶＡＴＥ＠example.invalid",
+])
+def test_unsafe_queries_never_leave_the_controller(monkeypatch, query):
+    monkeypatch.setattr(model, "muse", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(news_feeds, "trial_search", Mock(side_effect=AssertionError))
+    result = worker.search_public({}, search_arg(body=query))
+    assert result["guard"] == "private" and result["outcome"] == "blocked"
+
+
+@pytest.mark.parametrize("reason", ["private", "unsupported_location", "uncertain", "inactive_dependency", "already_answered"])
+def test_failed_disclosure_check_never_dispatches(monkeypatch, reason):
+    monkeypatch.setattr(model, "muse", Mock(return_value=worker.research.SearchCheck(verdict=reason)))
+    monkeypatch.setattr(news_feeds, "trial_search", Mock(side_effect=AssertionError))
+    result = worker.search_public({}, search_arg())
+    assert result["outcome"] == "blocked" and result["guard"] == reason
+
+
+@pytest.mark.parametrize("mode", ["reserved", "cached", "budget", "changed"])
+def test_search_validates_lease_reserves_and_releases_before_io(monkeypatch, mode, caplog):
+    from contextlib import contextmanager
+
+    caplog.set_level("INFO")
+    open_db = False
+
+    @contextmanager
+    def session(owner):
+        nonlocal open_db
+        assert owner == "owner"
+        open_db = True
+        yield Mock()
+        open_db = False
+
+    def send(query, *, monitor):
+        assert not open_db and not monitor and query == "Public release changes"
+        return [{"url": "https://example.invalid", "title": "Release", "summary": "New",
+                 "page": "Private marker " * 300}]
+
+    monkeypatch.setattr(model, "muse", Mock(return_value=worker.research.SearchCheck(verdict="public_gap")))
+    monkeypatch.setattr(worker.store, "session", session)
+    monkeypatch.setattr(worker, "locked", Mock(return_value={"version": 1 if mode == "changed" else 2}))
+    hit = {"url": "https://example.invalid", "title": "Release", "text": "New"}
+    reserve = Mock(return_value=(mode, [hit] if mode == "cached" else None))
+    monkeypatch.setattr(worker.research, "reserve", reserve)
+    provider = Mock(side_effect=send)
+    monkeypatch.setattr(news_feeds, "trial_search", provider)
+    result = worker.search_public({"trial_id": 1, "version": 2, "owner_email": "owner"}, search_arg())
+    assert result["outcome"] == {"reserved": "searched", "changed": "superseded"}.get(mode, mode)
+    assert provider.call_count == (mode == "reserved")
+    assert reserve.call_count == (mode != "changed")
+    if mode == "reserved":
+        assert len(result["stories"][0]["page"]) == 2600
+    assert "PRIVATE" not in caplog.text and "Private marker" not in caplog.text
+
+
+def test_monitor_web_tracks_changed_content_at_same_url(monkeypatch):
+    article = {"title": "Stable", "url": "https://example.invalid", "page": "First", "summary": "Stable"}
+    provider = Mock(return_value=[article])
+    monkeypatch.setattr(news_feeds, "trial_search", provider)
+    request = search_arg(kind="monitor", presentation={"channel": "web"})
+    first = worker.discover(request)
+    provider.assert_called_once_with(request["body"], monitor=False)
+    request["seen"] = first["keys"]
+    assert not worker.discover(request)["stories"]
+    article["page"] = "Second"
+    assert worker.discover(request)["found"] == 1
+
+
+@pytest.mark.parametrize("internal", [False, True])
+def test_findings_carry_the_goal_and_calls_without_chaining_searches(monkeypatch, internal):
+    cur = Mock()
+    row = {"kind": "research", "basis": [{"subject": "project:x"}], "presentation": {}}
+    cur.fetchone.return_value = row
+    job = {"trial_id": 1, "payload": {"id": "a", "version": 1}, "ref": "project:x",
+           "input_refs": ["task:a"], "model_calls": [{"stage": "manual"}, {"stage": "search"}]}
+    stories = [] if internal else [{"url": "https://example.invalid", "title": "Release"}]
+    result = {"guard": "already_answered" if internal else "public_gap",
+              "outcome": "blocked" if internal else "searched", "stories": stories,
+              "purpose": "Compare options", "query": "release"}
+    enqueue = Mock()
+    monkeypatch.setattr(worker.store, "enqueue", enqueue)
+    worker.save_search(cur, job, result)
+    _, _, ref, kind, payload = enqueue.call_args.args
+    assert payload["investigation"]["purpose"] == "Compare options"
+    assert enqueue.call_args.kwargs == {"input_refs": ["task:a"], "calls": job["model_calls"]}
+    assert kind == ("investigation" if internal else "discovery")
+    evidence = [*row["basis"], *[dict(x, discovery=True) for x in stories]]
+    actions = [
+        model.Opportunity(action=action, title="analysis", purpose="produce brief",
+                          target=None, links=[], evidence=[0], query=query)
+        for action, query in [("monitor", "additional search"), ("prepare", "")]
+    ]
+    indexes = list(range(len(evidence)))
+    plan = assessment(evidence=indexes, opportunities=actions)
+    draft = candidate(form="brief", text="Use the new supported option.", recipients=[], evidence=indexes)
+    monkeypatch.setattr(model, "muse", Mock(side_effect=[plan, draft, private_verdict()]))
+    request = {"trigger": kind, "subject": ref, "work": [], "evidence": evidence}
+    op, = model.assess(request, force=True)["actions"]
+    assert op["action"] == "prepare" and op["basis"] == evidence
+    assert model.write({**request, "opportunity": op})["text"] == draft.text
+
+
+def test_no_public_claim_without_public_and_private_citations(monkeypatch):
+    draft = candidate(form="brief", text="Adopt the new option.", recipients=[], evidence=[0])
+    monkeypatch.setattr(model, "muse", Mock(return_value=draft))
+    result = model.write(work_request(trigger="discovery", subject="project:x", evidence=[
+        {"subject": "project:x"}, {"url": "https://example.invalid", "discovery": True},
+    ]))
+    assert result["outcome"] == "missing_research_basis" and not result["saved"]
+
+
+def test_stopped_or_redirected_research_cannot_publish_a_stale_result(monkeypatch):
+    cur, enqueue = Mock(), Mock()
+    cur.fetchone.return_value = None
+    monkeypatch.setattr(worker.store, "enqueue", enqueue)
+    job = {"trial_id": 1, "payload": {"id": "a", "version": 1}, "ref": "project:x",
+           "input_refs": [], "model_calls": []}
+    result = worker.save_search(cur, job, {
+        "guard": "public_gap", "outcome": "searched", "stories": [{"text": "old"}],
+    })
+    sql, args = cur.execute.call_args.args
+    assert "AND version=%s AND status='approved' AND NOT withheld" in sql and args[-1] == 1
+    assert result["outcome"] == "superseded"
+    enqueue.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["discovery", "write"])
+def test_query_change_invalidates_pending_discovery_and_derivative_writes(monkeypatch, kind):
+    cur = Mock()
+    cur.fetchone.side_effect = [{"active": True, "note": {}}, None]
+    monkeypatch.setattr(worker.store, "session", Mock(return_value=nullcontext(cur)))
+    monkeypatch.setattr(worker.store, "visible", Mock())
+    monkeypatch.setattr(worker, "current_job", Mock(return_value=True))
+    origin = {"investigation": {"id": "a", "generation": "2"}}
+    payload = origin if kind == "discovery" else {"request": origin}
+    trial = {"trial_id": 1, "owner_email": "owner"}
+    job = {"ref": "project:x", "trigger_kind": kind, "payload": payload}
+    assert worker.load(trial, job) is None
+    sql, args = cur.execute.call_args.args
+    assert "generation" in sql and args[-1] == "2"
+
+
+def test_research_allowance_default_and_override(monkeypatch):
+    monkeypatch.delenv("PROACTIVE_SEARCHES_PER_DAY", raising=False)
+    assert worker.research.allowance() == 100
+    monkeypatch.setenv("PROACTIVE_SEARCHES_PER_DAY", "20")
+    assert worker.research.allowance() == 20
+
+
+def test_research_allowance_fails_closed_and_hit_does_not_spend(monkeypatch):
+    cur = Mock()
+    cur.fetchone.return_value = {"stories": []}
+    assert worker.research.reserve(cur, "trial", "key") == ("cached", [])
+    cur.execute.assert_called_once()
+    cur.fetchone.return_value = None
+    cur.rowcount = 0
+    monkeypatch.setenv("PROACTIVE_SEARCHES_PER_DAY", "oops")
+    assert worker.research.reserve(cur, "trial", "key") == ("budget", None)
+    assert cur.execute.call_args.args[1][-1] == 0
+
+
+def test_private_search_reads_page_excerpts_without_forwarding_context(monkeypatch, caplog):
+    caplog.set_level("DEBUG")
+    monkeypatch.setattr(news_feeds, "_tavily_keys", lambda: ["test"])
+    result = {"title": "Release", "url": "https://example.invalid", "raw_content": "PRIVATE marker"}
+    post = Mock(return_value=Mock(status_code=200, json=lambda: {"results": [result]}))
+    monkeypatch.setattr(news_feeds.requests, "post", post)
+    response = worker.discover(search_arg())
+    assert response["pages"] == 1 and response["stories"][0]["page"] == "PRIVATE marker"
+    body = post.call_args.kwargs["json"]
+    assert body["include_raw_content"] is True and "PRIVATE" not in str(body)
+    assert "PRIVATE" not in caplog.text and "Public release changes" not in caplog.text

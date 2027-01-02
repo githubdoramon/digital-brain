@@ -1,4 +1,4 @@
-"""Offline cross-owner, clock, preparation and approval rehearsal on a disposable graph."""
+"""Offline cross-owner, clock, preparation and automatic research rehearsal on a disposable graph."""
 
 from unittest.mock import patch
 
@@ -84,16 +84,16 @@ def exercise_proactive(owner, other):
                 model.Artifact(
                     title="Compare",
                     summary="Compare materials",
-                    form="offer_checklist",
+                    form="brief",
                     recipients=[],
-                    text="",
+                    text="Material A fits the available space.",
                     evidence=[0],
                 ),
                 model.Review(
                     actor="owner",
                     voice="private",
                     audience="private",
-                    contribution="new_step",
+                    contribution="usable_preparation",
                     outcome="new",
                     existing=None,
                     evidence=[0],
@@ -116,6 +116,7 @@ def exercise_proactive(owner, other):
                     evidence=[0],
                 ),
                 plan("monitor"),
+                worker.research.SearchCheck(verdict="public_gap"),
             ]
             assert worker.tick()
             assert worker.tick()
@@ -123,7 +124,14 @@ def exercise_proactive(owner, other):
             assert feed()["counts"]["writing"] == {"saved": 1}
             written = proactive.feed(owner, tid, activity="writing")["history"]
             assert len(written) == 1 and written[0]["result"]["reviewer"]["voice"] == "private"
-            assert card["body"] == "Compare materials" and card["checklist"] == "available"
+            assert card["body"] == "Material A fits the available space."
+            # The legacy offer button must still work on older cards.
+            with proactive.session(owner) as cur:
+                cur.execute(
+                    """UPDATE proactive_work SET presentation=jsonb_set(presentation,'{form}','"offer_checklist"')
+                    WHERE trial_id=%s AND id=%s""", (tid, card["id"]),
+                )
+            assert feed()["work"][0]["checklist"] == "available"
             user = {"email": owner}
             cmd = cases.Submit(kind="work", trial=tid, target=str(card["id"]),
                                version=str(card["version"]), reason="too_verbose")
@@ -240,10 +248,7 @@ def exercise_proactive(owner, other):
                 )
             assert worker.tick()
             w = feed()["work"][0]
-            assert w["status"] == "proposed" and not w["search_at"]
-            change(
-                action="approve", work=w["id"], version=w["version"], text="reviewed public sample"
-            )
+            assert w["status"] == "approved" and w["search_at"]
             with patch.object(
                 worker.news_feeds,
                 "trial_search",
@@ -252,7 +257,7 @@ def exercise_proactive(owner, other):
                 ],
             ) as search:
                 assert worker.tick()
-                search.assert_called_once_with("reviewed public sample", monitor=True)
+                search.assert_called_once_with("public sample", monitor=True)
             assert feed()["work"][0]["search_at"]
             muse.side_effect = [
                 model.Assessment(

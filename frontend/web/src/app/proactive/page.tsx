@@ -34,6 +34,7 @@ type Evidence = {
   title?: string;
   kind?: string;
   url?: string;
+  page?: string;
   ref?: string;
   day?: string;
   state?: string;
@@ -62,7 +63,17 @@ type Work = {
   pinned: boolean;
   body: string;
   presentation?: {
-    form?: "message" | "checklist" | "brief" | "summary" | "offer_checklist";
+    form?: string;
+    purpose?: string;
+    research?: string;
+    channel?: string;
+    last_run?: {
+      outcome: string;
+      checked: string;
+      guard: string;
+      found?: number;
+      pages?: number;
+    };
     summary?: string;
     recipients?: string[];
   };
@@ -90,8 +101,18 @@ type Step = {
     reason?: string;
     error?: string;
     writer_form?: string;
+    outcome?: string;
+    guard?: string;
+    query?: string;
+    purpose?: string;
+    research?: string;
+    found?: number;
+    pages?: number;
+    attempt_history?: { form?: string; outcome: string }[];
+    investigation_counts?: { subjects: number; sources: number; partial: boolean };
     decline_reason?: string;
     reviewer?: {
+      explanation?: string;
       actor: string;
       audience: string;
       voice: string;
@@ -127,6 +148,7 @@ type Params = {
 const tabs = [
   "Prepared",
   "Decisions",
+  "Task proposals",
   "Following",
   "Research",
   "Activity",
@@ -158,6 +180,7 @@ function Proof({ items }: { items?: Evidence[] }) {
             </a>
           )}
           <div>{e.text || e.detail}</div>
+          {e.page && <details><summary>Page excerpt</summary><p>{e.page}</p></details>}
           {e.citations?.map((c, j) => (
             <p key={j}>
               {c.quote} <small>Source {c.source_id}</small>
@@ -181,25 +204,27 @@ function Artifact({
   w: Work;
   linked: Feed["linked_subjects"];
   send: Send;
-  inspect: (ref: string) => void;
+  inspect: (ref: string, activity?: ActivityFilter) => void;
 }) {
   const [edit, setEdit] = useState(false);
   const [text, setText] = useState(w.body);
   const search = ["monitor", "research"].includes(w.kind);
-  const { form, summary, recipients } = w.presentation || {};
-  const label =
-    form === "message"
-      ? "draft"
-      : form === "checklist"
-        ? "checklist"
-        : form === "brief"
-          ? "brief"
-          : "details";
+  const { form, summary, recipients, last_run: run, purpose, research } = w.presentation || {};
+  const labels: Record<string, string> = {
+    message: "draft", checklist: "checklist", brief: "brief", prompt: "prompt",
+    decision: "options and recommendation", task: "task proposal", task_update: "task update",
+  };
+  const label = labels[form || ""] || "details";
+  const active = !["dismissed", "retired"].includes(w.status);
+  const status = search
+    ? ({ approved: w.kind === "monitor" ? "Monitoring" : "Queued", proposed: "Paused",
+         searched: "Checked", blocked: "Skipped" } as Record<string, string>)[w.status] || w.status
+    : w.status;
   function act(action: string) {
     send(action, {
       work: w.id,
       version: w.version,
-      ...(["approve", "edit"].includes(action) ? { text } : {}),
+      ...(["redirect", "edit"].includes(action) ? { text } : {}),
     });
   }
   return (
@@ -212,19 +237,21 @@ function Artifact({
       </div>
       <h2>{w.title}</h2>
       <div className={s.tag}>
-        {w.kind === "prepare"
+        {w.kind === "prepare" || w.kind === "task"
           ? label === "details"
             ? "Suggestion"
             : label
           : w.kind}{" "}
-        · {w.status}
+        · {status}
         {w.pinned ? " · Pinned" : ""}
       </div>
       {!edit && summary && <p>{summary}</p>}
       {!edit && !!recipients?.length && (
         <small>To {recipients.join(", ")}</small>
       )}
-      {edit || w.status === "proposed" ? (
+      {research && <details><summary>Research goal</summary><p>{research}</p></details>}
+      {search && purpose && <p>{purpose}</p>}
+      {edit ? (
         <>
           <textarea
             aria-label={search ? "Public query" : "Draft"}
@@ -235,7 +262,7 @@ function Artifact({
           />
           {search && (
             <p>
-              Only this query goes to Tavily.{" "}
+              Use public terms only.{" "}
               {w.kind === "monitor"
                 ? "Brain checks it every 12 hours until you stop it."
                 : "Brain searches once."}
@@ -245,19 +272,28 @@ function Artifact({
             <button
               className={s.primary}
               disabled={!text.trim()}
-              onClick={() => act(search ? "approve" : "edit")}
+              onClick={() => act(search ? "redirect" : "edit")}
             >
               {search
                 ? w.kind === "monitor"
-                  ? "Approve monitoring"
-                  : "Approve search"
+                  ? "Save and monitor"
+                  : "Run search"
                 : "Save & pin"}
             </button>
             {edit && <button onClick={() => setEdit(false)}>Cancel</button>}
           </div>
         </>
       ) : search ? (
-        <p>{w.body}</p>
+        <>
+          <p><b>{w.presentation?.channel === "news" ? "News query" : "Web query"}</b> · {w.body}</p>
+          {run && <p>{date(run.checked)} · {researchResult(run)}</p>}
+          <div className={s.buttons}>
+            {active && <button onClick={() => setEdit(true)}>
+              {w.status === "approved" ? "Change search" : "Review search"}
+            </button>}
+            <button onClick={() => inspect(w.ref, "research")}>See research activity</button>
+          </div>
+        </>
       ) : w.body !== summary ? (
         <details>
           <summary>View {label}</summary>
@@ -341,7 +377,7 @@ function Artifact({
         )}
         {!["dismissed", "retired"].includes(w.status) && (
           <button onClick={() => act("dismissed")}>
-            {w.status === "approved" ? "Stop monitoring" : "Dismiss"}
+            {w.status === "approved" ? w.kind === "monitor" ? "Stop monitoring" : "Stop search" : "Dismiss"}
           </button>
         )}
       </div>
@@ -407,6 +443,21 @@ function Following({
     </article>
   );
 }
+function researchResult(run: { outcome?: string; guard?: string; pages?: number; found?: number }) {
+  if (run.outcome === "budget") return "Waiting for tomorrow’s search allowance";
+  if (run.outcome === "blocked") {
+    const reasons: Record<string, string> = {
+      private: "The query could reveal private information",
+      unsupported_location: "No confirmed location for this search",
+      already_answered: "Existing evidence covers this question",
+      inactive_dependency: "This dependency is no longer active",
+      irrelevant: "No clear connection to your work",
+    };
+    return reasons[run.guard || ""] || "Couldn’t verify a public search was useful and safe";
+  }
+  return (run.outcome === "cached" ? "Reused recent results · " : "") +
+    (run.found ? run.found + " new results · " + (run.pages || 0) + " page excerpts" : "No new results");
+}
 function StepCard({ trial, x, send }: { trial: string; x: Step; send: Send }) {
   const r = x.result;
   return (
@@ -436,6 +487,17 @@ function StepCard({ trial, x, send }: { trial: string; x: Step; send: Send }) {
         </p>
       )}
       {r?.reason && <p>{r.reason}</p>}
+      {r?.purpose && <p>{r.purpose}</p>}
+      {r?.query && <p><b>Query</b> · {r.query}<br />{researchResult(r)}</p>}
+      {r?.research && <p><b>Research goal</b> · {r.research}</p>}
+      {r?.investigation_counts && <p>
+        Additional context · {r.investigation_counts.subjects} subjects · {r.investigation_counts.sources} sources
+        {r.investigation_counts.partial && " · Some sources unavailable"}
+      </p>}
+      {r?.attempt_history && <p>
+        Preparation · {r.attempt_history.map(a => a.outcome.replaceAll("_", " ")).join(" → ")}
+      </p>}
+      {r?.reviewer?.explanation && <p>{r.reviewer.explanation}</p>}
       {r?.writer_form && (
         <p>
           Writer · {r.writer_form.replaceAll("_", " ")}
@@ -586,12 +648,16 @@ export default function Page() {
       setBusy(false);
     }
   }
-  function open(next: Tab, ref?: string) {
+  function open(next: Tab) {
     setTab(next);
-    setParams({ ref });
+    setParams({});
     setQuery("");
   }
-  const inspect = (ref: string) => open("Activity", ref);
+  const inspect = (ref: string, activity: ActivityFilter = "all") => {
+    setTab("Activity");
+    setParams({ ref, activity });
+    setQuery("");
+  };
   const inspectReviews = (activity: ActivityFilter) => {
     setTab("Activity");
     setParams({ activity });
@@ -599,8 +665,9 @@ export default function Page() {
   };
   const list = (tab: Tab) =>
     feed?.work.filter((w) =>
-      ["dismissed", "useful", "retired", "searched"].includes(w.status)
+      ["dismissed", "useful", "retired"].includes(w.status)
         ? tab === "Archive"
+        : w.kind === "task" ? tab === "Task proposals"
         : w.kind === "decision"
           ? tab === "Decisions"
           : ["monitor", "research"].includes(w.kind)
@@ -704,7 +771,7 @@ export default function Page() {
           <p>
             Brain will review your current projects, tasks, calendar and
             knowledge. It keeps working when you close this page. Drafts and
-            changes stay here. You choose which web searches to approve.
+            changes stay here. Brain researches public information and monitors relevant updates automatically.
           </p>
         </article>
       )}
@@ -809,6 +876,7 @@ export default function Page() {
                       <option value="all">All reviews</option>
                       <option value="issues">Failures and retries</option>
                       <option value="writing">Preparation reviews</option>
+                      <option value="research">Searches and findings</option>
                     </select>
                   </label>
                 {params.ref && (
@@ -841,14 +909,15 @@ export default function Page() {
                         {
                           Prepared: "No work ready yet",
                           Decisions: "Nothing needs your decision",
-                          Research: "No searches proposed",
+                          "Task proposals": "No task changes suggested",
+                          Research: "No research yet",
                           Archive: "No archived work",
                         }[tab]
                       }
                     </h2>
                     <p>
                       {tab === "Research"
-                        ? "Review and approve public queries here before Brain searches."
+                        ? "When public information could help, Brain will search and check for updates here."
                         : "Open Activity to see what Brain considered and why."}
                     </p>
                   </article>
